@@ -256,6 +256,25 @@ in dark. This does not certify every color, system control or live Liquid Glass 
 Actual Face ID/Touch ID prompts and Secure Enclave reuse, haptics, signed AutoFill, and VoiceOver
 in the production app remain device checks.
 
+## Follow-up: iPad Send software keyboard
+
+On the iPad Pro 11-inch (M5) simulator with iPadOS 27.2 and Xcode 27.2, the unchanged Send
+case passed by itself on a fresh device. Running Generator, sign-in, and Send in order
+reproduced the failure: an earlier tap on the system Hide Keyboard button left the
+software keyboard collapsed across app launches. Send's text editor still accepted input
+and showed its insertion caret, but XCTest reported a zero-height keyboard. The same
+collapsed state was also observable in the independent sign-in fields.
+
+The [Send UI test](UITests/PadFunctionalTests.swift) now restores the system keyboard from
+a focused fixture sign-in field before opening Send. It uses Show Keyboard only if the
+keyboard is collapsed. Both create and edit still require a nonempty keyboard frame in the
+window, a save button above that frame, and a successful save. No application behavior,
+host settings, or keyboard preference files are changed by the fix.
+
+The original three-test sequence passed after the fix, including an observed selection of
+Show Keyboard. The standalone Send test passed when the keyboard was already available.
+The full iPad run passed all 18 applicable cases, with zero failures and 30 iPhone-only skips.
+
 ## Reproduce the checks
 
 - Run the [disposable simulator host](../../App/README.md#simulator-ui-tests) on both families.

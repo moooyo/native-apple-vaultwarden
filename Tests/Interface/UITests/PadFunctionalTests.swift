@@ -59,6 +59,12 @@ final class PadFunctionalTests: XCTestCase {
     }
 
     func testSendCreateEditFilterAndDelete() {
+        // iPadOS remembers a hidden software keyboard across app launches. A regular
+        // focused field exposes its system keyboard menu even when a Send sheet does not.
+        launch(["--fixture-login"])
+        tap(app.textFields["login.email"])
+        restoreSoftwareKeyboard()
+
         launch(["--fixture-sends"])
         closeSidebar()
         tap(tab("Send"))
@@ -336,9 +342,39 @@ final class PadFunctionalTests: XCTestCase {
         field.typeText(text)
     }
 
+    private func restoreSoftwareKeyboard() {
+        let keyboard = app.keyboards.firstMatch
+        let keyboardMenu = app.buttons.matching(NSPredicate(format: "label IN %@", ["键盘", "Keyboard"])).firstMatch
+        let inputReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.isSoftwareKeyboardVisible(keyboard) || keyboardMenu.isHittable
+        }, object: keyboard)
+        XCTAssertEqual(XCTWaiter.wait(for: [inputReady], timeout: 5), .completed,
+                       "Expected a visible software keyboard or its system menu on the focused sign-in field.")
+        if !isSoftwareKeyboardVisible(keyboard) {
+            tap(keyboardMenu)
+            let show = app.buttons.matching(NSPredicate(format: "label IN %@", ["显示键盘", "Show Keyboard"])).firstMatch
+            tap(show)
+        }
+        assertSoftwareKeyboardVisible(keyboard)
+    }
+
+    private func isSoftwareKeyboardVisible(_ keyboard: XCUIElement) -> Bool {
+        guard keyboard.exists else { return false }
+        let frame = keyboard.frame
+        return !frame.isEmpty && frame.intersects(app.frame)
+    }
+
+    private func assertSoftwareKeyboardVisible(_ keyboard: XCUIElement, line: UInt = #line) {
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.isSoftwareKeyboardVisible(keyboard)
+        }, object: keyboard)
+        XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed,
+                       "Expected the software keyboard to occupy part of the window, not a collapsed keyboard.", line: line)
+    }
+
     private func saveSendWithKeyboardVisible(_ save: XCUIElement, line: UInt = #line) {
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.exists && keyboard.frame.intersects(app.frame), line: line)
+        assertSoftwareKeyboardVisible(keyboard, line: line)
         XCTAssertLessThan(save.frame.maxY, keyboard.frame.minY, line: line)
         XCTAssertTrue(save.isEnabled, line: line)
         tapCenter(save, line: line)
