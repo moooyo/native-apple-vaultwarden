@@ -32,8 +32,8 @@ public protocol AuthService: Sendable {
     func accountEmail() async -> String?
     func accountKDFIterations() async -> Int?
     func requiresNewLogin() async -> Bool
-    func unlockWithMasterPassword(_ password: String) async throws
-    func unlockWithBiometrics(reason: String) async throws
+    @discardableResult func unlockWithMasterPassword(_ password: String) async throws -> AccountSessionLease
+    @discardableResult func unlockWithBiometrics(reason: String) async throws -> AccountSessionLease
     func isUnlocked() async -> Bool
     func setBiometricUnlockEnabled(_ enabled: Bool) async throws
     func hasSession() async -> Bool
@@ -129,6 +129,7 @@ public struct AuthServiceAdapter: AuthService {
     /// Dynamic policy so changing Settings does not require rebuilding the app graph.
     private let biometricPolicy: @Sendable () async -> Bool
     private let onAccountChanged: @Sendable () async -> Void
+    private let onVaultUnlocked: (@Sendable (AccountSessionLease) async -> Void)?
 
     public init(
         repository: AuthRepository,
@@ -144,7 +145,8 @@ public struct AuthServiceAdapter: AuthService {
         securityKeyAuthorizer: SecurityKeyAuthorizer? = nil,
         allowsServer: @escaping @Sendable (ServerEnvironment) -> Bool = { $0.base.scheme == "https" },
         onLock: @escaping @Sendable () async -> Void = {},
-        onAccountChanged: @escaping @Sendable () async -> Void = {}
+        onAccountChanged: @escaping @Sendable () async -> Void = {},
+        onVaultUnlocked: (@Sendable (AccountSessionLease) async -> Void)? = nil
     ) {
         self.repository = repository
         self.biometricPolicy = biometricPolicy
@@ -152,6 +154,7 @@ public struct AuthServiceAdapter: AuthService {
         self.allowsServer = allowsServer
         self.onLock = onLock
         self.onAccountChanged = onAccountChanged
+        self.onVaultUnlocked = onVaultUnlocked
     }
 
     public func login(email: String, password: String, serverURL: String) async throws -> LoginResult {
@@ -223,14 +226,25 @@ public struct AuthServiceAdapter: AuthService {
     public func accountKDFIterations() async -> Int? { await repository.session?.kdfIterations }
     public func requiresNewLogin() async -> Bool { await repository.requiresNewLogin() }
 
-    public func unlockWithMasterPassword(_ password: String) async throws {
-        try await repository.unlockWithMasterPassword(password)
-        await onAccountChanged()
+    @discardableResult
+    public func unlockWithMasterPassword(_ password: String) async throws -> AccountSessionLease {
+        let lease = try await repository.unlockWithMasterPassword(password)
+        notifyUnlock(lease)
+        return lease
     }
 
-    public func unlockWithBiometrics(reason: String) async throws {
-        try await repository.unlockWithBiometrics(reason: reason)
-        await onAccountChanged()
+    @discardableResult
+    public func unlockWithBiometrics(reason: String) async throws -> AccountSessionLease {
+        let lease = try await repository.unlockWithBiometrics(reason: reason)
+        notifyUnlock(lease)
+        return lease
+    }
+
+    private func notifyUnlock(_ lease: AccountSessionLease) {
+        guard let onVaultUnlocked else { return }
+        // Presentation cancellation must not strand suggestions for a committed unlock.
+        // Publication validates the exact lease after suspensions; it is not an auth factor.
+        Task(priority: .utility) { await onVaultUnlocked(lease) }
     }
 
     public func isUnlocked() async -> Bool {

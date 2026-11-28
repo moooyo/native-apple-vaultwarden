@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import KeychainBridge
 import Observation
 import SwiftUI
 import VaultRepository
@@ -49,6 +50,7 @@ final class MacSSHAgentController: NSObject {
 
     init(defaults: UserDefaults = .standard, backend: MacSSHAgentRequests.Backend,
          authenticate: @escaping MacSSHApprovalPanelModel.Authenticate,
+         touchIDAvailable: @escaping () -> Bool = { MacTouchIDRequest.isAvailable },
          present: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() },
          socketPath: @escaping () -> String = MacSSHAgentSocket.defaultPath,
          bitwardenDMGPath: @escaping () -> String? = MacSSHAgentSocket.bitwardenDMGPath,
@@ -62,7 +64,7 @@ final class MacSSHAgentController: NSObject {
         enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
         policy = defaults.string(forKey: Self.policyKey).flatMap(MacSSHAgentPolicy.init(rawValue:)) ?? .askEveryTime
         socketMode = defaults.string(forKey: Self.socketModeKey).flatMap(MacSSHAgentSocketMode.init(rawValue:)) ?? .openVault
-        let prompt = MacSSHAgentPrompt(authenticate: authenticate, present: present)
+        let prompt = MacSSHAgentPrompt(authenticate: authenticate, touchIDAvailable: touchIDAvailable, present: present)
         requests = MacSSHAgentRequests(backend: backend, approve: prompt.request, complete: prompt.complete,
                                        reject: prompt.reject, canOperate: consoleGate.allowsAccess)
         super.init()

@@ -24,7 +24,6 @@ extension ReviewBoards {
             ReviewVaultWindow(auth: auth, vault: service, sync: sync, revision: revision)
         } perform: { window in
             try await firstOutbox.waitUntilSuspended("The first vault outbox read did not start")
-            _ = try await reviewAX(.staticText, named: "1 个条目", in: window)
             _ = try await reviewAX(.staticText, named: initial.notes, in: window)
             try require(sync.syncAttempt == 0, "the first item is selected before outbox status and sync complete")
 
@@ -33,13 +32,11 @@ extension ReviewBoards {
             await firstOutbox.release()
             try await syncedListing.waitUntilSuspended("The read following initial sync did not start")
             try require(sync.syncAttempt == 1, "initial sync requests a new local snapshot")
-            _ = try await reviewAX(.staticText, named: "1 个条目", in: window)
             _ = try await reviewAX(.staticText, named: initial.notes, in: window)
             try require(reviewNode(.button, named: "mac.vault.retry", in: window) == nil,
                         "a pending refresh keeps the last successful snapshot without a retry prompt")
 
             await syncedListing.release()
-            _ = try await reviewAX(.staticText, named: "2 个条目", in: window)
             _ = try await reviewAX(.staticText, named: updated.notes, in: window)
             try require(reviewNode(.staticText, named: inserted.notes, in: window) == nil,
                         "refresh keeps the selected ID when an earlier item arrives")
@@ -48,11 +45,10 @@ extension ReviewBoards {
             revision.advance()
             let retry = try await reviewAX(.button, named: "mac.vault.retry", in: window)
             try require(reviewNode(.staticText, named: updated.notes, in: window) == nil
-                        && reviewNode(.staticText, named: "2 个条目", in: window) == nil,
-                        "a rejected read clears the prior detail and exact count")
+                        && window.toolbar?.items.contains { $0.label == "编辑条目" } == false,
+                        "a rejected read clears the old detail and disables its edit path")
             await service.setCiphersError(nil)
             try require(retry.accessibilityPerformPress?() == true, "retry the rejected refresh")
-            _ = try await reviewAX(.staticText, named: "2 个条目", in: window)
             _ = try await reviewAX(.staticText, named: inserted.notes, in: window)
         }
         print("Vault snapshots: initial selection, stable pending sync refresh, retained selection and read failure recovery passed.")

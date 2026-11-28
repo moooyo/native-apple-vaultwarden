@@ -47,7 +47,7 @@ struct GenerationModePicker: View {
                 MacLocalization.text($0.titleKey)
             }
             #else
-            picker.pickerStyle(.segmented).labelsHidden()
+            picker.pickerStyle(.segmented).labelsHidden().sensoryFeedback(.selection, trigger: model.mode)
             #endif
         }
     }

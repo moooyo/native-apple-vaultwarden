@@ -9,8 +9,10 @@ public enum KeychainError: Error, Equatable, Sendable {
     /// access-controlled key could not be created/used). Also used as the fallback for
     /// the master-password unlock path.
     case unavailable
-    /// The user cancelled the biometric prompt, or it failed user verification.
+    /// The user or the system cancelled biometric evaluation before a decision.
     case userCanceled
+    /// The biometric evaluation completed without verifying the user.
+    case authenticationFailed
     /// The user explicitly requested the calling app's password fallback.
     case passwordFallback
     /// The requested item (wrapped key ciphertext, secret, or SE key) does not exist.

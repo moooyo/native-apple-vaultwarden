@@ -139,9 +139,12 @@ struct MacRootView: View {
     let session: MacWindowSession
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var holdsWorkspaceFor: UInt64?
 
     var body: some View {
-        VStack(spacing: 0) {
+        let generation = session.environment.authStateGeneration
+        ZStack {
             switch session.phase {
             case .loading, .login:
                 if session.environment.sessionRestoreFailed {
@@ -158,22 +161,42 @@ struct MacRootView: View {
                         ProgressView("Opening OpenVault…").controlSize(.small)
                     }
                 }
-            case .unlock:
-                MacUnlockView(model: UnlockModel(auth: session.environment.auth),
-                              biometricsEnabled: session.environment.settings.biometricUnlockEnabled,
-                              timeoutSignOutFailed: session.environment.macTimeoutSignOutFailed,
-                              onCredentialActivity: session.environment.cancelMacLockedRelaunch,
-                              onLoggedOut: { Task { await session.refresh() } }) {
-                    Task { await session.refresh() }
-                }
-            case .main:
+            case .main where holdsWorkspaceFor != generation:
                 MacMainView(auth: session.environment.auth, vault: session.environment.vault, syncModel: session.syncModel,
                             dataRevision: session.environment.dataRevision &+ session.syncRevision,
                             workspaceLease: session.workspaceLease, onLock: session.lock)
                     .id(session.contentGeneration)
+                    // A revocation must remove the workspace immediately, even during its entry animation.
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    .zIndex(0)
+            case .unlock, .main:
+                MacUnlockView(auth: session.environment.auth,
+                              biometricsEnabled: session.environment.settings.biometricUnlockEnabled,
+                              timeoutSignOutFailed: session.environment.macTimeoutSignOutFailed,
+                              onCredentialActivity: session.environment.cancelMacLockedRelaunch,
+                              onVerificationChanged: { active in
+                                  if active { holdsWorkspaceFor = generation }
+                                  else if holdsWorkspaceFor == generation { holdsWorkspaceFor = nil }
+                              }, onLoggedOut: { Task { await session.refresh() } },
+                              authenticateTouchID: { request, reason in
+                                  try await session.environment.unlockMacWithTouchID(request, reason: reason, generation: generation)
+                              }, authenticatePassword: { password in
+                                  try await session.environment.unlockMacWithPassword(password, generation: generation)
+                              }) {
+                    Task {
+                        await session.refresh()
+                        guard holdsWorkspaceFor == generation else { return }
+                        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .easeIn(duration: 0.3)) {
+                            holdsWorkspaceFor = nil
+                        }
+                    }
+                }
+                .id(generation)
+                .transition(.asymmetric(insertion: .identity, removal: reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 1.02))))
+                .zIndex(1)
             }
         }
-        .modifier(MacVaultWindowLayout(locked: session.phase == .unlock))
+        .frame(minWidth: MacWindowSize.vaultMinimum.width, minHeight: MacWindowSize.vaultMinimum.height)
         .onChange(of: session.phase, initial: true) { _, phase in
             if phase == .login {
                 openWindow(id: "login")

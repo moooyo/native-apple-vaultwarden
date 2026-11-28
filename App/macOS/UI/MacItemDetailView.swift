@@ -9,10 +9,12 @@ import VaultRepository
 struct MacItemDetailView: View {
     let cipher: PlaintextCipher
     let vault: VaultService
-    var folderName: String? = nil
-    var allowsChanges = true
-    var onMoveToTrash: (() -> Void)? = nil
-    var onArchive: (() -> Void)? = nil
+    let folderName: String?
+    let allowsChanges: Bool
+    let allowsInteraction: Bool
+    let onMoveToTrash: (() -> Void)?
+    let onArchive: (() -> Void)?
+    private let writeCopy: @MainActor (String) -> Bool
     let onEdit: () -> Void
     let onChanged: () -> Void
 
@@ -21,174 +23,146 @@ struct MacItemDetailView: View {
     @State private var favoriteError = false
     @State private var copyReceipt: MacCopyReceipt?
     @Environment(\.locale) private var locale
+    @Environment(\.appearsActive) private var active
 
     init(cipher: PlaintextCipher, vault: VaultService, folderName: String? = nil,
-         allowsChanges: Bool = true,
+         allowsChanges: Bool = true, allowsInteraction: Bool = true,
          onMoveToTrash: (() -> Void)? = nil, onArchive: (() -> Void)? = nil,
+         writeCopy: @escaping @MainActor (String) -> Bool = MacClipboard.copyItem,
          onEdit: @escaping () -> Void, onChanged: @escaping () -> Void) {
         self.cipher = cipher
         self.vault = vault
         self.folderName = folderName
         self.allowsChanges = allowsChanges
+        self.allowsInteraction = allowsInteraction
         self.onMoveToTrash = onMoveToTrash
         self.onArchive = onArchive
+        self.writeCopy = writeCopy
         self.onEdit = onEdit
         self.onChanged = onChanged
     }
 
-    private var title: String { cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item", locale: locale) }
     private var isActiveItem: Bool { cipher.deletedDate == nil && cipher.archivedDate == nil }
-    private var canEdit: Bool { allowsChanges && isActiveItem && cipher.id != nil && !updatingFavorite }
+    private var canEdit: Bool { allowsInteraction && allowsChanges && isActiveItem && cipher.id != nil && !updatingFavorite }
+    private var canCopy: Bool { allowsInteraction && active && !showingInfo && !favoriteError }
     private var configuration: TOTPConfiguration? {
         cipher.login?.totp.flatMap { try? TOTP.configuration(from: $0) }
     }
-    private var subtitle: String {
-        if let uri = cipher.login?.uris.first?.uri, let host = macWebsiteURL(uri)?.host { return host }
-        return cipher.macTypeLabel(in: locale)
-    }
-    private var metadata: String {
-        let folder = folderName ?? (cipher.folderID == nil ? MacLocalization.text("No folder", locale: locale) : nil)
-        let revision = cipher.revisionDate.map {
-            MacLocalization.format("Last modified %@", MacLocalization.formattedDate($0, timeStyle: .shortened, locale: locale), locale: locale)
-        }
-        return [folder, revision].compactMap { $0 }.joined(separator: " · ")
-    }
 
     var body: some View {
-        MacDetailColumn {
-            HStack(spacing: 16) {
-                MacVaultItemBadge(cipher, diameter: 64)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(title).font(.system(size: 26, weight: .bold)).accessibilityAddTraits(.isHeader)
-                        if cipher.id != nil && isActiveItem {
-                            Button(cipher.favorite ? "取消置顶" : "置顶", systemImage: cipher.favorite ? "star.fill" : "star", action: toggleFavorite)
-                                .labelStyle(.iconOnly).buttonStyle(.borderless)
-                                .foregroundStyle(cipher.favorite ? Color.orange : .secondary)
-                                .help(cipher.favorite ? "取消置顶" : "置顶").disabled(!canEdit)
-                        }
-                    }
-                    Text(subtitle).foregroundStyle(.secondary)
-                }
+        installedDetail
+            .focusedSceneValue(\.macItemCommands, commands)
+            .alert("无法更改置顶状态", isPresented: $favoriteError) { Button("好", role: .cancel) {} }
+            .task(id: copyReceipt?.token) { [receipt = $copyReceipt] in
+                guard let token = receipt.wrappedValue?.token else { return }
+                do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
+                if !Task.isCancelled, receipt.wrappedValue?.token == token { receipt.wrappedValue = nil }
             }
-            .padding(.bottom, 12)
+            .onChange(of: allowsInteraction) { _, allowed in
+                if !allowed { showingInfo = false; copyReceipt = nil }
+            }
+    }
 
-            credentialFields
-            if !cipher.fields.isEmpty {
-                Text("自定义字段").font(.headline)
-                MacDetailCard {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(cipher.fields.enumerated()), id: \.offset) { index, field in
-                            let label = field.name?.nilIfBlank ?? MacLocalization.format("Field %lld", index + 1, locale: locale)
-                            if index > 0 { divider }
-                            if let value = field.value, !value.isEmpty {
-                                fieldRow(MacItemField("custom-\(index)", label: label, value, secret: field.type == FieldType.hidden.rawValue))
-                            } else {
-                                MacDetailRow(verbatim: label) { Text(field.type == FieldType.linked.rawValue ? "关联字段" : "—") }
-                            }
+    private var installedDetail: some View {
+        detail
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .toolbar { detailToolbar }
+            .contextMenu {
+                if isActiveItem {
+                    Button(cipher.favorite ? "取消置顶" : "置顶", systemImage: cipher.favorite ? "star.slash" : "star", action: toggleFavorite)
+                        .disabled(!canEdit)
+                }
+                if let address = cipher.login?.uris.first?.uri, let url = macWebsiteURL(address) {
+                    ShareLink(item: url) { Label("共享网站…", systemImage: "square.and.arrow.up") }
+                }
+            }
+    }
+
+    private var detail: some View {
+        MacDetailColumn(layout: .item) { detailContents }
+            .overlayPreferenceValue(MacPasswordAnchorKey.self, alignment: .topLeading) { anchor in
+                passwordOverlay(anchor: anchor)
+            }
+    }
+
+    @ViewBuilder private func passwordOverlay(anchor: MacPasswordAnchor?) -> some View {
+        if let anchor, let password = cipher.login?.password, canCopy {
+            MacPasswordLargeType(password: password, anchor: anchor, isAllowed: true)
+        }
+    }
+
+    private var detailContents: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            MacItemDetailHeader(cipher: cipher, removeFavorite: canEdit ? { toggleFavorite() } : nil)
+            VStack(alignment: .leading, spacing: 14) {
+                credentialFields
+                if let note = cipher.notes?.nilIfBlank { notes(note) }
+                if !cipher.fields.isEmpty { customFields }
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    @ToolbarContentBuilder private var detailToolbar: some ToolbarContent {
+        ToolbarSpacer(.flexible, placement: .primaryAction)
+        if isActiveItem {
+            ToolbarItem(placement: .primaryAction) {
+                Button("编辑条目", systemImage: "pencil", action: onEdit)
+                    .help("编辑条目")
+                    .disabled(!canEdit)
+            }
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            if isActiveItem {
+                if let onArchive {
+                    Button("归档", systemImage: "archivebox", action: onArchive).help("归档").disabled(!canEdit)
+                }
+                if let onMoveToTrash {
+                    Button("移到回收站", systemImage: "trash", action: onMoveToTrash).help("移到回收站").disabled(!canEdit)
+                }
+            }
+            MacItemInfoButton(cipher: cipher, folderName: folderName, showingInfo: $showingInfo)
+        }
+    }
+
+    private var customFields: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("自定义字段").font(.headline)
+            MacDetailCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(cipher.fields.enumerated()), id: \.offset) { index, field in
+                        let label = field.name?.nilIfBlank ?? MacLocalization.format("Field %lld", index + 1, locale: locale)
+                        if index > 0 { divider }
+                        if let value = field.value, !value.isEmpty {
+                            fieldRow(MacItemField("custom-\(index)", label: label, value, secret: field.type == FieldType.hidden.rawValue))
+                        } else {
+                            MacDetailRow(verbatim: label) { Text(field.type == FieldType.linked.rawValue ? "关联字段" : "—") }
                         }
                     }
                 }
             }
-            if let note = cipher.notes?.nilIfBlank {
-                MacDetailCard {
-                    MacDetailRow(cipher.type == CipherType.secureNote.rawValue ? "内容" : "备注", alignment: .top) {
-                        Text(note).textSelection(.enabled).privacySensitive()
-                    }
-                }
-            }
-            if !metadata.isEmpty {
-                Text(metadata).font(.caption).foregroundStyle(.secondary).padding(.leading, 16)
-            }
         }
-        .scrollEdgeEffectStyle(.soft, for: .top)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if isActiveItem {
-                    Button("编辑条目", systemImage: "pencil", action: onEdit)
-                        .help("编辑条目").disabled(!canEdit)
-                    if let onArchive {
-                        Button("归档", systemImage: "archivebox", action: onArchive).help("归档").disabled(!canEdit)
-                    }
-                    if let onMoveToTrash {
-                        Button("移到回收站", systemImage: "trash", action: onMoveToTrash).help("移到回收站").disabled(!canEdit)
-                    }
-                }
-                Button("条目信息", systemImage: "info.circle") { showingInfo.toggle() }
-                    .help("条目信息")
-                    .popover(isPresented: $showingInfo) { information }
+    }
+
+    private func notes(_ note: String) -> some View {
+        MacDetailCard {
+            MacDetailRow(cipher.type == CipherType.secureNote.rawValue ? "内容" : "备注", alignment: .top) {
+                Text(note).textSelection(.enabled).privacySensitive()
             }
-        }
-        .contextMenu {
-            if isActiveItem {
-                Button(cipher.favorite ? "取消置顶" : "置顶", systemImage: cipher.favorite ? "star.slash" : "star") {
-                    toggleFavorite()
-                }.disabled(!canEdit)
-            }
-            if let address = cipher.login?.uris.first?.uri, let url = macWebsiteURL(address) {
-                ShareLink(item: url) { Label("共享网站…", systemImage: "square.and.arrow.up") }
-            }
-        }
-        .focusedSceneValue(\.macItemCommands, commands)
-        .alert("无法更改置顶状态", isPresented: $favoriteError) { Button("好", role: .cancel) {} }
-        .task(id: copyReceipt?.token) {
-            guard copyReceipt != nil else { return }
-            do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
-            copyReceipt = nil
         }
     }
 
     @ViewBuilder private var credentialFields: some View {
         switch CipherType(rawValue: cipher.type) {
         case .login:
-            if let login = cipher.login {
-                let loginFields = [MacItemField("username", "用户名", login.username),
-                                   MacItemField("password", "密码", login.password, secret: true)]
-                if loginFields.contains(where: { $0.value != nil }) || configuration != nil || !login.fido2Credentials.isEmpty {
-                    MacDetailCard {
-                        VStack(alignment: .leading, spacing: 0) {
-                            rows(loginFields)
-                            if let configuration {
-                                if loginFields.contains(where: { $0.value != nil }) { divider }
-                                TimelineView(.periodic(from: .now, by: 1)) { context in
-                                    MacCodeCopyRow(configuration: configuration, date: context.date,
-                                                   copied: copyReceipt?.field == "totp") { copyCode(configuration) }
-                                }
-                            }
-                            ForEach(Array(login.fido2Credentials.enumerated()), id: \.offset) { index, credential in
-                                if index > 0 || configuration != nil || loginFields.contains(where: { $0.value != nil }) { divider }
-                                MacDetailRow("通行密钥") {
-                                    Label(credential.rpName?.nilIfBlank ?? credential.rpId?.nilIfBlank ?? "已保存", systemImage: "person.badge.key")
-                                }
-                            }
-                        }
-                    }
-                }
-                if !login.uris.isEmpty {
-                    MacDetailCard {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(login.uris.enumerated()), id: \.offset) { index, uri in
-                                if index > 0 { divider }
-                                if let url = macWebsiteURL(uri.uri) {
-                                    MacDetailRow("网站") {
-                                        HStack(spacing: 8) {
-                                            Link(destination: url) {
-                                                HStack(spacing: 4) {
-                                                    Text(url.host ?? uri.uri).lineLimit(1)
-                                                    Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
-                                                }
-                                            }
-                                            .contextMenu {
-                                                Button("拷贝网址") { copy(uri.uri, field: "uri-\(index)") }
-                                                ShareLink(item: url)
-                                            }
-                                            if copyReceipt?.field == "uri-\(index)" { InlineCopyIndicator() }
-                                        }
-                                    }
-                                } else {
-                                    fieldRow(MacItemField("uri-\(index)", "网站", uri.uri))
-                                }
-                            }
+            let fields = loginFields
+            if !fields.isEmpty {
+                MacDetailCard {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(fields) { field in
+                            if field.id != fields.first?.id { divider }
+                            loginRow(field)
                         }
                     }
                 }
@@ -224,6 +198,46 @@ struct MacItemDetailView: View {
         }
     }
 
+    private var loginFields: [MacLoginDetailField] {
+        guard let login = cipher.login else { return [] }
+        var fields = [MacItemField("username", "用户名", login.username),
+                      MacItemField("password", "密码", login.password, secret: true)]
+            .filter { $0.value != nil }.map(MacLoginDetailField.copy)
+        if let configuration { fields.append(.code(configuration)) }
+        if !login.fido2Credentials.isEmpty { fields.append(.passkey) }
+        fields += login.uris.enumerated().compactMap { index, uri in
+            uri.uri.nilIfBlank.map { .website(index, $0) }
+        }
+        return fields
+    }
+
+    @ViewBuilder private func loginRow(_ field: MacLoginDetailField) -> some View {
+        switch field {
+        case .copy(let value):
+            fieldRow(value)
+        case .code(let configuration):
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                MacCodeCopyRow(configuration: configuration, date: context.date,
+                               copied: copyReceipt?.field == field.id, allowsInteraction: canCopy) { copyCode(configuration) }
+            }
+        case .passkey:
+            MacDetailRow("通行密钥", minimumHeight: MacDetailCopyRowMetrics.height) {
+                Text("已保存")
+            }
+        case .website(_, let address):
+            let url = macWebsiteURL(address)
+            MacFieldCopyRow(field: MacItemField(field.id, "网站", url?.host ?? address),
+                            copied: copyReceipt?.field == field.id, allowsInteraction: canCopy) { copy(address, field: field.id) }
+                .contextMenu {
+                    Button("拷贝网址") { copy(address, field: field.id) }.disabled(!canCopy)
+                    if let url {
+                        Link("Open website", destination: url)
+                        ShareLink(item: url)
+                    }
+                }
+        }
+    }
+
     @ViewBuilder private func fieldCard(for fields: [MacItemField]) -> some View {
         if fields.contains(where: { $0.value != nil }) {
             MacDetailCard {
@@ -241,25 +255,12 @@ struct MacItemDetailView: View {
     }
 
     private func fieldRow(_ field: MacItemField) -> some View {
-        MacFieldCopyRow(field: field, copied: copyReceipt?.field == field.id) {
+        MacFieldCopyRow(field: field, copied: copyReceipt?.field == field.id, allowsInteraction: canCopy) {
             if let value = field.value { copy(value, field: field.id) }
         }
     }
 
     private var divider: some View { Divider().padding(.leading, 16) }
-
-    private var information: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
-            LabeledContent("类型", value: cipher.macTypeLabel(in: locale))
-            LabeledContent("Folder", value: folderName ?? (cipher.folderID == nil ? MacLocalization.text("No folder", locale: locale) : "—"))
-            if let date = cipher.creationDate { LabeledContent("创建时间", value: MacLocalization.formattedDate(date, dateStyle: .numeric, timeStyle: .shortened, locale: locale)) }
-            if let date = cipher.revisionDate { LabeledContent("修改时间", value: MacLocalization.formattedDate(date, dateStyle: .numeric, timeStyle: .shortened, locale: locale)) }
-            LabeledContent("置顶", value: MacLocalization.text(cipher.favorite ? "Yes" : "No", locale: locale))
-            if let id = cipher.id { LabeledContent("条目 ID") { Text(id).textSelection(.enabled) } }
-            if let date = cipher.login?.passwordRevisionDate { LabeledContent("密码修改", value: MacLocalization.formattedDate(date, dateStyle: .numeric, timeStyle: .shortened, locale: locale)) }
-        }.padding(16).frame(minWidth: 260, maxWidth: 360)
-    }
 
     private var commands: MacItemCommandActions {
         MacItemCommandActions(edit: canEdit ? onEdit : nil,
@@ -277,8 +278,8 @@ struct MacItemDetailView: View {
     private func copyCode(_ configuration: TOTPConfiguration) { copy(TOTP.code(for: configuration, at: .now), field: "totp") }
 
     private func copy(_ value: String, field: String) {
-        guard MacClipboard.copyItem(value) else { copyReceipt = nil; return }
-        if let id = cipher.id, isActiveItem { Task { await vault.recordUse(id: id) } }
+        guard canCopy, writeCopy(value) else { copyReceipt = nil; return }
+        if let id = cipher.id, isActiveItem { Task { [vault] in await vault.recordUse(id: id) } }
         copyReceipt = MacCopyReceipt(field: field)
         AccessibilityNotification.Announcement(MacLocalization.text("Copied", locale: locale)).post()
     }
@@ -299,6 +300,79 @@ struct MacItemDetailView: View {
 }
 
 private struct MacCopyReceipt { let field: String; let token = UUID() }
+
+private enum MacLoginDetailField: Identifiable {
+    case copy(MacItemField)
+    case code(TOTPConfiguration)
+    case passkey
+    case website(Int, String)
+
+    var id: String {
+        switch self {
+        case .copy(let field): field.id
+        case .code: "totp"
+        case .passkey: "passkey"
+        case .website(let index, _): "uri-\(index)"
+        }
+    }
+}
+
+struct MacItemDetailHeader: View {
+    let cipher: PlaintextCipher
+    var removeFavorite: (() -> Void)? = nil
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        HStack(spacing: 16) {
+            MacVaultItemBadge(cipher, diameter: 56)
+            Text(verbatim: cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item", locale: locale))
+                .font(.system(size: 22, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("mac.detail.title")
+            if cipher.favorite {
+                if let removeFavorite {
+                    Button("取消置顶", systemImage: "star.fill", action: removeFavorite)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.orange)
+                        .help("取消置顶")
+                } else {
+                    Image(systemName: "star.fill").foregroundStyle(.orange).accessibilityLabel("已置顶")
+                }
+            }
+        }
+    }
+}
+
+struct MacItemInfoButton: View {
+    let cipher: PlaintextCipher
+    let folderName: String?
+    @Binding var showingInfo: Bool
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        Button("条目信息", systemImage: "info.circle") { showingInfo.toggle() }
+            .help("条目信息")
+            .accessibilityIdentifier("mac.detail.info")
+            .popover(isPresented: $showingInfo) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(verbatim: cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item", locale: locale))
+                        .font(.headline)
+                    LabeledContent("类型", value: cipher.macTypeLabel(in: locale))
+                    LabeledContent("Folder", value: folderName ?? (cipher.folderID == nil ? MacLocalization.text("No folder", locale: locale) : "—"))
+                    LabeledContent("Last modified", value: date(cipher.revisionDate))
+                    LabeledContent("创建时间", value: date(cipher.creationDate))
+                }
+                .padding(16)
+                .frame(minWidth: 260, maxWidth: 360)
+                .accessibilityIdentifier("mac.detail.metadata")
+            }
+    }
+
+    private func date(_ date: Date?) -> String {
+        date.map { MacLocalization.formattedDate($0, dateStyle: .numeric, timeStyle: .shortened, locale: locale) } ?? "—"
+    }
+}
 
 private struct MacItemField: Identifiable {
     let id: String
@@ -328,16 +402,33 @@ private struct MacItemField: Identifiable {
     }
 }
 
+enum MacDetailColumnLayout {
+    case workspace, item
+
+    var maximumWidth: CGFloat { self == .item ? 560 : 760 }
+    var spacing: CGFloat { self == .item ? 22 : 12 }
+    var topInset: CGFloat { self == .item ? 36 : 24 }
+
+    func sideInset(for width: CGFloat) -> CGFloat {
+        switch self {
+        case .workspace: width >= 520 ? 40 : 16
+        case .item: width >= 480 ? 48 : 16
+        }
+    }
+}
+
 struct MacDetailColumn<Content: View>: View {
+    var layout: MacDetailColumnLayout = .workspace
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         GeometryReader { geometry in
             ScrollView {
-                VStack(alignment: .leading, spacing: 12, content: content)
-                    .frame(maxWidth: 760, alignment: .leading)
-                    .padding(.horizontal, geometry.size.width >= 520 ? 40 : 16)
-                    .padding(.vertical, 24)
+                VStack(alignment: .leading, spacing: layout.spacing, content: content)
+                    .frame(maxWidth: layout.maximumWidth, alignment: .leading)
+                    .padding(.horizontal, layout.sideInset(for: geometry.size.width))
+                    .padding(.top, layout.topInset)
+                    .padding(.bottom, 24)
                     .frame(maxWidth: .infinity, alignment: .top)
             }
         }
@@ -392,48 +483,84 @@ struct MacDetailRow<Content: View>: View {
     }
 }
 
-private struct MacDetailCopyRow<Value: View>: View {
+enum MacDetailCopyRowMetrics {
+    static let height: CGFloat = 44
+}
+
+struct MacDetailCopyRow<Value: View>: View {
     let label: String
     var copyLabel: String? = nil
     let copied: Bool
+    var allowsInteraction = true
     let action: () -> Void
-    @ViewBuilder let value: (Bool) -> Value
+    @ViewBuilder let value: (MacPasswordPresence) -> Value
     @State private var hovered = false
     @FocusState private var focused: Bool
     @Environment(\.appearsActive) private var active
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
 
-    private var highlighted: Bool { active && (hovered || focused) }
+    private var canShowValue: Bool { active && allowsInteraction }
+    private var presence: MacPasswordPresence {
+        canShowValue ? MacPasswordPresence(hovered: hovered, focused: focused) : MacPasswordPresence()
+    }
 
     var body: some View {
         Button(action: action) {
-            MacDetailRow(verbatim: label, minimumHeight: 44) {
+            MacDetailRow(verbatim: label, minimumHeight: MacDetailCopyRowMetrics.height) {
                 HStack(spacing: 8) {
-                    value(highlighted)
-                    Spacer(minLength: 0)
-                    if copied { InlineCopyIndicator() }
-                    else if highlighted { Image(systemName: "document.on.document").foregroundStyle(.secondary).accessibilityHidden(true) }
+                    value(presence).frame(maxWidth: .infinity, alignment: .leading)
+                    copyStatus
                 }
             }
-            .background(highlighted ? Palette.controlFill.opacity(0.5) : .clear, in: .rect(cornerRadius: 8))
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: highlighted)
+            .animation(.easeOut(duration: reduceMotion ? 0.2 : 0.12)) { row in
+                row.background {
+                    RoundedRectangle(cornerRadius: 8).fill(Palette.controlFill)
+                        .opacity(presence.isEngaged ? 0.5 : 0)
+                }
+            }
         }
-        .buttonStyle(.plain).focused($focused).onHover { hovered = $0 }
-        .accessibilityLabel(Text(copyLabel ?? MacLocalization.format("Copy %@", label, locale: locale)))
+        .buttonStyle(.plain)
+        .focusable(interactions: .activate)
+        .focused($focused)
+        .onHover { hovered = $0 && canShowValue }
+        .disabled(!allowsInteraction)
+        .onChange(of: canShowValue) { _, allowed in
+            if !allowed { hovered = false; focused = false }
+        }
+        .accessibilityLabel(Text(verbatim: copyLabel ?? MacLocalization.format("Copy %@", label, locale: locale)))
+    }
+
+    private var copyStatus: some View {
+        // Both copy states reserve the same space so feedback cannot change the measured password width.
+        InlineCopyIndicator()
+            .fixedSize()
+            .animation(VaultMotion.receiptAnimation(reduceMotion: reduceMotion)) { receipt in
+                receipt.opacity(copied ? 1 : 0)
+                    .offset(x: copied || reduceMotion ? 0 : 8)
+            }
+            .overlay(alignment: .trailing) {
+                if !copied && presence.isEngaged {
+                    Image(systemName: "document.on.document").foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityHidden(true)
     }
 }
 
 private struct MacFieldCopyRow: View {
     let field: MacItemField
     let copied: Bool
+    let allowsInteraction: Bool
     let action: () -> Void
     @Environment(\.locale) private var locale
 
     var body: some View {
-        MacDetailCopyRow(label: field.label(in: locale), copied: copied, action: action) { revealed in
-            if field.secret {
-                if revealed {
+        MacDetailCopyRow(label: field.label(in: locale), copied: copied, allowsInteraction: allowsInteraction, action: action) { presence in
+            if field.id == "password", let password = field.value {
+                MacPasswordValue(password: password, presence: presence)
+            } else if field.secret {
+                if presence.isEngaged {
                     ColoredSecretText(field.value ?? "").font(.body.monospaced()).lineLimit(8)
                 } else {
                     Text("••••••••••••").font(.body.monospaced())
@@ -443,6 +570,7 @@ private struct MacFieldCopyRow: View {
             }
         }
         .accessibilityValue(copied ? MacLocalization.text("Copied", locale: locale) : field.secret ? "" : field.value ?? "")
+        .accessibilityIdentifier("mac.detail.copy.\(field.id)")
     }
 }
 
@@ -450,13 +578,15 @@ struct MacCodeCopyRow: View {
     let configuration: TOTPConfiguration
     let date: Date
     let copied: Bool
+    var allowsInteraction = true
     let action: () -> Void
     @Environment(\.locale) private var locale
 
     var body: some View {
         let seconds = TOTP.secondsRemaining(for: configuration, at: date)
         MacDetailCopyRow(label: MacLocalization.text("Verification code", locale: locale),
-                         copyLabel: MacLocalization.text("Copy verification code", locale: locale), copied: copied, action: action) { _ in
+                         copyLabel: MacLocalization.text("Copy verification code", locale: locale), copied: copied,
+                         allowsInteraction: allowsInteraction, action: action) { _ in
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(OTPRingMath.formatCode(TOTP.code(for: configuration, at: date)))
                     .font(.title2.monospaced().weight(.semibold)).privacySensitive()

@@ -15,7 +15,6 @@ struct MacAuthenticatorListView: View {
     let model: VaultListModel
     @Binding var selection: String?
     var isFiltering = false
-    let onNewItem: () -> Void
     let onRetry: () -> Void
     var snapshotRevealed = true
     var now: () -> Date = { .now }
@@ -24,17 +23,11 @@ struct MacAuthenticatorListView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                if model.canShowMacSnapshot {
-                    Text(isFiltering ? "\(entries.count) 个结果" : "\(entries.count) 个账户")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("新建验证码", systemImage: "plus", action: onNewItem)
-                    .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
-                    .help("新建带验证码的登录条目")
+            if model.canShowMacSnapshot {
+                Text(isFiltering ? "\(entries.count) 个结果" : "\(entries.count) 个账户")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16).padding(.vertical, 6)
             }
-            .padding(.horizontal, 16).padding(.vertical, 6)
             List(entries, selection: $selection) { entry in
                 MacAuthenticatorRow(entry: entry, date: clock.date, selected: selection == entry.id) {
                     selection = entry.id
@@ -57,7 +50,6 @@ struct MacAuthenticatorListView: View {
                 }
             }
         }
-        .navigationTitle("Verification codes")
     }
 }
 

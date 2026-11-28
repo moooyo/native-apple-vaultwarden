@@ -9,6 +9,7 @@ final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sen
     private let lock = NSLock()
     private var pads: [String: Data] = [:]
     private var injectedUnwrapError: KeychainError?
+    let unwrapPause = FixturePause()
 
     var unwrapError: KeychainError? {
         get { lock.withLock { injectedUnwrapError } }
@@ -41,17 +42,41 @@ final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, @unchecked Sen
     }
 
     func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
-        try lock.withLock {
+        let result = try lock.withLock {
             if let injectedUnwrapError { throw injectedUnwrapError }
             guard let pad = pads[id(tag, accessGroup)] else { throw KeychainError.notFound }
             return Self.xor(ciphertext, pad: pad)
         }
+        await unwrapPause.suspendIfArmed()
+        return result
     }
 
     private static func xor(_ data: Data, pad: Data) -> Data {
         var out = Data(count: data.count)
         for i in 0..<data.count { out[i] = data[i] ^ pad[i % pad.count] }
         return out
+    }
+}
+
+/// Lets an injected system operation return late, even after cancellation.
+actor FixturePause {
+    private var armed = false
+    private var pending: CheckedContinuation<Void, Never>?
+
+    var isWaiting: Bool { pending != nil }
+
+    func arm() { armed = true }
+
+    func suspendIfArmed() async {
+        guard armed else { return }
+        armed = false
+        await withCheckedContinuation { pending = $0 }
+    }
+
+    func resume() {
+        armed = false
+        pending?.resume()
+        pending = nil
     }
 }
 

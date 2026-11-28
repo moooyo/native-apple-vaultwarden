@@ -147,7 +147,7 @@ private struct CodeEntryButton: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(VaultCardPressStyle())
             .accessibilityLabel(Text(accessibilityTitle))
             .accessibilityHint("剩余 \(seconds) 秒")
             .accessibilityIdentifier("codes.copy.\(entry.id)")

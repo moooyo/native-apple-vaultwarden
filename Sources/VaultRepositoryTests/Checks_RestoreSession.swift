@@ -226,11 +226,14 @@ func checkLogoutSupersedesSessionRestore(_ r: inout TestRunner) async {
 /// from another server must be rejected before it can unlock the in-memory vault.
 func checkBiometricKeyIsAccountBound(_ r: inout TestRunner) async {
     let h: Fixtures.Harness
+    let enclave = InMemorySecureEnclaveKeyStore()
+    let keychain = KeychainBridge(accessGroup: "fixture.group", service: "biometric.fixture",
+                                  secureEnclave: enclave, itemStore: InMemoryKeychainItemStore())
     do {
         h = try await Fixtures.makeHarness(tokenResults: [
             .success(Fixtures.tokenResponse(accessToken: "access-a")),
             .success(Fixtures.tokenResponse(accessToken: "access-b")),
-        ])
+        ], keychain: keychain)
     } catch { r.expectTrue(false, "biometric binding: makeHarness threw: \(error)"); return }
     defer { Fixtures.cleanup(h.dir) }
 
@@ -247,13 +250,44 @@ func checkBiometricKeyIsAccountBound(_ r: inout TestRunner) async {
                      "biometric binding: matching account unlocks")
 
         await h.auth.lock()
+        for failure: KeychainError in [.authenticationFailed, .userCanceled, .passwordFallback, .unavailable] {
+            enclave.unwrapError = failure
+            await r.expectThrowsErrorAsync(failure, "biometric outcome \(failure) reaches the caller") {
+                try await h.auth.unlockWithBiometrics(reason: "Synthetic unlock")
+            }
+            r.expectTrue(!(await h.keyVault.isUnlocked), "a failed biometric evaluation never unlocks the vault")
+        }
+        enclave.unwrapError = nil
+
+        await enclave.unwrapPause.arm()
+        let pending = Task { try await h.auth.unlockWithBiometrics(reason: "Synthetic in-flight unlock") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await enclave.unwrapPause.isWaiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let awaitingBiometry = await enclave.unwrapPause.isWaiting
+        if awaitingBiometry {
+            await r.expectThrowsErrorAsync(KeychainError.userCanceled, "a second window cannot start another biometric evaluation") {
+                try await h.auth.unlockWithBiometrics(reason: "Duplicate unlock")
+            }
+        } else {
+            r.expectTrue(false, "biometric fixture pauses before releasing the user key")
+        }
+        pending.cancel()
+        await h.auth.lock()
+        await enclave.unwrapPause.resume()
+        await r.expectThrowsAsync("a delayed biometric success after cancellation and lock is discarded") {
+            try await pending.value
+        }
+        r.expectTrue(!(await h.keyVault.isUnlocked), "late success cannot re-open the vault")
+
         try await h.keychain.setSecret(
             Data("different-account".utf8),
             account: AppShared.KeychainAccount.biometricAccountID,
             biometryGated: false
         )
         await r.expectThrowsErrorAsync(
-            RepositoryError.authenticationFailed,
+            KeychainError.unavailable,
             "biometric binding: mismatched account is rejected"
         ) {
             try await h.auth.unlockWithBiometrics(reason: "test")

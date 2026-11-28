@@ -205,10 +205,10 @@ private struct CopyToastModifier: ViewModifier {
             ZStack {
                 if let message {
                     GlassToast(message)
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
                 }
             }
-            .animation(.easeOut(duration: 0.2), value: message)
+            .animation(VaultMotion.toastAnimation(reduceMotion: reduceMotion), value: message)
             .padding(.horizontal, Spacing.lg)
             .padding(.bottom, bottomInset)
             .allowsHitTesting(false)

@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import KeychainBridge
-import LocalAuthentication
 import OpenDirectory
 import VaultRepository
 
@@ -9,35 +8,51 @@ import VaultRepository
 struct MacSSHAgentAuthentication {
     let auth: AuthRepository
     let beforeVerification: () async -> Void
+    let onCredentialActivity: () -> Void
 
     func verify(_ approval: MacSSHAgentApproval, factor: MacSSHApprovalPanelModel.Factor) async -> MacSSHApprovalPanelModel.Verification {
         await beforeVerification()
         guard !Task.isCancelled, await auth.currentSessionLease() == approval.lease,
-              !(await auth.requiresNewLogin()) else { return .cancelled }
+              !(await auth.requiresNewLogin()), !Task.isCancelled else { return .cancelled }
         switch factor {
-        case .touchID:
+        case .touchID(let request, let validity):
             let reason = macSSHAgentText("Approve the SSH key request in OpenVault")
             let fallback = macSSHAgentText("Use Password…")
             do {
+                try validity.check()
                 if approval.locked {
-                    try await auth.unlockForSSHAgentWithTouchID(reason: reason, fallbackTitle: fallback, expectedSession: approval.lease)
-                    return .verified
+                    try await auth.unlockWithMacTouchID(reason: reason, fallbackTitle: fallback, expectedSession: approval.lease,
+                                                       request: request, checkAuthorization: validity.check)
+                } else {
+                    try await request.evaluate(reason: reason, fallbackTitle: fallback)
                 }
-                return await TouchID(fallback: fallback).evaluate(reason: reason)
+                try validity.check()
+                onCredentialActivity()
+                return .verified
+            } catch is MacTouchIDRequest.IncompatiblePresentation {
+                return .incompatiblePresentation
+            } catch KeychainError.authenticationFailed {
+                return .touchIDRejected
             } catch KeychainError.passwordFallback, KeychainError.unavailable, KeychainError.notFound {
                 return .passwordRequired
             } catch {
                 return .cancelled
             }
-        case .password(let password):
-            if approval.locked {
-                do {
-                    try await auth.unlockWithMasterPassword(password, expectedSession: approval.lease)
+        case .password(let password, let validity):
+            do {
+                try validity.check()
+                // Unlike presentation, submitting a password is deliberate local interaction.
+                onCredentialActivity()
+                if approval.locked {
+                    try await auth.unlockWithMasterPassword(password, expectedSession: approval.lease, checkAuthorization: validity.check)
+                    try validity.check()
                     return .verified
-                } catch RepositoryError.authenticationFailed { return .passwordRejected }
-                catch { return .cancelled }
-            }
-            return await Self.verifyLoginPassword(password) ? .verified : .passwordRejected
+                }
+                let passed = await Self.verifyLoginPassword(password)
+                try validity.check()
+                return passed ? .verified : .passwordRejected
+            } catch RepositoryError.authenticationFailed { return .passwordRejected }
+            catch { return .cancelled }
         }
     }
 
@@ -63,33 +78,5 @@ struct MacSSHAgentAuthentication {
             catch { return false }
         }
         return await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
-    }
-
-    private final class TouchID: @unchecked Sendable {
-        private let context = LAContext()
-
-        init(fallback: String) {
-            context.localizedFallbackTitle = fallback
-            context.touchIDAuthenticationAllowableReuseDuration = 0
-        }
-
-        func evaluate(reason: String) async -> MacSSHApprovalPanelModel.Verification {
-            defer { context.invalidate() }
-            guard !Task.isCancelled else { return .cancelled }
-            guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil), context.biometryType == .touchID else {
-                return .passwordRequired
-            }
-            return await withTaskCancellationHandler {
-                do {
-                    let passed = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason)
-                    return passed && !Task.isCancelled ? .verified : .cancelled
-                } catch let error as LAError {
-                    switch error.code {
-                    case .userFallback, .biometryLockout, .biometryNotAvailable, .biometryNotEnrolled: return .passwordRequired
-                    default: return .cancelled
-                    }
-                } catch { return .cancelled }
-            } onCancel: { self.context.invalidate() }
-        }
     }
 }

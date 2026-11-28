@@ -299,6 +299,20 @@ public actor VaultRepository {
 
     // MARK: - Mutations
 
+    /// Rebuild local suggestions without waiting for a network sync after authentication.
+    /// A delayed refresh cannot publish for a locked or superseded session, even on the
+    /// same account, and serializes with edits and sync so it cannot overwrite fresher data.
+    public func refreshCredentialIdentities(for session: AccountSessionLease) async {
+        await mutationCoordinator.withLock {
+            let generation = await self.syncEngine.identityGenerationLease()
+            guard let lease = try? await self.requireOperationLease(), lease.session == session else { return }
+            _ = await self.syncEngine.refreshCredentialIdentities(accountID: session.accountID,
+                                                                  expectedGeneration: generation) {
+                (try? await self.requireUnlockedSyncLease(lease)) != nil
+            }
+        }
+    }
+
     /// Create a cipher: encrypt its fields, push to the API (or enqueue to the outbox when
     /// offline), and persist the resulting row locally. Returns the created cipher id.
     @discardableResult

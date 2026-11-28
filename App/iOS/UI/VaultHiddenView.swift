@@ -137,6 +137,7 @@ struct EmptyTrashButton: View {
         .accessibilityLabel("清空回收站")
         .accessibilityIdentifier("trash.empty")
         .disabled(!model.canPresentCounts || model.trashedItems.isEmpty || busy)
+        .sensoryFeedback(.warning, trigger: pending != nil) { _, visible in visible }
         .confirmationDialog(pending?.title ?? "永久删除？", isPresented: Binding(get: { pending != nil },
                              set: { if !$0 { pending = nil } }), titleVisibility: .visible, presenting: pending) { removal in
             Button("永久删除", role: .destructive) { remove(removal) }
@@ -156,7 +157,7 @@ struct EmptyTrashButton: View {
                 let count = try await TrashRemovalBatch(ids: removal.ids).perform {
                     try await vault.permanentlyDeleteCipher(id: $0)
                 }
-                feedback?.show(TrashRemovalBatch.receipt(for: count))
+                feedback?.show(TrashRemovalBatch.receipt(for: count), impact: true)
             } catch let failure as TrashRemovalBatch.Failure {
                 errorMessage = failure.message
             } catch is CancellationError { return } catch {

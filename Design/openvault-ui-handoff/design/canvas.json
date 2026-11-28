@@ -128,6 +128,14 @@
       "x": 964,
       "y": 0
     },
+    "Motion.dc.html": {
+      "h": 1650,
+      "is_interactive": true,
+      "title": "Motion and interaction",
+      "w": 1280,
+      "x": 1680,
+      "y": 9736
+    },
     "Spec.dc.html": {
       "h": 5000,
       "title": "设计规范 · Liquid Glass 规则、组件与 SwiftUI 对照",
@@ -484,7 +492,8 @@
     "Mac-Export.dc.html",
     "Mac-Settings.dc.html",
     "Mac-MenuBar.dc.html",
-    "Spec.dc.html"
+    "Spec.dc.html",
+    "Motion.dc.html"
   ],
   "pages": [],
   "title": "OpenVault · iOS 27 重新设计"

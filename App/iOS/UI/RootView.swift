@@ -32,7 +32,23 @@ public struct RootView: View {
     private let syncAccess: VaultSyncAccess?
 
     @State private var phase: Phase = .loading
+    @State private var animatesUnlock = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(OpenVaultPreferenceKey.theme) private var themeRawValue = OpenVaultTheme.system.rawValue
+
+    private var unlockRemoval: AnyTransition {
+        guard !reduceMotion else { return .opacity.animation(.easeInOut(duration: 0.2)) }
+        return .modifier(
+            active: UnlockExitEffect(scale: 1.08, blur: 12, opacity: 0),
+            identity: UnlockExitEffect(scale: 1, blur: 0, opacity: 1)
+        ).animation(.easeIn(duration: 0.42))
+    }
+
+    private var vaultInsertion: AnyTransition {
+        if reduceMotion { return .opacity.animation(.easeInOut(duration: 0.2)) }
+        return .opacity.combined(with: .scale(scale: 0.96))
+            .animation(.smooth(duration: 0.34).delay(0.30))
+    }
 
     public init(auth: AuthService, vault: VaultService, settings: SettingsModel,
                 dataRevision: UInt64 = 0, syncAccess: VaultSyncAccess? = nil) {
@@ -44,9 +60,9 @@ public struct RootView: View {
     }
 
     public var body: some View {
-        Group {
-            switch phase {
-            case .loading:
+        ZStack {
+            Palette.groupedBackground.ignoresSafeArea()
+            if phase == .loading {
                 VStack(spacing: Spacing.xl) {
                     OpenVaultMark(size: 72)
                     ProgressView("正在打开保险库…")
@@ -54,25 +70,36 @@ public struct RootView: View {
                         .foregroundStyle(Palette.secondaryText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Palette.groupedBackground)
-            case .login:
+            }
+            if phase == .login {
                 LoginView(model: LoginModel(auth: auth, serverURL: settings.serverURL)) { serverURL in
-                    // After a successful login the vault is unlocked → go straight to main.
                     settings.serverURL = serverURL
                     phase = .main
                 }
-            case .unlock:
-                UnlockView(model: UnlockModel(auth: auth),
-                           biometricsEnabled: settings.biometricUnlockEnabled,
-                           onLoggedOut: { phase = .login }) {
-                    phase = .main
-                }
-            case .main:
+                .transition(.identity)
+            }
+            if phase == .main {
                 MainTabView(auth: auth, vault: vault, settings: settings,
                             dataRevision: dataRevision, syncAccess: syncAccess) {
-                    // The Settings "Lock now" / "Log out" actions ask us to re-route.
+                    // Locking does not animate decrypted content out.
                     await resolvePhase()
                 }
+                .transition(animatesUnlock ? .asymmetric(insertion: vaultInsertion, removal: .identity) : .identity)
+                .zIndex(1)
+            }
+            if phase == .unlock {
+                UnlockView(model: UnlockModel(auth: auth),
+                           biometricsEnabled: settings.biometricUnlockEnabled,
+                           allowVaultEntry: { lease in await auth.transferSession() == lease },
+                           onLoggedOut: { phase = .login }) {
+                    guard phase == .unlock else { return }
+                    withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .smooth(duration: 0.34)) {
+                        animatesUnlock = true
+                        phase = .main
+                    }
+                }
+                .transition(.asymmetric(insertion: .identity, removal: unlockRemoval))
+                .zIndex(2)
             }
         }
         .preferredColorScheme(OpenVaultTheme(rawValue: themeRawValue)?.colorScheme)
@@ -84,15 +111,19 @@ public struct RootView: View {
     /// session but the vault is locked we show unlock; otherwise main.
     ///
     private func resolvePhase() async {
+        let resolved: Phase
         if await auth.requiresNewLogin() {
-            phase = .login
+            resolved = .login
         } else if await auth.isUnlocked() {
-            phase = .main
+            resolved = .main
         } else if await auth.hasSession() {
-            phase = .unlock
+            resolved = .unlock
         } else {
-            phase = .login
+            resolved = .login
         }
+        guard !Task.isCancelled else { return }
+        animatesUnlock = false
+        phase = resolved
     }
 
     private func monitorLockState() async {

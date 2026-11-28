@@ -55,6 +55,7 @@ struct TwoFactorView: View {
                         ForEach(model.codeProviders, id: \.self) { Text($0 == .email ? "邮件" : "验证器").tag($0) }
                     }
                     .pickerStyle(.segmented)
+                    .sensoryFeedback(.selection, trigger: provider)
                     .frame(maxWidth: 260)
                 }
                 VerificationCodeField(code: Binding(get: { code }, set: { code = LoginModel.digits(from: $0) }))

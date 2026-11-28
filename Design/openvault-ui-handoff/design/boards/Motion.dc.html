@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motion and interaction · OpenVault</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui; background: Canvas; color: CanvasText; }
+  body { max-width: 1240px; margin: auto; padding: 48px; }
+  h1 { margin: 0 0 8px; font-size: 42px; letter-spacing: -.025em; }
+  h2 { margin-top: 40px; }
+  p { max-width: 84ch; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; vertical-align: top; border-bottom: 1px solid GrayText; padding: 12px; }
+  code { font-size: .9em; }
+  button { font: inherit; padding: .5em .9em; }
+  .examples { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
+  .stage { display: grid; place-items: center; min-height: 180px; margin-top: 18px; border: 1px solid GrayText; border-radius: 22px; overflow: hidden; }
+  .shield, .ripple, .receipt { grid-area: 1 / 1; border-radius: 22px; }
+  .shield, .receipt { background: Highlight; color: HighlightText; padding: 14px; }
+  .shield { display: grid; place-items: center; width: 62px; height: 62px; }
+  .ripple { width: 88px; height: 88px; border: 1px solid Highlight; opacity: 0; }
+  .shield svg { width: 40px; height: 40px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #check { stroke-dasharray: 24; stroke-dashoffset: 24; }
+  .receipt { visibility: hidden; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Motion and interaction</h1>
+  <p>Show the result at the point of interaction. Start feedback immediately, keep springs interruptible, and play a haptic only when the change or outcome calls for it. Native sheets, menus, alerts, switches, and swipes supply their own motion.</p>
+</header>
+<section aria-labelledby="samples">
+  <h2 id="samples">Try the custom transitions</h2>
+  <div class="examples">
+    <button id="press">Press and release</button>
+    <button id="success">Unlock succeeds</button>
+    <button id="failure">Verification fails</button>
+    <button id="toast">Show operation feedback</button>
+    <label><input id="reduced" type="checkbox"> Reduce Motion</label>
+  </div>
+  <div class="stage">
+    <div class="ripple" id="ripple" aria-hidden="true"></div>
+    <div class="shield" id="shield" aria-hidden="true"><svg viewBox="0 0 32 32">
+      <path d="M16 3 28 8v7c0 6-5 11-12 14C9 26 4 21 4 15V8Z"/>
+      <path id="keyhole" d="M16 17v4m-2.5-6a2.5 2.5 0 1 1 5 0 2.5 2.5 0 0 1-5 0Z"/>
+      <path id="check" d="m9 16 5 5 9-10"/>
+    </svg></div>
+    <div id="receipt" class="receipt" role="status">Operation complete</div>
+  </div>
+  <p id="status" role="status">Ready. The examples approximate the native spring and do not authenticate or play haptics.</p>
+</section>
+<section>
+  <h2>Timing and ownership</h2>
+  <table>
+    <thead><tr><th>Interaction</th><th>Native behavior or custom curve</th><th>Reduce Motion</th></tr></thead>
+    <tbody>
+      <tr><td>Press</td><td>Native buttons first. A custom card presses to 0.97 (small control: 0.93) in 0.10 s and springs back in 0.42 s. Native Mac buttons darken; glass controls use their system highlight.</td><td>Opacity feedback, no scale.</td></tr>
+      <tr><td>Popover, sheet, confirmation</td><td>Keep the system menu, sheet, alert and confirmation animations. Do not mix in a second animation.</td><td>Use the system preference.</td></tr>
+      <tr><td>State replacement</td><td>Use a smooth transition around 0.34 s; crossfade text. A mobile failure can shake for 0.5 s with decreasing horizontal displacement.</td><td>0.20 s fade, no shake.</td></tr>
+      <tr><td>Operation toast and inline receipt</td><td>The toast appears with opacity, 0.8 scale and 16 pt of travel; spring 0.48 / 0.3. A copy receipt arrives within its row and expires after 1.6 s.</td><td>Fade in place.</td></tr>
+      <tr><td>Mobile unlock</td><td>The system owns biometric UI. On a successful callback, draw the shield checkmark and play the success haptic; then leave the lock view (0.42 s) and enter the vault (0.34 s). The password button shows progress while derivation runs.</td><td>No ripple, blur, scale, or travel. Retain the state text, result feedback and ordering.</td></tr>
+      <tr><td>Mac unlock and SSH approval</td><td>Use native embedded Touch ID when available; the secure field takes over only when requested. The vault lock view leaves in 0.30 s; a successful SSH approval stays in its own panel about 1.2 s, then fades and scales down. There is no Mac haptic.</td><td>Fade only; do not animate vault content out on lock.</td></tr>
+    </tbody>
+  </table>
+  <h2>Result haptics on iPhone and iPad</h2>
+  <p>Use success/error for unlock results, a light impact for completed copies, selection for a changed chip or segment, medium for successful archive or trash, and a warning when a permanent-deletion confirmation appears. Keep the system feedback for native toggles, menus, and swipes.</p>
+  <h2>Verification</h2>
+  <p>Check cancel and unavailable biometry separately from a mismatch, repeated submissions, keyboard focus, 4.5:1 text contrast on the affected surfaces, dark appearance, Increase Contrast, Reduce Transparency, and Reduce Motion. Use system modal UI for the fallback; never animate an outdated vault snapshot.</p>
+</section>
+<script>
+  const shield = document.querySelector('#shield');
+  const ripple = document.querySelector('#ripple');
+  const keyhole = document.querySelector('#keyhole');
+  const check = document.querySelector('#check');
+  const receipt = document.querySelector('#receipt');
+  const status = document.querySelector('#status');
+  const reduced = document.querySelector('#reduced');
+  reduced.checked = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const current = [];
+  let revision = 0;
+  function reset() {
+    current.splice(0).forEach(animation => animation.cancel());
+    receipt.style.visibility = 'hidden';
+    status.textContent = 'Ready.';
+    revision += 1;
+    return revision;
+  }
+  async function animate(element, frames, options, run) {
+    if (run !== revision) return false;
+    const animation = element.animate(frames, options);
+    current.push(animation);
+    try { await animation.finished; return run === revision; } catch { return false; }
+  }
+  const fade = [{opacity: 0.65}, {opacity: 1}];
+  document.querySelector('#press').addEventListener('click', () => {
+    const run = reset();
+    animate(shield, reduced.checked ? fade : [{scale: 1}, {scale: 0.97, offset: 0.2}, {scale: 1.02, offset: 0.65}, {scale: 1}], {duration: reduced.checked ? 200 : 520}, run);
+  });
+  document.querySelector('#success').addEventListener('click', async () => {
+    const run = reset();
+    const quiet = reduced.checked;
+    status.textContent = 'Authentication completed.';
+    animate(keyhole, quiet ? [{opacity: 1}, {opacity: 0}] : [{opacity: 1, scale: 1}, {opacity: 0, scale: 0.3}],
+      {duration: quiet ? 200 : 180, fill: 'forwards'}, run);
+    if (!quiet) {
+      animate(shield, [{scale: 1}, {scale: 1.08}, {scale: 1}], {duration: 550}, run);
+      animate(ripple, [{opacity: 0.5, scale: 1}, {opacity: 0, scale: 1.64}], {duration: 800}, run);
+    }
+    if (!await animate(check, quiet ? [{strokeDashoffset: 0, opacity: 0}, {strokeDashoffset: 0, opacity: 1}] : [{strokeDashoffset: 24}, {strokeDashoffset: 0}],
+      {duration: quiet ? 200 : 360, delay: quiet ? 0 : 60, fill: 'forwards'}, run)) return;
+    animate(shield, quiet ? [{opacity: 1}, {opacity: 0}] : [{opacity: 1, scale: 1, filter: 'blur(0)'}, {opacity: 0, scale: 1.08, filter: 'blur(12px)'}],
+      {duration: quiet ? 200 : 420, delay: quiet ? 0 : 280, fill: 'forwards'}, run);
+    receipt.textContent = 'Vault';
+    receipt.style.visibility = 'visible';
+    if (await animate(receipt, quiet ? [{opacity: 0}, {opacity: 1}] : [{scale: 0.96, opacity: 0}, {scale: 1, opacity: 1}],
+      {duration: quiet ? 200 : 340, delay: quiet ? 0 : 580, fill: 'backwards'}, run)) status.textContent = 'Vault entered.';
+  });
+  document.querySelector('#failure').addEventListener('click', () => {
+    const run = reset();
+    status.textContent = 'Verification failed. Try again.';
+    if (!reduced.checked) animate(shield, [0, -11, 10, -7, 5, -3, 1, 0].map(x => ({translate: `${x}px`})), {duration: 500, easing: 'ease-in-out'}, run);
+  });
+  document.querySelector('#toast').addEventListener('click', () => {
+    const run = reset();
+    receipt.textContent = 'Operation complete';
+    receipt.style.visibility = 'visible';
+    animate(receipt, reduced.checked ? [{opacity: 0}, {opacity: 1}] : [{opacity: 0, scale: 0.8, translate: '0 16px'}, {opacity: 1, scale: 1.03, translate: '0 0', offset: 0.72}, {opacity: 1, scale: 1}], {duration: reduced.checked ? 200 : 480}, run);
+  });
+  reduced.addEventListener('change', reset);
+</script>
+</body>
+</html>

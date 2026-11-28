@@ -55,8 +55,10 @@ struct ReviewBoards {
         try await renderer.capture("Mac-Login-verify", width: 560, height: 500, title: "登录 OpenVault") {
             MacLoginView(model: login) { _ in }
         }
-        try await renderer.capture("Mac-Unlock", width: 560, height: 500, title: "OpenVault") {
-            MacUnlockView(model: UnlockModel(auth: auth)) {}
+        let locked = FakeAuthService(email: "review@example.invalid")
+        try await renderer.capture("Mac-Unlock", width: 1280, height: 800, title: "OpenVault", contentOnly: true) {
+            MacUnlockView(auth: locked, biometricsEnabled: true) {}
+                .environment(\.macTouchIDAvailabilityOverride, true)
         }
     }
 
@@ -105,39 +107,43 @@ struct ReviewBoards {
     }
 
     func renderSSHBoards(using renderer: WindowRenderer) async throws {
-        let origin = ContinuousClock.now.advanced(by: .seconds(60))
         let size = MacSSHApprovalPanelView.size
-        for (board, locked, elapsed, reduceMotion, contrast) in [("Mac-SSHApprove", false, 0, false, false),
-                                                               ("Mac-SSHApprove-Locked", true, 0, false, false),
-                                                               ("Mac-SSHApprove-Warning", false, 26, false, false),
-                                                               ("Mac-SSHApprove-ReducedMotion", false, 25, true, true)] {
-            var now = origin
-            let model = MacSSHApprovalPanelModel(approval: MacSSHAgentChecks.panelApproval(locked: locked),
-                                                 authenticate: { _, _ in .cancelled }, decide: { _ in }, now: { now }, announce: { _ in })
-            model.startCountdown()
-            now = origin.advanced(by: .seconds(elapsed))
+        for (board, locked, password) in [("Mac-SSHApprove", false, false), ("Mac-SSHApprove-Locked", true, false),
+                                          ("Mac-SSHApprove-Password", true, true)] {
+            let model = MacSSHApprovalPanelModel(approval: MacSSHAgentChecks.panelApproval(locked: locked), authenticate: { _, _ in
+                try? await Task.sleep(for: .seconds(30))
+                return .cancelled
+            }, decide: { _ in }, touchIDAvailable: true, announce: { _ in })
+            model.begin()
+            if password { model.revealPassword() }
+            defer { model.dismiss() }
             try await renderer.capture(board, width: size.width, height: size.height, contentOnly: true) {
-                MacSSHApprovalPanelView(model: model, reduceMotionOverride: reduceMotion, increasedContrastOverride: contrast)
+                MacSSHApprovalPanelView(model: model)
             }
-            model.showReceipt(approved: false)
         }
-        let detail = MacSSHApprovalPanelModel(approval: MacSSHAgentChecks.panelApproval(locked: true), authenticate: { _, _ in
-            try? await Task.sleep(for: .seconds(30))
-            return .cancelled
-        }, decide: { _ in }, now: { origin }, announce: { _ in })
-        detail.startCountdown()
-        detail.approve()
-        try await renderer.capture("Mac-SSHApprove-TouchID", width: size.width, height: size.height, contentOnly: true) {
-            MacSSHApprovalPanelView(model: detail)
+        let done = MacSSHApprovalPanelModel(approval: MacSSHAgentChecks.panelApproval(locked: false),
+                                            authenticate: { _, _ in .verified }, decide: { _ in }, touchIDAvailable: false,
+                                            announce: { _ in })
+        done.begin()
+        done.revealPassword("disposable-fixture")
+        done.submitPassword()
+        try await waitFor("SSH fixture authorization") { done.isAuthorized }
+        done.complete(approved: true)
+        try await renderer.capture("Mac-SSHApprove-Done", width: size.width, height: size.height, contentOnly: true) {
+            MacSSHApprovalPanelView(model: done)
         }
-        detail.usePassword()
-        try await renderer.capture("Mac-SSHApprove-Password", width: size.width, height: size.height, contentOnly: true) {
-            MacSSHApprovalPanelView(model: detail)
-        }
-        for (board, approved) in [("Mac-SSHApprove-Done", true), ("Mac-SSHApprove-Denied", false)] {
-            detail.showReceipt(approved: approved)
-            try await renderer.capture(board, width: size.width, height: size.height, contentOnly: true) {
-                MacSSHApprovalPanelView(model: detail)
+        for locked in [false, true] {
+            let rejected = MacSSHApprovalPanelModel(approval: MacSSHAgentChecks.panelApproval(locked: locked),
+                                                    authenticate: { _, _ in .passwordRejected }, decide: { _ in },
+                                                    touchIDAvailable: false, announce: { _ in })
+            rejected.begin()
+            rejected.revealPassword("disposable-fixture")
+            rejected.submitPassword()
+            defer { rejected.dismiss() }
+            try await waitFor("SSH fixture password rejection") { rejected.passwordRejected }
+            let name = locked ? "Mac-SSHApprove-Locked-Contrast-Error" : "Mac-SSHApprove-Contrast-Error"
+            try await renderer.capture(name, width: size.width, height: size.height, contentOnly: true) {
+                MacSSHApprovalPanelView(model: rejected, reduceMotionOverride: true, increasedContrastOverride: true)
             }
         }
         let (preferences, suite) = try isolatedPreferences()
@@ -200,8 +206,7 @@ struct ReviewBoards {
         await model.load()
         try await renderer.capture("Mac-Vault-Quick-Copy-Narrow-List", width: 245, height: 620, contentOnly: true) {
             MacItemListView(items: model.items, model: model, isSearching: false, destination: .all, selection: .constant("login-0"),
-                            sort: .constant(.name), onRetry: {}, onEmptyTrash: {}, hasTrash: false, snapshotRevealed: true,
-                            onQuickCopy: { _, _ in })
+                            onRetry: {}, snapshotRevealed: true, onQuickCopy: { _, _ in })
                 .macInterfaceLanguage(.english)
         }
     }
@@ -321,7 +326,7 @@ extension ReviewBoards {
         try await renderer.inspect(width: 380, height: 320) {
             MacAuthenticatorListView(entries: entries, clock: clock, model: model,
                                      selection: Binding(get: { reviewSelection.id }, set: { reviewSelection.id = $0 }),
-                                     onNewItem: {}, onRetry: {}, now: { activationTime }, copy: { value in
+                                     onRetry: {}, now: { activationTime }, copy: { value in
                                          guard acceptsCopy else { return false }
                                          copies.append(value)
                                          return true
@@ -388,7 +393,7 @@ extension ReviewBoards {
         }
         try await renderer.inspect(width: 380, height: 320) {
             MacAuthenticatorListView(entries: entries, clock: clock, model: model,
-                                     selection: .constant("second"), onNewItem: {}, onRetry: {}, copy: { _ in acceptsCopy })
+                                     selection: .constant("second"), onRetry: {}, copy: { _ in acceptsCopy })
                 .macInterfaceLanguage(.english)
         } perform: { window in
             let identifier = "mac.code.second"

@@ -10,7 +10,8 @@ import AppShared
 struct TesseraApp: App {
     @State private var environment = AppEnvironment(platform: .iOS)
     @Environment(\.scenePhase) private var scenePhase
-    @State private var obscuresSensitiveContent = false
+    @State private var needsForegroundPreparation = true
+    @State private var foregroundVisit: UInt64 = 0
 
     init() {
         AppEnvironment.registerBackgroundRefreshHandler(identifier: BackgroundIdentifiers.sync)
@@ -51,31 +52,44 @@ struct TesseraApp: App {
             .onChange(of: environment.settings.biometricUnlockEnabled) { _, _ in
                 environment.handleBiometricSettingChanged()
             }
-            .overlay {
-                if obscuresSensitiveContent {
-                    OpenVaultPrivacyShield()
-                        .transition(.opacity)
-                }
+            .modifier(OpenVaultWindowPrivacy(foregroundPrepared: !needsForegroundPreparation))
+            .task(id: scenePhase == .active ? foregroundVisit : nil) {
+                guard scenePhase == .active, needsForegroundPreparation else { return }
+                await environment.prepareIOSForeground()
+                guard !Task.isCancelled else { return }
+                needsForegroundPreparation = false
+            }
+            .task(id: !needsForegroundPreparation && environment.didSeedSession ? foregroundVisit : nil) {
+                guard !needsForegroundPreparation, environment.didSeedSession, scenePhase == .active,
+                      await environment.auth.isUnlocked(), !Task.isCancelled else { return }
+                await environment.performSync()
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            switch newPhase {
-            case .background:
-                obscuresSensitiveContent = true
-                environment.handleEnterBackground()
-                environment.scheduleBackgroundRefresh(identifier: BackgroundIdentifiers.sync)
-            case .active:
-                Task {
-                    await environment.handleBecomeActive()
-                    guard scenePhase == .active else { return }
-                    obscuresSensitiveContent = false
-                }
-            case .inactive:
-                obscuresSensitiveContent = true
-            @unknown default:
-                obscuresSensitiveContent = true
-            }
+            guard newPhase == .background else { return }
+            needsForegroundPreparation = true
+            foregroundVisit &+= 1
+            environment.handleEnterBackground()
+            environment.scheduleBackgroundRefresh(identifier: BackgroundIdentifiers.sync)
         }
+    }
+}
+
+@available(iOS 27.0, *)
+private struct OpenVaultWindowPrivacy: ViewModifier {
+    // The app-level scene phase is aggregated across windows; snapshots are per window.
+    @Environment(\.scenePhase) private var scenePhase
+    let foregroundPrepared: Bool
+
+    func body(content: Content) -> some View {
+        let ready = scenePhase == .active && foregroundPrepared
+        content
+            .environment(\.unlockForegroundReady, ready)
+            .accessibilityHidden(!ready)
+            .allowsHitTesting(ready)
+            .overlay {
+                if !ready { OpenVaultPrivacyShield().transition(.identity) }
+            }
     }
 }
 

@@ -12,6 +12,7 @@ func runAllTests() async -> Int {
     await checkFunctionalSendProtocol(&r)
     await checkScopedSyncDenials(&r)
     await checkColdSyncRenewsMissingBearer(&r)
+    await checkUnlockDoesNotWaitForIdentityStore(&r)
     await checkSyncRenewsExpiringBearer(&r)
     await checkChangedAccountKeyStopsQueue(&r)
     await checkOutboxConflictUsesLatestServerVersion(&r)

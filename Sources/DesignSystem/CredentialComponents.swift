@@ -68,6 +68,7 @@ public struct InlineCopyButton<Content: View>: View {
     private let copy: () -> Bool
     private let label: (Bool) -> Content
     @State private var feedbackID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.locale) private var locale
     #endif
@@ -103,7 +104,10 @@ public struct InlineCopyButton<Content: View>: View {
             feedbackID = UUID()
             AccessibilityNotification.Announcement(feedback).post()
         } label: {
-            label(feedbackID != nil).contentShape(Rectangle())
+            label(feedbackID != nil)
+                .contentTransition(.opacity)
+                .animation(VaultMotion.receiptAnimation(reduceMotion: reduceMotion), value: feedbackID != nil)
+                .contentShape(Rectangle())
         }
         .accessibilityValue(accessibilityFeedback, isEnabled: feedbackID != nil)
         .task(id: feedbackID) { @MainActor in
@@ -119,6 +123,8 @@ public struct InlineCopyButton<Content: View>: View {
 }
 
 public struct InlineCopyIndicator: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public init() {}
 
     public var body: some View {
@@ -127,6 +133,7 @@ public struct InlineCopyIndicator: View {
             Text("已拷贝").foregroundStyle(.primary)
         }
         .font(.subheadline.weight(.medium))
+        .transition(VaultMotion.receiptTransition(reduceMotion: reduceMotion))
         .accessibilityHidden(true)
     }
 }

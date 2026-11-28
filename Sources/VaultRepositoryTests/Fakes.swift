@@ -509,6 +509,7 @@ actor ConflictTestServer {
 actor FakeIdentityStore: CredentialIdentityWriting {
     var enabled: Bool
     var incrementalSupported: Bool
+    let stateRead = FixturePause()
     private(set) var replaceAllCalls = 0
     private(set) var lastReplaceAll: [CredentialIdentity] = []
 
@@ -516,7 +517,10 @@ actor FakeIdentityStore: CredentialIdentityWriting {
         self.enabled = enabled
         self.incrementalSupported = incrementalSupported
     }
-    func isEnabled() async -> Bool { enabled }
+    func isEnabled() async -> Bool {
+        await stateRead.suspendIfArmed()
+        return enabled
+    }
     func supportsIncremental() async -> Bool { incrementalSupported }
     func replaceAll(_ identities: [CredentialIdentity]) async {
         replaceAllCalls += 1; lastReplaceAll = identities

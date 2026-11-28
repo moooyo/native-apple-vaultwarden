@@ -68,14 +68,17 @@ struct VaultFilterChips: View {
     }
 
     var body: some View {
-        if wraps {
-            VaultChipLayout { chips() }
-        } else {
-            ScrollView(.horizontal) {
-                HStack(spacing: Spacing.sm) { chips(wrapping: false) }
+        Group {
+            if wraps {
+                VaultChipLayout { chips() }
+            } else {
+                ScrollView(.horizontal) {
+                    HStack(spacing: Spacing.sm) { chips(wrapping: false) }
+                }
+                .scrollIndicators(.hidden)
             }
-            .scrollIndicators(.hidden)
         }
+        .sensoryFeedback(.selection, trigger: selection)
     }
 
     private func chips(wrapping: Bool = true) -> some View {
@@ -113,7 +116,7 @@ struct VaultFilterChips: View {
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(VaultCardPressStyle(small: true))
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("vault.filter.\(choice.rawValue)")
         }

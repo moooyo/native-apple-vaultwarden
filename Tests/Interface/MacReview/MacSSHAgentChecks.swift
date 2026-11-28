@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import KeychainBridge
 import VaultRepository
 
 @MainActor
@@ -26,27 +27,33 @@ enum MacSSHAgentChecks {
             throw ReviewFailure("a separate foreground app is needed for the nonactivation check")
         }
         var presented: MacSSHApprovalPanel?
-        let prompt = MacSSHAgentPrompt(authenticate: { _, _ in .cancelled }, receiptTime: .milliseconds(5)) {
+        let gate = VerificationGate()
+        let prompt = MacSSHAgentPrompt(authenticate: gate.verify, touchIDAvailable: { true }, receiptTime: .milliseconds(5)) {
             presented = $0 as? MacSSHApprovalPanel
             $0.orderFrontRegardless()
         }
         let request = Task { await prompt.request(panelApproval(locked: false)) }
-        defer { request.cancel(); presented?.orderOut(nil) }
+        defer { request.cancel(); presented?.orderOut(nil); gate.finish(.cancelled) }
         let window = try await waitForPanel { presented }
-        try await Task.sleep(for: .milliseconds(200))
+        try await gate.wait(for: 1)
         try require(window.isVisible, "the floating panel is visible")
-        try require(!window.isKeyWindow && !NSApp.isActive, "presenting the panel does not make OpenVault active or give it the keyboard")
+        try require(!window.isKeyWindow && !NSApp.isActive, "auto-starting embedded verification does not take focus")
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         try require(currentPID == activePID, "the foreground application changed during the focus check")
-        // Deliver directly to the fixture window. Never synthesize a keystroke into the foreground app.
-        guard let input = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                           windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
-                                           isARepeat: false, keyCode: 36) else { throw ReviewFailure("could not create the local key event") }
-        window.sendEvent(input)
-        try require(window.model.phase == .ask, "Return cannot authorize a non-key approval panel")
+        // Deliver only to the fixture window, never to the foreground app.
+        window.sendEvent(try reviewCredentialKey("\r", keyCode: 36, in: window))
+        if let capture = reviewCredentialKeyView(in: window) {
+            let intercepted = capture.consume(try reviewCredentialKey("a", in: window))
+            try require(!intercepted, "typing cannot activate a non-key panel")
+        }
+        try require(window.model.phase == .touchID && !window.model.showsPassword && !window.model.isAuthorized,
+                    "presentation and Return alone cannot authorize an uncached request")
         window.close()
         try require(await request.value == nil, "closing the visible window denies the panel")
-        print("SSH Agent: the visible floating panel left the foreground application active and ignored Return while not key.")
+        gate.finish(.verified)
+        await Task.yield()
+        try require(!window.model.isAuthorized, "a late biometric callback cannot approve a closed window")
+        print("SSH Agent: auto verification preserved the foreground app and non-key input could not unlock or authorize the panel.")
     }
 
     private static func checkLockedApproval() async throws {
@@ -424,15 +431,16 @@ enum MacSSHAgentChecks {
         var requestedAlias = false
         let fixture = Fixture(lease: originalLease)
         var panel: MacSSHApprovalPanel?
-        let agent = MacSSHAgentController(defaults: defaults, backend: fixture.backend, authenticate: { _, _ in .cancelled },
-                                          present: { panel = $0 as? MacSSHApprovalPanel }, socketPath: {
+        let verification = VerificationGate()
+        let agent = MacSSHAgentController(defaults: defaults, backend: fixture.backend, authenticate: verification.verify,
+                                          touchIDAvailable: { true }, present: { panel = $0 as? MacSSHApprovalPanel }, socketPath: {
             requestedPath = true
             return path
         }, bitwardenDMGPath: {
             requestedAlias = true
             return alias
         }, canOperate: { true })
-        defer { agent.setEnabled(false) }
+        defer { agent.setEnabled(false); verification.finish(.cancelled) }
         let workspace = NotificationCenter()
         let distributed = NotificationCenter()
         agent.start(workspace: workspace, application: NotificationCenter(), distributed: distributed)
@@ -459,10 +467,14 @@ enum MacSSHAgentChecks {
         agent.setPolicy(.remember15Min)
         try require(defaults.string(forKey: MacSSHAgentController.policyKey) == "sameApp15Min", "renaming the policy preserves the stored selection")
         let blob = try MacSSHSigningKey.publicKeyBlob(publicKey: fixture.originalIdentity.publicKey)
-        for notification in [NSWorkspace.willSleepNotification, Notification.Name("com.apple.screenIsLocked"), nil] {
+        for (index, notification) in [NSWorkspace.willSleepNotification, Notification.Name("com.apple.screenIsLocked"), nil].enumerated() {
             panel = nil
             let transaction = Task.detached { try Client(path: alias).exchange(signPacket(key: blob)) }
             let presented = try await waitForPanel { panel }
+            guard let request = presented.model.touchIDRequest else { throw ReviewFailure("missing request context") }
+            // No visible window is needed to exercise a suspended factor and revocation.
+            presented.model.touchIDViewDidAttach(request)
+            try await verification.wait(for: index + 1)
             let second = Task.detached { try Client(path: alias).exchange(signPacket(key: blob)) }
             try await Task.sleep(for: .milliseconds(50))
             switch notification {
@@ -470,9 +482,11 @@ enum MacSSHAgentChecks {
             case let name?: distributed.post(name: name, object: nil)
             case nil: agent.setEnabled(false)
             }
-            try require(presented.model.phase == .denied, "sleep, screen lock and disable synchronously show a denial receipt")
+            try require(presented.model.isDismissing, "sleep, screen lock and disable synchronously reject verification")
+            verification.finish(.verified)
             let packets = try await [transaction.value, second.value]
-            try require(packets.allSatisfy { $0 == .failurePacket }, "active and queued sockets both receive generic SSH_AGENT_FAILURE")
+            try require(packets.allSatisfy { $0 == .failurePacket } && !presented.model.isAuthorized,
+                        "active and queued sockets fail even if revoked verification reports late success")
             if let notification {
                 let blocked = try await Task.detached { try Client(path: alias).exchange(signPacket(key: blob)) }.value
                 try require(blocked == .failurePacket, "new requests cannot enter while the Mac is asleep or screen-locked")
@@ -489,23 +503,28 @@ enum MacSSHAgentChecks {
 
     private static func checkPromptPanel() async throws {
         var panel: MacSSHApprovalPanel?
-        let prompt = MacSSHAgentPrompt(authenticate: { _, _ in .cancelled }, receiptTime: .milliseconds(5)) {
+        let prompt = MacSSHAgentPrompt(authenticate: { _, _ in .cancelled }, touchIDAvailable: { false },
+                                       receiptTime: .milliseconds(5), dismissalTime: .milliseconds(5)) {
             panel = $0 as? MacSSHApprovalPanel
         }
         let request = panelApproval(locked: false)
         let initial = Task { await prompt.request(request) }
         let window = try await waitForPanel { panel }
         let size = window.frame.size
+        let fingerprint = "SHA256:" + String(repeating: "W", count: 43)
+        let wrapped = MacSSHApprovalPanelView.wrapFingerprint(fingerprint)
+        try require(wrapped.split(separator: "\n").count == 2 && wrapped.replacingOccurrences(of: "\n", with: "") == fingerprint,
+                    "even wide fingerprints wrap without hiding any of the 43 digest characters")
         try require(!window.isKeyWindow && window.canBecomeKey && !window.canBecomeMain && window.level == .floating
                     && window.styleMask.contains(.nonactivatingPanel) && !window.styleMask.contains(.titled)
-                    && size == CGSize(width: 480, height: 364) && !window.isRestorable && window.isExcludedFromWindowsMenu,
+                    && size == CGSize(width: 400, height: 428) && !window.isRestorable && window.isExcludedFromWindowsMenu,
                     "the panel is fixed-size, borderless, nonactivating and floating")
         let local = panelApproval(locked: false, destination: .local, peer: .init(), duration: .untilVaultLock)
-        let localModel = MacSSHApprovalPanelModel(approval: local, authenticate: { _, _ in .cancelled }, decide: { _ in })
+        let localModel = MacSSHApprovalPanelModel(approval: local, authenticate: { _, _ in .cancelled }, decide: { _ in }, touchIDAvailable: false)
         try require(localModel.duration == .untilVaultLock, "an unbound client without app metadata keeps the selected duration")
         try require(await prompt.request(panelApproval(locked: true)) == nil, "a live panel cannot be replaced")
         initial.cancel()
-        try require(await initial.value == nil && window.model.phase == .denied, "cancelling a request denies the prompt")
+        try require(await initial.value == nil && window.model.isDismissing, "cancelling a request closes the prompt without a receipt")
         panel = nil
         let next = Task { await prompt.request(panelApproval(locked: true)) }
         let nextWindow = try await waitForPanel { panel }
@@ -516,63 +535,89 @@ enum MacSSHAgentChecks {
     }
 
     private static func checkPanelStates() async throws {
-        let origin = ContinuousClock.now
-        var now = origin
         var results: [MacSSHApprovalDuration?] = []
         var announcements: [String] = []
         let gate = VerificationGate()
+        defer { gate.finish(.cancelled) }
         let model = MacSSHApprovalPanelModel(approval: panelApproval(locked: true), authenticate: gate.verify,
-                                             decide: { results.append($0) }, now: { now }, announce: { announcements.append($0) })
-        model.startCountdown()
-        try require(model.countdown(reduceMotion: false).seconds == 30, "the ask state starts a full 30-second countdown")
-        now = origin.advanced(by: .seconds(15))
-        try require(model.countdown(reduceMotion: false).fraction == 0.5, "the countdown fill shrinks linearly")
-        now = origin.advanced(by: .seconds(25))
-        try require(model.countdown(reduceMotion: false).warning == 0.5 && model.countdown(reduceMotion: true).warning == 1,
-                    "normal and reduced-motion warnings start at the expected thresholds")
-        model.approve()
+                                             decide: { results.append($0) }, touchIDAvailable: true, announce: { announcements.append($0) })
+        model.begin()
+        guard let embedded = model.touchIDRequest else { throw ReviewFailure("missing embedded context") }
+        try require(model.phase == .waiting && embedded.isEmbedded && gate.locked.isEmpty && results.isEmpty,
+                    "the only initial operation is to prepare a fresh context for display")
+        model.touchIDViewDidAttach(embedded)
+        model.touchIDViewDidAttach(embedded)
         try await gate.wait(for: 1)
-        try require(model.phase == .touch && results.isEmpty, "Approve starts Touch ID without authorizing the request")
-        now = origin.advanced(by: .seconds(90))
-        gate.finish(.cancelled)
-        try await waitUntil { model.phase == .ask }
-        try require(model.countdown(reduceMotion: false).seconds == 30, "cancelling validation restarts the full timer")
-        model.approve()
+        try require(model.phase == .touchID && gate.requests.first === embedded && results.isEmpty,
+                    "the displayed context triggers exactly one factor evaluation, not an approval")
+        gate.finish(.touchIDRejected)
+        try await waitUntil { model.phase == .retryTouchID }
+        try require(results.isEmpty, "a mismatch does not approve or switch to ordinary policy")
+        model.retryTouchID()
+        guard let fresh = model.touchIDRequest else { throw ReviewFailure("missing retry context") }
+        try require(fresh.isEmbedded && fresh !== embedded, "a biometric retry never reuses a context")
+        model.touchIDViewDidAttach(fresh)
         try await gate.wait(for: 2)
-        gate.finish(.passwordRequired)
-        try await waitUntil { model.phase == .password }
-        model.password = "disposable-fixture-value"
-        model.submitPassword()
+        gate.finish(.incompatiblePresentation)
+        try await waitUntil { model.phase == .retryTouchID && model.touchIDRequest == nil }
+        try require(gate.locked.count == 2, "incompatible embedded UI does not put a system dialog over the foreground app automatically")
+        model.retryTouchID()
         try await gate.wait(for: 3)
-        gate.finish(.passwordRejected)
-        try await waitUntil { model.passwordRejected }
-        try require(model.password.isEmpty && results.isEmpty, "a failed password is cleared without signing")
-        model.password = "another-disposable-value"
+        try require(gate.requests.last?.isEmbedded == false, "explicit retry uses a fresh ordinary biometric policy")
+        gate.finish(.passwordRequired)
+        try await waitUntil { model.phase == .needsPassword }
+        try require(!model.showsPassword, "the secure field is not presented or focused automatically")
+        model.revealPassword("é")
+        model.password += "fixture"
         model.submitPassword()
         try await gate.wait(for: 4)
+        gate.finish(.passwordRejected)
+        try await waitUntil { model.passwordRejected }
+        try require(model.password == "éfixture" && results.isEmpty, "wrong password preserves the masked input without approving")
+        model.password = "another-disposable-value"
+        model.duration = .untilVaultLock
+        model.submitPassword()
+        try await gate.wait(for: 5)
         gate.finish(.verified)
         try await waitUntil { model.isAuthorized }
-        try require(results == [.minutes15], "authentication alone authorizes the selected duration")
-        let lockedFlags = gate.locked
-        try require(lockedFlags == [true, true, true, true], "all factors in a locked panel use the locked flow")
-        model.showReceipt(approved: true)
-        try require(model.phase == .done(.minutes15) && announcements.contains(macSSHAgentText("Password verification failed")),
-                    "the approval receipt is separate from authentication and a failed password is accessible")
+        try require(model.phase == .authorizing && results == [.untilVaultLock] && model.password.isEmpty,
+                    "only verified credentials authorize and freeze the selected duration; they are cleared on success")
+        try require(gate.locked == [true, true, true, true, true] && gate.leases.allSatisfy { $0 == originalLease },
+                    "both factors stay bound to the locked request and exact account lease")
+        model.complete(approved: true)
+        try require(model.phase == .approved && announcements == [macSSHAgentText("The master password is incorrect."), macSSHAgentText("Approved")],
+                    "success is shown only when the signature was sent; the wrong password state is announced")
+        model.dismiss()
+
+        var now = ContinuousClock.now
+        let late = MacSSHApprovalPanelModel(approval: panelApproval(locked: false), authenticate: gate.verify,
+                                            decide: { results.append($0) }, touchIDAvailable: true, now: { now }, announce: { _ in })
+        late.begin()
+        guard let lateRequest = late.touchIDRequest else { throw ReviewFailure("missing expiry context") }
+        late.touchIDViewDidAttach(lateRequest)
+        try await gate.wait(for: 6)
+        now = now.advanced(by: .seconds(30))
+        gate.finish(.verified)
+        try await waitUntil { late.isDismissing }
+        try require(results == [.untilVaultLock, nil] && !late.isAuthorized, "an already-expired callback cannot approve even before the timer fires")
 
         let timeout = MacSSHApprovalPanelModel(approval: panelApproval(locked: false), authenticate: gate.verify,
-                                               decide: { results.append($0) }, now: { ContinuousClock.now.advanced(by: .seconds(-31)) },
-                                               announce: { _ in })
-        timeout.startCountdown()
-        try await waitUntil { results.count == 2 }
-        try require(results[1] == nil && gate.locked.count == 4, "expiry denies without starting authentication")
-        timeout.showReceipt(approved: false)
+                                               decide: { results.append($0) }, touchIDAvailable: true, timeout: .milliseconds(50), announce: { _ in })
+        timeout.begin()
+        guard let timedRequest = timeout.touchIDRequest else { throw ReviewFailure("missing timed context") }
+        timeout.touchIDViewDidAttach(timedRequest)
+        try await gate.wait(for: 7)
+        try await waitUntil { timeout.isDismissing }
+        gate.finish(.verified)
+        await Task.yield()
+        try require(results == [.untilVaultLock, nil, nil] && !timeout.isAuthorized, "independent idle expiry cancels an outstanding factor")
     }
 
     static func panelApproval(locked: Bool,
                               destination: MacSSHAgentProtocol.Destination = .host(fingerprint: "SHA256:fixture", name: "github.com"),
                               peer: MacSSHAgentPeer = .init(commandName: "git", appName: "终端", chain: ["终端", "zsh", "git"]),
                               duration: MacSSHApprovalDuration = .minutes15) -> MacSSHAgentApproval {
-        MacSSHAgentApproval(keyName: "GitHub", keyAlgorithm: "ed25519", fingerprint: "SHA256:abc123456789wxyz",
+        MacSSHAgentApproval(keyName: "GitHub", keyAlgorithm: "ed25519", fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
                             destination: destination, peer: peer, locked: locked, lease: originalLease, defaultDuration: duration)
     }
 
@@ -688,10 +733,14 @@ enum MacSSHAgentChecks {
 
     @MainActor private final class VerificationGate {
         var locked: [Bool] = []
+        var leases: [AccountSessionLease] = []
+        var requests: [MacTouchIDRequest] = []
         var pending: CheckedContinuation<MacSSHApprovalPanelModel.Verification, Never>?
 
         func verify(_ approval: MacSSHAgentApproval, factor: MacSSHApprovalPanelModel.Factor) async -> MacSSHApprovalPanelModel.Verification {
             locked.append(approval.locked)
+            leases.append(approval.lease)
+            if case .touchID(let request, _) = factor { requests.append(request) }
             return await withCheckedContinuation { pending = $0 }
         }
 

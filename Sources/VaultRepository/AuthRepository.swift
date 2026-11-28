@@ -64,6 +64,7 @@ public actor AuthRepository {
     }
     private var localSessionIdentity: LocalSessionIdentity?
     private var localBiometricPrompt: LocalBiometricPrompt?
+    private var keychainBiometricPrompt: (id: UUID, task: Task<SymmetricCryptoKey, Error>)?
     private var localBiometricPolicyChange: UInt64?
 
     /// In-flight login state retained between the first `login` and a `submitTwoFactor`
@@ -141,6 +142,7 @@ public actor AuthRepository {
         authenticationIntentGeneration &+= 1
         biometricPolicyGeneration &+= 1
         cancelLocalBiometricPrompt()
+        keychainBiometricPrompt?.task.cancel()
         isTransitioningAuthentication = true
         currentLoginAttemptID = nil
         activeTwoFactorSubmissionID = nil
@@ -877,7 +879,10 @@ public actor AuthRepository {
     /// Unlock with the master password using the in-memory session's protected user key
     /// (offline-capable: no network round-trip). Verifies against the stored local-auth
     /// hash when present, then decrypts the protected user key.
-    public func unlockWithMasterPassword(_ password: String, expectedSession: AccountSessionLease? = nil) async throws {
+    @discardableResult
+    public func unlockWithMasterPassword(_ password: String, expectedSession: AccountSessionLease? = nil,
+                                         checkAuthorization: (@Sendable () throws -> Void)? = nil) async throws -> AccountSessionLease {
+        try checkAuthorization?()
         guard !needsNewLogin else { throw RepositoryError.reauthenticationRequired }
         guard let lease = currentSessionLease(), expectedSession.map({ $0 == lease }) != false else {
             throw RepositoryError.notAuthenticated
@@ -885,11 +890,15 @@ public actor AuthRepository {
         try await loginCommitCoordinator.withLock {
             try Task.checkCancellation()
             try await self.requireCurrentSession(accountID: lease.accountID, generation: lease.generation)
-            try await self.performMasterPasswordUnlock(password, cancelIfInterrupted: expectedSession != nil)
+            try await self.performMasterPasswordUnlock(password, cancelIfInterrupted: expectedSession != nil,
+                                                       checkAuthorization: checkAuthorization)
         }
+        return lease
     }
 
-    private func performMasterPasswordUnlock(_ password: String, cancelIfInterrupted: Bool) async throws {
+    private func performMasterPasswordUnlock(_ password: String, cancelIfInterrupted: Bool,
+                                             checkAuthorization: (@Sendable () throws -> Void)?) async throws {
+        try checkAuthorization?()
         guard !isLocking, !isTransitioningAuthentication,
               let session else { throw RepositoryError.notAuthenticated }
         let expectedGeneration = sessionGeneration
@@ -941,9 +950,10 @@ public actor AuthRepository {
         } catch {
             throw RepositoryError.authenticationFailed
         }
-        if usesLocalSessionStore, cancelIfInterrupted {
+        if usesLocalSessionStore, cancelIfInterrupted || checkAuthorization != nil {
             func checkRequest() throws {
                 try Task.checkCancellation()
+                try checkAuthorization?()
                 try requireCurrentSession(accountID: session.accountID, generation: expectedGeneration)
             }
             try await installLocalUnlockedKeys(userKey, checkRequest: checkRequest)
@@ -954,61 +964,97 @@ public actor AuthRepository {
 
     /// Unlock via biometrics: recover the SE-wrapped user key and hand it to the `KeyVault`
     /// (and the write-path encryptor).
-    public func unlockWithBiometrics(reason: String = "Unlock Tessera") async throws {
+    @discardableResult
+    public func unlockWithBiometrics(reason: String = "Unlock Tessera") async throws -> AccountSessionLease {
         guard !needsNewLogin else { throw RepositoryError.reauthenticationRequired }
         if usesLocalSessionStore {
-            try await unlockLocalSessionWithBiometrics(reason: reason)
-            return
+            return try await unlockLocalSessionWithBiometrics(reason: reason)
         }
-        guard !isLocking, !isTransitioningAuthentication,
-              let session else { throw RepositoryError.notAuthenticated }
-        let expectedGeneration = sessionGeneration
-        let binding: Data?
-        do {
-            binding = try await keychain.getSecret(
-                account: AppShared.KeychainAccount.biometricAccountID
-            )
-        } catch {
-            throw RepositoryError.authenticationFailed
+        try Task.checkCancellation()
+        guard let lease = currentSessionLease() else { throw RepositoryError.notAuthenticated }
+        guard keychainBiometricPrompt == nil else { throw KeychainError.userCanceled }
+        let policyGeneration = biometricPolicyGeneration
+        let id = UUID()
+        let prompt = Task { [keychain] in
+            try Task.checkCancellation()
+            let binding = try await keychain.getSecret(account: AppShared.KeychainAccount.biometricAccountID)
+            guard binding == Data(lease.accountID.utf8) else { throw KeychainError.unavailable }
+            try Task.checkCancellation()
+            return try await keychain.unlockWithBiometrics(reason: reason)
         }
-        guard let binding,
-              String(data: binding, encoding: .utf8) == session.accountID else {
-            throw RepositoryError.authenticationFailed
-        }
-        try requireCurrentSession(
-            accountID: session.accountID,
-            generation: expectedGeneration
-        )
-        let userKey: SymmetricCryptoKey
-        do { userKey = try await keychain.unlockWithBiometrics(reason: reason) }
-        catch { throw RepositoryError.authenticationFailed }
+        keychainBiometricPrompt = (id, prompt)
+        defer { if keychainBiometricPrompt?.id == id { keychainBiometricPrompt = nil } }
+        let userKey = try await withTaskCancellationHandler {
+            try await prompt.value
+        } onCancel: { prompt.cancel() }
         try await loginCommitCoordinator.withLock {
-            try await self.installUnlockedKeys(userKey, accountID: session.accountID, generation: expectedGeneration)
+            try await self.installUnlockedKeys(userKey, accountID: lease.accountID, generation: lease.generation,
+                                               biometricRequest: (id, policyGeneration))
         }
+        return lease
     }
 
-    private func installUnlockedKeys(_ userKey: SymmetricCryptoKey, accountID: String, generation: UInt64) async throws {
-        try Task.checkCancellation()
-        try requireCurrentSession(accountID: accountID, generation: generation)
-        await encryptor.setUserKey(userKey)
-        try requireCurrentSession(accountID: accountID, generation: generation)
-        await keyVault.unlock(userKey: userKey)
-        try requireCurrentSession(accountID: accountID, generation: generation)
-        await enableAutoFillAccess(accountID: accountID, generation: generation)
-        try requireCurrentSession(accountID: accountID, generation: generation)
+    // Called with the login commit lock held. Cancellation cannot leave only one key
+    // holder populated or publish AutoFill access for a cancelled unlock.
+    private func installUnlockedKeys(_ userKey: SymmetricCryptoKey, accountID: String, generation: UInt64,
+                                     biometricRequest: (id: UUID, policyGeneration: UInt64)? = nil) async throws {
+        func checkRequest() throws {
+            try Task.checkCancellation()
+            if let biometricRequest {
+                guard biometricPolicyGeneration == biometricRequest.policyGeneration,
+                      keychainBiometricPrompt?.id == biometricRequest.id else { throw KeychainError.userCanceled }
+            }
+            try requireCurrentSession(accountID: accountID, generation: generation)
+        }
+        try checkRequest()
+        if biometricRequest != nil {
+            let binding = try await keychain.getSecret(account: AppShared.KeychainAccount.biometricAccountID)
+            guard binding == Data(accountID.utf8) else { throw KeychainError.unavailable }
+            try checkRequest()
+        }
+        let alreadyUnlocked = await keyVault.isUnlocked
+        try checkRequest()
+        guard !alreadyUnlocked else { return }
+        do {
+            await encryptor.setUserKey(userKey)
+            try checkRequest()
+            await keyVault.unlock(userKey: userKey)
+            try checkRequest()
+            await enableAutoFillAccess(accountID: accountID, generation: generation)
+            try checkRequest()
+        } catch {
+            autoFillAccess?.deactivate()
+            await keyVault.lock()
+            await encryptor.clear()
+            throw error
+        }
     }
 
     #if os(macOS)
-    public func unlockForSSHAgentWithTouchID(reason: String, fallbackTitle: String,
-                                            expectedSession: AccountSessionLease) async throws {
+    public func unlockWithMacTouchID(reason: String, fallbackTitle: String, expectedSession: AccountSessionLease,
+                                     request: MacTouchIDRequest? = nil, checkAuthorization: (@Sendable () throws -> Void)? = nil) async throws {
+        try checkAuthorization?()
         guard !needsNewLogin, usesLocalSessionStore, currentSessionLease() == expectedSession else {
             throw RepositoryError.notAuthenticated
         }
-        try await unlockLocalSessionWithBiometrics(reason: reason, fallbackTitle: fallbackTitle)
+        let open: LocalBiometricUnwrap? = request.map { request in
+            { @Sendable wrapper, envelope, binding in
+                guard let wrapper = wrapper as? any MacTouchIDKeyWrapping else { throw KeychainError.unavailable }
+                return try await wrapper.unwrap(envelope, binding: binding, reason: reason,
+                                                fallbackTitle: fallbackTitle, request: request)
+            }
+        }
+        try await unlockLocalSessionWithBiometrics(reason: reason, fallbackTitle: fallbackTitle, unwrap: open,
+                                                   checkAuthorization: checkAuthorization)
     }
     #endif
 
-    private func unlockLocalSessionWithBiometrics(reason: String, fallbackTitle: String? = nil) async throws {
+    private typealias LocalBiometricUnwrap = @Sendable (any LocalBiometricKeyWrapping, Data, Data) async throws -> SymmetricCryptoKey
+
+    @discardableResult
+    private func unlockLocalSessionWithBiometrics(reason: String, fallbackTitle: String? = nil,
+                                                  unwrap: LocalBiometricUnwrap? = nil,
+                                                  checkAuthorization: (@Sendable () throws -> Void)? = nil) async throws -> AccountSessionLease {
         try Task.checkCancellation()
         guard let identity = localSessionIdentity, let lease = currentSessionLease(),
               lease.accountID == identity.accountID, localBiometricPolicyChange == nil, localBiometricPrompt == nil else {
@@ -1026,7 +1072,9 @@ public actor AuthRepository {
 
         let binding = identity.biometricBinding
         let prompt = LocalBiometricPrompt(id: UUID(), task: Task {
-            try await wrapper.unwrap(envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle ?? "")
+            try checkAuthorization?()
+            if let unwrap { return try await unwrap(wrapper, envelope, binding) }
+            return try await wrapper.unwrap(envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle ?? "")
         })
         localBiometricPrompt = prompt
         defer {
@@ -1039,22 +1087,27 @@ public actor AuthRepository {
             } onCancel: {
                 prompt.task.cancel()
             }
-        } catch let error as KeychainError where fallbackTitle != nil {
-            throw error
         } catch {
+            // Mac presentation needs to distinguish an incompatible embedded view from
+            // cancellation or failed verification. The generic biometric entry keeps its existing mapping.
+            if fallbackTitle != nil { throw error }
             throw RepositoryError.authenticationFailed
         }
         try await loginCommitCoordinator.withLock {
             try await self.commitLocalBiometricUnlock(userKey, envelope: envelope, identity: identity,
-                                                      lease: lease, policyGeneration: policyGeneration, promptID: prompt.id)
+                                                      lease: lease, policyGeneration: policyGeneration, promptID: prompt.id,
+                                                      checkAuthorization: checkAuthorization)
         }
+        return lease
     }
 
     private func commitLocalBiometricUnlock(
         _ userKey: SymmetricCryptoKey, envelope: Data, identity: LocalSessionIdentity,
-        lease: AccountSessionLease, policyGeneration: UInt64, promptID: UUID
+        lease: AccountSessionLease, policyGeneration: UInt64, promptID: UUID,
+        checkAuthorization: (@Sendable () throws -> Void)?
     ) async throws {
         func checkRequest() throws {
+            try checkAuthorization?()
             try requireLocalBiometricSession(identity, lease: lease, policyGeneration: policyGeneration)
             guard localBiometricPrompt?.id == promptID else { throw RepositoryError.authenticationFailed }
         }
@@ -1327,6 +1380,7 @@ public actor AuthRepository {
             return
         }
         biometricPolicyGeneration &+= 1
+        keychainBiometricPrompt?.task.cancel()
         let policyGeneration = biometricPolicyGeneration
         try await biometricPolicyCoordinator.withLock {
             try await self.performBiometricPolicyChange(
@@ -1853,6 +1907,7 @@ public actor AuthRepository {
     private func advanceSessionGeneration() {
         sessionGeneration &+= 1
         cancelLocalBiometricPrompt()
+        keychainBiometricPrompt?.task.cancel()
     }
 
     private static func canonicalServerBase(_ url: URL) -> String {

@@ -8,10 +8,11 @@ struct WindowRenderer {
     let dark: Bool
 
     func inspect<Content: View>(width: CGFloat, height: CGFloat, title: String? = nil, toolbarStyle: NSWindow.ToolbarStyle = .automatic,
-                                @ViewBuilder content: () -> Content,
+                                pretendsKey: Bool = false, @ViewBuilder content: () -> Content,
                                 perform checks: (NSWindow) async throws -> Void) async throws {
         let window = host(width: width, height: height, title: title, toolbarStyle: toolbarStyle) { content().environment(\.accessibilityEnabled, true) }
         defer { window.close() }
+        window.pretendsKey = pretendsKey
         try await settle(window)
         try await checks(window)
         try await settle(window)
@@ -129,6 +130,9 @@ struct WindowRenderer {
 
 private final class ReviewWindow: NSWindow {
     var measureContent: ((CGSize) -> CGSize)?
+    // Exercises key-window guards without asking WindowServer to route any actual keyboard events.
+    var pretendsKey = false
+    override var isKeyWindow: Bool { pretendsKey || super.isKeyWindow }
     static let belowDesktop = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -139,3 +143,23 @@ private final class ReviewWindow: NSWindow {
 }
 
 enum ReviewError: Error { case bitmap, visibleWindow, windowMissing, sheetSize }
+
+@MainActor func reviewCredentialKeyView(in window: NSWindow) -> MacCredentialKeyCapture.KeyView? {
+    var pending = window.contentView.map { [$0] } ?? []
+    while let view = pending.popLast() {
+        if let capture = view as? MacCredentialKeyCapture.KeyView { return capture }
+        pending += view.subviews
+    }
+    return nil
+}
+
+@MainActor func reviewCredentialKey(_ characters: String, flags: NSEvent.ModifierFlags = [], keyCode: UInt16 = 0,
+                                    in window: NSWindow) throws -> NSEvent {
+    guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                      context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                                      isARepeat: false, keyCode: keyCode) else {
+        throw CheckFailure(message: "Could not make a local credential fixture event")
+    }
+    return event
+}

@@ -1,4 +1,5 @@
 import SwiftUI
+import KeychainBridge
 import Networking
 import UIShared
 import VaultReader
@@ -9,10 +10,9 @@ import VaultRepository
 struct InterfaceFixture: App {
     private enum ForegroundSyncStep: CaseIterable { case offline, denied, authorized }
 
-    private let auth = FakeAuthService(loginResults: [
-        .success(.twoFactorRequired([.authenticator, .email])), .success(.success)
-    ], email: CommandLine.arguments.contains("--fixture-login") ? nil : "studio@example.com",
-    unlocked: !CommandLine.arguments.contains("--fixture-login") && !CommandLine.arguments.contains("--fixture-unlock"))
+    private let auth: FakeAuthService
+    private let unlockScenario: FixtureUnlockScenario?
+    private let biometric: FixtureBiometricAttempts
     private let vault = FakeVaultService(stored: [
         login("GitHub", user: "design", folder: "work", favorite: true, withCode: true),
         login("Apple 账户", user: "sample", folder: "personal", favorite: true, withCode: true),
@@ -27,7 +27,7 @@ struct InterfaceFixture: App {
     sendService: CommandLine.arguments.contains("--fixture-sends") ? FixtureSendService() : nil,
     syncOutcome: .init(upserted: 8, deletedLocally: 0, dropped: 0, droppedMessages: [], identitiesWritten: 0,
                        profile: .init(email: "studio@example.com", name: "Morgan Lane", serverURL: "https://vault.example.com")))
-    @State private var settings = SettingsModel(serverURL: "https://vault.example.com")
+    @State private var settings: SettingsModel
     @State private var showingPicker = CommandLine.arguments.contains("--fixture-autofill")
     @State private var settingReadFailure = CommandLine.arguments.contains("--fixture-read-failure")
     @State private var settingSyncIssues = CommandLine.arguments.contains("--fixture-sync-issues")
@@ -40,7 +40,20 @@ struct InterfaceFixture: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        let auth = self.auth
+        let arguments = CommandLine.arguments
+        let scenario = arguments.compactMap(FixtureUnlockScenario.init(rawValue:)).first
+        let biometric = FixtureBiometricAttempts(scenario: scenario)
+        let auth = FakeAuthService(loginResults: [
+            .success(.twoFactorRequired([.authenticator, .email])), .success(.success)
+        ], email: arguments.contains("--fixture-login") ? nil : "studio@example.com",
+        unlocked: !arguments.contains("--fixture-login") && !arguments.contains("--fixture-unlock") && scenario == nil,
+        verifyFixturePassword: scenario == .password ? FixtureUnlockScenario.verifyPassword : nil,
+        evaluateFixtureBiometry: { try await biometric.evaluate() })
+        self.auth = auth
+        self.biometric = biometric
+        unlockScenario = scenario
+        _settings = State(initialValue: SettingsModel(serverURL: "https://vault.example.com",
+                                                      biometricUnlockEnabled: scenario?.hasBiometry == true))
         _syncAccess = State(initialValue: VaultSyncAccess(currentSession: { await auth.transferSession() }))
     }
 
@@ -71,6 +84,8 @@ struct InterfaceFixture: App {
 
     private var workspace: some View {
         RootView(auth: auth, vault: vault, settings: settings, dataRevision: dataRevision, syncAccess: syncAccess)
+            .environment(\.unlockBiometryOverride, unlockScenario?.hasBiometry == true ? .faceID : nil)
+            .environment(\.scenePhase, biometric.promptPresented && scenePhase == .active ? .inactive : scenePhase)
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, resumeSync, let step = pendingForegroundSyncs.first {
                     resumeSync = false
@@ -139,5 +154,45 @@ struct InterfaceFixture: App {
                            uris: [.init(uri: "https://\(user).example.com")],
                            fido2Credentials: [.init(rpId: "\(user).example.com", userName: "\(user)@example.com")]),
               revisionDate: .now.addingTimeInterval(-86_400))
+    }
+}
+
+private enum FixtureUnlockScenario: String {
+    case biometricMismatch = "--fixture-biometric-mismatch"
+    case biometricCancelled = "--fixture-biometric-cancelled"
+    case biometricUnavailable = "--fixture-biometric-unavailable"
+    case password = "--fixture-unlock-password"
+
+    var hasBiometry: Bool { self != .password }
+
+    static func verifyPassword(_ password: String) async throws {
+        try await Task.sleep(for: .seconds(2))
+        guard password == "fixture-only" else { throw RepositoryError.authenticationFailed }
+    }
+}
+
+/// Only the first automatic attempt fails. Any unintended re-prompt would unlock the
+/// synthetic vault before the test presses Retry or genuinely backgrounds the app.
+@MainActor
+@Observable
+private final class FixtureBiometricAttempts {
+    private var scenario: FixtureUnlockScenario?
+    private(set) var promptPresented = false
+
+    init(scenario: FixtureUnlockScenario?) { self.scenario = scenario }
+
+    func evaluate() async throws {
+        let result = scenario
+        // Model the transient scene interruption around a cancelled native prompt.
+        promptPresented = result == .biometricCancelled
+        defer { promptPresented = false }
+        try await Task.sleep(for: .milliseconds(500))
+        scenario = nil
+        switch result {
+        case .biometricMismatch: throw KeychainError.authenticationFailed
+        case .biometricCancelled: throw KeychainError.userCanceled
+        case .biometricUnavailable: throw KeychainError.unavailable
+        default: break
+        }
     }
 }

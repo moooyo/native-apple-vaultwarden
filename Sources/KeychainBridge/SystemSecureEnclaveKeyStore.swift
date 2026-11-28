@@ -94,37 +94,53 @@ public struct SystemSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     }
 
     public func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
-        #if canImport(LocalAuthentication)
+        let request = AuthenticationRequest(reason: reason)
+        defer { request.cancel() }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            do {
+                try await request.evaluate()
+                try Task.checkCancellation()
+                let privateKey = try fetchPrivateKey(tag: tag, accessGroup: accessGroup, context: request.context)
+                guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, Self.algorithm) else {
+                    throw KeychainError.unavailable
+                }
+                var error: Unmanaged<CFError>?
+                guard let plaintext = SecKeyCreateDecryptedData(privateKey, Self.algorithm, ciphertext as CFData, &error) else {
+                    throw error.map { Self.mapAuthenticationError($0.takeRetainedValue() as Error) } ?? .unavailable
+                }
+                try Task.checkCancellation()
+                return plaintext as Data
+            } catch {
+                try Task.checkCancellation()
+                throw Self.mapAuthenticationError(error)
+            }
+        } onCancel: { request.cancel() }
+    }
+
+    private final class AuthenticationRequest: @unchecked Sendable {
         let context = LAContext()
-        context.localizedReason = reason
-        #else
-        let context: AnyObject? = nil
-        #endif
+        private let reason: String
 
-        let privateKey: SecKey
-        do {
-            #if canImport(LocalAuthentication)
-            privateKey = try fetchPrivateKey(tag: tag, accessGroup: accessGroup, context: context)
-            #else
-            privateKey = try fetchPrivateKey(tag: tag, accessGroup: accessGroup, context: nil)
-            #endif
-        } catch {
-            throw error
+        init(reason: String) {
+            self.reason = reason
+            // An empty title suppresses the button in clients such as AutoFill that
+            // have no master-password entry of their own.
+            context.localizedFallbackTitle = Bundle.main.url(forResource: "Unlock", withExtension: "strings") == nil
+                ? "" : String(localized: "Use Master Password", table: "Unlock")
+            context.touchIDAuthenticationAllowableReuseDuration = 0
         }
 
-        guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, Self.algorithm) else {
-            throw KeychainError.unavailable
+        func evaluate() async throws {
+            guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
+                throw KeychainError.authenticationFailed
+            }
+            // Reuse only this context for the protected key operation. If the stored
+            // biometric constraint cannot be satisfied, fail rather than prompt again.
+            context.interactionNotAllowed = true
         }
 
-        var error: Unmanaged<CFError>?
-        guard let plaintext = SecKeyCreateDecryptedData(
-            privateKey, Self.algorithm, ciphertext as CFData, &error
-        ) else {
-            let mapped = Self.mapSecError(error)
-            error?.release()
-            throw mapped
-        }
-        return plaintext as Data
+        func cancel() { context.invalidate() }
     }
 
     // MARK: - Private helpers
@@ -156,51 +172,34 @@ public struct SystemSecureEnclaveKeyStore: SecureEnclaveKeyStore {
             guard let item else { throw KeychainError.notFound }
             // SecItemCopyMatching for a key with kSecReturnRef yields a SecKey.
             return item as! SecKey
-        case errSecItemNotFound:
-            throw KeychainError.notFound
-        case errSecUserCanceled:
-            throw KeychainError.userCanceled
         default:
-            throw KeychainError.unexpected(status)
+            throw Self.mapKeyStatus(status)
         }
     }
 
-    /// Maps a `CFError` from `SecKeyCreate{Encrypted,Decrypted}Data` onto `KeychainError`,
-    /// translating `LAError` user-cancel/unavailable codes when LocalAuthentication is present.
-    private static func mapSecError(_ error: Unmanaged<CFError>?) -> KeychainError {
-        guard let cf = error?.takeUnretainedValue() else { return .unavailable }
-        let nsError = cf as Error as NSError
-
-        #if canImport(LocalAuthentication)
+    package static func mapAuthenticationError(_ error: any Error) -> KeychainError {
+        if let error = error as? KeychainError { return error }
+        let nsError = error as NSError
         if nsError.domain == LAError.errorDomain {
-            switch nsError.code {
-            case LAError.userCancel.rawValue,
-                 LAError.systemCancel.rawValue,
-                 LAError.appCancel.rawValue,
-                 LAError.authenticationFailed.rawValue:
-                return .userCanceled
-            case LAError.biometryNotAvailable.rawValue,
-                 LAError.biometryNotEnrolled.rawValue,
-                 LAError.biometryLockout.rawValue,
-                 LAError.passcodeNotSet.rawValue:
-                return .unavailable
-            default:
-                return .unexpected(OSStatus(nsError.code))
+            switch LAError.Code(rawValue: nsError.code) {
+            case .authenticationFailed: return .authenticationFailed
+            case .userCancel, .systemCancel, .appCancel: return .userCanceled
+            case .userFallback: return .passwordFallback
+            default: return .unavailable
             }
         }
-        #endif
+        return nsError.domain == NSOSStatusErrorDomain ? mapKeyStatus(OSStatus(truncatingIfNeeded: nsError.code)) : .unavailable
+    }
 
-        // Security-framework errors surface their OSStatus as the NSError code.
-        let status = OSStatus(truncatingIfNeeded: nsError.code)
+    private static func mapKeyStatus(_ status: OSStatus) -> KeychainError {
         switch status {
-        case errSecUserCanceled:
-            return .userCanceled
-        case errSecItemNotFound:
-            return .notFound
-        case errSecAuthFailed:
-            return .userCanceled
-        default:
-            return .unexpected(status)
+        case errSecUserCanceled: .userCanceled
+        case errSecItemNotFound: .notFound
+        case errSecInteractionNotAllowed, errSecMissingEntitlement, errSecNotAvailable, errSecAuthFailed:
+            // Authentication already passed; a key constraint or the stored material
+            // could not be used, rather than a new biometric mismatch.
+            .unavailable
+        default: .unexpected(status)
         }
     }
 }

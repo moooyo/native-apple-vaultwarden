@@ -14,6 +14,7 @@ func runAllTests() async -> Int {
     await checkUnlockPasswordWhilePending(&r)
     await checkUnlockBiometricsSuccess(&r)
     await checkUnlockBiometricsError(&r)
+    await checkUnlockBiometricsWhilePending(&r)
     await checkUnlockLogoutFailure(&r)
 
     // LoginModel.

@@ -141,6 +141,7 @@ public struct ItemDetailView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("恢复") { changeStatus(.restore) }
                 Button("永久删除", role: .destructive) { confirmDeletion = true }
+                    .sensoryFeedback(.warning, trigger: confirmDeletion) { _, visible in visible }
                     .confirmationDialog("永久删除“\(cipher.openVaultName)”？", isPresented: $confirmDeletion, titleVisibility: .visible) {
                         Button("永久删除", role: .destructive) { changeStatus(.delete) }
                         Button("取消", role: .cancel) {}
@@ -417,7 +418,7 @@ public struct ItemDetailView: View {
                 feedback?.show("已取消归档")
             case .delete:
                 let count = try await TrashRemovalBatch(ids: [id]).perform { try await vault.permanentlyDeleteCipher(id: $0) }
-                feedback?.show(TrashRemovalBatch.receipt(for: count))
+                feedback?.show(TrashRemovalBatch.receipt(for: count), impact: true)
             }
             editing = false
             onChanged()

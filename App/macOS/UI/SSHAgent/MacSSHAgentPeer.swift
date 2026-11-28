@@ -8,6 +8,7 @@ struct MacSSHAgentPeer: Equatable, Sendable {
     var commandName: String?
     var appName: String?
     var chain: [String] = []
+    var appPID: pid_t?
 
     @MainActor static func read(from descriptor: Int32) -> Self {
         var pid: pid_t = 0
@@ -17,11 +18,13 @@ struct MacSSHAgentPeer: Equatable, Sendable {
         var chain: [String] = []
         var ancestor = pid
         var appName: String?
+        var appPID: pid_t?
         var command: String?
         for _ in 0..<12 where ancestor > 1 {
             let app = NSRunningApplication(processIdentifier: ancestor)
             if let app, let url = app.bundleURL, url.pathExtension == "app", let name = app.localizedName {
                 appName = MacSSHAgentProtocol.safeLabel(name)
+                appPID = ancestor
             }
             var info = proc_bsdinfo()
             let length = MemoryLayout.size(ofValue: info)
@@ -45,6 +48,6 @@ struct MacSSHAgentPeer: Equatable, Sendable {
             if chain.count > 1, chain[1] == "git" { chain.remove(at: 1) }
         }
         let displayChain = (chain.prefix(2) + chain.dropFirst(2).suffix(1)).reversed()
-        return Self(pid: pid, commandName: command, appName: appName ?? command, chain: Array(displayChain))
+        return Self(pid: pid, commandName: command, appName: appName ?? command, chain: Array(displayChain), appPID: appPID)
     }
 }

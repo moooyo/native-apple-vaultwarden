@@ -1,4 +1,5 @@
 import SwiftUI
+import UIShared
 
 struct MacWorkspaceActions {
     let newItemTitle: String
@@ -12,6 +13,15 @@ struct MacWorkspaceActions {
     let archive: (() -> Void)?
     let trash: (() -> Void)?
     let lock: () -> Void
+
+    @MainActor static func sync(using model: SyncStatusModel, onFailure: @escaping (String) -> Void) -> (() -> Void)? {
+        guard !model.isSyncing, !model.isResolving else { return nil }
+        return {
+            Task {
+                if !(await model.sync()), let error = model.errorMessage { onFailure(error) }
+            }
+        }
+    }
 }
 
 struct MacSendCommandActions {
@@ -53,7 +63,7 @@ struct MacVaultCommands: Commands {
                 .keyboardShortcut("h", modifiers: [.command, .option, .shift]).disabled(history == nil || actions == nil)
         }
         CommandMenu(MacLocalization.text("Vault")) {
-            Button(MacLocalization.text("Sync now")) { actions?.sync?() }
+            Button(MacLocalization.text("Sync")) { actions?.sync?() }
                 .keyboardShortcut("r").disabled(actions?.sync == nil)
             Button(MacLocalization.text("Archive item")) { actions?.archive?() }
                 .keyboardShortcut("a", modifiers: [.command, .shift]).disabled(actions?.archive == nil)

@@ -4,9 +4,9 @@ import UIShared
 import VaultRepository
 
 enum MacItemSort: String, CaseIterable {
-    case name = "名称"
-    case modified = "修改日期"
-    case type = "类型"
+    case name = "Name"
+    case modified = "Date modified"
+    case type = "Type"
 
     func title(locale: Locale) -> String { MacLocalization.text(rawValue, locale: locale) }
 
@@ -29,78 +29,48 @@ struct MacItemListView: View {
     let isSearching: Bool
     let destination: MacDestination
     @Binding var selection: String?
-    @Binding var sort: MacItemSort
     let onRetry: () -> Void
-    let onEmptyTrash: () -> Void
-    let hasTrash: Bool
     let snapshotRevealed: Bool
     var onQuickCopy: ((String, MacQuickCopyField) -> Void)? = nil
     var copyReceipt: MacQuickCopyReceipt? = nil
     @Environment(\.locale) private var locale
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                if model.canShowMacSnapshot { Text("\(items.count) 个条目") }
-                Spacer()
-                if destination == .trash {
-                    Button("清空回收站…", role: .destructive, action: onEmptyTrash)
-                        .buttonStyle(.borderless)
-                        .disabled(!hasTrash)
-                } else {
-                    Menu("按\(sort.title(locale: locale))") {
-                        Picker("排序方式", selection: $sort) {
-                            ForEach(MacItemSort.allCases, id: \.self) { order in
-                                Text(order.title(locale: locale)).tag(order)
-                            }
-                        }
+        List(items, id: \.macStableID, selection: $selection) { cipher in
+            HStack(spacing: onQuickCopy == nil ? 10 : 6) {
+                HStack(spacing: 10) {
+                    MacVaultItemBadge(cipher, diameter: 30)
+                    VStack(alignment: .leading, spacing: Spacing.xxs) {
+                        Text(cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item", locale: locale)).font(.body.weight(.semibold))
+                        Text(subtitle(for: cipher))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel("排序方式：\(sort.title(locale: locale))")
+                    .lineLimit(1)
                 }
-            }
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
-            .frame(minHeight: 30)
-
-            List(items, id: \.macStableID, selection: $selection) { cipher in
-                HStack(spacing: onQuickCopy == nil ? 10 : 6) {
-                    HStack(spacing: 10) {
-                        MacVaultItemBadge(cipher, diameter: 30)
-                        VStack(alignment: .leading, spacing: Spacing.xxs) {
-                            Text(cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item", locale: locale)).font(.body.weight(.semibold))
-                            Text(subtitle(for: cipher))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .lineLimit(1)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .layoutPriority(onQuickCopy == nil ? 0 : 1)
-                    Spacer(minLength: Spacing.xs)
-                    if cipher.favorite {
-                        Image(systemName: "star.fill").font(.caption)
-                            .foregroundStyle(.orange).accessibilityLabel("已置顶")
-                    }
-                    if let id = cipher.id, let onQuickCopy {
-                        HStack(spacing: 0) {
-                            ForEach(MacQuickCopyField.allCases.filter { $0.isAvailable(in: cipher) }) { field in
-                                quickCopyButton(field, id: id) { onQuickCopy(id, field) }
-                            }
+                .accessibilityElement(children: .combine)
+                .layoutPriority(onQuickCopy == nil ? 0 : 1)
+                Spacer(minLength: Spacing.xs)
+                if cipher.favorite {
+                    Image(systemName: "star.fill").font(.caption)
+                        .foregroundStyle(.orange).accessibilityLabel("已置顶")
+                }
+                if let id = cipher.id, let onQuickCopy {
+                    HStack(spacing: 0) {
+                        ForEach(MacQuickCopyField.allCases.filter { $0.isAvailable(in: cipher) }) { field in
+                            quickCopyButton(field, id: id) { onQuickCopy(id, field) }
                         }
                     }
                 }
-                .privacySensitive()
-                .frame(minHeight: 44)
-                .listRowSeparator(.hidden)
-                .tag(cipher.macStableID)
             }
-            .listStyle(.inset)
-            .macVaultSnapshotReveal(snapshotRevealed)
-            .overlay { stateOverlay }
+            .privacySensitive()
+            .frame(minHeight: 44)
+            .listRowSeparator(.hidden)
+            .tag(cipher.macStableID)
         }
+        .listStyle(.inset)
+        .macVaultSnapshotReveal(snapshotRevealed)
+        .overlay { stateOverlay }
     }
 
     private func quickCopyButton(_ field: MacQuickCopyField, id: String, action: @escaping () -> Void) -> some View {

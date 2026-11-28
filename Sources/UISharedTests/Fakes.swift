@@ -21,6 +21,9 @@ actor FakeAuthService: AuthService {
     private var email: String?
     private let kdfIterations: Int?
     private let submissionGate: PausedAuthSubmission?
+    private let biometricGate: PausedAuthSubmission?
+    private let verifyFixturePassword: (@Sendable (String) async throws -> Void)?
+    private let evaluateFixtureBiometry: (@Sendable () async throws -> Void)?
 
     // Recording.
     private(set) var loginCalls: [(email: String, password: String, server: String)] = []
@@ -35,13 +38,19 @@ actor FakeAuthService: AuthService {
     private(set) var logoutCount = 0
 
     init(loginResults: [Result<LoginResult, Error>] = [], email: String? = nil, unlocked: Bool = false,
-         kdfIterations: Int? = nil, submissionGate: PausedAuthSubmission? = nil) {
+         kdfIterations: Int? = nil, submissionGate: PausedAuthSubmission? = nil,
+         biometricGate: PausedAuthSubmission? = nil,
+         verifyFixturePassword: (@Sendable (String) async throws -> Void)? = nil,
+         evaluateFixtureBiometry: (@Sendable () async throws -> Void)? = nil) {
         self.loginResults = loginResults
         self.email = email
         self.kdfIterations = kdfIterations
         self.sessionAvailable = email != nil
         self.unlocked = unlocked
         self.submissionGate = submissionGate
+        self.biometricGate = biometricGate
+        self.verifyFixturePassword = verifyFixturePassword
+        self.evaluateFixtureBiometry = evaluateFixtureBiometry
     }
 
     func setUnlockMasterError(_ e: Error?) { unlockMasterError = e }
@@ -69,23 +78,34 @@ actor FakeAuthService: AuthService {
     func accountEmail() async -> String? { email }
     func accountKDFIterations() async -> Int? { sessionAvailable ? kdfIterations : nil }
 
-    func unlockWithMasterPassword(_ password: String) async throws {
+    @discardableResult
+    func unlockWithMasterPassword(_ password: String) async throws -> AccountSessionLease {
         unlockMasterCalls.append(password)
         if let submissionGate { await submissionGate.pause() }
+        try await verifyFixturePassword?(password)
+        try Task.checkCancellation()
         if let unlockMasterError { throw unlockMasterError }
         unlocked = true
+        return fixtureLease
     }
 
-    func unlockWithBiometrics(reason: String) async throws {
+    @discardableResult
+    func unlockWithBiometrics(reason: String) async throws -> AccountSessionLease {
         biometricCalls.append(reason)
+        if let biometricGate { await biometricGate.pause() }
+        try await evaluateFixtureBiometry?()
+        try Task.checkCancellation()
         if let unlockBiometricsError { throw unlockBiometricsError }
         unlocked = true
+        return fixtureLease
+    }
+
+    private var fixtureLease: AccountSessionLease {
+        AccountSessionLease(accountID: "test", generation: UInt64(lockCount + logoutCount))
     }
 
     func isUnlocked() async -> Bool { unlocked }
-    func transferSession() async -> AccountSessionLease? {
-        unlocked ? AccountSessionLease(accountID: "test", generation: UInt64(lockCount + logoutCount)) : nil
-    }
+    func transferSession() async -> AccountSessionLease? { unlocked ? fixtureLease : nil }
     func verifyTransferPassword(_ password: String, for lease: AccountSessionLease) async throws {
         guard await transferSession() == lease, password == "test-password" else {
             throw RepositoryError.authenticationFailed

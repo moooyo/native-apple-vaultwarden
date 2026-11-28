@@ -145,7 +145,7 @@ public struct VaultListView: View {
                     .frame(maxWidth: .infinity, alignment: .top)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(VaultCardPressStyle())
                 .accessibilityLabel(cipher.openVaultName)
                 .accessibilityIdentifier("vault.pinned.\(cipher.openVaultID)")
             }
@@ -298,6 +298,7 @@ struct VaultItemLinks: View {
     var onSelect: ((PlaintextCipher) -> Void)? = nil
     @Environment(\.vaultFeedback) private var feedback
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var operationError: String?
     @State private var copyReceipt: CopyReceipt?
     @State private var pendingCopy: Task<Void, Never>?
@@ -360,6 +361,7 @@ struct VaultItemLinks: View {
             VaultItemRow(cipher: cipher, showsFavorite: false, showsDisclosureIndicator: showsDisclosure && !copied)
             if copied { InlineCopyIndicator() }
         }
+        .animation(VaultMotion.receiptAnimation(reduceMotion: reduceMotion), value: copied)
         .contentShape(Rectangle())
     }
 

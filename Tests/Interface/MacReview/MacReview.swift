@@ -4,7 +4,7 @@ import AppKit
 enum MacReview {
     @MainActor static func main() {
         guard CommandLine.arguments.count >= 2 else {
-            FileHandle.standardError.write(Data("Usage: MacReview OUTPUT_DIRECTORY [--dark] [--auth-boards | --code-boards | --settings-boards | --ssh-boards | --copy-list-board] | --check-interactions [EVIDENCE_DIRECTORY] | --check-ssh | --check-ssh-focus\n".utf8))
+            FileHandle.standardError.write(Data("Usage: MacReview OUTPUT_DIRECTORY [--dark] [--auth-boards | --code-boards | --settings-boards | --ssh-boards | --copy-list-board] | --check-interactions [EVIDENCE_DIRECTORY] | --check-credentials | --check-ssh | --check-ssh-focus | --check-workspace\n".utf8))
             exit(2)
         }
         UserDefaults.standard.register(defaults: [
@@ -27,6 +27,18 @@ enum MacReview {
                     try await MacSSHAgentChecks.run()
                     exit(0)
                 }
+                if CommandLine.arguments[1] == "--check-workspace" {
+                    let boards = try await ReviewBoards()
+                    try await boards.checkWorkspaceDetail()
+                    exit(0)
+                }
+                if CommandLine.arguments[1] == "--check-credentials" {
+                    let boards = try await ReviewBoards()
+                    let renderer = WindowRenderer(directory: FileManager.default.temporaryDirectory, dark: false)
+                    try await boards.checkAuthentication(using: renderer)
+                    try await boards.checkTouchIDSettingsAndFallback()
+                    exit(0)
+                }
                 if CommandLine.arguments[1] == "--check-interactions" {
                     let boards = try await ReviewBoards()
                     let evidence = CommandLine.arguments.dropFirst(2).first.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -39,6 +51,7 @@ enum MacReview {
                     try await boards.checkQuickCopy()
                     try await boards.checkInterfaceLanguage()
                     try await boards.checkFunctionalFlows()
+                    try await boards.checkWorkspaceDetail()
                     try await boards.checkTouchIDSettingsAndFallback()
                     try await boards.checkInteractions(evidence: evidence)
                     print("Codes and Vault expiry/copy, authenticator creation, Send selection and race recovery, workspace search, trash batch and read recovery passed.")

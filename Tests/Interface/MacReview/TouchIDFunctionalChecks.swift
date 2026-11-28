@@ -1,4 +1,5 @@
 import AppKit
+import KeychainBridge
 import SwiftUI
 import UIShared
 import VaultRepository
@@ -49,36 +50,68 @@ extension ReviewBoards {
         }
 
         await service.lock()
-        await service.setUnlockBiometricsError(RepositoryError.authenticationFailed)
-        let model = UnlockModel(auth: service)
+        var attempts: [MacTouchIDRequest] = []
+        var reasons: [String] = []
         var unlocked = false
-        try await renderer.inspect(width: 560, height: 500) {
-            MacUnlockView(model: model, biometricsEnabled: true) { unlocked = true }
-                .environment(\.macTouchIDAvailabilityOverride, true)
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: service, biometricsEnabled: true, authenticateTouchID: { request, reason in
+                attempts.append(request)
+                reasons.append(reason)
+                if attempts.count == 1 { throw KeychainError.authenticationFailed }
+                if request.isEmbedded { throw MacTouchIDRequest.IncompatiblePresentation() }
+                throw KeychainError.passwordFallback
+            }) { unlocked = true }
+            .environment(\.macTouchIDAvailabilityOverride, true)
         } perform: { window in
-            let fieldID = "unlock.password"
             @MainActor func masterField() -> NSSecureTextField? {
                 touchIDSubviews(in: window).compactMap { $0 as? NSSecureTextField }
-                    .first { !$0.isHiddenOrHasHiddenAncestor && $0.accessibilityIdentifier() == fieldID }
+                    .first { !$0.isHiddenOrHasHiddenAncestor && $0.accessibilityIdentifier() == "unlock.password" }
             }
+            guard let native = touchIDSubviews(in: window).compactMap({ $0 as? MacEmbeddedTouchID.Host }).first else {
+                throw CheckFailure(message: "Missing SDK-native embedded Touch ID view")
+            }
+            try require(attempts.isEmpty && masterField() == nil, "window presentation does not authenticate or open the password")
             let touchID = try await reviewAX(.button, named: "unlock.touch-id", in: window)
             try require(touchID.accessibilityPerformPress?() == true, "activate Touch ID on the unlock form")
-            try await waitFor("a failed Touch ID attempt returns to the unlock form") { model.errorMessage != nil }
-            try require(await service.biometricCalls.count == 1 && !unlocked, "a rejected biometric request cannot unlock the vault")
-            try await waitFor("master password is editable after Touch ID failure") { masterField()?.isEnabled == true }
-            guard let field = masterField(), window.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
+            try await waitFor("a failed Touch ID attempt enables retry") {
+                attempts.count == 1 && reviewNode(.button, named: "unlock.touch-id", in: window,
+                                                  matching: { $0.isAccessibilityEnabled?() == true }) != nil
+            }
+            try require(native.authenticationView.context === attempts[0].context && !unlocked,
+                        "a rejected request uses exactly the context displayed and cannot unlock")
+            let retry = try await reviewAX(.button, named: "unlock.touch-id", in: window)
+            try require(retry.accessibilityPerformPress?() == true, "retry Touch ID explicitly")
+            _ = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
+            try require(attempts.map(\.isEmbedded) == [true, true, false] && attempts[0] !== attempts[1]
+                        && attempts[1] !== attempts[2] && reasons.allSatisfy { $0 == "使用触控 ID 解锁 OpenVault" }
+                        && masterField() == nil && !unlocked,
+                        "only an incompatible embedded attempt falls back to fresh ordinary Touch ID, then a hidden password")
+            guard let capture = reviewCredentialKeyView(in: window) else { throw CheckFailure(message: "Missing credential input capture") }
+            let first = try reviewCredentialKey("t", in: window)
+            try require(capture.consume(first), "the first key reveals the password fallback")
+            try await waitFor("master password is focused for fallback") { masterField()?.currentEditor() != nil }
+            guard let field = masterField(), let editor = field.currentEditor() as? NSTextView else {
                 throw CheckFailure(message: "Missing the master password fallback")
             }
             let credential = "touch-id-fallback-fixture"
             let pasteboard = NSPasteboard.withUniqueName()
             defer { pasteboard.releaseGlobally() }
-            try require(pasteboard.setString(credential, forType: .string) && editor.readSelection(from: pasteboard, type: .string),
-                        "enter the synthetic master password in the native fallback field")
+            try require(pasteboard.setString(String(credential.dropFirst()), forType: .string) && editor.readSelection(from: pasteboard, type: .string),
+                        "enter the rest of the synthetic password in the native fallback field")
             editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
             try await waitFor("master password unlock completes") { unlocked }
-            try require(await service.unlockMasterCalls == [credential], "master password fallback reaches the service")
+            try require(await service.unlockMasterCalls == [credential], "the fallback passes the preserved first key and remaining password")
         }
-        print("Touch ID: delayed and rejected settings changes, successful removal, and master password fallback passed.")
+        print("Touch ID: native context, fresh retry, compatibility fallback, and unchanged Settings checks passed.")
+    }
+
+    func reviewCredentialPasswordLink(_ identifier: String, in window: NSWindow) async throws -> AnyObject {
+        @MainActor func link() -> AnyObject? {
+            reviewNode(.link, named: identifier, in: window) ?? reviewNode(.button, named: identifier, in: window)
+        }
+        try await waitFor("find \(identifier)") { link() != nil }
+        guard let node = link() else { throw CheckFailure(message: "Missing password link \(identifier)") }
+        return node
     }
 
     private func pressTouchIDSwitch(in window: NSWindow, state: NSControl.StateValue) async throws {

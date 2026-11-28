@@ -14,5 +14,6 @@ enum Clipboard {
             options[.expirationDate] = Date().addingTimeInterval(seconds)
         }
         UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: value]], options: options)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 }

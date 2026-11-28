@@ -51,6 +51,7 @@ targets:
       - {package: Tessera, product: DesignSystem}
       - {package: Tessera, product: CryptoCore}
       - {package: Tessera, product: VaultRepository}
+      - {package: Tessera, product: KeychainBridge}
       - {package: Tessera, product: VaultReader}
       - {package: Tessera, product: VaultModels}
       - {package: Tessera, product: AppShared}

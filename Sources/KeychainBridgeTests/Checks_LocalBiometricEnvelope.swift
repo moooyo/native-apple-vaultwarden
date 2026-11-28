@@ -3,6 +3,7 @@ import CryptoCore
 import CryptoKit
 import Foundation
 import KeychainBridge
+import LocalAuthentication
 
 func checkLocalBiometricEnvelope(_ runner: inout TestRunner) async {
     do {
@@ -73,6 +74,16 @@ func checkLocalBiometricEnvelope(_ runner: inout TestRunner) async {
             }
         }
         runner.expectTrue(await cancelled.value, "cancellation returns before starting any Touch ID operation")
+        for code in [LAError.invalidDimensions.rawValue, -1007] {
+            runner.expectTrue(MacTouchIDRequest.isIncompatiblePresentation(NSError(domain: LAError.errorDomain, code: code)),
+                              "only a known Local Authentication presentation error can require a system dialog")
+        }
+        for code in [LAError.authenticationFailed.rawValue, LAError.userCancel.rawValue, LAError.notInteractive.rawValue] {
+            runner.expectTrue(!MacTouchIDRequest.isIncompatiblePresentation(NSError(domain: LAError.errorDomain, code: code)),
+                              "failure, cancellation and prohibited interaction do not switch UI presentation")
+        }
+        runner.expectTrue(!MacTouchIDRequest.isIncompatiblePresentation(NSError(domain: NSOSStatusErrorDomain, code: -1007)),
+                          "unrelated -1007 errors must not switch UI presentation")
     } catch {
         runner.expectTrue(false, "local biometric envelope setup threw: \(error)")
     }

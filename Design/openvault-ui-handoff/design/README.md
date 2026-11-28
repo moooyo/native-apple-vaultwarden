@@ -33,6 +33,7 @@ Each board's `<x-dc>` markup describes its visual hierarchy and labels. `{{name}
 | 720 × 330 | [Settings](boards/Mac-Settings.dc.html) |
 | 380 × 560 | [Menu-bar panel](boards/Mac-MenuBar.dc.html) |
 
-## Shared specification (1 board, 1600 × 5000)
+## Shared specification
 
-[Design system and SwiftUI mapping](boards/Spec.dc.html): component treatments, color roles, contrast notes, interaction policies and feature coverage.
+- [Design system and SwiftUI mapping](boards/Spec.dc.html) (1600 × 5000): component treatments, color roles, contrast notes, interaction policies and feature coverage.
+- [Motion and interaction](boards/Motion.dc.html) (1280 × 1650): timing, platform ownership, Reduce Motion, haptics, and runnable browser approximations of the custom transitions. This supplemental board can open directly in a browser.

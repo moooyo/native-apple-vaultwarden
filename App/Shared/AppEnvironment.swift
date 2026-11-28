@@ -207,11 +207,11 @@ final class AppEnvironment {
             onAccountChanged: {
                 await container.syncEngine.clearCredentialIdentitiesForAccountTransition()
                 if let lease = await container.authRepository.unlockedSessionLease() {
-                    let generation = await container.syncEngine.identityGenerationLease()
-                    guard await container.authRepository.unlockedSessionLease() == lease else { return }
-                    await container.syncEngine.refreshCredentialIdentities(accountID: lease.accountID,
-                                                                           expectedGeneration: generation)
+                    await container.vaultRepository.refreshCredentialIdentities(for: lease)
                 }
+            },
+            onVaultUnlocked: { lease in
+                await container.vaultRepository.refreshCredentialIdentities(for: lease)
             }
         )
         #else
@@ -269,26 +269,27 @@ final class AppEnvironment {
         #endif
     }
 
-    /// Called on becoming active. If the auto-lock timeout has elapsed since backgrounding,
-    /// lock the vault; otherwise leave it as-is.
+    #if os(macOS)
     func handleBecomeActive() async {
         // Enforce the user's lock deadline before any refresh or other authenticated work.
-        // A slow network request must never extend an expired in-memory key lifetime.
-        #if os(macOS)
         await enforceMacTimeoutBeforeAccess()
         // Restored Mac sessions stay local until unlock; a locked vault cannot sync.
         guard didSeedSession, !macTimeoutSignOutFailed, await container.authRepository.isUnlocked() else { return }
-        #else
-        await enforceBackgroundAutoLockIfNeeded()
-        autoLockTask?.cancel()
-        backgroundedAt = nil
-        #endif
-        if await container.authRepository.isUnlocked() {
-            _ = await performSync()
-        }
+        _ = await performSync()
     }
+    #endif
 
     #if os(iOS)
+    /// Resolve the previous background visit before showing the vault or starting a new
+    /// biometric prompt. Network sync is not part of this privacy preflight.
+    func prepareIOSForeground() async {
+        let visit = backgroundedAt
+        await enforceBackgroundAutoLockIfNeeded()
+        guard !Task.isCancelled, backgroundedAt == visit else { return }
+        autoLockTask?.cancel()
+        backgroundedAt = nil
+    }
+
     private func enforceBackgroundAutoLockIfNeeded(now: Date = Date()) async {
         if let pendingTimeoutAction { await pendingTimeoutAction.value; return }
         guard let backgroundedAt else { return }
@@ -333,13 +334,37 @@ final class AppEnvironment {
     func makeMacSSHAgent() -> MacSSHAgentController {
         let backend = MacSSHAgentRequests.Backend(auth: container.authRepository, vault: container.vaultRepository,
                                                   beforeAccess: { [weak self] in await self?.enforceMacTimeoutBeforeAccess() })
+        #if OPENVAULT_MAC_FIXTURE
+        let agent = MacSSHAgentController(defaults: defaults, backend: backend, authenticate: { _, _ in .cancelled },
+                                          touchIDAvailable: { false })
+        #else
         let authentication = MacSSHAgentAuthentication(auth: container.authRepository, beforeVerification: { [weak self] in
-            self?.cancelMacLockedRelaunch()
             await self?.enforceMacTimeoutBeforeAccess()
-        })
+        }, onCredentialActivity: { [weak self] in self?.cancelMacLockedRelaunch() })
         let agent = MacSSHAgentController(defaults: defaults, backend: backend, authenticate: authentication.verify)
+        #endif
         macSSHAgent = agent
         return agent
+    }
+
+    func unlockMacWithTouchID(_ request: MacTouchIDRequest, reason: String, generation: UInt64) async throws {
+        let lease = try await macUnlockLease(generation: generation)
+        try await container.authRepository.unlockWithMacTouchID(reason: reason, fallbackTitle: MacLocalization.text("Use Master Password"),
+                                                               expectedSession: lease, request: request)
+    }
+
+    func unlockMacWithPassword(_ password: String, generation: UInt64) async throws {
+        let lease = try await macUnlockLease(generation: generation)
+        try await container.authRepository.unlockWithMasterPassword(password, expectedSession: lease)
+    }
+
+    private func macUnlockLease(generation: UInt64) async throws -> AccountSessionLease {
+        await enforceMacTimeoutBeforeAccess()
+        guard let lease = await container.authRepository.currentSessionLease(), authStateGeneration == generation else {
+            throw RepositoryError.notAuthenticated
+        }
+        try Task.checkCancellation()
+        return lease
     }
 
     func currentMacTimeoutLease() async -> AccountSessionLease? {

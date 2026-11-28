@@ -78,12 +78,10 @@ public actor SyncEngine {
     @discardableResult
     public func refreshCredentialIdentities(
         accountID: String,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        isCurrent: (@Sendable () async -> Bool)? = nil
     ) async -> Int {
-        return await rebuildIdentities(
-            accountID: accountID,
-            expectedGeneration: expectedGeneration
-        )
+        await rebuildIdentities(accountID: accountID, expectedGeneration: expectedGeneration, isCurrent: isCurrent)
     }
 
     // MARK: - Full sync
@@ -560,15 +558,18 @@ public actor SyncEngine {
     /// case nothing is touched).
     private func rebuildIdentities(
         accountID: String,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        isCurrent: (@Sendable () async -> Bool)? = nil
     ) async -> Int {
         guard identityWriteGeneration == expectedGeneration, await keyVault.isUnlocked else { return 0 }
         guard await identityStore.isEnabled() else { return 0 }
+        if let isCurrent, !(await isCurrent()) { return 0 }
         guard identityWriteGeneration == expectedGeneration else { return 0 }
 
         let rows = (try? await store.allCiphers(accountID: accountID)) ?? []
         var identities: [CredentialIdentity] = []
         for row in rows where row.type == CipherType.login.rawValue && row.deletedDate == nil && row.archivedDate == nil && row.organizationID == nil {
+            guard identityWriteGeneration == expectedGeneration else { return 0 }
             guard let built = await buildIdentities(for: row) else { continue }
             identities.append(contentsOf: built)
         }
@@ -578,6 +579,7 @@ public actor SyncEngine {
         guard identityWriteGeneration == expectedGeneration else { return 0 }
         let identitiesToPublish = identities
         return await identityPublicationCoordinator.withLock {
+            if let isCurrent, !(await isCurrent()) { return 0 }
             guard await self.identityGenerationLease() == expectedGeneration else { return 0 }
             await self.identityStore.replaceAll(identitiesToPublish)
             return identitiesToPublish.count

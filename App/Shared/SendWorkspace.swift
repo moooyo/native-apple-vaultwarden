@@ -495,12 +495,13 @@ struct SendWorkspace: View {
                         .frame(minHeight: 44)
                         .contentShape(.rect)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(VaultCardPressStyle(small: true))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
         }
         .scrollIndicators(.hidden)
+        .sensoryFeedback(.selection, trigger: filter)
         #endif
     }
 

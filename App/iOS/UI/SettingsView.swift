@@ -370,6 +370,7 @@ public struct SettingsView: View {
         } else {
             themeOptions
                 .pickerStyle(.segmented)
+                .sensoryFeedback(.selection, trigger: theme)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
         }

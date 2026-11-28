@@ -206,7 +206,7 @@ let package = Package(
         .target(
             name: "UIShared",
             dependencies: ["VaultRepository", "Generators", "Networking", "SyncEngine",
-                           "AppShared", "VaultModels", "CryptoCore"],
+                           "AppShared", "VaultModels", "CryptoCore", "KeychainBridge"],
             resources: [.process("Resources")]
         ),
         // Tests run as an executable (CLT-only host, no XCTest). The view models are driven
@@ -216,7 +216,7 @@ let package = Package(
         .executableTarget(
             name: "UISharedTests",
             dependencies: ["UIShared", "VaultRepository", "Generators", "Networking",
-                           "SyncEngine", "AppShared", "VaultModels"]
+                           "SyncEngine", "AppShared", "VaultModels", "KeychainBridge"]
         ),
         // DesignSystem: shared SwiftUI components and brand artwork for both apps and extensions.
         .target(

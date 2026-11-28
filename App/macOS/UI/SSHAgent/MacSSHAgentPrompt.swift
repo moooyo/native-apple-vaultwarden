@@ -1,141 +1,7 @@
 import AppKit
 import CoreGraphics
-import Observation
+import KeychainBridge
 import SwiftUI
-
-@MainActor @Observable
-final class MacSSHApprovalPanelModel {
-    enum Phase: Equatable { case ask, touch, password, done(MacSSHApprovalDuration), denied }
-    enum Factor { case touchID, password(String) }
-    enum Verification { case verified, cancelled, passwordRequired, passwordRejected }
-    typealias Authenticate = @MainActor (MacSSHAgentApproval, Factor) async -> Verification
-
-    let approval: MacSSHAgentApproval
-    private(set) var phase: Phase = .ask
-    var duration: MacSSHApprovalDuration
-    var password = "" { didSet { if !password.isEmpty { passwordRejected = false } } }
-    private(set) var passwordRejected = false
-    private(set) var isCheckingPassword = false
-    private(set) var isAuthorized = false
-
-    @ObservationIgnored private let authenticate: Authenticate
-    @ObservationIgnored private let decide: (MacSSHApprovalDuration?) -> Void
-    @ObservationIgnored private let now: () -> ContinuousClock.Instant
-    @ObservationIgnored private let announce: (String) -> Void
-    @ObservationIgnored private var start: ContinuousClock.Instant?
-    @ObservationIgnored private var countdownTask: Task<Void, Never>?
-    @ObservationIgnored private var attempt: (id: UUID, task: Task<Void, Never>)?
-
-    init(approval: MacSSHAgentApproval, authenticate: @escaping Authenticate, decide: @escaping (MacSSHApprovalDuration?) -> Void,
-         now: @escaping () -> ContinuousClock.Instant = { .now }, announce: @escaping (String) -> Void = {
-             AccessibilityNotification.Announcement($0).post()
-         }) {
-        self.approval = approval
-        self.authenticate = authenticate
-        self.decide = decide
-        self.now = now
-        self.announce = announce
-        duration = approval.defaultDuration
-    }
-
-    func startCountdown() {
-        phase = .ask
-        let origin = now()
-        start = origin
-        countdownTask?.cancel()
-        countdownTask = Task { [weak self] in
-            do {
-                for mark in [30, 10, 5] {
-                    if mark != 30 { try await ContinuousClock().sleep(until: origin.advanced(by: .seconds(30 - mark))) }
-                    guard let self, !Task.isCancelled else { return }
-                    announce(macSSHAgentText("Deny, automatically denied in %lld seconds", mark))
-                }
-                try await ContinuousClock().sleep(until: origin.advanced(by: MacSSHApprovalCountdown.duration))
-                self?.deny()
-            } catch { return }
-        }
-    }
-
-    func countdown(reduceMotion: Bool) -> MacSSHApprovalCountdown {
-        MacSSHApprovalCountdown(elapsed: start?.duration(to: now()) ?? .zero, reduceMotion: reduceMotion)
-    }
-
-    func approve() {
-        guard phase == .ask else { return }
-        guard countdown(reduceMotion: false).seconds > 0 else { deny(); return }
-        stopCountdown()
-        phase = .touch
-        verify(.touchID)
-    }
-
-    func deny() {
-        guard phase == .ask else { return }
-        decide(nil)
-    }
-
-    func usePassword() {
-        guard phase == .touch, !isAuthorized else { return }
-        clearVerification()
-        phase = .password
-    }
-
-    func submitPassword() {
-        guard phase == .password, !password.isEmpty, !isCheckingPassword, !isAuthorized else { return }
-        let input = password
-        password = ""
-        passwordRejected = false
-        isCheckingPassword = true
-        verify(.password(input))
-    }
-
-    func cancelVerification() {
-        guard (phase == .touch || phase == .password), !isAuthorized else { return }
-        clearVerification()
-        startCountdown()
-    }
-
-    func showReceipt(approved: Bool) {
-        stopCountdown()
-        clearVerification()
-        phase = approved ? .done(duration) : .denied
-    }
-
-    private func verify(_ factor: Factor) {
-        let id = UUID()
-        let task = Task { [weak self, authenticate, approval] in
-            let result = await authenticate(approval, factor)
-            guard let self, !Task.isCancelled, attempt?.id == id else { return }
-            attempt = nil
-            isCheckingPassword = false
-            switch result {
-            case .verified:
-                isAuthorized = true
-                isCheckingPassword = phase == .password
-                decide(duration)
-            case .cancelled: cancelVerification()
-            case .passwordRequired: usePassword()
-            case .passwordRejected:
-                passwordRejected = true
-                announce(macSSHAgentText("Password verification failed"))
-            }
-        }
-        attempt = (id, task)
-    }
-
-    private func stopCountdown() {
-        countdownTask?.cancel()
-        countdownTask = nil
-        start = nil
-    }
-
-    private func clearVerification() {
-        attempt?.task.cancel()
-        attempt = nil
-        password = ""
-        isCheckingPassword = false
-        passwordRejected = false
-    }
-}
 
 @MainActor
 final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
@@ -150,12 +16,17 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
     private var generation: UInt64 = 0
     private let present: (NSPanel) -> Void
     private let authenticate: MacSSHApprovalPanelModel.Authenticate
+    private let touchIDAvailable: () -> Bool
     private let receiptTime: Duration
+    private let dismissalTime: Duration
 
-    init(authenticate: @escaping MacSSHApprovalPanelModel.Authenticate, receiptTime: Duration = .milliseconds(1200),
+    init(authenticate: @escaping MacSSHApprovalPanelModel.Authenticate, touchIDAvailable: @escaping () -> Bool = { MacTouchIDRequest.isAvailable },
+         receiptTime: Duration = .milliseconds(1200), dismissalTime: Duration = .milliseconds(280),
          present: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() }) {
         self.authenticate = authenticate
+        self.touchIDAvailable = touchIDAvailable
         self.receiptTime = receiptTime
+        self.dismissalTime = dismissalTime
         self.present = present
     }
 
@@ -167,14 +38,14 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { result in
                 guard !Task.isCancelled else { result.resume(returning: nil); return }
-                let model = MacSSHApprovalPanelModel(approval: approval, authenticate: authenticate) { [weak self] decision in
+                let model = MacSSHApprovalPanelModel(approval: approval, authenticate: authenticate, decide: { [weak self] decision in
                     self?.decide(id, duration: decision)
-                }
+                }, touchIDAvailable: touchIDAvailable())
                 let panel = MacSSHApprovalPanel(model: model)
                 panel.delegate = self
                 pending = Pending(panel: panel, model: model, result: result)
                 present(panel)
-                model.startCountdown()
+                model.begin()
             }
         } onCancel: { [weak self] in
             Task { @MainActor in self?.complete(id, approved: false) }
@@ -184,9 +55,15 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
     func complete(_ id: UUID, approved: Bool) {
         guard let current = pending, current.model.approval.id == id, current.dismissal == nil else { return }
         pending?.result = nil
-        current.model.showReceipt(approved: approved && current.model.isAuthorized)
-        pending?.dismissal = Task { [weak self, receiptTime] in
-            do { try await Task.sleep(for: receiptTime) } catch { return }
+        let showSuccess = approved && current.model.isAuthorized
+        current.model.complete(approved: showSuccess)
+        pending?.dismissal = Task { [weak self, receiptTime, dismissalTime] in
+            do {
+                if showSuccess { try await Task.sleep(for: receiptTime) }
+                guard !Task.isCancelled, let model = self?.pending?.model, model.approval.id == id else { return }
+                model.dismiss()
+                try await Task.sleep(for: dismissalTime)
+            } catch { return }
             self?.dismiss(id)
         }
         current.result?.resume(returning: nil)
@@ -194,8 +71,10 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
 
     func reject() {
         generation &+= 1
-        guard let id = pending?.model.approval.id else { return }
-        complete(id, approved: false)
+        guard let current = pending else { return }
+        let id = current.model.approval.id
+        if current.model.phase == .approved { dismiss(id) }
+        else { complete(id, approved: false) }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -219,6 +98,7 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
         guard let current = pending, current.model.approval.id == id else { return }
         pending = nil
         current.dismissal?.cancel()
+        current.model.dismiss()
         current.panel.orderOut(nil)
     }
 }
@@ -251,13 +131,12 @@ final class MacSSHApprovalPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
-        if isKeyWindow, event.type == .keyDown,
-           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-            switch (event.keyCode, model.phase) {
-            case (53, .ask): model.deny(); return
-            case (53, .touch), (53, .password): model.cancelVerification(); return
-            case (36, .ask), (76, .ask): model.approve(); return
-            default: break
+        if event.type == .keyDown {
+            guard isKeyWindow else { return }
+            if event.keyCode == 53, !model.showsPassword,
+               event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                model.deny()
+                return
             }
         }
         super.sendEvent(event)

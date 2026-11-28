@@ -89,6 +89,58 @@ private func checkColdSyncRenewsMissingBearer(_ runner: inout TestRunner, usesLo
 }
 
 @MainActor
+func checkUnlockDoesNotWaitForIdentityStore(_ runner: inout TestRunner) async {
+    let identity = FakeIdentityStore(enabled: true)
+    let finishedRefresh = FixturePause()
+    do {
+        let h = try await Fixtures.makeHarness(tokenResults: [.success(Fixtures.tokenResponse())], identityStore: identity)
+        defer { Fixtures.cleanup(h.dir) }
+        _ = try await h.auth.login(email: Fixtures.email, password: Fixtures.password, server: Fixtures.server,
+                                   enableBiometrics: true)
+        await h.auth.lock()
+        let auth = AuthServiceAdapter(repository: h.auth, biometricPolicy: { true }, onVaultUnlocked: { lease in
+            await h.vault.refreshCredentialIdentities(for: lease)
+            await finishedRefresh.suspendIfArmed()
+        })
+
+        await identity.stateRead.arm()
+        await finishedRefresh.arm()
+        let unlock = Task { try await auth.unlockWithBiometrics(reason: "Synthetic unlock") }
+        defer { unlock.cancel() }
+        let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await identity.stateRead.isWaiting), ContinuousClock.now < timeout {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        runner.expectTrue(await identity.stateRead.isWaiting, "unlock suggestions: system store is still paused")
+        let completed = Task { try await unlock.value }
+        // Bound the regression even if the adapter accidentally awaits the system store again.
+        let recovery = Task {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            await identity.stateRead.resume()
+            await finishedRefresh.resume()
+        }
+        defer { recovery.cancel() }
+        let committed = try await completed.value
+        runner.expect(committed, await auth.transferSession(), "unlock suggestions: returns the exact committed lease")
+        runner.expectTrue(await identity.stateRead.isWaiting, "unlock suggestions: authentication does not wait on suggestion indexing")
+
+        await h.auth.lock()
+        let replacement = try await h.auth.unlockWithMasterPassword(Fixtures.password)
+        runner.expectTrue(replacement != committed, "unlock suggestions: relock invalidates the old lease for the same account")
+        await identity.stateRead.resume()
+        let finishTimeout = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await finishedRefresh.isWaiting), ContinuousClock.now < finishTimeout {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        runner.expectTrue(await finishedRefresh.isWaiting, "unlock suggestions: old refresh finished after lock and re-unlock")
+        await finishedRefresh.resume()
+        runner.expect(await identity.replaceAllCalls, 0, "unlock suggestions: stale refresh cannot write even with unchanged identity generation")
+        await h.vault.refreshCredentialIdentities(for: replacement)
+        runner.expect(await identity.replaceAllCalls, 1, "unlock suggestions: current lease can update the store")
+    } catch { runner.expectTrue(false, "unlock suggestions fixture threw: \(error)") }
+}
+
+@MainActor
 func checkSyncRenewsExpiringBearer(_ runner: inout TestRunner) async {
     await checkSyncRenewsExpiringBearer(&runner, usesLocalSessionStore: false)
     #if os(macOS)

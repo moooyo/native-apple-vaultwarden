@@ -87,9 +87,11 @@ icons keep the local badge; Vaultwarden can also return its own fallback image.
 - **SSH:** The agent is on by default and asks before signing. With a saved account, its
   same-user socket stays available while the vault is locked. The first unlocked session
   indexes eligible public keys and item names in the encrypted local database; a locked
-  client can list indexed public keys but not item names. A request never unlocks the vault
-  by itself. Approve with Touch ID, or use the Mac login password when unlocked and the vault
-  master password when locked. If a key has not yet been indexed, unlock OpenVault and retry.
+  client can list indexed public keys but not item names. A request presents a floating panel
+  and starts embedded Touch ID when available; presenting the panel alone never unlocks the
+  vault or releases a signature. Cancel the request or choose a password: the Mac login password
+  when unlocked, the vault master password when locked. A request expires after 30 seconds of
+  inactivity. If a key has not been indexed, unlock OpenVault and retry.
   The policy sets the default approval duration. Longer approvals are in memory and match the
   vault item and verified SSH host key, not the requesting application. Local requests without a
   verified host binding share a separate approval for that item. Approvals are cleared on vault

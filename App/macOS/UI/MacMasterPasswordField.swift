@@ -8,15 +8,20 @@ struct MacMasterPasswordField: NSViewRepresentable {
     @Binding var isFocused: Bool
     let accessibilityIdentifier: String
     let onSubmit: () -> Void
+    private let onCancelEmpty: (() -> Void)?
+    private let focusRequiresKeyWindow: Bool
     @Environment(\.isEnabled) private var isEnabled
 
     init(text: Binding<String>, prompt: String, isRevealed: Bool = false, isFocused: Binding<Bool>,
-         accessibilityIdentifier: String, onSubmit: @escaping () -> Void) {
+         accessibilityIdentifier: String, focusRequiresKeyWindow: Bool = false,
+         onCancelEmpty: (() -> Void)? = nil, onSubmit: @escaping () -> Void) {
         _text = text
         self.prompt = prompt
         self.isRevealed = isRevealed
         _isFocused = isFocused
         self.accessibilityIdentifier = accessibilityIdentifier
+        self.focusRequiresKeyWindow = focusRequiresKeyWindow
+        self.onCancelEmpty = onCancelEmpty
         self.onSubmit = onSubmit
     }
 
@@ -104,13 +109,17 @@ struct MacMasterPasswordField: NSViewRepresentable {
             focusUpdate?.cancel()
             focusUpdate = Task { [weak self] in
                 guard !Task.isCancelled, let self, let field = host?.field, let window = field.window else { return }
-                if owner.isFocused, field.isEnabled {
-                    if field.currentEditor() == nil { window.makeFirstResponder(field) }
-                    if let selection = selectionToRestore, let editor = field.currentEditor(),
-                       NSMaxRange(selection) <= owner.text.utf16.count {
-                        editor.selectedRange = selection
+                if owner.isFocused, field.isEnabled, !owner.focusRequiresKeyWindow || window.isKeyWindow {
+                    let wasEditing = field.currentEditor() != nil
+                    if !wasEditing { window.makeFirstResponder(field) }
+                    if let editor = field.currentEditor() {
+                        if let selection = selectionToRestore, NSMaxRange(selection) <= owner.text.utf16.count {
+                            editor.selectedRange = selection
+                        } else if !wasEditing, owner.focusRequiresKeyWindow {
+                            editor.selectedRange = NSRange(location: owner.text.utf16.count, length: 0)
+                        }
                     }
-                } else if field.currentEditor() != nil {
+                } else if field.currentEditor() != nil, !owner.isFocused || !field.isEnabled {
                     window.makeFirstResponder(nil)
                 }
                 selectionToRestore = nil
@@ -164,10 +173,18 @@ struct MacMasterPasswordField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            guard control === host?.field, commandSelector == #selector(NSResponder.insertNewline(_:)),
-                  control.isEnabled, !textView.hasMarkedText() else { return false }
-            owner.onSubmit()
-            return true
+            guard control === host?.field, control.isEnabled, !textView.hasMarkedText(),
+                  !owner.focusRequiresKeyWindow || control.window?.isKeyWindow == true else { return false }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                owner.onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)),
+               owner.text.isEmpty, let onCancel = owner.onCancelEmpty {
+                onCancel()
+                return true
+            }
+            return false
         }
     }
 }

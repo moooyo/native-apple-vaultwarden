@@ -1,6 +1,8 @@
 import Foundation
 import CryptoCore
 import KeychainBridge
+import LocalAuthentication
+import Security
 
 private let testAccessGroup = "TESTTEAM.dev.moooyo.tessera.shared"
 private let testService = "dev.moooyo.tessera"
@@ -12,6 +14,19 @@ private func makeUserKey() throws -> SymmetricCryptoKey {
 }
 
 func checkBiometricUnlock(_ r: inout TestRunner) async {
+    let policyErrors: [(LAError.Code, KeychainError)] = [
+        (.authenticationFailed, .authenticationFailed), (.userFallback, .passwordFallback),
+        (.userCancel, .userCanceled), (.appCancel, .userCanceled), (.systemCancel, .userCanceled),
+        (.biometryLockout, .unavailable), (.biometryNotEnrolled, .unavailable), (.biometryNotAvailable, .unavailable)
+    ]
+    for (code, expected) in policyErrors {
+        let error = NSError(domain: LAError.errorDomain, code: code.rawValue)
+        r.expect(SystemSecureEnclaveKeyStore.mapAuthenticationError(error), expected, "map system biometric outcome \(code.rawValue)")
+    }
+    let interactionDenied = NSError(domain: NSOSStatusErrorDomain, code: Int(errSecInteractionNotAllowed))
+    r.expect(SystemSecureEnclaveKeyStore.mapAuthenticationError(interactionDenied), .unavailable,
+             "an unusable Secure Enclave credential is not a biometric mismatch")
+
     // enable -> unlock returns the SAME key.
     do {
         let se = InMemorySecureEnclaveKeyStore()

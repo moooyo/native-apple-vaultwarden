@@ -94,6 +94,15 @@
 "返回" = "Back";
 "请将手指放在触控 ID 上" = "Rest your finger on Touch ID";
 "使用触控 ID 解锁" = "Unlock with Touch ID";
+"Unlock with Touch ID" = "Unlock with Touch ID";
+"Use Master Password" = "Use Master Password";
+"Unlock" = "Unlock";
+"Unlocking…" = "Unlocking…";
+"Unlocked" = "Unlocked";
+"Try Again" = "Try Again";
+"Signing out…" = "Signing out…";
+"The master password is incorrect." = "The master password is incorrect.";
+"OpenVault could not unlock the vault. Try again." = "OpenVault could not unlock the vault. Try again.";
 "或输入主密码" = "or enter your master password";
 "解锁" = "Unlock";
 "退出登录…" = "Sign out…";

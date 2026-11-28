@@ -83,20 +83,50 @@ func checkLocalBiometricUnlock(_ runner: inout TestRunner) async {
         }
         wrapper.setUnwrapError(.passwordFallback)
         do {
-            try await cold.auth.unlockForSSHAgentWithTouchID(reason: "Approve SSH", fallbackTitle: "Use Password…", expectedSession: locked)
+            try await cold.auth.unlockWithMacTouchID(reason: "Approve SSH", fallbackTitle: "Use Password…", expectedSession: locked)
             runner.expectTrue(false, "SSH Touch ID: password fallback cannot unlock on its own")
         } catch KeychainError.passwordFallback {
             runner.expect(wrapper.unwrapRequests.last?.fallbackTitle, "Use Password…", "SSH Touch ID: macOS gets the custom fallback title")
             await cold.checkLocked(&runner, context: "SSH password fallback requested")
         }
+        wrapper.setUnwrapError(.unavailable)
+        wrapper.setPresentationIncompatible(true)
+        let embedded = MacTouchIDRequest(embedded: true)
+        do {
+            try await cold.auth.unlockWithMacTouchID(reason: "Embedded SSH", fallbackTitle: "Use Password…",
+                                                    expectedSession: locked, request: embedded)
+            runner.expectTrue(false, "incompatible embedded Touch ID cannot unlock")
+        } catch is MacTouchIDRequest.IncompatiblePresentation {
+            runner.expectTrue(wrapper.unwrapRequests.last?.request === embedded,
+                              "the repository forwards exactly the context owned by the embedded view")
+            await cold.checkLocked(&runner, context: "embedded presentation incompatible")
+        }
+        wrapper.setPresentationIncompatible(false)
         wrapper.setUnwrapError(nil)
+
+        let authorized = Mutex(true)
+        await wrapper.prompt.pauseNext()
+        let overdue = Task {
+            try await cold.auth.unlockWithMacTouchID(reason: "Expire suspended SSH Touch ID", fallbackTitle: "Use Password…",
+                                                    expectedSession: locked, request: MacTouchIDRequest(embedded: true),
+                                                    checkAuthorization: {
+                guard authorized.withLock({ $0 }) else { throw CancellationError() }
+            })
+        }
+        let suspended = await waitForBiometricFixture { await wrapper.prompt.isSuspended }
+        runner.expectTrue(suspended, "SSH Touch ID: verification is outstanding before expiry")
+        authorized.withLock { $0 = false }
+        await wrapper.prompt.release()
+        await runner.expectThrowsAsync("SSH Touch ID: expired proof cannot commit before a UI cancellation") { try await overdue.value }
+        await cold.checkLocked(&runner, context: "expired SSH consent")
+
         let count = wrapper.unwrapRequests.count
         let stale = AccountSessionLease(accountID: locked.accountID, generation: locked.generation &- 1)
         await runner.expectThrowsErrorAsync(RepositoryError.notAuthenticated, "SSH Touch ID: a stale request never prompts") {
-            try await cold.auth.unlockForSSHAgentWithTouchID(reason: "Stale", fallbackTitle: "Use Password…", expectedSession: stale)
+            try await cold.auth.unlockWithMacTouchID(reason: "Stale", fallbackTitle: "Use Password…", expectedSession: stale)
         }
         runner.expect(wrapper.unwrapRequests.count, count, "SSH Touch ID: stale cancellation precedes the biometric operation")
-        try await cold.auth.unlockForSSHAgentWithTouchID(reason: "Approve SSH", fallbackTitle: "Use Password…", expectedSession: locked)
+        try await cold.auth.unlockWithMacTouchID(reason: "Approve SSH", fallbackTitle: "Use Password…", expectedSession: locked)
         runner.expect(wrapper.unwrapRequests.count, count + 1, "SSH Touch ID: one unwrap installs the vault key")
         runner.expect(await cold.auth.unlockedSessionLease(), locked, "SSH Touch ID: the same session lease becomes unlocked")
         try await cold.checkUsableKeys(&runner, context: "SSH approval")
@@ -113,6 +143,12 @@ func checkLocalBiometricUnlock(_ runner: inout TestRunner) async {
             try await cold.auth.unlockWithMasterPassword("wrong disposable password", expectedSession: passwordLease)
         }
         await cold.checkLocked(&runner, context: "SSH master password rejected")
+        await runner.expectThrowsAsync("SSH master password: expired consent rejects even correct credentials") {
+            try await cold.auth.unlockWithMasterPassword(Fixtures.password, expectedSession: passwordLease, checkAuthorization: {
+                throw CancellationError()
+            })
+        }
+        await cold.checkLocked(&runner, context: "expired SSH master password")
         try await cold.auth.unlockWithMasterPassword(Fixtures.password, expectedSession: passwordLease)
         runner.expect(await cold.auth.unlockedSessionLease(), passwordLease, "SSH master password: verified password unlocks exactly the expected session")
     } catch {
@@ -279,12 +315,13 @@ private func reopenBiometricFixtureStore(in directory: URL) throws -> VaultStore
     try VaultStore(databaseURL: directory.appendingPathComponent("vault.sqlite"), passphrase: Data("test-passphrase".utf8))
 }
 
-private final class LocalBiometricWrapperFixture: LocalBiometricKeyWrapping {
+private final class LocalBiometricWrapperFixture: MacTouchIDKeyWrapping {
     struct UnwrapRequest {
         let envelope: Data
         let binding: Data
         let reason: String
         let fallbackTitle: String
+        let request: MacTouchIDRequest?
     }
 
     private struct State {
@@ -293,6 +330,7 @@ private final class LocalBiometricWrapperFixture: LocalBiometricKeyWrapping {
         var unwrapRequests: [UnwrapRequest] = []
         var wrapError: KeychainError?
         var unwrapError: KeychainError?
+        var incompatiblePresentation = false
     }
 
     private let state = Mutex(State())
@@ -303,6 +341,7 @@ private final class LocalBiometricWrapperFixture: LocalBiometricKeyWrapping {
 
     func setWrapError(_ error: KeychainError?) { state.withLock { $0.wrapError = error } }
     func setUnwrapError(_ error: KeychainError?) { state.withLock { $0.unwrapError = error } }
+    func setPresentationIncompatible(_ incompatible: Bool) { state.withLock { $0.incompatiblePresentation = incompatible } }
 
     func wrap(_ userKey: SymmetricCryptoKey, binding: Data) throws -> Data {
         try state.withLock { state in
@@ -315,8 +354,20 @@ private final class LocalBiometricWrapperFixture: LocalBiometricKeyWrapping {
     }
 
     func unwrap(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String) async throws -> SymmetricCryptoKey {
+        try await open(envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle, request: nil)
+    }
+
+    func unwrap(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String,
+                request: MacTouchIDRequest) async throws -> SymmetricCryptoKey {
+        try await open(envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle, request: request)
+    }
+
+    private func open(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String,
+                      request: MacTouchIDRequest?) async throws -> SymmetricCryptoKey {
         let key = try state.withLock { state in
-            state.unwrapRequests.append(UnwrapRequest(envelope: envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle))
+            state.unwrapRequests.append(UnwrapRequest(envelope: envelope, binding: binding, reason: reason,
+                                                       fallbackTitle: fallbackTitle, request: request))
+            if state.incompatiblePresentation { throw MacTouchIDRequest.IncompatiblePresentation() }
             if let error = state.unwrapError { throw error }
             guard let record = state.records[envelope], record.binding == binding else { throw KeychainError.notFound }
             return record.key

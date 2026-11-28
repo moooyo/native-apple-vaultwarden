@@ -237,6 +237,25 @@ clean rounds meet the stop condition. A small set of synthetic frames and summar
 retained in the local, ignored `build/functional-review` directory; it does not replace the earlier
 full design gallery.
 
+## Follow-up: Native unlock, motion, and SSH approval
+
+The November 28, 2026 review used Xcode 27.2 and macOS 27.2.1, disposable iOS/iPadOS 27.2
+simulators, and the isolated AppKit host. It did not use an installed OpenVault, a personal
+vault, real credentials, or biometric hardware.
+
+| Surface | Executed evidence |
+| --- | --- |
+| iPhone 17 | All 11 targeted cases passed: automatic biometric evaluation, quiet cancellation and true foreground re-entry, unavailable biometry, password progress and correction on Return, settings lock and sign-out, inline copy and expiry, filtering, archive, and trash with undo and restoration. The separate full run was stopped when native automation stalled while returning from an existing item edit; it is not counted as a pass. |
+| 11-inch iPad Pro (M5) | The full run passed 17 cases, with 30 phone-only skips and one Send failure. The Send test expected a visible software keyboard and failed at the same assertion on unchanged main (`b92ade3`). All four unlock cases also passed with dark appearance and Increase Contrast. A separate sign-in/manual-lock rerun passed after restarting the disposable simulator; the preceding rerun had timed out during sign-in, before reaching unlock. |
+| Mac interaction host | The full suite and the separate panel-focus check passed. The native keyboard checks cover first-character capture and Escape, Unicode editing, same-context embedded Touch ID, explicit fallback, and unchanged Security controls. The workspace checks cover real toolbar geometry and search, narrow windows, long-password truncation/reveal, Reduce Motion, unchanged value on copy and clearing a rejected vault snapshot. SSH checks use generated keys and a private local socket, preserving host-scoped reuse, serialization, timeout and foreground focus. |
+| Swift packages and builds | Six test executables passed 1,963 assertions. An injected slow system identity store did not delay authentication, and a relock rejected a delayed refresh from the previous session. Both Mac Release bundles passed strict signature verification; the unsigned iOS simulator and device builds both embedded AutoFill. |
+
+Light/dark and opaque high-contrast Mac captures were inspected. The sampled SSH fingerprint
+and password-error text on the opaque surface measured 12.45:1 in light appearance and 11.60:1
+in dark. This does not certify every color, system control or live Liquid Glass background.
+Actual Face ID/Touch ID prompts and Secure Enclave reuse, haptics, signed AutoFill, and VoiceOver
+in the production app remain device checks.
+
 ## Reproduce the checks
 
 - Run the [disposable simulator host](../../App/README.md#simulator-ui-tests) on both families.

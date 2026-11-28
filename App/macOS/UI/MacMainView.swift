@@ -16,6 +16,7 @@ struct MacMainView: View {
     private let writeQuickCopy: @MainActor (String, NSWindow?) -> Bool
 
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(MacClipboardPreference.showsQuickCopyActions) private var showsQuickCopyActions = false
     @State private var listModel: VaultListModel
     @State private var generatorModel: GeneratorModel
@@ -39,6 +40,8 @@ struct MacMainView: View {
     @State private var feedback: OperationFeedback?
     @State private var failure: String?
     @State private var changing = false
+    @State private var showingHiddenInfo = false
+    @State private var locking = false
     @State private var recentSync = false
     @State private var operationTask: Task<Void, Never>?
     @State private var quickCopyTask: Task<Void, Never>?
@@ -103,19 +106,15 @@ struct MacMainView: View {
         return listModel.items.count { $0.organizationID == nil } + listModel.archivedItems.count { $0.organizationID == nil }
     }
     private var searchPrompt: String {
-        let key = switch destination {
-        case .authenticator: "筛选验证码"
-        case .send: "搜索 Send"
-        case .archive: "搜索归档"
-        case .trash: "搜索回收站"
-        default: "搜索保险库"
-        }
-        return MacLocalization.text(key, locale: locale)
+        if destination != .send { return MacLocalization.text("Search", locale: locale) }
+        return MacLocalization.text("搜索 Send", locale: locale)
     }
 
     private var hasPresentedDialog: Bool {
         sheet != nil || showingNewSend || editingFolder || confirmation != nil || failure != nil
     }
+
+    private var allowsDetailInteraction: Bool { snapshotRevealed && !hasPresentedDialog && !locking }
 
     private var syncSubtitle: String {
         if syncModel.isSyncing || syncModel.isResolving || syncModel.hasOutstandingChanges
@@ -127,9 +126,9 @@ struct MacMainView: View {
     }
 
     var body: some View {
-        searchableLayout
+        layout
             .navigationSplitViewStyle(.balanced)
-            .focusedSceneValue(\.macWorkspaceActions, hasPresentedDialog ? nil : actions)
+            .focusedSceneValue(\.macWorkspaceActions, hasPresentedDialog || locking ? nil : actions)
             .sheet(item: $sheet, content: sheetContent)
             .alert(folderID == nil ? "新建文件夹" : "重命名文件夹", isPresented: $editingFolder) {
                 TextField("文件夹名称", text: $folderName)
@@ -144,10 +143,14 @@ struct MacMainView: View {
             .alert("操作未完成", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(MacLocalization.text(failure ?? "")) }
-            .overlay(alignment: .bottom) { feedbackView }
+            .overlay(alignment: .bottom) {
+                ZStack { feedbackView }
+                    .animation(VaultMotion.toastAnimation(reduceMotion: reduceMotion), value: feedback?.id)
+            }
             .task(id: feedback?.id) {
-                guard feedback != nil else { return }
-                do { try await Task.sleep(for: .seconds(4)); feedback = nil } catch {}
+                guard let notice = feedback else { return }
+                do { try await Task.sleep(until: notice.expires, clock: .continuous) } catch { return }
+                if feedback?.id == notice.id { feedback = nil }
             }
             .task(id: copyReceipt?.token) {
                 guard let token = copyReceipt?.token else { return }
@@ -168,6 +171,7 @@ struct MacMainView: View {
             .onChange(of: syncModel.syncAccess?.backgroundOutboxRevision) { Task { await syncModel.refreshOutbox() } }
             .onChange(of: destination) { _, _ in searchText = ""; normalizeSelection() }
             .onChange(of: searchText) { _, _ in normalizeSelection() }
+            .onChange(of: selectedID) { showingHiddenInfo = false }
             .onChange(of: showsQuickCopyActions) { _, enabled in
                 if !enabled { quickCopyTask?.cancel(); copyReceipt = nil }
             }
@@ -191,14 +195,12 @@ struct MacMainView: View {
             }
     }
 
-    @ViewBuilder private var searchableLayout: some View {
-        if destination == .generator {
-            layout
-        } else {
-            layout
-                .searchable(text: $searchText, isPresented: $searchPresented, placement: .toolbar, prompt: Text(searchPrompt))
-                .searchFocused($searchFocused)
-        }
+    private func searchable<Content: View>(_ content: Content, trailingActions: Bool = false) -> some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { MacWorkspaceSearchSizing(trailingActions: trailingActions).allowsHitTesting(false) }
+            .searchable(text: $searchText, isPresented: $searchPresented, placement: .toolbar, prompt: Text(searchPrompt))
+            .searchFocused($searchFocused)
     }
 
     @ViewBuilder private var layout: some View {
@@ -206,26 +208,69 @@ struct MacMainView: View {
             NavigationSplitView(columnVisibility: $columns) {
                 sidebar
             } content: {
-                listColumn.navigationSplitViewColumnWidth(min: 245, ideal: LayoutMetric.desktopListWidth, max: 390)
+                listColumn
+                    .frame(minWidth: 245, idealWidth: 300)
+                    .navigationSplitViewColumnWidth(min: 245, ideal: 300, max: 390)
+                    .navigationTitle(title)
+                    .toolbar(removing: .title)
+                    .toolbar { listToolbar }
             } detail: {
-                detailColumn.macVaultSnapshotReveal(snapshotRevealed)
+                searchable(detailColumn.macVaultSnapshotReveal(snapshotRevealed), trailingActions: true)
             }
         } else {
             NavigationSplitView(columnVisibility: $columns) {
                 sidebar
             } detail: {
                 if destination == .send {
-                    MacSendView(vault: vault, showComposer: $showingNewSend,
-                                query: SendWorkspaceSelection.scopedQuery($searchText) { destination == .send },
-                                onCountChange: { count in
-                                    if destination == .send { observedSends = (syncModel.syncAttempt, count) }
-                                }, dataRevision: dataRevision, syncAccess: syncModel.syncAccess)
+                    searchable(MacSendView(vault: vault, showComposer: $showingNewSend,
+                                           query: SendWorkspaceSelection.scopedQuery($searchText) { destination == .send },
+                                           onCountChange: { count in
+                                               if destination == .send { observedSends = (syncModel.syncAttempt, count) }
+                                           }, dataRevision: dataRevision, syncAccess: syncModel.syncAccess))
                         .navigationTitle("Send")
                 } else {
                     MacGeneratorView(model: generatorModel).navigationTitle("生成器")
                 }
             }
             .navigationTitle(title)
+        }
+    }
+
+    @ToolbarContentBuilder private var listToolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+                .frame(maxWidth: 132, alignment: .leading)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("mac.workspace.category")
+        }
+        .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible, placement: .primaryAction)
+        ToolbarItemGroup(placement: .primaryAction) {
+            if destination != .authenticator && destination != .trash {
+                Menu {
+                    Picker("Sort order", selection: $sort) {
+                        ForEach(MacItemSort.allCases, id: \.self) { order in
+                            Text(order.title(locale: locale)).tag(order)
+                        }
+                    }
+                } label: {
+                    Label("Sort order", systemImage: "arrow.up.arrow.down")
+                }
+                .menuIndicator(.hidden)
+                .help(Text(MacLocalization.format("Sort order: %@", sort.title(locale: locale), locale: locale)))
+                .accessibilityIdentifier("mac.workspace.sort")
+            }
+            if destination == .trash {
+                Button("清空回收站…", systemImage: "trash.slash", role: .destructive, action: emptyTrash)
+                    .help("清空回收站…")
+                    .disabled(!listModel.canPresentCounts || changing || !listModel.trashedItems.contains { $0.id != nil })
+            } else if !destination.isHiddenCollection {
+                Button(destination == .authenticator ? "新建验证码" : "新建条目", systemImage: "plus", action: newItem)
+                    .help(destination == .authenticator ? "新建带验证码的登录条目" : "新建条目")
+                    .accessibilityIdentifier("mac.workspace.new-item")
+            }
         }
     }
 
@@ -242,29 +287,28 @@ struct MacMainView: View {
         if destination == .authenticator {
             MacAuthenticatorListView(entries: listModel.canShowMacSnapshot ? visibleEntries : [], clock: codeClock,
                                      model: listModel, selection: userSelection, isFiltering: !query.isEmpty,
-                                     onNewItem: newItem, onRetry: retryRead, snapshotRevealed: snapshotRevealed)
+                                     onRetry: retryRead, snapshotRevealed: snapshotRevealed)
         } else {
-            vaultItemList
-                .navigationTitle(title)
-                .navigationSubtitle(syncSubtitle)
-                .toolbar {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        Button("立即同步", systemImage: "arrow.clockwise", action: sync)
-                            .disabled(syncModel.isSyncing || syncModel.isResolving)
-                        if !destination.isHiddenCollection {
-                            Button("新建条目", systemImage: "plus", action: newItem)
-                        }
+            MacItemListView(items: listModel.canShowMacSnapshot ? visibleItems : [], model: listModel,
+                            isSearching: !query.isEmpty, destination: destination, selection: userSelection,
+                            onRetry: retryRead, snapshotRevealed: snapshotRevealed,
+                            onQuickCopy: quickCopyAction, copyReceipt: copyReceipt)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !syncSubtitle.isEmpty {
+                        Text(syncSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                            .background(.bar)
                     }
                 }
         }
     }
 
-    private var vaultItemList: some View {
-        MacItemListView(items: listModel.canShowMacSnapshot ? visibleItems : [], model: listModel,
-                        isSearching: !query.isEmpty, destination: destination, selection: userSelection, sort: $sort,
-                        onRetry: retryRead, onEmptyTrash: { confirmation = .empty(TrashRemovalBatch(ids: listModel.trashedItems.compactMap(\.id))) },
-                        hasTrash: listModel.canPresentCounts && !changing && listModel.trashedItems.contains { $0.id != nil },
-                        snapshotRevealed: snapshotRevealed, onQuickCopy: quickCopyAction, copyReceipt: copyReceipt)
+    private func emptyTrash() {
+        confirmation = .empty(TrashRemovalBatch(ids: listModel.trashedItems.compactMap(\.id)))
     }
 
     @ViewBuilder private var detailColumn: some View {
@@ -283,6 +327,7 @@ struct MacMainView: View {
                 hiddenDetail(cipher, folderName: folderName)
             } else {
                 MacItemDetailView(cipher: cipher, vault: vault, folderName: folderName, allowsChanges: listModel.canPresentCounts,
+                                  allowsInteraction: allowsDetailInteraction,
                                   onMoveToTrash: { change(cipher, action: .trash) }, onArchive: { change(cipher, action: .archive) },
                                   onEdit: { sheet = .edit(cipher) }) {
                     Task { await reloadVault() }
@@ -300,44 +345,56 @@ struct MacMainView: View {
     private func hiddenDetail(_ cipher: PlaintextCipher, folderName: String?) -> some View {
         let isTrashed = destination == .trash
         let date = isTrashed ? cipher.deletedDate : cipher.archivedDate
-        return MacDetailColumn {
-            HStack(spacing: 16) {
-                MacVaultItemBadge(cipher, diameter: 64)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(cipher.name.nilIfBlank ?? MacLocalization.text("Untitled item")).font(.system(size: 26, weight: .bold)).accessibilityAddTraits(.isHeader)
-                    if let date {
-                        Text("\(cipher.macTypeLabel(in: locale)) · \(MacLocalization.hiddenItemDate(date, trashed: isTrashed, locale: locale))")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(cipher.macTypeLabel(in: locale)).foregroundStyle(.secondary)
-                    }
-                }
-            }.padding(.bottom, 12)
-            hiddenActions(cipher)
-            MacDetailCard {
-                VStack(alignment: .leading, spacing: 0) {
-                    MacDetailRow("Folder") { Text(folderName ?? (cipher.folderID == nil ? MacLocalization.text("No folder") : "—")) }
-                    if let username = cipher.login?.username?.nilIfBlank {
-                        Divider().padding(.leading, 16); MacDetailRow("用户名") { Text(username) }
-                    }
-                    if cipher.login?.password?.isEmpty == false {
-                        Divider().padding(.leading, 16); MacDetailRow("密码") { Text("••••••••").font(.body.monospaced()) }
-                    }
-                    if let uri = cipher.login?.uris.first?.uri, let host = macWebsiteURL(uri)?.host {
-                        Divider().padding(.leading, 16); MacDetailRow("网站") { Text(host) }
-                    }
-                    if cipher.login == nil, let subtitle = cipher.macSubtitle(in: locale) {
-                        Divider().padding(.leading, 16); MacDetailRow(verbatim: cipher.macTypeLabel(in: locale)) { Text(subtitle) }
-                    }
-                }
+        return MacDetailColumn(layout: .item) {
+            MacItemDetailHeader(cipher: cipher)
+            VStack(alignment: .leading, spacing: 14) {
+                hiddenActions(cipher, date: date)
+                hiddenFields(cipher)
             }
-        }.privacySensitive()
+        }
+        .privacySensitive()
+        .toolbar {
+            ToolbarSpacer(.flexible, placement: .primaryAction)
+            ToolbarItem(placement: .primaryAction) {
+                MacItemInfoButton(cipher: cipher, folderName: folderName, showingInfo: $showingHiddenInfo)
+            }
+        }
+        .id(cipher.macStableID)
     }
 
-    private func hiddenActions(_ cipher: PlaintextCipher) -> some View {
+    @ViewBuilder private func hiddenFields(_ cipher: PlaintextCipher) -> some View {
+        let username = cipher.login?.username?.nilIfBlank
+        let hasPassword = cipher.login?.password?.isEmpty == false
+        let website = cipher.login?.uris.first.flatMap { macWebsiteURL($0.uri)?.host }
+        let otherValue = cipher.login == nil ? cipher.macSubtitle(in: locale) : nil
+        if username != nil || hasPassword || website != nil || otherValue != nil {
+            MacDetailCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    if let username { MacDetailRow("用户名") { Text(username) } }
+                    if hasPassword {
+                        if username != nil { Divider().padding(.leading, 16) }
+                        MacDetailRow("密码") { Text("••••••••").font(.body.monospaced()) }
+                    }
+                    if let website {
+                        if username != nil || hasPassword { Divider().padding(.leading, 16) }
+                        MacDetailRow("网站") { Text(website) }
+                    }
+                    if let otherValue { MacDetailRow("Preview") { Text(otherValue) } }
+                }
+            }
+        }
+    }
+
+    private func hiddenActions(_ cipher: PlaintextCipher, date: Date?) -> some View {
         MacDetailCard {
             HStack {
-                Label(destination == .trash ? "此条目在回收站中" : "此条目已归档", systemImage: destination.systemImage)
+                VStack(alignment: .leading, spacing: 3) {
+                    Label(destination == .trash ? "此条目在回收站中" : "此条目已归档", systemImage: destination.systemImage)
+                    if let date {
+                        Text(MacLocalization.hiddenItemDate(date, trashed: destination == .trash, locale: locale))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
                 if destination == .trash {
                     Button("永久删除…", role: .destructive) {
@@ -380,15 +437,14 @@ struct MacMainView: View {
     }
 
     private var actions: MacWorkspaceActions {
-        let syncAction: (() -> Void)? = syncModel.isSyncing || syncModel.isResolving ? nil : { self.sync() }
-        return MacWorkspaceActions(
+        MacWorkspaceActions(
             newItemTitle: MacLocalization.text(destination == .authenticator ? "New verification code…" : "New item…"),
             newItem: newItem, newFolder: { editFolder(nil) },
             newSend: { destination = .send; showingNewSend = true },
             showImport: { sheet = .transfer(.importItems) }, showExport: { sheet = .transfer(.exportItems) },
-            search: openSearch, sync: syncAction,
+            search: openSearch, sync: MacWorkspaceActions.sync(using: syncModel) { failure = $0 },
             archive: selectionAction(.archive), trash: selectionAction(.trash),
-            lock: { quickCopyTask?.cancel(); Task { await onLock() } }
+            lock: lock
         )
     }
 
@@ -396,7 +452,7 @@ struct MacMainView: View {
 
     private var canQuickCopy: Bool {
         showsQuickCopyActions && workspaceLease != nil && !destination.isHiddenCollection && destination != .authenticator
-            && destination.hasList && listModel.canShowMacSnapshot && !hasPresentedDialog
+            && destination.hasList && listModel.canShowMacSnapshot && allowsDetailInteraction
     }
 
     private var quickCopyAction: ((String, MacQuickCopyField) -> Void)? {
@@ -507,19 +563,28 @@ struct MacMainView: View {
             HStack {
                 Text(feedback.message)
                 if let action = feedback.undo, let id = feedback.undoID {
-                    Button("撤销") { change(id: id, action: action) }.disabled(changing)
+                    Button("撤销") {
+                        guard self.feedback?.id == feedback.id, .now < feedback.expires else { return }
+                        change(id: id, action: action)
+                    }
+                    .disabled(changing)
                 }
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .glassStyle(in: Capsule()).padding(.bottom, 20)
             .accessibilityElement(children: .contain)
+            .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             .onChange(of: feedback.id, initial: true) { AccessibilityNotification.Announcement(feedback.message).post() }
         }
     }
 
-    private func sync() {
+    private func lock() {
+        guard !locking else { return }
+        locking = true
+        quickCopyTask?.cancel()
         Task {
-            if !(await syncModel.sync()), let error = syncModel.errorMessage { failure = error }
+            await onLock()
+            locking = false
         }
     }
 
@@ -599,6 +664,7 @@ private enum ItemChange {
 
 private struct OperationFeedback: Identifiable {
     let id = UUID()
+    let expires = ContinuousClock.now.advanced(by: .seconds(4))
     let message: String
     var undoID: String?
     var undo: ItemChange?

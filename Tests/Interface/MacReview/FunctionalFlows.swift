@@ -20,7 +20,7 @@ extension ReviewBoards {
         try await checkTransferGuards(using: renderer)
     }
 
-    private func checkAuthentication(using renderer: WindowRenderer) async throws {
+    func checkAuthentication(using renderer: WindowRenderer) async throws {
         let service = FakeAuthService(loginResults: [
             .failure(RepositoryError.authenticationFailed), .success(.twoFactorRequired([.authenticator, .webAuthn])),
             .success(.twoFactorRequired([.email])), .success(.twoFactorRequired([.email])), .success(.success)
@@ -121,28 +121,46 @@ extension ReviewBoards {
 
         await service.lock()
         await service.setUnlockMasterError(RepositoryError.authenticationFailed)
-        let unlock = UnlockModel(auth: service)
         var unlocked = false
-        try await renderer.inspect(width: 560, height: 500) {
-            MacUnlockView(model: unlock) { unlocked = true }
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: service) { unlocked = true }
         } perform: { window in
-            try await waitFor("unlock loads the active account") { unlock.email == email }
+            let opener = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
+            try require(nativeField("unlock.password", in: window) == nil, "the master password starts hidden")
+            try require(opener.accessibilityPerformPress?() == true, "password remains accessible on Macs without Touch ID")
+            let emptyField = try await requireNativeField("unlock.password", in: window)
             let submit = try await reviewAX(.button, named: "unlock.submit", in: window)
             try require(submit.isAccessibilityEnabled?() == false, "empty unlock cannot submit")
+            try focusEditor(for: emptyField, in: window).doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            try await waitFor("Escape collapses the empty password editor") { nativeField("unlock.password", in: window) == nil }
+
+            guard let capture = reviewCredentialKeyView(in: window) else { throw CheckFailure(message: "Missing credential input capture") }
+            for (translated, flags) in [(" ", NSEvent.ModifierFlags()), ("x", .command), ("e", .control), ("é", .option), ("\t", [])] {
+                try require(!capture.consume(reviewCredentialKey(translated, flags: flags, in: window)),
+                            "the hidden password does not consume whitespace or system shortcuts")
+            }
+            let first = "É"
+            let accepted = capture.consume(try reviewCredentialKey(first, flags: [.shift], in: window))
+            try require(accepted, "the key unlock window reveals the password for a printable character")
             let masterField = try await requireNativeField("unlock.password", in: window)
-            try await waitFor("unlock initially focuses the master password") { focusedEditor(for: masterField, in: window) != nil }
+            try await waitFor("the first character is focused with the cursor at the end") {
+                focusedEditor(for: masterField, in: window)?.selectedRange() == NSRange(location: first.utf16.count, length: 0)
+            }
+            try require(masterField.stringValue.utf8.elementsEqual(first.utf8), "the first character is preserved verbatim")
             try pasteMasterPassword("incorrect-review-input", into: masterField, in: window)
             try await press("unlock.submit", in: window)
-            try await waitFor("unlock shows a validation error") { unlock.errorMessage == "验证失败，请检查输入后重试。" }
-            try require(!(await service.isUnlocked()) && !unlocked, "wrong password leaves the account locked")
+            try await waitFor("unlock shows a validation error") {
+                reviewNode(.staticText, named: "unlock.error", in: window) != nil
+            }
+            try require(!(await service.isUnlocked()) && !unlocked && masterField.stringValue == "incorrect-review-input",
+                        "a wrong password leaves the account locked and keeps the masked input")
             await service.setUnlockMasterError(nil)
             let retryField = try await requireNativeField("unlock.password", in: window)
             try pasteMasterPassword(credential, into: retryField, in: window)
             try focusEditor(for: retryField, in: window).doCommand(by: #selector(NSResponder.insertNewline(_:)))
-            try await waitFor("unlock callback") { unlocked }
-            try require(await service.unlockMasterCalls.map { Array($0.utf8) } == ["incorrect-review-input", credential].map { Array($0.utf8) }
-                        && unlock.password.isEmpty,
-                        "unlock forwards the input and clears it on success")
+            try await waitFor("unlock callback after the success state") { unlocked }
+            try require(await service.unlockMasterCalls.map { Array($0.utf8) } == ["incorrect-review-input", credential].map { Array($0.utf8) },
+                        "unlock submits each unchanged credential once")
         }
         print("Authentication: server-first focus order, secure master password entry, unchanged Unicode paste, challenge handling, and unlock/retry passed.")
     }
@@ -380,9 +398,14 @@ extension ReviewBoards {
         } perform: { window in
             try await waitFor("workspace performs the initial vault sync") { listSync.lastSync != nil }
             let initialSyncCount = await service.syncCallCount
-            try await press("立即同步", in: window)
+            try require(reviewNode(.button, named: "立即同步", in: window) == nil, "sync is a menu command, not a toolbar button")
+            var syncFailure: String?
+            guard let sync = MacWorkspaceActions.sync(using: listSync, onFailure: { syncFailure = $0 }) else {
+                throw CheckFailure(message: "Vault › Sync is unavailable after the initial sync")
+            }
+            sync()
             try await waitFor("workspace sync command completes") { listSync.syncAttempt >= 2 && !listSync.isSyncing }
-            try require(await service.syncCallCount == initialSyncCount + 1, "the workspace sync button reaches the service")
+            try require(await service.syncCallCount == initialSyncCount + 1 && syncFailure == nil, "the workspace sync command reaches the service")
             try await press("归档", in: window)
             _ = try await reviewAX(.staticText, named: "已归档", in: window)
             try require(try await service.archivedCiphers().map(\.id) == [itemID], "archive moves the item out of the active list")

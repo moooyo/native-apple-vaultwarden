@@ -11,7 +11,73 @@ import CryptoKit
 import LocalAuthentication
 import Security
 
-public struct SystemLocalBiometricKeyWrapper: LocalBiometricKeyWrapping {
+/// A single, fresh Touch ID evaluation. The presentation and Secure Enclave operation
+/// must use this same context; a replacement context would require another evaluation.
+public final class MacTouchIDRequest: @unchecked Sendable {
+    public struct IncompatiblePresentation: Error {
+        public init() {}
+    }
+
+    public let context = LAContext()
+    public let isEmbedded: Bool
+    private let consumptionLock = NSLock()
+    private var hasEvaluated = false
+
+    public init(embedded: Bool) {
+        isEmbedded = embedded
+        context.touchIDAuthenticationAllowableReuseDuration = 0
+    }
+
+    public static var isAvailable: Bool { supportsTouchID(LAContext()) }
+
+    private static func supportsTouchID(_ context: LAContext) -> Bool {
+        context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) && context.biometryType == .touchID
+    }
+
+    public func evaluate(reason: String, fallbackTitle: String) async throws {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let isFresh = consumptionLock.withLock {
+                guard !hasEvaluated else { return false }
+                hasEvaluated = true
+                return true
+            }
+            guard isFresh else { throw KeychainError.userCanceled }
+            do {
+                var error: NSError?
+                guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error),
+                      context.biometryType == .touchID else { throw error.map { $0 as Error } ?? KeychainError.unavailable }
+                context.localizedFallbackTitle = fallbackTitle
+                guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
+                    throw KeychainError.authenticationFailed
+                }
+                try Task.checkCancellation()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if isEmbedded, Self.isIncompatiblePresentation(error) { throw IncompatiblePresentation() }
+                throw SystemLocalBiometricKeyWrapper.mapAuthenticationError(error)
+            }
+        } onCancel: { self.cancel() }
+    }
+
+    package static func isIncompatiblePresentation(_ error: Error) -> Bool {
+        let error = error as NSError
+        // The SDK exposes invalidDimensions; some macOS 27 seeds instead reported -1007.
+        return error.domain == LAError.errorDomain &&
+            (error.code == LAError.invalidDimensions.rawValue || error.code == -1007)
+    }
+
+    public func cancel() { context.invalidate() }
+
+    deinit { cancel() }
+}
+
+public protocol MacTouchIDKeyWrapping: LocalBiometricKeyWrapping {
+    func unwrap(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String,
+                request: MacTouchIDRequest) async throws -> SymmetricCryptoKey
+}
+
+public struct SystemLocalBiometricKeyWrapper: MacTouchIDKeyWrapping {
     public init() {}
 
     public func wrap(_ userKey: SymmetricCryptoKey, binding: Data) throws -> Data {
@@ -40,22 +106,40 @@ public struct SystemLocalBiometricKeyWrapper: LocalBiometricKeyWrapping {
     }
 
     public func unwrap(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String) async throws -> SymmetricCryptoKey {
-        let contents = try LocalBiometricEnvelope(encoded: envelope)
-        let request = UnwrapRequest(reason: reason, fallbackTitle: fallbackTitle)
+        let request = MacTouchIDRequest(embedded: false)
         defer { request.cancel() }
         do {
-            return try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                let userKey = try await request.open(contents, binding: binding)
-                try Task.checkCancellation()
-                return userKey
-            } onCancel: {
-                request.cancel()
-            }
-        } catch {
-            if Task.isCancelled { throw KeychainError.userCanceled }
-            throw Self.mapAuthenticationError(error)
+            return try await unwrap(envelope, binding: binding, reason: reason, fallbackTitle: fallbackTitle, request: request)
+        } catch is CancellationError {
+            throw KeychainError.userCanceled
         }
+    }
+
+    public func unwrap(_ envelope: Data, binding: Data, reason: String, fallbackTitle: String,
+                       request: MacTouchIDRequest) async throws -> SymmetricCryptoKey {
+        try Task.checkCancellation()
+        guard SecureEnclave.isAvailable else { throw KeychainError.unavailable }
+        let contents = try LocalBiometricEnvelope(encoded: envelope)
+        return try await withTaskCancellationHandler {
+            try await request.evaluate(reason: reason, fallbackTitle: fallbackTitle)
+            try Task.checkCancellation()
+            // Key agreement must reuse the biometric proof; it may never prompt independently.
+            request.context.interactionNotAllowed = true
+            let userKey = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SymmetricCryptoKey, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        do {
+                            let hardwareKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+                                dataRepresentation: contents.hardwareKey, authenticationContext: request.context)
+                            let secret = try hardwareKey.sharedSecretFromKeyAgreement(with: contents.peerPublicKey)
+                            return try contents.open(secret: secret, binding: binding)
+                        } catch { throw Self.mapAuthenticationError(error) }
+                    })
+                }
+            }
+            try Task.checkCancellation()
+            return userKey
+        } onCancel: { request.cancel() }
     }
 
     private static func requireTouchID(_ context: LAContext) throws {
@@ -64,15 +148,17 @@ public struct SystemLocalBiometricKeyWrapper: LocalBiometricKeyWrapping {
               context.biometryType == .touchID else { throw KeychainError.unavailable }
     }
 
-    private static func mapAuthenticationError(_ error: Error) -> KeychainError {
+    fileprivate static func mapAuthenticationError(_ error: Error) -> KeychainError {
         if let error = error as? KeychainError { return error }
         let error = error as NSError
         if error.domain == LAError.errorDomain {
             switch LAError.Code(rawValue: error.code) {
             case .userFallback:
                 return .passwordFallback
-            case .appCancel, .systemCancel, .userCancel, .authenticationFailed:
+            case .appCancel, .systemCancel, .userCancel, .invalidContext:
                 return .userCanceled
+            case .authenticationFailed:
+                return .authenticationFailed
             default:
                 return .unavailable
             }
@@ -87,39 +173,6 @@ public struct SystemLocalBiometricKeyWrapper: LocalBiometricKeyWrapping {
         return .unavailable
     }
 
-    private final class UnwrapRequest: @unchecked Sendable {
-        private let context = LAContext()
-        private let reason: String
-
-        init(reason: String, fallbackTitle: String) {
-            self.reason = reason
-            context.localizedFallbackTitle = fallbackTitle
-            context.touchIDAuthenticationAllowableReuseDuration = 0
-        }
-
-        func cancel() { context.invalidate() }
-
-        func open(_ envelope: LocalBiometricEnvelope, binding: Data) async throws -> SymmetricCryptoKey {
-            try SystemLocalBiometricKeyWrapper.requireTouchID(context)
-            guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: reason) else {
-                throw KeychainError.userCanceled
-            }
-            try Task.checkCancellation()
-            context.interactionNotAllowed = true
-            return try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try self.openWithAuthenticatedContext(envelope, binding: binding) })
-                }
-            }
-        }
-
-        private func openWithAuthenticatedContext(_ envelope: LocalBiometricEnvelope, binding: Data) throws -> SymmetricCryptoKey {
-            let hardwareKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: envelope.hardwareKey,
-                                                                            authenticationContext: context)
-            let secret = try hardwareKey.sharedSecretFromKeyAgreement(with: envelope.peerPublicKey)
-            return try envelope.open(secret: secret, binding: binding)
-        }
-    }
 }
 
 package struct LocalBiometricEnvelope: Sendable {

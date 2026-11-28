@@ -1,117 +1,174 @@
 import AppKit
-import DesignSystem
 import SwiftUI
 
 struct MacSSHApprovalPanelView: View {
-    static let size = CGSize(width: 480, height: 364)
+    static let size = CGSize(width: 400, height: 428)
+    private static let inset: CGFloat = 20
+    private static let rowInset: CGFloat = 18
+    private static let cardFontSize: CGFloat = 15
     let model: MacSSHApprovalPanelModel
     var reduceMotionOverride: Bool? = nil
     var increasedContrastOverride: Bool? = nil
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
-    @FocusState private var passwordFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     private var reduceMotion: Bool { reduceMotionOverride ?? systemReduceMotion }
     private var highContrast: Bool { increasedContrastOverride ?? (contrast == .increased) }
+    private var opaque: Bool { highContrast || reduceTransparency }
+    private var secondaryInk: Color {
+        if highContrast { return .primary }
+        // Keep secondary copy legible against either extreme of the glass backdrop.
+        return colorScheme == .dark ? Color(white: 0.8) : Color(white: 0.28)
+    }
     private var request: MacSSHAgentApproval { model.approval }
     private var appName: String { request.peer.appName ?? text("Unknown App") }
     private var command: String { request.peer.commandName ?? text("SSH Client") }
-    private var approveLabel: String { request.locked ? "Unlock and Approve" : "Approve" }
 
     var body: some View {
-        Group {
-            switch model.phase {
-            case let .done(duration): receipt(duration: duration)
-            case .denied: receipt(duration: nil)
-            default: form
-            }
-        }
-        .frame(width: Self.size.width, height: Self.size.height)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(.rect(cornerRadius: 22))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22).strokeBorder(Color(nsColor: .separatorColor))
-                .allowsHitTesting(false)
+        surface
+            .frame(width: Self.size.width, height: Self.size.height)
+            .scaleEffect(model.isDismissing && !reduceMotion ? 0.96 : 1)
+            .opacity(model.isDismissing ? 0 : 1)
+            .animation(.easeOut(duration: reduceMotion ? 0.2 : 0.27), value: model.isDismissing)
+            .allowsHitTesting(!model.isDismissing)
+            .accessibilityHidden(model.isDismissing)
+    }
+
+    @ViewBuilder private var surface: some View {
+        let shape = RoundedRectangle(cornerRadius: 30)
+        if opaque {
+            form.background(Color(nsColor: .windowBackgroundColor), in: shape)
+                .overlay { shape.strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
+        } else {
+            form.glassEffect(.regular, in: shape)
         }
     }
 
     private var form: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 0) {
             header.padding(.bottom, 16)
             details
-            switch model.phase {
-            case .ask: durationPicker.padding(.top, 14)
-            case .touch: touchIDStatus.padding(.top, 12)
-            case .password: passwordRow.padding(.top, 14)
-            case .done, .denied: EmptyView()
-            }
-            Spacer(minLength: 8)
-            buttons.frame(maxWidth: .infinity, alignment: .trailing)
+            touchID.padding(.top, 20)
+            credentialSlot
+            Spacer(minLength: 0)
         }
-        .padding(EdgeInsets(top: 22, leading: 24, bottom: 20, trailing: 24))
+        .padding(.horizontal, Self.inset).padding(.top, 20).padding(.bottom, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var header: some View {
-        HStack(spacing: 14) {
-            OpenVaultMark(size: 52)
-                .overlay(alignment: .bottomTrailing) {
-                    Image(systemName: request.locked ? "lock.fill" : "key.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                        .background(Color(nsColor: .controlBackgroundColor), in: .circle)
-                        .overlay { Circle().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 0.5) }
-                        .shadow(color: .primary.opacity(0.14), radius: 2, y: 1)
-                        .offset(x: 2, y: 2)
-                }
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: format("“%@” wants to use an SSH key", appName))
-                    .font(.headline).lineLimit(1).accessibilityAddTraits(.isHeader)
-                Text(verbatim: subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+        HStack {
+            Text("OpenVault").font(.system(size: 20, weight: .bold)).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            Group {
+                if opaque { cancelButton.buttonStyle(.bordered) }
+                else { cancelButton.buttonStyle(.glass) }
             }
+            .buttonBorderShape(.capsule)
+            .disabled(model.isAuthorized)
         }
+        .frame(height: 30)
+    }
+
+    private var cancelButton: some View {
+        Button(action: model.deny) {
+            Text(verbatim: text("Cancel"))
+                .font(.system(size: 15, weight: .semibold))
+                .padding(.horizontal, 4)
+        }
+        .accessibilityIdentifier("ssh-agent.cancel")
     }
 
     private var subtitle: String {
         if let host = request.destination.hostName {
-            return request.locked ? format("%@ is connecting to %@ · unlocks on approval", command, host)
-                                  : format("%@ is connecting to %@", command, host)
+            return macSSHAgentText("%@ is connecting to %@", command, host, locale: locale)
         }
-        return request.locked ? format("%@ is requesting a signature · unlocks on approval", command)
-                              : format("%@ is requesting a signature", command)
+        return macSSHAgentText("%@ is requesting a signature", command, locale: locale)
     }
 
     private var details: some View {
-        card {
-            row("Key") {
-                Text(verbatim: "\(request.keyName) · \(request.keyAlgorithm)").truncationMode(.middle)
-            }
-            divider
-            row("Fingerprint") {
-                Text(verbatim: request.shortenedFingerprint).font(.system(size: 12, design: .monospaced))
-                    .accessibilityLabel(request.fingerprint)
-            }
-            divider
-            row("Destination Host") {
-                if let host = request.destination.hostName {
-                    Label {
-                        Text(verbatim: host).truncationMode(.middle)
-                    } icon: {
-                        Image(systemName: "checkmark.shield").foregroundStyle(.green)
-                    }
-                    .accessibilityLabel(format("Verified host: %@", host))
-                } else {
-                    Text(verbatim: text("Unknown"))
+        let shape = RoundedRectangle(cornerRadius: 22)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                requesterIcon
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: appName).lineLimit(1)
+                    Text(verbatim: subtitle).lineLimit(1).truncationMode(.middle).help(subtitle)
+                        .foregroundStyle(secondaryInk)
+                        .accessibilityIdentifier("ssh-agent.requester")
+                    Text(verbatim: text("Requests to use an SSH key")).foregroundStyle(secondaryInk).lineLimit(1)
                 }
             }
+            .padding(.horizontal, Self.rowInset).padding(.vertical, 16)
             divider
-            row("Request Source") {
-                Text(verbatim: request.peer.chain.isEmpty ? text("Unknown") : request.peer.chain.joined(separator: " › "))
-                    .font(.system(size: 12, design: .monospaced)).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: "\(request.keyName) · \(request.keyAlgorithm)").bold().lineLimit(1)
+                Text(verbatim: Self.wrapFingerprint(request.fingerprint))
+                    .font(.system(size: Self.cardFontSize, design: .monospaced))
+                    .foregroundStyle(secondaryInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(Text(verbatim: request.fingerprint))
+                    .accessibilityIdentifier("ssh-agent.fingerprint")
             }
+            .padding(.horizontal, Self.rowInset).padding(.vertical, 16)
+            divider
+            durationPicker.padding(.horizontal, Self.rowInset).padding(.vertical, 14)
+        }
+        .font(.system(size: Self.cardFontSize))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground, in: shape)
+        .overlay {
+            if opaque { shape.strokeBorder(Color(nsColor: .separatorColor)).allowsHitTesting(false) }
         }
         .privacySensitive()
+    }
+
+    static func wrapFingerprint(_ value: String) -> String {
+        let width = size.width - 2 * (inset + rowInset) - 2
+        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: cardFontSize, weight: .regular)]
+        var lines: [String] = []
+        var line = ""
+        for character in value {
+            let next = line + String(character)
+            if !line.isEmpty, (next as NSString).size(withAttributes: attributes).width > width {
+                lines.append(line)
+                line = String(character)
+            } else {
+                line = next
+            }
+        }
+        lines.append(line)
+        return lines.joined(separator: "\n")
+    }
+
+    private var cardBackground: Color {
+        if opaque { return Color(nsColor: .controlBackgroundColor) }
+        return colorScheme == .dark ? .black.opacity(0.5) : .white.opacity(0.72)
+    }
+
+    private var requesterIcon: some View {
+        Group {
+            if let pid = request.peer.appPID, let icon = NSRunningApplication(processIdentifier: pid)?.icon {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "terminal.fill").font(.system(size: 24))
+                    .foregroundStyle(secondaryInk)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .quaternaryLabelColor))
+            }
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(.rect(cornerRadius: 10))
+        .accessibilityHidden(true)
+    }
+
+    private var divider: some View {
+        Color(nsColor: .separatorColor).frame(height: 0.5)
+            .padding(.horizontal, Self.rowInset)
+            .accessibilityHidden(true)
     }
 
     private var durationPicker: some View {
@@ -119,193 +176,80 @@ struct MacSSHApprovalPanelView: View {
         case .local: text("Local apps can reuse approval for this key without a verified host binding.")
         case .host: text("Local apps can reuse approval for this key and the same verified host key.")
         }
-        return card {
-            row("Approval Duration") {
+        return HStack(spacing: 8) {
+            Text(verbatim: text("Approval Duration"))
+            Spacer(minLength: 0)
+            Menu {
                 Picker(text("Approval Duration"), selection: Bindable(model).duration) {
                     ForEach(MacSSHApprovalDuration.allCases, id: \.self) { duration in
                         Text(verbatim: text(duration.label)).tag(duration)
                     }
                 }
-                .labelsHidden().pickerStyle(.menu).fixedSize()
-                .help(scope).accessibilityHint(scope)
-                .accessibilityIdentifier("ssh-agent.duration")
+            } label: {
+                Text(verbatim: text(model.duration.label)).foregroundStyle(secondaryInk)
             }
-        }
-    }
-
-    private var touchIDStatus: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "touchid").font(.system(size: 34))
-                .foregroundStyle(.secondary).frame(width: 40, height: 40)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(verbatim: text("Place your finger on Touch ID"))
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                }
-                Button(text("Use Password…"), action: model.usePassword)
-                    .font(.system(size: 12)).buttonStyle(.link)
-                    .disabled(model.isAuthorized)
-                    .accessibilityIdentifier("ssh-agent.use-password")
-            }
-        }
-        .accessibilityIdentifier("ssh-agent.touch-id")
-    }
-
-    private var passwordRow: some View {
-        let title = text(request.locked ? "Master Password" : "Login Password")
-        let placeholder = text(request.locked ? "Enter the master password" : "Enter the Mac login password")
-        return card {
-            row(title, localizeLabel: false) {
-                SecureField(title, text: Bindable(model).password, prompt: Text(verbatim: placeholder))
-                    .textFieldStyle(.plain).multilineTextAlignment(.trailing).labelsHidden()
-                    .textContentType(.password).focused($passwordFocused)
-                    .disabled(model.isCheckingPassword)
-                    .onSubmit(model.submitPassword)
-                    .accessibilityIdentifier("ssh-agent.password")
-                    .accessibilityHint(model.passwordRejected ? text("Password verification failed") : "")
-            }
-        }
-        .overlay {
-            if model.passwordRejected {
-                RoundedRectangle(cornerRadius: 10).strokeBorder(.red, lineWidth: highContrast ? 2 : 1)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onAppear { passwordFocused = true }
-        .onChange(of: model.passwordRejected) { _, rejected in if rejected { passwordFocused = true } }
-    }
-
-    @ViewBuilder private var buttons: some View {
-        HStack(spacing: 10) {
-            switch model.phase {
-            case .ask:
-                countdownButton
-                primaryButton(touchID: true, action: model.approve)
-            case .touch:
-                cancelButton
-            case .password:
-                cancelButton
-                primaryButton(touchID: false, action: model.submitPassword)
-                    .disabled(model.password.isEmpty || model.isCheckingPassword)
-            case .done, .denied: EmptyView()
-            }
-        }
-        .controlSize(.large)
-    }
-
-    private var cancelButton: some View {
-        Button(text("Cancel"), action: model.cancelVerification)
+            .fixedSize()
+            .menuStyle(.borderlessButton)
             .disabled(model.isAuthorized)
-            .accessibilityIdentifier("ssh-agent.cancel")
+            .help(scope).accessibilityHint(scope)
+            .accessibilityLabel(text("Approval Duration"))
+            .accessibilityValue(text(model.duration.label))
+            .accessibilityIdentifier("ssh-agent.duration")
+        }
     }
 
-    private func primaryButton(touchID: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if touchID { Image(systemName: "touchid").accessibilityHidden(true) }
-                else if model.isCheckingPassword { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                Text(verbatim: text(approveLabel))
+    private var touchID: some View {
+        ZStack {
+            if let request = model.touchIDRequest, request.isEmbedded {
+                MacEmbeddedTouchID(request: request, controlSize: .regular, onReady: model.touchIDViewDidAttach)
+                    .id(ObjectIdentifier(request)).allowsHitTesting(false).accessibilityHidden(true)
+            } else if model.phase == .approved {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+            } else if model.phase == .touchID {
+                ProgressView().accessibilityHidden(true)
+            }
+            if model.phase == .retryTouchID {
+                Button(action: model.retryTouchID) {
+                    if model.touchIDRequest == nil { Image(systemName: "touchid").font(.system(size: 32)).foregroundStyle(.pink) }
+                    else { Color.clear.contentShape(Rectangle()) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(text("Try Again"))
+                .accessibilityIdentifier("ssh-agent.touch-id")
             }
         }
-        .buttonStyle(.borderedProminent)
-        .tint(.blue)
-        .accessibilityIdentifier("ssh-agent.authorize")
+        .frame(width: 40, height: 40)
     }
 
-    @ViewBuilder private var countdownButton: some View {
-        if reduceMotion {
-            TimelineView(.periodic(from: .now, by: 1)) { _ in denyButton(model.countdown(reduceMotion: true)) }
-        } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in denyButton(model.countdown(reduceMotion: false)) }
-        }
-    }
-
-    private func denyButton(_ countdown: MacSSHApprovalCountdown) -> some View {
-        let background = Color.primary.opacity(highContrast ? 0.12 : 0.07)
-            .mix(with: .red.opacity(highContrast ? 0.28 : 0.18), by: countdown.warning)
-        let fill = Color.primary.opacity(highContrast ? 0.28 : 0.20)
-            .mix(with: .red.opacity(highContrast ? 0.52 : 0.38), by: countdown.warning)
-        return Button(action: model.deny) {
-            Text(verbatim: reduceMotion ? format("Deny (%lld)", countdown.seconds) : text("Deny"))
-                .padding(.horizontal, 12).frame(height: 28)
-                .foregroundStyle(Color.primary.mix(with: .red, by: countdown.warning))
-                .background {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            background
-                            if !reduceMotion { fill.frame(width: proxy.size.width * countdown.fraction) }
-                        }
-                    }
-                    .clipShape(.rect(cornerRadius: 7))
+    private var credentialSlot: some View {
+        MacCredentialSlot(password: Bindable(model).password, showsPassword: model.showsPassword,
+                          acceptsPassword: model.canEnterPassword,
+                          progress: model.phase == .checkingPassword || model.phase == .authorizing ? .checking : .idle,
+                          prompt: text(request.locked ? "Master Password" : "Mac Login Password"),
+                          submitLabel: text(request.locked ? "Unlock and Approve" : "Approve"),
+                          status: text(status), passwordAffordance: model.phase == .needsPassword,
+                          height: 36, reduceMotionOverride: reduceMotion, identifier: "ssh-agent", errorCount: model.errorCount,
+                          onReveal: model.revealPassword, onHide: model.hidePassword, onSubmit: model.submitPassword)
+            .font(.system(size: 15, weight: .medium))
+            .overlay(alignment: .bottom) {
+                if model.passwordRejected {
+                    MacCredentialError(message: text(model.passwordFailureMessage), highContrast: highContrast,
+                                       identifier: "ssh-agent.password-error")
+                        .frame(height: 24).offset(y: 24)
                 }
-                .overlay {
-                    if highContrast {
-                        RoundedRectangle(cornerRadius: 7).strokeBorder(Color(nsColor: .separatorColor))
-                    }
-                }
-                .contentShape(.rect(cornerRadius: 7))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(format("Deny, automatically denied in %lld seconds", countdown.seconds))
-        .accessibilityIdentifier("ssh-agent.deny")
-    }
-
-    private func receipt(duration: MacSSHApprovalDuration?) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: duration == nil ? "xmark" : "checkmark")
-                .font(.system(size: 25, weight: .semibold))
-                .foregroundStyle(duration == nil ? Color.primary : .white)
-                .frame(width: 56, height: 56)
-                .background(duration == nil ? Color(nsColor: .quaternaryLabelColor) : .green, in: .circle)
-                .accessibilityHidden(true)
-            Text(verbatim: text(duration == nil ? "Denied" : "Approved"))
-                .font(.system(size: 20, weight: .bold)).accessibilityAddTraits(.isHeader)
-            Text(verbatim: receiptMessage(duration)).foregroundStyle(.secondary)
-                .lineLimit(1).padding(.horizontal, 24)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("ssh-agent.receipt")
-    }
-
-    private func receiptMessage(_ duration: MacSSHApprovalDuration?) -> String {
-        switch (duration, request.destination) {
-        case (.once, _): text("Only this time.")
-        case (.minutes15, .local): text("Unbound requests for this key are approved for 15 minutes.")
-        case (.untilVaultLock, .local): text("Unbound requests for this key are approved until the vault locks.")
-        case (.minutes15, .host): text("This key is approved for the same host key for 15 minutes.")
-        case (.untilVaultLock, .host): text("This key is approved for the same host key until the vault locks.")
-        case (nil, _): format("%@ received “permission denied”.", command)
-        }
-    }
-
-    private func row<Value: View>(_ label: String, localizeLabel: Bool = true, @ViewBuilder value: () -> Value) -> some View {
-        HStack(spacing: 12) {
-            Text(verbatim: localizeLabel ? text(label) : label)
-            Spacer(minLength: 0)
-            value().lineLimit(1).foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 38)
-    }
-
-    private var divider: some View {
-        Color(nsColor: .separatorColor).frame(height: 1)
-            .padding(.horizontal, 12).padding(.bottom, -1)
-            .accessibilityHidden(true)
-    }
-
-    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0, content: content)
-            .background(Color(nsColor: .controlBackgroundColor), in: .rect(cornerRadius: 10))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: .separatorColor), lineWidth: highContrast ? 1 : 0.5)
-                    .allowsHitTesting(false)
             }
+    }
+
+    private var status: String {
+        switch model.phase {
+        case .waiting: request.locked ? "Unlock and Approve with Touch ID" : "Approve with Touch ID"
+        case .touchID, .checkingPassword, .authorizing: "Verifying…"
+        case .retryTouchID: "Try Again"
+        case .needsPassword: request.locked ? "Use Master Password" : "Use Mac Login Password"
+        case .approved: "Approved"
+        }
     }
 
     private func text(_ key: String) -> String { macSSHAgentText(key, locale: locale) }
-    private func format(_ key: String, _ argument: String) -> String { macSSHAgentText(key, argument, locale: locale) }
-    private func format(_ key: String, _ first: String, _ second: String) -> String { macSSHAgentText(key, first, second, locale: locale) }
-    private func format(_ key: String, _ seconds: Int) -> String { macSSHAgentText(key, seconds, locale: locale) }
 }
