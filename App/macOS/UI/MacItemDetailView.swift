@@ -9,42 +9,19 @@ import VaultRepository
 struct MacItemDetailView: View {
     let cipher: PlaintextCipher
     let vault: VaultService
-    let folderName: String?
-    let allowsChanges: Bool
-    let allowsInteraction: Bool
-    let onMoveToTrash: (() -> Void)?
-    let onArchive: (() -> Void)?
-    private let writeCopy: @MainActor (String) -> Bool
-    let onEdit: () -> Void
-    let onChanged: () -> Void
+    var allowsInteraction = true
+    var showingInfo = false
+    var onEdit: (() -> Void)?
+    var onInfo: (() -> Void)?
+    var onToggleFavorite: (() -> Void)?
+    var writeCopy: @MainActor (String) -> Bool = MacClipboard.copyItem
 
-    @State private var showingInfo = false
-    @State private var updatingFavorite = false
-    @State private var favoriteError = false
     @State private var copyReceipt: MacCopyReceipt?
     @Environment(\.locale) private var locale
     @Environment(\.appearsActive) private var active
 
-    init(cipher: PlaintextCipher, vault: VaultService, folderName: String? = nil,
-         allowsChanges: Bool = true, allowsInteraction: Bool = true,
-         onMoveToTrash: (() -> Void)? = nil, onArchive: (() -> Void)? = nil,
-         writeCopy: @escaping @MainActor (String) -> Bool = MacClipboard.copyItem,
-         onEdit: @escaping () -> Void, onChanged: @escaping () -> Void) {
-        self.cipher = cipher
-        self.vault = vault
-        self.folderName = folderName
-        self.allowsChanges = allowsChanges
-        self.allowsInteraction = allowsInteraction
-        self.onMoveToTrash = onMoveToTrash
-        self.onArchive = onArchive
-        self.writeCopy = writeCopy
-        self.onEdit = onEdit
-        self.onChanged = onChanged
-    }
-
     private var isActiveItem: Bool { cipher.deletedDate == nil && cipher.archivedDate == nil }
-    private var canEdit: Bool { allowsInteraction && allowsChanges && isActiveItem && cipher.id != nil && !updatingFavorite }
-    private var canCopy: Bool { allowsInteraction && active && !showingInfo && !favoriteError }
+    private var canCopy: Bool { allowsInteraction && active && !showingInfo }
     private var configuration: TOTPConfiguration? {
         cipher.login?.totp.flatMap { try? TOTP.configuration(from: $0) }
     }
@@ -52,25 +29,23 @@ struct MacItemDetailView: View {
     var body: some View {
         installedDetail
             .focusedSceneValue(\.macItemCommands, commands)
-            .alert("无法更改置顶状态", isPresented: $favoriteError) { Button("好", role: .cancel) {} }
             .task(id: copyReceipt?.token) { [receipt = $copyReceipt] in
                 guard let token = receipt.wrappedValue?.token else { return }
                 do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
                 if !Task.isCancelled, receipt.wrappedValue?.token == token { receipt.wrappedValue = nil }
             }
             .onChange(of: allowsInteraction) { _, allowed in
-                if !allowed { showingInfo = false; copyReceipt = nil }
+                if !allowed { copyReceipt = nil }
             }
     }
 
     private var installedDetail: some View {
         detail
             .scrollEdgeEffectStyle(.soft, for: .top)
-            .toolbar { detailToolbar }
             .contextMenu {
                 if isActiveItem {
-                    Button(cipher.favorite ? "取消置顶" : "置顶", systemImage: cipher.favorite ? "star.slash" : "star", action: toggleFavorite)
-                        .disabled(!canEdit)
+                    Button(cipher.favorite ? "取消置顶" : "置顶", systemImage: cipher.favorite ? "star.slash" : "star") { onToggleFavorite?() }
+                        .disabled(onToggleFavorite == nil)
                 }
                 if let address = cipher.login?.uris.first?.uri, let url = macWebsiteURL(address) {
                     ShareLink(item: url) { Label("共享网站…", systemImage: "square.and.arrow.up") }
@@ -93,7 +68,7 @@ struct MacItemDetailView: View {
 
     private var detailContents: some View {
         VStack(alignment: .leading, spacing: 22) {
-            MacItemDetailHeader(cipher: cipher, removeFavorite: canEdit ? { toggleFavorite() } : nil)
+            MacItemDetailHeader(cipher: cipher, removeFavorite: onToggleFavorite)
             VStack(alignment: .leading, spacing: 14) {
                 credentialFields
                 if let note = cipher.notes?.nilIfBlank { notes(note) }
@@ -101,29 +76,6 @@ struct MacItemDetailView: View {
             }
         }
         .accessibilityElement(children: .contain)
-    }
-
-    @ToolbarContentBuilder private var detailToolbar: some ToolbarContent {
-        ToolbarSpacer(.flexible, placement: .primaryAction)
-        if isActiveItem {
-            ToolbarItem(placement: .primaryAction) {
-                Button("编辑条目", systemImage: "pencil", action: onEdit)
-                    .help("编辑条目")
-                    .disabled(!canEdit)
-            }
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            if isActiveItem {
-                if let onArchive {
-                    Button("归档", systemImage: "archivebox", action: onArchive).help("归档").disabled(!canEdit)
-                }
-                if let onMoveToTrash {
-                    Button("移到回收站", systemImage: "trash", action: onMoveToTrash).help("移到回收站").disabled(!canEdit)
-                }
-            }
-            MacItemInfoButton(cipher: cipher, folderName: folderName, showingInfo: $showingInfo)
-        }
     }
 
     private var customFields: some View {
@@ -263,8 +215,8 @@ struct MacItemDetailView: View {
     private var divider: some View { Divider().padding(.leading, 16) }
 
     private var commands: MacItemCommandActions {
-        MacItemCommandActions(edit: canEdit ? onEdit : nil,
-                              info: { showingInfo.toggle() },
+        MacItemCommandActions(edit: onEdit,
+                              info: onInfo,
                               username: copyAction(cipher.login?.username, field: "username"),
                               password: copyAction(cipher.login?.password, field: "password"),
                               code: configuration.map { config in { copyCode(config) } })
@@ -282,20 +234,6 @@ struct MacItemDetailView: View {
         if let id = cipher.id, isActiveItem { Task { [vault] in await vault.recordUse(id: id) } }
         copyReceipt = MacCopyReceipt(field: field)
         AccessibilityNotification.Announcement(MacLocalization.text("Copied", locale: locale)).post()
-    }
-
-    private func toggleFavorite() {
-        guard canEdit, let id = cipher.id else { return }
-        updatingFavorite = true
-        Task {
-            defer { updatingFavorite = false }
-            do {
-                var updated = try await vault.cipher(id: id)
-                updated.favorite.toggle()
-                try await vault.updateCipher(id: id, updated)
-                onChanged()
-            } catch { favoriteError = true }
-        }
     }
 }
 

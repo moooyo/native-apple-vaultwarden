@@ -26,8 +26,11 @@ struct MacMainView: View {
     @State private var destination: MacDestination = .all
     @State private var selectedID: String?
     @State private var searchText = ""
-    @State private var searchPresented = false
-    @FocusState private var searchFocused: Bool
+    @State private var detailSearchWidth = MacDetailToolbarLayout.preferredSearchWidth
+    @State private var detailSearchRequested = false
+    @State private var detailSearchFocused = false
+    @State private var sendSearchPresented = false
+    @FocusState private var sendSearchFocused: Bool
     @State private var sort: MacItemSort = .name
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var sheet: WorkspaceSheet?
@@ -40,7 +43,9 @@ struct MacMainView: View {
     @State private var feedback: OperationFeedback?
     @State private var failure: String?
     @State private var changing = false
-    @State private var showingHiddenInfo = false
+    @State private var updatingFavorites = Set<String>()
+    @State private var favoriteError = false
+    @State private var showingItemInfo = false
     @State private var locking = false
     @State private var recentSync = false
     @State private var operationTask: Task<Void, Never>?
@@ -86,6 +91,17 @@ struct MacMainView: View {
             .sorted(by: sort.precedes)
     }
     private var selectedCipher: PlaintextCipher? { visibleItems.first { $0.macStableID == selectedID } }
+    private var detailItem: PlaintextCipher? {
+        guard destination != .authenticator, listModel.canShowMacSnapshot else { return nil }
+        return selectedCipher
+    }
+
+    private func canChangeDetailItem(_ cipher: PlaintextCipher) -> Bool {
+        guard let id = cipher.id else { return false }
+        return allowsDetailInteraction && listModel.canPresentCounts && !changing && !destination.isHiddenCollection
+            && cipher.deletedDate == nil && cipher.archivedDate == nil && !updatingFavorites.contains(id)
+    }
+
     private var title: String {
         listModel.folders.first { $0.id == destination.folderID }?.name ?? MacLocalization.text(destination.titleKey, locale: locale)
     }
@@ -111,7 +127,7 @@ struct MacMainView: View {
     }
 
     private var hasPresentedDialog: Bool {
-        sheet != nil || showingNewSend || editingFolder || confirmation != nil || failure != nil
+        sheet != nil || showingNewSend || editingFolder || confirmation != nil || failure != nil || favoriteError
     }
 
     private var allowsDetailInteraction: Bool { snapshotRevealed && !hasPresentedDialog && !locking }
@@ -143,6 +159,7 @@ struct MacMainView: View {
             .alert("操作未完成", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(MacLocalization.text(failure ?? "")) }
+            .alert("无法更改置顶状态", isPresented: $favoriteError) { Button("好", role: .cancel) {} }
             .overlay(alignment: .bottom) {
                 ZStack { feedbackView }
                     .animation(VaultMotion.toastAnimation(reduceMotion: reduceMotion), value: feedback?.id)
@@ -169,9 +186,17 @@ struct MacMainView: View {
             }
             .onChange(of: dataRevision) { Task { await reloadVault() } }
             .onChange(of: syncModel.syncAccess?.backgroundOutboxRevision) { Task { await syncModel.refreshOutbox() } }
-            .onChange(of: destination) { _, _ in searchText = ""; normalizeSelection() }
+            .onChange(of: destination) { _, next in
+                searchText = ""
+                showingItemInfo = false
+                if !next.hasList { detailSearchRequested = false; detailSearchFocused = false }
+                normalizeSelection()
+            }
             .onChange(of: searchText) { _, _ in normalizeSelection() }
-            .onChange(of: selectedID) { showingHiddenInfo = false }
+            .onChange(of: selectedID) { showingItemInfo = false }
+            .onChange(of: allowsDetailInteraction) { _, allowed in
+                if !allowed { showingItemInfo = false }
+            }
             .onChange(of: showsQuickCopyActions) { _, enabled in
                 if !enabled { quickCopyTask?.cancel(); copyReceipt = nil }
             }
@@ -195,16 +220,17 @@ struct MacMainView: View {
             }
     }
 
-    private func searchable<Content: View>(_ content: Content, trailingActions: Bool = false) -> some View {
+    private func searchableSend<Content: View>(_ content: Content) -> some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { MacWorkspaceSearchSizing(trailingActions: trailingActions).allowsHitTesting(false) }
-            .searchable(text: $searchText, isPresented: $searchPresented, placement: .toolbar, prompt: Text(searchPrompt))
-            .searchFocused($searchFocused)
+            .background { MacWorkspaceSearchSizing().allowsHitTesting(false) }
+            .searchable(text: $searchText, isPresented: $sendSearchPresented, placement: .toolbar, prompt: Text(searchPrompt))
+            .searchFocused($sendSearchFocused)
     }
 
     @ViewBuilder private var layout: some View {
         if destination.hasList {
+            let cipher = detailItem
             NavigationSplitView(columnVisibility: $columns) {
                 sidebar
             } content: {
@@ -215,14 +241,21 @@ struct MacMainView: View {
                     .toolbar(removing: .title)
                     .toolbar { listToolbar }
             } detail: {
-                searchable(detailColumn.macVaultSnapshotReveal(snapshotRevealed), trailingActions: true)
+                detailColumn(for: cipher)
+                    .macVaultSnapshotReveal(snapshotRevealed)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { geometry in
+                        MacDetailToolbarLayout.searchWidth(for: geometry.size.width)
+                    } action: { detailSearchWidth = $0 }
+                    .navigationSplitViewColumnWidth(min: MacDetailToolbarLayout.minimumColumnWidth, ideal: 720)
+                    .toolbar { detailToolbar(for: cipher) }
             }
         } else {
             NavigationSplitView(columnVisibility: $columns) {
                 sidebar
             } detail: {
                 if destination == .send {
-                    searchable(MacSendView(vault: vault, showComposer: $showingNewSend,
+                    searchableSend(MacSendView(vault: vault, showComposer: $showingNewSend,
                                            query: SendWorkspaceSelection.scopedQuery($searchText) { destination == .send },
                                            onCountChange: { count in
                                                if destination == .send { observedSends = (syncModel.syncAttempt, count) }
@@ -274,6 +307,55 @@ struct MacMainView: View {
         }
     }
 
+    @ToolbarContentBuilder private func detailToolbar(for cipher: PlaintextCipher?) -> some ToolbarContent {
+        ToolbarSpacer(.flexible, placement: .primaryAction)
+        // Install the whole row once, outside the selected item's identity and reveal animation.
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: MacDetailToolbarLayout.spacing) {
+                if let cipher { detailToolbarActions(for: cipher) }
+                MacDetailToolbarSearchField(text: $searchText, focusRequested: $detailSearchRequested,
+                                            isFocused: $detailSearchFocused, prompt: searchPrompt)
+                    .frame(width: detailSearchWidth, height: MacDetailToolbarLayout.buttonSize)
+                    .glassStyle()
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(MacDetailToolbarButtonStyle())
+            .accessibilityElement(children: .contain)
+            // AppKit measures the same slot width throughout a resize. Only the controls inside it reflow.
+            .frame(width: MacDetailToolbarLayout.slotWidth, alignment: .trailing)
+            .animation(nil, value: detailSearchWidth)
+        }
+        .sharedBackgroundVisibility(.hidden)
+    }
+
+    @ViewBuilder private func detailToolbarActions(for cipher: PlaintextCipher) -> some View {
+        let showsChanges = !destination.isHiddenCollection
+        let canChange = canChangeDetailItem(cipher)
+        if showsChanges {
+            Button("编辑条目", systemImage: "pencil") { sheet = .edit(cipher) }
+                .help("编辑条目")
+                .accessibilityIdentifier("mac.detail.edit")
+                .disabled(!canChange)
+                .glassStyle(in: Circle())
+        }
+        HStack(spacing: 0) {
+            if showsChanges {
+                Button("归档", systemImage: "archivebox") { change(cipher, action: .archive) }
+                    .help("归档")
+                    .accessibilityIdentifier("mac.detail.archive")
+                    .disabled(!canChange)
+                Button("移到回收站", systemImage: "trash") { change(cipher, action: .trash) }
+                    .help("移到回收站")
+                    .accessibilityIdentifier("mac.detail.trash")
+                    .disabled(!canChange)
+            }
+            let folderName = listModel.folders.first { $0.id == cipher.folderID }?.name
+            MacItemInfoButton(cipher: cipher, folderName: folderName, showingInfo: $showingItemInfo)
+                .disabled(!allowsDetailInteraction)
+        }
+        .glassStyle()
+    }
+
     private var sidebar: some View {
         MacSidebarView(selection: $destination, counts: counts, folders: listModel.folders,
                        onNewFolder: { editFolder(nil) }, onRenameFolder: editFolder) { folder in
@@ -311,7 +393,7 @@ struct MacMainView: View {
         confirmation = .empty(TrashRemovalBatch(ids: listModel.trashedItems.compactMap(\.id)))
     }
 
-    @ViewBuilder private var detailColumn: some View {
+    @ViewBuilder private func detailColumn(for cipher: PlaintextCipher?) -> some View {
         if !listModel.canShowMacSnapshot {
             Color.clear.accessibilityHidden(true)
         } else if destination == .authenticator, let entry = visibleEntries.first(where: { $0.id == selectedID }) {
@@ -321,17 +403,16 @@ struct MacMainView: View {
                 destination = .all
                 selectedID = entry.id
             }.id(entry.id)
-        } else if let cipher = selectedCipher {
-            let folderName = listModel.folders.first { $0.id == cipher.folderID }?.name
+        } else if let cipher {
             if destination.isHiddenCollection {
-                hiddenDetail(cipher, folderName: folderName)
+                hiddenDetail(cipher)
             } else {
-                MacItemDetailView(cipher: cipher, vault: vault, folderName: folderName, allowsChanges: listModel.canPresentCounts,
-                                  allowsInteraction: allowsDetailInteraction,
-                                  onMoveToTrash: { change(cipher, action: .trash) }, onArchive: { change(cipher, action: .archive) },
-                                  onEdit: { sheet = .edit(cipher) }) {
-                    Task { await reloadVault() }
-                }.id(cipher.macStableID)
+                let canChange = canChangeDetailItem(cipher)
+                MacItemDetailView(cipher: cipher, vault: vault, allowsInteraction: allowsDetailInteraction,
+                                  showingInfo: showingItemInfo, onEdit: canChange ? { sheet = .edit(cipher) } : nil,
+                                  onInfo: allowsDetailInteraction ? { showingItemInfo.toggle() } : nil,
+                                  onToggleFavorite: canChange ? { toggleFavorite(cipher) } : nil)
+                    .id(cipher.macStableID)
             }
         } else if destination.isHiddenCollection && query.isEmpty && visibleItems.isEmpty {
             ContentUnavailableView(destination == .trash ? "回收站是空的" : "没有归档的条目", systemImage: destination.systemImage,
@@ -342,7 +423,7 @@ struct MacMainView: View {
         }
     }
 
-    private func hiddenDetail(_ cipher: PlaintextCipher, folderName: String?) -> some View {
+    private func hiddenDetail(_ cipher: PlaintextCipher) -> some View {
         let isTrashed = destination == .trash
         let date = isTrashed ? cipher.deletedDate : cipher.archivedDate
         return MacDetailColumn(layout: .item) {
@@ -353,12 +434,6 @@ struct MacMainView: View {
             }
         }
         .privacySensitive()
-        .toolbar {
-            ToolbarSpacer(.flexible, placement: .primaryAction)
-            ToolbarItem(placement: .primaryAction) {
-                MacItemInfoButton(cipher: cipher, folderName: folderName, showingInfo: $showingHiddenInfo)
-            }
-        }
         .id(cipher.macStableID)
     }
 
@@ -403,7 +478,7 @@ struct MacMainView: View {
                 }
                 Button(destination == .trash ? "恢复" : "取消归档") { change(cipher, action: destination == .trash ? .restore : .unarchive) }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(destination == .trash && !searchFocused && !hasPresentedDialog ? .defaultAction : nil)
+                    .keyboardShortcut(destination == .trash && !detailSearchFocused && !hasPresentedDialog ? .defaultAction : nil)
             }
             .frame(minHeight: 52)
             .padding(.horizontal, 12)
@@ -478,9 +553,27 @@ struct MacMainView: View {
     }
 
     private func openSearch() {
-        if destination == .generator { destination = .all }
-        searchPresented = true
-        searchFocused = true
+        if destination == .send {
+            sendSearchPresented = true
+            sendSearchFocused = true
+        } else {
+            if destination == .generator { destination = .all }
+            detailSearchRequested = true
+        }
+    }
+
+    private func toggleFavorite(_ cipher: PlaintextCipher) {
+        guard canChangeDetailItem(cipher), let id = cipher.id else { return }
+        updatingFavorites.insert(id)
+        Task {
+            defer { updatingFavorites.remove(id) }
+            do {
+                var updated = try await vault.cipher(id: id)
+                updated.favorite.toggle()
+                try await vault.updateCipher(id: id, updated)
+                Task { await reloadVault() }
+            } catch { favoriteError = true }
+        }
     }
 
     private func selectionAction(_ action: ItemChange) -> (() -> Void)? {

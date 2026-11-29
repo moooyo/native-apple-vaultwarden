@@ -52,7 +52,7 @@ extension ReviewBoards {
                 _ = try await reviewAX(.textField, named: emailPrompt, in: window)
             }
             try await renderer.inspect(width: 780, height: 500) {
-                MacItemDetailView(cipher: item, vault: FakeVaultService(), onEdit: {}, onChanged: {})
+                MacItemDetailView(cipher: item, vault: FakeVaultService())
                     .macInterfaceLanguage(persisted)
             } perform: { window in
                 _ = try await reviewAX(.staticText, named: "回收站", in: window)

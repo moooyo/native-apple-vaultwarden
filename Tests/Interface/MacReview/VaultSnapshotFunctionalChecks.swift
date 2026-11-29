@@ -45,7 +45,7 @@ extension ReviewBoards {
             revision.advance()
             let retry = try await reviewAX(.button, named: "mac.vault.retry", in: window)
             try require(reviewNode(.staticText, named: updated.notes, in: window) == nil
-                        && window.toolbar?.items.contains { $0.label == "编辑条目" } == false,
+                        && reviewNode(.button, named: "mac.detail.edit", in: window) == nil,
                         "a rejected read clears the old detail and disables its edit path")
             await service.setCiphersError(nil)
             try require(retry.accessibilityPerformPress?() == true, "retry the rejected refresh")
@@ -55,12 +55,12 @@ extension ReviewBoards {
     }
 }
 
-@MainActor @Observable private final class ReviewVaultRevision {
+@MainActor @Observable final class ReviewVaultRevision {
     private(set) var value: UInt64 = 0
     func advance() { value &+= 1 }
 }
 
-private struct ReviewVaultWindow: View {
+struct ReviewVaultWindow: View {
     let auth: FakeAuthService
     let vault: FakeVaultService
     let sync: SyncStatusModel

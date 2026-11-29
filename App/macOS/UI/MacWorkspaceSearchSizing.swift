@@ -1,18 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// Keep SwiftUI's native search control, including focus and overflow, while sizing and aligning it.
+/// Keep Send's SwiftUI search control, including focus and overflow, while capping its width.
 struct MacWorkspaceSearchSizing: NSViewRepresentable {
-    let trailingActions: Bool
-
     func makeNSView(context: Context) -> SizingView { SizingView() }
-    func updateNSView(_ view: SizingView, context: Context) {
-        view.trailingActions = trailingActions
-        view.scheduleUpdate()
-    }
+    func updateNSView(_ view: SizingView, context: Context) { view.scheduleUpdate() }
 
     final class SizingView: NSView {
-        var trailingActions = false
         private static let preferredSearchWidth: CGFloat = 210
         private weak var searchField: NSSearchField?
         private var searchWidth: NSLayoutConstraint?
@@ -55,15 +49,6 @@ struct MacWorkspaceSearchSizing: NSViewRepresentable {
             let item = toolbar?.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
             if let item, item.preferredWidthForSearchField != Self.preferredSearchWidth {
                 item.preferredWidthForSearchField = Self.preferredSearchWidth
-            }
-            // SwiftUI inserts a spring immediately before native search. This detail
-            // column already declares a leading spring; keeping both splits the controls.
-            if trailingActions, let toolbar, let item,
-               let index = toolbar.items.firstIndex(where: { $0 === item }), index > 1,
-               toolbar.items[index - 1].itemIdentifier == .flexibleSpace,
-               toolbar.items[index - 2].itemIdentifier != .flexibleSpace,
-               !(toolbar.items[index - 2] is NSTrackingSeparatorToolbarItem) {
-                toolbar.removeItem(at: index - 1)
             }
             let field = item?.searchField
             guard field !== searchField || searchWidth == nil else { return }

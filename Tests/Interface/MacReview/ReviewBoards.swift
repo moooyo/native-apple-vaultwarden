@@ -467,12 +467,12 @@ extension ReviewBoards {
             workspace(.authenticator)
         } perform: { window in
             _ = try await reviewAX(.staticText, named: "4 个账户", in: window)
-            guard let search = window.toolbar?.items.compactMap({ $0 as? NSSearchToolbarItem }).first else {
+            guard let search = ReviewWorkspaceToolbar(window)?.search else {
                 throw CheckFailure(message: "Missing production Codes toolbar search")
             }
-            search.beginSearchInteraction()
+            try require(window.makeFirstResponder(search), "Codes search accepts keyboard focus")
             for (query, label) in [("dropbox", "1 个结果"), ("no-such-review-item", "0 个结果"), ("", "4 个账户")] {
-                try setText(query, in: search.searchField)
+                try setText(query, in: search)
                 _ = try await reviewAX(.staticText, named: label, in: window)
             }
         }

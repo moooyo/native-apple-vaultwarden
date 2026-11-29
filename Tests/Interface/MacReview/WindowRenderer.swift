@@ -8,12 +8,12 @@ struct WindowRenderer {
     let dark: Bool
 
     func inspect<Content: View>(width: CGFloat, height: CGFloat, title: String? = nil, toolbarStyle: NSWindow.ToolbarStyle = .automatic,
-                                pretendsKey: Bool = false, @ViewBuilder content: () -> Content,
+                                pretendsKey: Bool = false, settlesBeforeChecks: Bool = true, @ViewBuilder content: () -> Content,
                                 perform checks: (NSWindow) async throws -> Void) async throws {
         let window = host(width: width, height: height, title: title, toolbarStyle: toolbarStyle) { content().environment(\.accessibilityEnabled, true) }
         defer { window.close() }
         window.pretendsKey = pretendsKey
-        try await settle(window)
+        if settlesBeforeChecks { try await settle(window) }
         try await checks(window)
         try await settle(window)
     }
