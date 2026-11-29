@@ -43,7 +43,7 @@ app_requirement=
 helper_requirement=
 if [[ "$mode" == self-signed ]]; then
     signing_dir=${signing_dir:-"$HOME/Library/Application Support/OpenVault Signing"}
-    signing_dir=$(CDPATH= cd -- "$signing_dir" && pwd -P) ||
+    signing_dir=$(CDPATH= cd -P -- "$signing_dir" && pwd -P) ||
         fail 'The signing directory does not exist or is not accessible.'
     source_keychain="$signing_dir/OpenVault Local Signing.keychain"
     pin_file="$signing_dir/Production Designated Requirement.txt"
@@ -71,43 +71,84 @@ if [[ "$mode" == self-signed ]]; then
     [[ -t 0 ]] || fail 'Run --self-signed in a terminal to unlock the dedicated signing keychain.'
 fi
 
+# Bind the release to the script's checkout, not a caller's Git index or repository overrides.
+local_git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r name; do unset "$name"; done <<< "$local_git_vars"
 repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
-status=$(git -C "$repo" status --porcelain --untracked-files=no)
+status=$(git --no-replace-objects -C "$repo" status --porcelain --untracked-files=no)
 [[ -z "$status" ]] || fail 'Commit or set aside tracked changes before packaging a release.'
-revision=$(git -C "$repo" rev-parse --verify HEAD)
+revision=$(git --no-replace-objects -C "$repo" rev-parse --verify 'HEAD^{commit}')
 short_revision=$(git -C "$repo" rev-parse --short "$revision")
+objects=$(git -C "$repo" rev-parse --path-format=absolute --git-path objects)
+object_format=$(git -C "$repo" rev-parse --show-object-format)
 archive="OpenVault-$short_revision-macOS-arm64-$mode.zip"
 output_dir=${output_dir:-"$repo/build/releases"}
 mkdir -p -- "$output_dir"
-output_dir=$(CDPATH= cd -- "$output_dir" && pwd -P)
+output_dir=$(CDPATH= cd -P -- "$output_dir" && pwd -P)
 [[ ! -e "$output_dir/$archive" && ! -L "$output_dir/$archive" ]] ||
     fail "Refusing to overwrite $output_dir/$archive. Choose another --output-dir."
 
-work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/openvault-release.XXXXXX")
+# This directory is allocated by macOS for the current user, not chosen via TMPDIR.
+temp_root=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)
+[[ -n "$temp_root" && -d "$temp_root" ]] || fail 'Could not locate the macOS per-user temporary directory.'
+work=
 output_stage=
+output_probe=
 signing_keychain=
+setting_up=1
+cancel_status=0
 cleanup() {
+    trap '' HUP INT TERM PIPE
     if [[ -n "$signing_keychain" ]]; then
         /usr/bin/security lock-keychain "$signing_keychain" >/dev/null 2>&1 || true
     fi
-    if [[ -n "$output_stage" ]]; then /bin/rm -rf -- "$output_stage"; fi
-    /bin/rm -rf -- "$work"
+    if [[ -n "$output_probe" && ! -L "$output_probe" &&
+          "$output_probe" -ef "$output_stage/${output_probe##*/}" ]]; then
+        /bin/rm -f -- "$output_probe" || true
+    fi
+    if [[ -n "$output_stage" ]]; then /bin/rm -rf -- "$output_stage" || true; fi
+    if [[ -n "$work" ]]; then /bin/rm -rf -- "$work" || true; fi
+}
+cancel() {
+    if (( setting_up )); then cancel_status=$1; else exit "$1"; fi
+}
+make_stage() {
+    # Let mktemp return its path before cancellation, including on a process-group signal.
+    trap '' HUP INT TERM PIPE
+    exec /usr/bin/mktemp -d "$1"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'cancel 129' HUP
+trap 'cancel 130' INT
+trap 'cancel 143' TERM
+trap 'cancel 141' PIPE
 
-output_stage=$(/usr/bin/mktemp -d "$output_dir/.openvault-release.XXXXXX")
-# Test the no-overwrite publication mechanism before spending time building.
-: > "$output_stage/.probe"
-/bin/ln "$output_stage/.probe" "$output_stage/.probe-link" ||
-    fail 'The output directory must be on a filesystem that supports hard links. Choose another --output-dir.'
+work=$(make_stage "${temp_root%/}/openvault-release.XXXXXX")
+(( cancel_status == 0 )) || exit "$cancel_status"
+output_stage=$(make_stage "$output_dir/.openvault-release.XXXXXX")
+(( cancel_status == 0 )) || exit "$cancel_status"
+
+# Exercise the exact publication operation, including permission to add a file to the destination.
+probe_name="${output_stage##*/}.probe"
+: > "$output_stage/$probe_name"
+# Record the probe before creating it. Cleanup only unlinks it if it is our hard link.
+output_probe="$output_dir/$probe_name"
+/bin/ln -h "$output_stage/$probe_name" "$output_dir/" ||
+    fail 'The output directory must allow creating hard links. Choose another --output-dir.'
+/bin/rm -- "$output_probe"
+output_probe=
+setting_up=0
+(( cancel_status == 0 )) || exit "$cancel_status"
 
 source_dir="$work/source"
 project="$source_dir/Tessera.xcodeproj"
 mkdir "$source_dir"
-git -C "$repo" archive --format=tar "$revision" | /usr/bin/tar -xf - -C "$source_dir"
+# Archive the selected commit without the checkout's private attributes or replacement refs.
+archive_repo="$work/archive.git"
+git init --quiet --bare --template= --object-format="$object_format" "$archive_repo"
+GIT_OBJECT_DIRECTORY="$objects" GIT_ATTR_NOSYSTEM=1 GIT_ATTR_SOURCE="$revision" \
+    git --no-replace-objects --git-dir="$archive_repo" -c core.attributesFile=/dev/null \
+    archive --format=tar "$revision" | /usr/bin/tar -xf - -C "$source_dir"
 printf 'Building OpenVault Release (%s, arm64, %s)...\n' "$short_revision" "$mode"
 xcodegen generate --spec "$source_dir/project.yml"
 resolved="$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
@@ -115,7 +156,7 @@ mkdir -p "$(dirname "$resolved")"
 /bin/cp "$source_dir/Package.resolved" "$resolved"
 /usr/bin/xcodebuild -project "$project" -scheme OpenVault -configuration Release \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath "$work/build" \
-    -clonedSourcePackagesDirPath "$work/packages" -onlyUsePackageVersionsFromResolvedFile -quiet build
+    -clonedSourcePackagesDirPath "$work/packages" -onlyUsePackageVersionsFromResolvedFile -quiet ARCHS=arm64 build
 
 app="$work/build/Build/Products/Release/OpenVault.app"
 helper="$app/Contents/Helpers/OpenVaultRelaunchHelper"
