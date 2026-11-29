@@ -108,15 +108,16 @@ only a private temporary copy and does not read a stored password, create an ide
 to ad hoc signing. Keep the keychain, its password, and the requirement backed up privately, out
 of source control and release archives. Reuse the same identity for subsequent local updates.
 Both ZIP variants retain Hardened Runtime, the app and helper sandbox entitlements, the library
-load constraint, and Zetetic's SQLCipher signature.
+load constraint, and Zetetic's SQLCipher signature. Both are for local use and neither is notarized.
+Gatekeeper may block a downloaded app even if the script's signature checks passed. For public
+macOS distribution, use Developer ID signing and notarization instead.
 
 Switching from ad hoc signing can prompt once to reauthorize the existing database key. First quit
 OpenVault completely; closing its window may leave it running. Keep the old app and back up the
 encrypted database directory, including any `-wal` and `-shm` files, before replacing the app at the
 same path. Do not reset the container or delete the Keychain entry. Use `--self-signed` with the
 same certificate for later updates. A stable signature can preserve authorization across updates
-but cannot unlock a locked login Keychain. These self-signed ZIPs are for local use, not a
-substitute for Developer ID and notarization for public macOS distribution.
+but cannot unlock a locked login Keychain.
 
 ## Mac desktop settings
 

@@ -95,11 +95,18 @@ work=
 output_stage=
 output_probe=
 signing_keychain=
+unlock_terminal_state=
 setting_up=1
 cancel_status=0
 cleanup() {
     trap '' HUP INT TERM PIPE
     if [[ -n "$signing_keychain" ]]; then
+        # Signing steps are the only background jobs. Stop ours before locking the temporary keychain.
+        kill -KILL %+ 2>/dev/null || true
+        wait %+ 2>/dev/null || true
+        if [[ -n "$unlock_terminal_state" ]]; then
+            /bin/stty "$unlock_terminal_state" < /dev/tty || true
+        fi
         /usr/bin/security lock-keychain "$signing_keychain" >/dev/null 2>&1 || true
     fi
     if [[ -n "$output_probe" && ! -L "$output_probe" &&
@@ -165,16 +172,25 @@ helper_entitlements="$source_dir/App/macOS/RelaunchHelper/OpenVaultRelaunchHelpe
 constraint="$source_dir/App/macOS/Local/Libraries.coderequirement"
 [[ -d "$app" && -x "$helper" ]] || fail 'The production app or its relaunch helper was not built.'
 
+run_signing_step() {
+    # Bash can handle cancellation during wait. Keep terminal input for the unlock prompt.
+    "$@" <&0 &
+    wait "$!"
+}
+
 if [[ "$mode" == self-signed ]]; then
     # Unlock only a private staging copy, so the original keychain and settings are untouched.
     signing_keychain="$work/Signing.keychain"
     /bin/cp -- "$source_keychain" "$signing_keychain"
     printf 'Unlock the dedicated signing keychain (not your login Keychain or vault).\n'
-    /usr/bin/security unlock-keychain "$signing_keychain" || fail 'Could not unlock the signing keychain.'
+    # The password prompt disables echo; restore the terminal even if the prompt is killed.
+    unlock_terminal_state=$(/bin/stty -g < /dev/tty) || fail 'Could not read the signing terminal settings.'
+    run_signing_step /usr/bin/security unlock-keychain "$signing_keychain" || fail 'Could not unlock the signing keychain.'
+    unlock_terminal_state=
     sign=(/usr/bin/codesign --force --keychain "$signing_keychain" --sign "$certificate" --options runtime --timestamp=none)
-    "${sign[@]}" --identifier "$helper_id" --requirements "=designated => $helper_requirement" \
+    run_signing_step "${sign[@]}" --identifier "$helper_id" --requirements "=designated => $helper_requirement" \
         --entitlements "$helper_entitlements" "$helper"
-    "${sign[@]}" --identifier "$app_id" --requirements "=designated => $app_requirement" \
+    run_signing_step "${sign[@]}" --identifier "$app_id" --requirements "=designated => $app_requirement" \
         --entitlements "$app_entitlements" --enforce-constraint-validity --library-constraint "$constraint" "$app"
     /usr/bin/security lock-keychain "$signing_keychain"
     /bin/rm -- "$signing_keychain"
