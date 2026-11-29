@@ -57,18 +57,28 @@ struct MacDetailToolbarSearchField: NSViewRepresentable {
         field.didFocus = { [weak coordinator, weak field] in
             if let field { coordinator?.reportFocus(field) }
         }
+        coordinator.field = field
         return field
     }
 
     func updateNSView(_ field: Field, context: Context) {
         let coordinator = context.coordinator
         coordinator.owner = self
-        if field.stringValue != text { field.stringValue = text }
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            field.stringValue = text
+        }
         if field.placeholderString != prompt {
             field.placeholderString = prompt
             field.setAccessibilityLabel(prompt)
         }
         coordinator.focusIfRequested(field)
+    }
+
+    static func dismantleNSView(_ field: Field, coordinator: Coordinator) {
+        let owner = coordinator.owner
+        coordinator.field = nil
+        // The coordinator can be released before AppKit finishes detaching the view.
+        Task { if owner.isFocused { owner.isFocused = false } }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView field: Field, context: Context) -> CGSize? {
@@ -94,28 +104,45 @@ struct MacDetailToolbarSearchField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSSearchFieldDelegate {
         var owner: MacDetailToolbarSearchField
+        weak var field: NSSearchField?
+        private weak var previousResponder: NSView?
 
         init(owner: MacDetailToolbarSearchField) { self.owner = owner }
 
         func focusIfRequested(_ field: NSSearchField) {
             guard owner.focusRequested else { return }
             Task { [weak self, weak field] in
-                guard let self, owner.focusRequested, let field, let window = field.window else { return }
+                guard let self, owner.focusRequested, let field, field === self.field, let window = field.window else { return }
+                if !ownsFocus(field) {
+                    let previous = window.firstResponder as? NSView
+                    guard window.makeFirstResponder(field), ownsFocus(field) else { return }
+                    previousResponder = previous
+                }
                 owner.focusRequested = false
-                if window.makeFirstResponder(field) { reportFocus(field) }
+                publishFocus(true)
             }
+        }
+
+        private func ownsFocus(_ field: NSSearchField) -> Bool {
+            guard let window = field.window else { return false }
+            return field.currentEditor() != nil || window.firstResponder === field
+        }
+
+        private func publishFocus(_ focused: Bool) {
+            if owner.isFocused != focused { owner.isFocused = focused }
         }
 
         func reportFocus(_ field: NSSearchField) {
             // AppKit may still be installing or releasing the shared field editor during this callback.
             Task { [weak self, weak field] in
-                guard let self, let field, let window = field.window else { return }
-                let focused = field.currentEditor() != nil || window.firstResponder === field
-                if owner.isFocused != focused { owner.isFocused = focused }
+                guard let self, let field, field === self.field else { return }
+                publishFocus(ownsFocus(field))
+                if field.window == nil { previousResponder = nil }
             }
         }
 
         @objc func searchChanged(_ field: NSSearchField) {
+            guard field === self.field, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
             if owner.text != field.stringValue { owner.text = field.stringValue }
         }
 
@@ -124,15 +151,23 @@ struct MacDetailToolbarSearchField: NSViewRepresentable {
         }
 
         func controlTextDidEndEditing(_ notification: Notification) {
-            if let field = notification.object as? NSSearchField { reportFocus(field) }
+            if let field = notification.object as? NSSearchField {
+                searchChanged(field)
+                reportFocus(field)
+            }
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
             guard command == #selector(NSResponder.cancelOperation(_:)),
-                  !textView.hasMarkedText(), let field = control as? NSSearchField else { return false }
+                  !textView.hasMarkedText(), let field, control === field, let window = field.window else { return false }
             field.stringValue = ""
             searchChanged(field)
-            field.window?.makeFirstResponder(nil)
+            if let previous = previousResponder, previous.window === window,
+               (previous as? NSTextView)?.isFieldEditor != true, window.makeFirstResponder(previous) {
+                previousResponder = nil
+            } else {
+                window.makeFirstResponder(nil)
+            }
             reportFocus(field)
             return true
         }

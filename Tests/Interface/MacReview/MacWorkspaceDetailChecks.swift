@@ -9,6 +9,7 @@ extension ReviewBoards {
         let dark = WindowRenderer(directory: FileManager.default.temporaryDirectory, dark: true)
         try await checkNarrowWorkspaceToolbar(using: dark)
         try await checkWorkspaceToolbar(using: renderer)
+        try await checkDetailSearchFocus(using: renderer)
         try await checkCollectionToolbars(using: renderer)
         try await checkPasswordFit(using: renderer, reduceMotion: false)
         try await checkPasswordFit(using: dark, reduceMotion: true)
@@ -226,6 +227,53 @@ extension ReviewBoards {
         try require(openInfo.accessibilityPerformPress?() == true, "the grouped info button also dismisses the popover")
         try await waitFor("the metadata popover closes") { visibleMetadata() == nil }
         _ = try toolbar.measure(in: window, phase: "after search, edit cancellation and info dismissal")
+    }
+
+    private func checkDetailSearchFocus(using renderer: WindowRenderer) async throws {
+        let state = WorkspaceSearchFixtureState()
+        try await renderer.inspect(width: 720, height: 200) {
+            WorkspaceSearchFixture(state: state)
+        } perform: { window in
+            func nativeSearch(in view: NSView) -> NSSearchField? {
+                if let field = view as? NSSearchField { return field }
+                return view.subviews.lazy.compactMap(nativeSearch).first
+            }
+            guard let content = window.contentView, let field = nativeSearch(in: content) else {
+                throw CheckFailure(message: "Missing the native search field")
+            }
+            // Focus a native list-like view so the bridge can return to it without sharing a field editor.
+            let priorView = WorkspaceSearchFocusTarget(frame: .zero)
+            window.contentView?.addSubview(priorView)
+            defer { priorView.removeFromSuperview() }
+            try require(window.makeFirstResponder(priorView) && window.firstResponder === priorView,
+                        "the previous control can hold keyboard focus")
+            state.focusRequested = true
+            try await waitFor("the request uses the installed native field editor") { state.isFocused && !state.focusRequested }
+            guard let editor = field.currentEditor() as? NSTextView else { throw CheckFailure(message: "Missing native search field editor") }
+            editor.selectedRange = NSRange(location: 1, length: 3)
+            state.focusRequested = true
+            try await waitFor("a second request is acknowledged") { !state.focusRequested }
+            try require(field.currentEditor() === editor && editor.selectedRange == NSRange(location: 1, length: 3),
+                        "repeating the request does not replace the field editor or its selection")
+
+            editor.setMarkedText("候选", selectedRange: NSRange(location: 1, length: 0), replacementRange: editor.selectedRange)
+            let marked = editor.markedRange()
+            try require(editor.hasMarkedText(), "the editor is composing text")
+            state.focusRequested = true
+            try await waitFor("a request during composition is acknowledged") { !state.focusRequested }
+            try require(field.currentEditor() === editor && editor.markedRange() == marked && editor.hasMarkedText(),
+                        "updating the toolbar does not interrupt native text composition")
+            editor.unmarkText()
+            editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            try await waitFor("Escape clears the query and restores the previous responder") {
+                state.text.isEmpty && !state.isFocused && window.firstResponder === priorView
+            }
+
+            state.focusRequested = true
+            try await waitFor("focus can return after Escape") { state.isFocused && !state.focusRequested }
+            state.installed = false
+            try await waitFor("unmounting the field clears its focus state") { !state.isFocused }
+        }
     }
 
     private func checkCollectionToolbars(using renderer: WindowRenderer) async throws {
@@ -523,6 +571,29 @@ private struct WorkspaceToolbarGeometry: CustomStringConvertible {
     }
 
     func stop() { NotificationCenter.default.removeObserver(self) }
+}
+
+@MainActor @Observable private final class WorkspaceSearchFixtureState {
+    var text = "sample search"
+    var focusRequested = false
+    var isFocused = false
+    var installed = true
+}
+
+private struct WorkspaceSearchFixture: View {
+    @Bindable var state: WorkspaceSearchFixtureState
+
+    var body: some View {
+        if state.installed {
+            MacDetailToolbarSearchField(text: $state.text, focusRequested: $state.focusRequested,
+                                        isFocused: $state.isFocused, prompt: "Search")
+                .frame(width: 210, height: 36)
+        }
+    }
+}
+
+private final class WorkspaceSearchFocusTarget: NSView {
+    override var acceptsFirstResponder: Bool { true }
 }
 
 @MainActor @Observable private final class WorkspacePasswordFixtureState {
