@@ -150,6 +150,21 @@ final class ReviewWindow: NSWindow {
 
 enum ReviewError: Error { case bitmap, visibleWindow, windowMissing, sheetSize }
 
+@MainActor func reviewTouchIDHost(in window: NSWindow) -> MacEmbeddedTouchID.Host? {
+    var pending = window.contentView.map { [$0] } ?? []
+    while let view = pending.popLast() {
+        if let host = view as? MacEmbeddedTouchID.Host { return host }
+        pending += view.subviews
+    }
+    return nil
+}
+
+@MainActor func reviewTouchIDIsCenteredAndContained(_ host: MacEmbeddedTouchID.Host) -> Bool {
+    let frame = host.authenticationView.frame
+    return !frame.isEmpty && host.bounds.contains(frame)
+        && abs(frame.midX - host.bounds.midX) < 0.5 && abs(frame.midY - host.bounds.midY) < 0.5
+}
+
 @MainActor func reviewCredentialKeyView(in window: NSWindow) -> MacCredentialKeyCapture.KeyView? {
     var pending = window.contentView.map { [$0] } ?? []
     while let view = pending.popLast() {

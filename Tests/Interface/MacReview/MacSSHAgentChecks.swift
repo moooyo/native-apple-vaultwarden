@@ -634,6 +634,9 @@ enum MacSSHAgentChecks {
             } perform: { window in
                 try await gate.wait(for: 1)
                 let original = gate.requests[0]
+                guard let host = reviewTouchIDHost(in: window) else { throw ReviewFailure("missing native SSH Touch ID view") }
+                try require(reviewTouchIDIsCenteredAndContained(host) && host.authenticationView.context === original.context,
+                            "the native fingerprint fits the compact panel before evaluation")
                 gate.finish(.touchIDRejected)
                 _ = try await boards.reviewAX(.staticText, named: "请再按一次触控 ID", in: window)
                 try require(model.phase == .retryingTouchID && results.isEmpty && model.touchIDRequest === original

@@ -60,6 +60,19 @@ struct ReviewBoards {
             MacUnlockView(auth: locked, biometricsEnabled: true) {}
                 .environment(\.macTouchIDAvailabilityOverride, true)
         }
+        let waiting = ReviewTouchIDPrompt()
+        defer { waiting.finish() }
+        try await renderer.inspect(width: 1280, height: 800, title: "OpenVault", pretendsKey: true) {
+            MacUnlockView(auth: locked, biometricsEnabled: true, authenticateTouchID: waiting.authenticate,
+                          isApplicationActive: { true }) {}
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            try await waitFor("observe the foreground unlock layout") { waiting.isPending(0) }
+            guard let native = reviewTouchIDHost(in: window) else { throw CheckFailure(message: "Missing native Touch ID view") }
+            try require(reviewTouchIDIsCenteredAndContained(native), "the active authentication view is centered and fully laid out")
+            // The synthetic request does not draw the real system biometric glyph.
+            try renderer.captureContent(window, board: "Mac-Unlock-Waiting-Layout")
+        }
     }
 
     func render(using renderer: WindowRenderer) async throws {

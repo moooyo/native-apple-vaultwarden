@@ -138,9 +138,8 @@ struct MacUnlockView: View {
     private var touchID: some View {
         ZStack {
             if let request = touchIDRequest, request.isEmbedded {
-                MacEmbeddedTouchID(request: request, controlSize: .large, onReady: startTouchID)
+                MacEmbeddedTouchID(request: request, controlSize: .regular, onReady: startTouchID)
                     .id(ObjectIdentifier(request))
-                if phase == .idle { MacTouchIDGlyph(size: 52) }
             } else if phase == .unlocked, touchIDAvailable {
                 Image(systemName: "checkmark").font(.system(size: 27, weight: .semibold))
             } else if phase == .touchID {
@@ -149,7 +148,8 @@ struct MacUnlockView: View {
                 MacTouchIDGlyph(size: 52)
             }
         }
-        .frame(width: 56, height: 56)
+        .frame(minWidth: 64, minHeight: 64)
+        .fixedSize()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

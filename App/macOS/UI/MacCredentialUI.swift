@@ -12,6 +12,10 @@ struct MacEmbeddedTouchID: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Host { Host(request: request, controlSize: controlSize) }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView host: Host, context: Context) -> CGSize? {
+        host.authenticationView.fittingSize
+    }
+
     func updateNSView(_ host: Host, context: Context) {
         host.onReady = onReady
         host.reportReadiness()
@@ -28,7 +32,7 @@ struct MacEmbeddedTouchID: NSViewRepresentable {
             self.request = request
             authenticationView = LAAuthenticationView(context: request.context, controlSize: controlSize)
             super.init(frame: .zero)
-            authenticationView.autoresizingMask = [.width, .height]
+            authenticationView.autoresizingMask = []
             addSubview(authenticationView)
         }
 
@@ -42,18 +46,26 @@ struct MacEmbeddedTouchID: NSViewRepresentable {
 
         override func setFrameSize(_ newSize: NSSize) {
             super.setFrameSize(newSize)
-            authenticationView.frame = bounds
+            // LAAuthenticationView chooses its own size. Center it without changing its bounds.
+            let size = authenticationView.fittingSize
+            authenticationView.frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                                              width: size.width, height: size.height)
             reportReadiness()
         }
 
+        private var isLaidOut: Bool {
+            window != nil && !bounds.isEmpty && !authenticationView.bounds.isEmpty
+                && bounds.contains(authenticationView.frame)
+        }
+
         func reportReadiness() {
-            guard !ready, !reporting, onReady != nil, window != nil, !authenticationView.bounds.isEmpty else { return }
+            guard !ready, !reporting, onReady != nil, isLaidOut else { return }
             reporting = true
             // Do not start a policy while SwiftUI is attaching or laying out the NSView.
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 reporting = false
-                guard let onReady, window != nil, !authenticationView.bounds.isEmpty else { return }
+                guard let onReady, isLaidOut else { return }
                 ready = true
                 onReady(request)
             }

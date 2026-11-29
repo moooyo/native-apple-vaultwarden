@@ -83,10 +83,10 @@ extension ReviewBoards {
             try require(prompt.attempts.isEmpty, "activation alone cannot start Touch ID in a non-key window")
             window.pretendsKey = true
             try await waitFor("the key unlock window starts the embedded policy without a click") { prompt.attempts.count == 1 }
-            guard let native = touchIDHost(in: window) else { throw CheckFailure(message: "Missing embedded Touch ID view") }
-            try require(native.window === window && !native.authenticationView.bounds.isEmpty
-                        && native.authenticationView.context === prompt.attempts[0].request.context,
-                        "the displayed SDK view is laid out and shares the evaluated context")
+            guard let native = reviewTouchIDHost(in: window) else { throw CheckFailure(message: "Missing embedded Touch ID view") }
+            try require(native.window === window && native.authenticationView.context === prompt.attempts[0].request.context,
+                        "the displayed SDK view shares the evaluated context")
+            try require(reviewTouchIDIsCenteredAndContained(native), "the native fingerprint fits the lock screen's Touch ID slot")
             try require(reviewNode(.button, named: "unlock.touch-id", in: window) == nil
                         && reviewNode(.button, named: "使用触控 ID 解锁", in: window) == nil
                         && reviewNode(.staticText, named: "使用触控 ID 解锁", in: window) != nil,
@@ -200,7 +200,7 @@ extension ReviewBoards {
             prompt.resolve(0, with: .failure(KeychainError.unavailable))
             _ = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
             inputs.isAvailable = false
-            try await waitFor("the availability loss is reflected in the hosted form") { touchIDHost(in: window) == nil }
+            try await waitFor("the availability loss is reflected in the hosted form") { reviewTouchIDHost(in: window) == nil }
             // Let SwiftUI apply the false availability before simulating a replacement sensor.
             try await Task.sleep(for: .milliseconds(150))
             inputs.isAvailable = true
@@ -263,7 +263,7 @@ extension ReviewBoards {
             try await waitFor("the vault policy is pending before an SSH approval") { prompt.attempts.count == 1 }
             let approval = Task { await ssh.request(MacSSHAgentChecks.panelApproval(locked: true)) }
             defer { approval.cancel(); ssh.reject() }
-            try await waitFor("SSH revokes the vault request before presenting") { touchIDHost(in: window) == nil }
+            try await waitFor("SSH revokes the vault request before presenting") { reviewTouchIDHost(in: window) == nil }
             try require(panel == nil && window.isKeyWindow, "SSH waits for cancellation without taking the vault window's focus")
             prompt.resolve(0, with: .success(()))
             try await waitFor("a cancelled vault request drains before presenting the approval") { panel != nil }
@@ -299,7 +299,7 @@ extension ReviewBoards {
             try await waitFor("the vault policy is pending before menu Touch ID") { prompt.attempts.count == 1 }
             let menu = try await reviewAX(.button, named: "使用触控 ID 解锁", in: window)
             try require(menu.accessibilityPerformPress?() == true, "request Touch ID from the menu bar")
-            try await waitFor("the menu first revokes the vault request") { touchIDHost(in: window) == nil }
+            try await waitFor("the menu first revokes the vault request") { reviewTouchIDHost(in: window) == nil }
             try require(await auth.biometricCalls.isEmpty && !menuRefreshed, "the menu waits for the current policy to drain")
             prompt.resolve(0, with: .success(()))
             try await waitFor("the explicit menu request completes") { menuRefreshed }
@@ -328,7 +328,7 @@ extension ReviewBoards {
             try await waitFor("the vault policy is pending before menu dismissal") { prompt.attempts.count == 1 }
             let menu = try await reviewAX(.button, named: "使用触控 ID 解锁", in: window)
             try require(menu.accessibilityPerformPress?() == true, "request menu Touch ID while the vault is waiting")
-            try await waitFor("the menu waits for the vault policy to drain") { touchIDHost(in: window) == nil }
+            try await waitFor("the menu waits for the vault policy to drain") { reviewTouchIDHost(in: window) == nil }
             visibility.showsMenu = false
             try await waitFor("the menu is gone before the previous operation resolves") {
                 reviewNode(.button, named: "使用触控 ID 解锁", in: window) == nil
@@ -369,10 +369,6 @@ extension ReviewBoards {
             try require(await auth.biometricCalls.count == outcomes.count, "the menu opens one system prompt per explicit action")
             try require(!(await auth.isUnlocked()), "neither a mismatch nor cancellation unlocks the vault")
         }
-    }
-
-    private func touchIDHost(in window: NSWindow) -> MacEmbeddedTouchID.Host? {
-        touchIDSubviews(in: window).compactMap { $0 as? MacEmbeddedTouchID.Host }.first
     }
 
     private func masterUnlockField(in window: NSWindow) -> NSSecureTextField? {
@@ -433,7 +429,7 @@ private struct ReviewTouchIDMenuHost<Content: View>: View {
     var body: some View { if inputs.showsMenu { content() } }
 }
 
-@MainActor private final class ReviewTouchIDPrompt {
+@MainActor final class ReviewTouchIDPrompt {
     struct Attempt {
         let request: MacTouchIDRequest
         let reason: String

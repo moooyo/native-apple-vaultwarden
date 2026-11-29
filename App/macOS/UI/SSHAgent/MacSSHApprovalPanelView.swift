@@ -207,7 +207,7 @@ struct MacSSHApprovalPanelView: View {
     private var touchID: some View {
         ZStack {
             if let request = model.touchIDRequest, request.isEmbedded {
-                MacEmbeddedTouchID(request: request, controlSize: .regular, onReady: model.touchIDViewDidAttach)
+                MacEmbeddedTouchID(request: request, controlSize: .small, onReady: model.touchIDViewDidAttach)
                     .id(ObjectIdentifier(request))
             } else if model.phase == .approved {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(Color.accentColor)
@@ -215,7 +215,8 @@ struct MacSSHApprovalPanelView: View {
                 ProgressView()
             }
         }
-        .frame(width: 40, height: 40)
+        .frame(minWidth: 40, minHeight: 40)
+        .fixedSize()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
