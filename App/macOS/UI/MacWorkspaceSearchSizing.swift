@@ -13,11 +13,10 @@ struct MacWorkspaceSearchSizing: NSViewRepresentable {
 
     final class SizingView: NSView {
         var trailingActions = false
-        private weak var searchItem: NSSearchToolbarItem?
+        private static let preferredSearchWidth: CGFloat = 210
         private weak var searchField: NSSearchField?
         private var searchWidth: NSLayoutConstraint?
         private var updateScheduled = false
-        private var hasRoom = false
 
         override var isFlipped: Bool { true }
 
@@ -34,16 +33,6 @@ struct MacWorkspaceSearchSizing: NSViewRepresentable {
                 center.addObserver(self, selector: #selector(toolbarChanged(_:)), name: name, object: nil)
             }
             scheduleUpdate()
-        }
-
-        override func layout() {
-            super.layout()
-            // Four detail actions and their group spacing also need room before we reserve 210 points.
-            let fits = bounds.width >= 400
-            if fits != hasRoom {
-                hasRoom = fits
-                scheduleUpdate()
-            }
         }
 
         @objc private func toolbarChanged(_ notification: Notification) {
@@ -64,9 +53,8 @@ struct MacWorkspaceSearchSizing: NSViewRepresentable {
         private func updateSearchField() {
             let toolbar = window?.toolbar
             let item = toolbar?.items.lazy.compactMap { $0 as? NSSearchToolbarItem }.first
-            if let item, item !== searchItem || item.preferredWidthForSearchField != 210 {
-                item.preferredWidthForSearchField = 210
-                searchItem = item
+            if let item, item.preferredWidthForSearchField != Self.preferredSearchWidth {
+                item.preferredWidthForSearchField = Self.preferredSearchWidth
             }
             // SwiftUI inserts a spring immediately before native search. This detail
             // column already declares a leading spring; keeping both splits the controls.
@@ -78,13 +66,13 @@ struct MacWorkspaceSearchSizing: NSViewRepresentable {
                 toolbar.removeItem(at: index - 1)
             }
             let field = item?.searchField
-            if field !== searchField || searchWidth == nil {
-                searchWidth?.isActive = false
-                searchField = field
-                searchWidth = field?.widthAnchor.constraint(equalToConstant: 210)
-                searchWidth?.priority = .defaultHigh
-            }
-            if searchWidth?.isActive != hasRoom { searchWidth?.isActive = hasRoom }
+            guard field !== searchField || searchWidth == nil else { return }
+            searchWidth?.isActive = false
+            searchField = field
+            // Cap the field without preventing AppKit from shrinking it as the detail column narrows.
+            searchWidth = field?.widthAnchor.constraint(lessThanOrEqualToConstant: Self.preferredSearchWidth)
+            searchWidth?.priority = .defaultHigh
+            searchWidth?.isActive = true
         }
     }
 }

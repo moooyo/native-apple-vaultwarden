@@ -12,7 +12,7 @@ extension ReviewBoards {
         let dark = WindowRenderer(directory: FileManager.default.temporaryDirectory, dark: true)
         try await checkPasswordFit(using: dark, reduceMotion: true)
         try await checkDetailCopy(using: renderer)
-        print("Mac workspace: per-column toolbar, credential grouping, actual password fit, hover and keyboard reveal, Reduced Motion, and detail copy passed.")
+        print("Mac workspace: per-column toolbar and resize stability, credential grouping, actual password fit, hover and keyboard reveal, Reduced Motion, and detail copy passed.")
     }
 
     private func checkWorkspaceToolbar(using renderer: WindowRenderer) async throws {
@@ -40,15 +40,7 @@ extension ReviewBoards {
             try await waitFor("the native search control uses the 210-point field") {
                 search.preferredWidthForSearchField == 210 && abs(search.searchField.frame.width - 210) <= 1
             }
-            // Measure neighboring controls, not just their order in NSToolbar.items.
-            guard let info = reviewNode(.button, named: "mac.detail.info", in: window)
-                ?? reviewNode(.button, named: "条目信息", in: window),
-                  let infoFrame = info.accessibilityFrame?(), infoFrame.width > 0,
-                  let searchFrame = search.searchField.superview?.convert(search.searchField.frame, to: nil) else {
-                throw CheckFailure(message: "Missing measurable detail toolbar controls")
-            }
-            let gap = window.convertToScreen(searchFrame).minX - infoFrame.maxX
-            try require((0...44).contains(gap), "detail actions and search are adjacent at the trailing edge (gap \(gap))")
+            try await checkWorkspaceToolbarResize(in: window, search: search)
             try require(search.searchField.placeholderString == "搜索", "only the localized search prompt is displayed")
             try require(window.title == "全部条目", "the list category remains the native navigation title")
             try require(reviewNode(.staticText, named: nil, in: window) {
@@ -74,6 +66,50 @@ extension ReviewBoards {
             }
             try require(window.frame.width == 850, "the workspace toolbar does not enlarge the minimum window")
         }
+    }
+
+    private func checkWorkspaceToolbarResize(in window: NSWindow, search: NSSearchToolbarItem) async throws {
+        let initialFrame = window.frame
+        let minimumWidth = MacWindowSize.vaultMinimum.width
+        let shrinking = Array(stride(from: initialFrame.width - 5, to: minimumWidth, by: -5)) + [minimumWidth]
+        let widths = shrinking + shrinking.dropLast().reversed() + [initialFrame.width]
+        let initial = try measureWorkspaceToolbar(in: window, search: search)
+        var previous = initial
+        var previousWidth = initialFrame.width
+        for width in widths {
+            var frame = initialFrame
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+            window.contentView?.superview?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+            let measured = try measureWorkspaceToolbar(in: window, search: search)
+            let step = width - previousWidth
+            // Allow one point for rounding, but never let shrinking the window grow the search field or shove the buttons left.
+            let expected = (min(0, step) - 1)...(max(0, step) + 1)
+            try require(expected.contains(measured.searchWidth - previous.searchWidth)
+                        && expected.contains(measured.infoInset - previous.infoInset),
+                        "detail toolbar jumps at width \(width): search \(previous.searchWidth) → \(measured.searchWidth), info inset \(previous.infoInset) → \(measured.infoInset)")
+            previous = measured
+            previousWidth = width
+        }
+        try require(abs(previous.searchWidth - initial.searchWidth) <= 1 && abs(previous.infoInset - initial.infoInset) <= 1,
+                    "restoring the window width restores the toolbar geometry")
+    }
+
+    private func measureWorkspaceToolbar(in window: NSWindow, search: NSSearchToolbarItem) throws -> (searchWidth: CGFloat, infoInset: CGFloat) {
+        // Measure the on-screen frames and visible items, not just their order in NSToolbar.items.
+        guard let info = reviewNode(.button, named: "mac.detail.info", in: window)
+            ?? reviewNode(.button, named: "条目信息", in: window),
+              let infoFrame = info.accessibilityFrame?(), !infoFrame.isEmpty,
+              let searchFrame = search.searchField.superview?.convert(search.searchField.frame, to: nil), !searchFrame.isEmpty else {
+            throw CheckFailure(message: "Missing measurable detail toolbar controls at width \(window.frame.width)")
+        }
+        let visible = window.toolbar?.visibleItems ?? []
+        try require(visible.contains { $0 === search } && Set(["编辑条目", "归档", "移到回收站", "条目信息"]).isSubset(of: visible.map(\.label)),
+                    "search and all detail actions are visible at width \(window.frame.width)")
+        let gap = window.convertToScreen(searchFrame).minX - infoFrame.maxX
+        try require((0...44).contains(gap), "detail actions and search are adjacent at the trailing edge (gap \(gap))")
+        return (searchFrame.width, window.frame.maxX - infoFrame.maxX)
     }
 
     private func checkCollectionToolbars(using renderer: WindowRenderer) async throws {
