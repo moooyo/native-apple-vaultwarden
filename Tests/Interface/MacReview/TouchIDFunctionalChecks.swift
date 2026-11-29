@@ -52,10 +52,13 @@ extension ReviewBoards {
         await service.lock()
         try await checkAutomaticTouchID(using: renderer, auth: service)
         try await checkTouchIDPasswordRace(using: renderer, auth: service)
+        try await checkTouchIDAvailabilityRecovery(using: renderer, auth: service)
         try await checkTouchIDFallback(using: renderer, auth: service)
         try await checkTouchIDYieldsToSSH(using: renderer, auth: service)
         try await checkTouchIDYieldsToMenu(using: renderer)
-        print("Touch ID: passive glyph, foreground gating, commit timing, stale results, password entry, retry, fallback, SSH and menu handoffs, and Settings passed.")
+        try await checkDismissedMenuDoesNotPrompt(using: renderer)
+        try await checkMenuTouchIDOutcomes(using: renderer)
+        print("Touch ID: passive glyph, foreground gating, commit timing, stale results, password entry, retry, fallback, SSH and menu handoffs, menu feedback, and Settings passed.")
     }
 
     private func checkAutomaticTouchID(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
@@ -182,8 +185,33 @@ extension ReviewBoards {
         }
     }
 
+    private func checkTouchIDAvailabilityRecovery(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
+        let prompt = ReviewTouchIDPrompt()
+        let inputs = ReviewTouchIDInputs()
+        var unlocks = 0
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            ReviewTouchIDAvailabilityHost(inputs: inputs) {
+                MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: prompt.authenticate,
+                              isApplicationActive: { true }) { unlocks += 1 }
+            }
+        } perform: { window in
+            defer { prompt.finish() }
+            try await waitFor("Touch ID awaits a finger while available") { prompt.attempts.count == 1 }
+            prompt.resolve(0, with: .failure(KeychainError.unavailable))
+            _ = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
+            inputs.isAvailable = false
+            try await waitFor("the availability loss is reflected in the hosted form") { touchIDHost(in: window) == nil }
+            // Let SwiftUI apply the false availability before simulating a replacement sensor.
+            try await Task.sleep(for: .milliseconds(150))
+            inputs.isAvailable = true
+            try await waitFor("a recovered sensor rearms in a still-key lock window") { prompt.attempts.count == 2 }
+            try require(prompt.attempts[0].request !== prompt.attempts[1].request && unlocks == 0,
+                        "a transient outage recovers without approving or reusing the failed context")
+        }
+    }
+
     private func checkTouchIDFallback(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
-        for (error, expected) in [(KeychainError.authenticationFailed, [true, true]), (.userCanceled, [true]),
+        for (error, expected) in [(KeychainError.authenticationFailed, [true, true, true]), (.userCanceled, [true]),
                                   (.unavailable, [true]), (.passwordFallback, [true])] {
             var attempts = [MacTouchIDRequest]()
             try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
@@ -280,6 +308,69 @@ extension ReviewBoards {
         }
     }
 
+    private func checkDismissedMenuDoesNotPrompt(using renderer: WindowRenderer) async throws {
+        let auth = FakeAuthService(email: "menu-dismiss@example.invalid")
+        let prompt = ReviewTouchIDPrompt()
+        let coordinator = MacUnlockTouchIDCoordinator()
+        let visibility = ReviewTouchIDInputs()
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            HStack {
+                MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: prompt.authenticate,
+                              touchIDCoordinator: coordinator, isApplicationActive: { true }) {}
+                ReviewTouchIDMenuHost(inputs: visibility) {
+                    MenuBarContent(auth: auth, vault: FakeVaultService(), phase: .unlock,
+                                   biometricsEnabled: true, windowTouchID: coordinator)
+                }
+            }
+            .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            defer { prompt.finish() }
+            try await waitFor("the vault policy is pending before menu dismissal") { prompt.attempts.count == 1 }
+            let menu = try await reviewAX(.button, named: "使用触控 ID 解锁", in: window)
+            try require(menu.accessibilityPerformPress?() == true, "request menu Touch ID while the vault is waiting")
+            try await waitFor("the menu waits for the vault policy to drain") { touchIDHost(in: window) == nil }
+            visibility.showsMenu = false
+            try await waitFor("the menu is gone before the previous operation resolves") {
+                reviewNode(.button, named: "使用触控 ID 解锁", in: window) == nil
+            }
+            prompt.resolve(0, with: .success(()))
+            try await waitFor("the remaining lock window resumes its own evaluation") { prompt.attempts.count == 2 }
+            try require(await auth.biometricCalls.isEmpty && prompt.completions[0] == true,
+                        "a dismissed menu cannot launch a new system prompt or consume a late result")
+        }
+    }
+
+    private func checkMenuTouchIDOutcomes(using renderer: WindowRenderer) async throws {
+        let auth = FakeAuthService(email: "menu-feedback@example.invalid")
+        var refreshed = 0
+        try await renderer.inspect(width: 380, height: 560) {
+            MenuBarContent(auth: auth, vault: FakeVaultService(), phase: .unlock, biometricsEnabled: true,
+                           onRefresh: { refreshed += 1 })
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            let outcomes: [(KeychainError, String?)] = [
+                (.authenticationFailed, "触控 ID 未能识别你的指纹。"),
+                (.userCanceled, nil),
+                (.unavailable, "触控 ID 暂不可用，请使用主密码。")
+            ]
+            for (index, outcome) in outcomes.enumerated() {
+                await auth.setUnlockBiometricsError(outcome.0)
+                let button = try await reviewAX(.button, named: "使用触控 ID 解锁", in: window)
+                try require(button.accessibilityPerformPress?() == true, "start the system Touch ID action")
+                try await waitFor("menu Touch ID outcome finishes") { refreshed == index + 1 }
+                if let message = outcome.1 {
+                    _ = try await reviewAX(.staticText, named: message, in: window)
+                } else {
+                    try require(reviewNode(.staticText, named: "触控 ID 未能识别你的指纹。", in: window) == nil
+                                && reviewNode(.staticText, named: "验证失败，请检查输入后重试。", in: window) == nil,
+                                "user cancellation is silent and clears the previous biometric error")
+                }
+            }
+            try require(await auth.biometricCalls.count == outcomes.count, "the menu opens one system prompt per explicit action")
+            try require(!(await auth.isUnlocked()), "neither a mismatch nor cancellation unlocks the vault")
+        }
+    }
+
     private func touchIDHost(in window: NSWindow) -> MacEmbeddedTouchID.Host? {
         touchIDSubviews(in: window).compactMap { $0 as? MacEmbeddedTouchID.Host }.first
     }
@@ -321,6 +412,25 @@ extension ReviewBoards {
         }
         return views
     }
+}
+
+@MainActor @Observable private final class ReviewTouchIDInputs {
+    var showsMenu = true
+    var isAvailable = true
+}
+
+private struct ReviewTouchIDAvailabilityHost<Content: View>: View {
+    let inputs: ReviewTouchIDInputs
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content().environment(\.macTouchIDAvailabilityOverride, inputs.isAvailable) }
+}
+
+private struct ReviewTouchIDMenuHost<Content: View>: View {
+    let inputs: ReviewTouchIDInputs
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { if inputs.showsMenu { content() } }
 }
 
 @MainActor private final class ReviewTouchIDPrompt {

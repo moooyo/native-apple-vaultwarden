@@ -52,7 +52,9 @@
 "Unlock" = "解锁";
 "Unlocking…" = "正在解锁…";
 "Unlocked" = "已解锁";
-"Try Again" = "再试一次";
+"Try Touch ID Again" = "请再按一次触控 ID";
+"Touch ID didn’t recognize your fingerprint." = "触控 ID 未能识别你的指纹。";
+"Touch ID is unavailable. Use your master password." = "触控 ID 暂不可用，请使用主密码。";
 "Signing out…" = "正在退出登录…";
 "The master password is incorrect." = "主密码不正确";
 "OpenVault could not unlock the vault. Try again." = "无法解锁保险库，请重试。";

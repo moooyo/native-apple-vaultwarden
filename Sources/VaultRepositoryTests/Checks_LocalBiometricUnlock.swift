@@ -62,11 +62,11 @@ func checkLocalBiometricUnlock(_ runner: inout TestRunner) async {
         runner.expect(try await coldStore.localBiometricEnvelope(accountID: activeSession.accountID, sessionID: activeSession.id), requests.first?.envelope,
                       "standalone Touch ID: the request uses the envelope stored for the exact session")
 
-        for failure: KeychainError in [.unavailable, .userCanceled] {
+        for failure: KeychainError in [.unavailable, .userCanceled, .authenticationFailed, .passwordFallback] {
             await cold.auth.lock()
             wrapper.setUnwrapError(failure)
             let requestCount = wrapper.unwrapRequests.count
-            await runner.expectThrowsAsync("standalone Touch ID: \(failure) cannot unlock") {
+            await runner.expectThrowsErrorAsync(failure, "standalone Touch ID: preserve \(failure) for the menu bar") {
                 try await cold.auth.unlockWithBiometrics(reason: "Failed unlock")
             }
             runner.expect(wrapper.unwrapRequests.count, requestCount + 1, "standalone Touch ID: unlock exercises \(failure) from the wrapper")

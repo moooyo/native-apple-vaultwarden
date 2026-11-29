@@ -99,7 +99,9 @@
 "Unlock" = "Unlock";
 "Unlocking…" = "Unlocking…";
 "Unlocked" = "Unlocked";
-"Try Again" = "Try Again";
+"Try Touch ID Again" = "Try Touch ID Again";
+"Touch ID didn’t recognize your fingerprint." = "Touch ID didn’t recognize your fingerprint.";
+"Touch ID is unavailable. Use your master password." = "Touch ID is unavailable. Use your master password.";
 "Signing out…" = "Signing out…";
 "The master password is incorrect." = "The master password is incorrect.";
 "OpenVault could not unlock the vault. Try again." = "OpenVault could not unlock the vault. Try again.";

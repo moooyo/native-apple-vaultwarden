@@ -1064,8 +1064,7 @@ public actor AuthRepository {
         }
         let policyGeneration = biometricPolicyGeneration
         guard let wrapper = localBiometrics, let envelope = try await localBiometricEnvelope(for: identity) else {
-            if fallbackTitle != nil { throw KeychainError.unavailable }
-            throw RepositoryError.authenticationFailed
+            throw KeychainError.unavailable
         }
         try requireLocalBiometricSession(identity, lease: lease, policyGeneration: policyGeneration)
         guard localBiometricPrompt == nil, localBiometricPolicyChange == nil else {
@@ -1090,9 +1089,13 @@ public actor AuthRepository {
                 prompt.task.cancel()
             }
         } catch {
-            // Mac presentation needs to distinguish an incompatible embedded view from
-            // cancellation or failed verification. The generic biometric entry keeps its existing mapping.
-            if fallbackTitle != nil { throw error }
+            // The local Mac vault presents cancellation, mismatch, and password fallback differently.
+            // Preserve those outcomes for both the window and the menu bar, without surfacing raw errors.
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            if let error = error as? KeychainError { throw error }
+            #if os(macOS)
+            if error is MacTouchIDRequest.IncompatiblePresentation { throw error }
+            #endif
             throw RepositoryError.authenticationFailed
         }
         try await loginCommitCoordinator.withLock {

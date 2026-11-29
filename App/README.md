@@ -41,15 +41,18 @@ you can unlock the cached vault without waiting for the server. Sync renews a mi
 access token before sending vault requests. On a Mac with Touch ID set up, unlock with the master
 password and turn on **Unlock with Touch ID** in **Settings → Security**.
 In the active lock window, rest your finger on the Touch ID sensor; the fingerprint on the
-screen is a status indicator, not a button. You can also start typing your master password.
-The menu bar offers a separate unlock action. The setting survives an OpenVault restart for
-the current saved session, but does not apply to future sign-ins.
+screen is a status indicator, not a button. After a mismatch, touch the sensor again. The lock
+window automatically retries up to twice per foreground visit, then offers the master password.
+You can also start typing your master password while Touch ID is waiting. The menu bar has a
+separate action that opens the macOS Touch ID dialog; cancelling the dialog is silent.
 
+The setting survives an OpenVault restart for the current saved session, not future sign-ins.
 Touch ID uses a Secure Enclave key restricted to the current fingerprint enrollment. Only the
 wrapped vault key and the hardware key's opaque representation are saved in the encrypted database;
 neither the master password nor an unwrapped vault key is saved. No Apple Developer account or
-extra Keychain entry is required. If Touch ID becomes unavailable or you change the enrolled
-fingerprints, unlock with the master password and set up Touch ID again.
+extra Keychain entry is required. If Touch ID is temporarily unavailable, use your master password.
+After changing your enrolled fingerprints, unlock with your master password and turn Touch ID off
+and back on in Settings → Security to enroll again.
 
 If upgrading from a build that stored the session in separate Keychain entries, sign in online
 once using the same account and server URL. The database key, existing vault cache and pending

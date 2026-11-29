@@ -27,7 +27,7 @@ struct MenuBarContent: View {
     @State private var readState = MenuReadState.loading
     @State private var snapshotSession: AccountSessionLease?
     @State private var panelVisible = false
-    @State private var isStartingTouchID = false
+    @State private var touchIDTask: Task<Void, Never>?
     @State private var touchIDAvailable = false
     @State private var masterFocused = false
     @State private var query = ""
@@ -93,7 +93,13 @@ struct MenuBarContent: View {
             do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
             receipt = nil
         }
-        .onDisappear { panelVisible = false; clearContent() }
+        .onDisappear {
+            panelVisible = false
+            clearContent()
+        }
+        .onChange(of: biometricsEnabled) { _, enabled in
+            if !enabled { touchIDTask?.cancel() }
+        }
     }
 
     private var unlockedContent: some View {
@@ -151,7 +157,7 @@ struct MenuBarContent: View {
 
     private var lockedContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let message = unlockModel.errorMessage {
+            if let message = unlockMessage {
                 Label(MacLocalization.text(message, locale: locale), systemImage: "exclamationmark.triangle").font(.callout)
             }
             HStack {
@@ -169,8 +175,16 @@ struct MenuBarContent: View {
             Divider()
             openVaultButton
         }
-        .disabled(isStartingTouchID || unlockModel.state == .unlocking)
+        .disabled(touchIDTask != nil || unlockModel.state == .unlocking)
         .modifier(MacTouchIDAvailability(isAvailable: $touchIDAvailable, enabled: biometricsEnabled))
+    }
+
+    private var unlockMessage: String? {
+        switch unlockModel.state {
+        case .biometricFailed: "Touch ID didn’t recognize your fingerprint."
+        case .biometricUnavailable: "Touch ID is unavailable. Use your master password."
+        default: unlockModel.errorMessage
+        }
     }
 
     private var openVaultButton: some View {
@@ -196,23 +210,26 @@ struct MenuBarContent: View {
     }
 
     private func unlockWithTouchID() {
-        guard !isStartingTouchID, unlockModel.state != .unlocking else { return }
-        isStartingTouchID = true
+        guard touchIDTask == nil, unlockModel.state != .unlocking, panelVisible, phase() == .unlock,
+              biometricsEnabled, touchIDAvailable else { return }
+        let model = unlockModel
         onCredentialActivity()
-        Task {
+        touchIDTask = Task {
             await windowTouchID?.pause()
             defer {
                 windowTouchID?.resume()
-                isStartingTouchID = false
+                touchIDTask = nil
             }
-            guard phase() == .unlock, !Task.isCancelled else { return }
-            await unlockModel.unlockWithBiometrics(reason: MacLocalization.text("Unlock OpenVault with Touch ID", locale: locale))
-            await onRefresh()
+            // Do not open a new dialog for a menu panel dismissed while the window's request drains.
+            guard !Task.isCancelled, panelVisible, phase() == .unlock, unlockModel === model else { return }
+            await model.unlockWithBiometrics(reason: MacLocalization.text("Unlock OpenVault with Touch ID", locale: locale))
+            // Once presented, the system dialog owns the interaction and its Cancel action.
+            if !Task.isCancelled { await onRefresh() }
         }
     }
 
     private func unlock() {
-        guard !unlockModel.password.isEmpty, unlockModel.state != .unlocking else { return }
+        guard touchIDTask == nil, !unlockModel.password.isEmpty, unlockModel.state != .unlocking else { return }
         onCredentialActivity()
         Task {
             await unlockModel.unlockWithPassword()

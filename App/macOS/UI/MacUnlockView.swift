@@ -29,7 +29,7 @@ struct MacUnlockView: View {
     @State private var windowActivity = MacUnlockWindowActivity.State.detached
     @State private var touchIDAvailable = false
     @State private var touchIDRequest: MacTouchIDRequest?
-    @State private var canRetryAutomatically = true
+    @State private var touchIDRetriesLeft = 2
     @State private var offeredSystemFallback = false
     @State private var committingTouchID = false
     @State private var touchIDTask: Task<Void, Never>?
@@ -92,8 +92,13 @@ struct MacUnlockView: View {
         }
         .modifier(MacTouchIDAvailability(isAvailable: $touchIDAvailable, enabled: biometricsEnabled))
         .onChange(of: touchIDAvailable) { _, available in
-            if available { armTouchID() }
-            else { pauseTouchID() }
+            if available {
+                // A real sensor availability change may recover an earlier outage.
+                if phase == .passwordRequired, touchIDRetriesLeft > 0, !offeredSystemFallback { phase = .idle }
+                armTouchID()
+            } else {
+                pauseTouchID()
+            }
         }
         .onChange(of: confirmingLogout) { _, presented in
             if !presented { armTouchID() }
@@ -164,7 +169,7 @@ struct MacUnlockView: View {
         case .touchID where committingTouchID: "Unlocking…"
         case .idle, .touchID: offersTouchID ? "Unlock with Touch ID" : "Use Master Password"
         case .deriving: "Unlocking…"
-        case .retryTouchID: "Try Again"
+        case .retryTouchID: "Try Touch ID Again"
         case .passwordRequired: "Use Master Password"
         case .unlocked: "Unlocked"
         case .signingOut: "Signing out…"
@@ -242,7 +247,7 @@ struct MacUnlockView: View {
         switch activity {
         case .active:
             if previousActivity != .covered {
-                canRetryAutomatically = true
+                touchIDRetriesLeft = 2
                 offeredSystemFallback = false
                 if phase == .passwordRequired { phase = .idle }
             }
@@ -325,12 +330,12 @@ struct MacUnlockView: View {
 
     private func touchIDFailed(_ error: Error) async {
         let retry = error as? KeychainError == .authenticationFailed && touchIDRequest?.isEmbedded == true
-            && canRetryAutomatically && windowActivity == .active
+            && touchIDRetriesLeft > 0 && windowActivity == .active
         phase = retry ? .retryTouchID : .passwordRequired
         releaseTouchIDCommit()
         if retry {
-            canRetryAutomatically = false
-            AccessibilityNotification.Announcement(text("Try Again")).post()
+            touchIDRetriesLeft -= 1
+            AccessibilityNotification.Announcement(text("Try Touch ID Again")).post()
             // Let the native failure animation finish, but never loop indefinitely on policy errors.
             do { try await Task.sleep(for: reduceMotion ? .milliseconds(200) : .milliseconds(500)) }
             catch { return }
@@ -549,20 +554,46 @@ struct MacTouchIDAvailability: ViewModifier {
     var enabled = true
     @Environment(\.appearsActive) private var appearsActive
     @Environment(\.macTouchIDAvailabilityOverride) private var availabilityOverride
+    @State private var observer: MacTouchIDAvailabilityObserver?
 
     func body(content: Content) -> some View {
         content
-            .onAppear(perform: refresh)
-            .onChange(of: enabled) { _, _ in refresh() }
+            .onAppear(perform: observe)
+            .onChange(of: enabled) { _, _ in observe() }
+            .onChange(of: availabilityOverride) { _, _ in observe() }
             .onChange(of: appearsActive) { _, active in if active { refresh() } }
+            .onDisappear { observer = nil }
+    }
+
+    private func observe() {
+        observer = nil
+        if enabled, availabilityOverride == nil {
+            observer = MacTouchIDAvailabilityObserver { [availability = $isAvailable] in
+                availability.wrappedValue = MacTouchIDRequest.isAvailable
+            }
+        }
+        refresh()
     }
 
     private func refresh() {
         guard enabled else { isAvailable = false; return }
-        if let availabilityOverride { isAvailable = availabilityOverride; return }
-        let context = LAContext()
-        isAvailable = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
-            && context.biometryType == .touchID
+        isAvailable = availabilityOverride ?? MacTouchIDRequest.isAvailable
+    }
+}
+
+/// Recheck when macOS reports a sensor, enrollment, or lockout change, even if a window stays key.
+/// The observer has no mutable state and dispatches its callback to the main actor.
+private final class MacTouchIDAvailabilityObserver: NSObject, LAEnvironment.Observer, @unchecked Sendable {
+    private let refresh: @MainActor @Sendable () -> Void
+
+    init(refresh: @escaping @MainActor @Sendable () -> Void) {
+        self.refresh = refresh
+        super.init()
+        LAEnvironment.currentUser.addObserver(self)
+    }
+
+    func environment(_ environment: LAEnvironment, stateDidChangeFromOldState oldState: LAEnvironment.State) {
+        Task { @MainActor [weak self] in self?.refresh() }
     }
 }
 
