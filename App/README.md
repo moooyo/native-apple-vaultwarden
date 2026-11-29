@@ -78,8 +78,11 @@ icons keep the local badge; Vaultwarden can also return its own fallback image.
 With full Xcode and XcodeGen available, run the [packaging command](../Scripts/package-macos.sh)
 from a checkout with no tracked changes. It builds the `OpenVault` Release scheme for arm64 from
 `HEAD` in a temporary directory, verifies the ZIP after extraction, and never installs or launches it.
-The script uses `/Applications/Xcode.app` unless `DEVELOPER_DIR` is set. The output defaults to
-`build/releases/`; use `--output-dir DIR` to choose another directory. An existing ZIP is never overwritten.
+The script uses `/Applications/Xcode.app` unless `DEVELOPER_DIR` is set, and ignores
+`XCODE_XCCONFIG_FILE` so that release settings come from the committed project. The output
+defaults to `build/releases/`; use `--output-dir DIR` to choose another directory on a filesystem
+that supports hard links, such as APFS. The script checks this before building so it can publish
+the verified ZIP without overwriting an existing file.
 
 ```sh
 ./Scripts/package-macos.sh               # ad hoc; no local signing material is needed
@@ -107,12 +110,13 @@ of source control and release archives. Reuse the same identity for subsequent l
 Both ZIP variants retain Hardened Runtime, the app and helper sandbox entitlements, the library
 load constraint, and Zetetic's SQLCipher signature.
 
-Switching from ad hoc signing can prompt once to reauthorize the existing database key. Before
-switching, keep the old app and a backup of the encrypted database; quit the app and replace it at
-the same path without resetting the container or deleting the Keychain entry. Use `--self-signed`
-with the same certificate for later updates. A stable signature can preserve authorization across
-updates but cannot unlock a locked login Keychain. These self-signed ZIPs are for local use, not
-a substitute for Developer ID and notarization for public macOS distribution.
+Switching from ad hoc signing can prompt once to reauthorize the existing database key. First quit
+OpenVault completely; closing its window may leave it running. Keep the old app and back up the
+encrypted database directory, including any `-wal` and `-shm` files, before replacing the app at the
+same path. Do not reset the container or delete the Keychain entry. Use `--self-signed` with the
+same certificate for later updates. A stable signature can preserve authorization across updates
+but cannot unlock a locked login Keychain. These self-signed ZIPs are for local use, not a
+substitute for Developer ID and notarization for public macOS distribution.
 
 ## Mac desktop settings
 

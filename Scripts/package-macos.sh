@@ -33,6 +33,8 @@ done
 [[ "$mode" == self-signed || -z "$signing_dir" ]] || fail '--signing-dir requires --self-signed.'
 [[ "$(/usr/bin/uname -s)" == Darwin ]] || fail 'This command requires macOS and full Xcode.'
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+# This Xcode override takes precedence over the committed signing and build settings.
+unset XCODE_XCCONFIG_FILE
 command -v xcodegen >/dev/null || fail 'Install XcodeGen and put xcodegen on PATH.'
 
 app_id=dev.moooyo.tessera.local
@@ -41,20 +43,30 @@ app_requirement=
 helper_requirement=
 if [[ "$mode" == self-signed ]]; then
     signing_dir=${signing_dir:-"$HOME/Library/Application Support/OpenVault Signing"}
+    signing_dir=$(CDPATH= cd -- "$signing_dir" && pwd -P) ||
+        fail 'The signing directory does not exist or is not accessible.'
     source_keychain="$signing_dir/OpenVault Local Signing.keychain"
     pin_file="$signing_dir/Production Designated Requirement.txt"
     [[ -f "$source_keychain" && -r "$source_keychain" && -f "$pin_file" && -r "$pin_file" ]] ||
         fail "The existing signing keychain and production designated requirement are required in $signing_dir."
-    # Accept only the stable leaf-pinned requirement, not a build-specific cdhash or a name match.
+    # Normalize syntax without dropping predicates or changing the saved requirement's order.
     saved_requirement=$(<"$pin_file")
-    [[ "$saved_requirement" =~ ^"designated => identifier \"$app_id\" and certificate leaf = H\""([0-9A-Fa-f]{40})\"$ ]] ||
-        fail 'The saved production designated requirement must pin the OpenVault bundle ID and its signing certificate.'
-    certificate=$(printf '%s' "${BASH_REMATCH[1]}" | /usr/bin/tr 'A-F' 'a-f')
+    saved_requirement=$(/usr/bin/csreq -r "=$saved_requirement" -t) ||
+        fail 'Could not parse the saved production designated requirement.'
+    leaf_pattern='certificate leaf = H"([0-9a-f]{40})"'
+    identifier_clause="identifier \"$app_id\""
+    if [[ "$saved_requirement" =~ ^"designated => $identifier_clause and "$leaf_pattern$ ]]; then
+        certificate=${BASH_REMATCH[1]}
+    elif [[ "$saved_requirement" =~ ^"designated => "$leaf_pattern" and $identifier_clause"$ ]]; then
+        certificate=${BASH_REMATCH[1]}
+    else
+        fail 'The saved production designated requirement must pin only the OpenVault bundle ID and its signing certificate.'
+    fi
     identities=$(/usr/bin/security find-identity -p codesigning "$source_keychain") ||
         fail 'Could not inspect the dedicated signing keychain.'
     /usr/bin/grep -Eiq "^[[:space:]]*[0-9]+\) $certificate " <<< "$identities" ||
         fail 'The dedicated signing keychain does not contain the pinned signing identity.'
-    app_requirement="identifier \"$app_id\" and certificate leaf = H\"$certificate\""
+    app_requirement=${saved_requirement#'designated => '}
     helper_requirement="identifier \"$helper_id\" and certificate leaf = H\"$certificate\""
     [[ -t 0 ]] || fail 'Run --self-signed in a terminal to unlock the dedicated signing keychain.'
 fi
@@ -67,7 +79,7 @@ short_revision=$(git -C "$repo" rev-parse --short "$revision")
 archive="OpenVault-$short_revision-macOS-arm64-$mode.zip"
 output_dir=${output_dir:-"$repo/build/releases"}
 mkdir -p -- "$output_dir"
-output_dir=$(cd -- "$output_dir" && pwd -P)
+output_dir=$(CDPATH= cd -- "$output_dir" && pwd -P)
 [[ ! -e "$output_dir/$archive" && ! -L "$output_dir/$archive" ]] ||
     fail "Refusing to overwrite $output_dir/$archive. Choose another --output-dir."
 
@@ -85,6 +97,12 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+output_stage=$(/usr/bin/mktemp -d "$output_dir/.openvault-release.XXXXXX")
+# Test the no-overwrite publication mechanism before spending time building.
+: > "$output_stage/.probe"
+/bin/ln "$output_stage/.probe" "$output_stage/.probe-link" ||
+    fail 'The output directory must be on a filesystem that supports hard links. Choose another --output-dir.'
 
 source_dir="$work/source"
 project="$source_dir/Tessera.xcodeproj"
@@ -146,7 +164,6 @@ verify_code() {
 }
 
 printf 'Verifying the packaged app, helper and SQLCipher signatures...\n'
-output_stage=$(/usr/bin/mktemp -d "$output_dir/.openvault-release.XXXXXX")
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$output_stage/$archive"
 mkdir "$work/unpacked"
 /usr/bin/ditto -x -k "$output_stage/$archive" "$work/unpacked"
@@ -165,5 +182,5 @@ verify_code "$helper" "$helper_id" "$helper_entitlements" "$helper_requirement"
     "$app/Contents/Frameworks/SQLCipher.framework"
 
 # Link into the directory so even a concurrent run cannot overwrite the destination.
-/bin/ln -h "$output_stage/$archive" "$output_dir/" || fail 'Could not save the verified ZIP. Use a new destination on a local volume.'
+/bin/ln -h "$output_stage/$archive" "$output_dir/" || fail 'Could not save the verified ZIP without overwriting an existing file.'
 printf 'Verified ZIP: %s/%s\n' "$output_dir" "$archive"
