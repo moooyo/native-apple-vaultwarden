@@ -54,7 +54,8 @@ final class MacSSHAgentController: NSObject {
          present: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() },
          socketPath: @escaping () -> String = MacSSHAgentSocket.defaultPath,
          bitwardenDMGPath: @escaping () -> String? = MacSSHAgentSocket.bitwardenDMGPath,
-         canOperate: @escaping @MainActor () -> Bool = MacSSHAgentController.canUseConsole) {
+         canOperate: @escaping @MainActor () -> Bool = MacSSHAgentController.canUseConsole,
+         windowTouchID: MacUnlockTouchIDCoordinator? = nil) {
         let consoleGate = ConsoleGate(isUsable: canOperate)
         self.consoleGate = consoleGate
         self.defaults = defaults
@@ -64,7 +65,8 @@ final class MacSSHAgentController: NSObject {
         enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
         policy = defaults.string(forKey: Self.policyKey).flatMap(MacSSHAgentPolicy.init(rawValue:)) ?? .askEveryTime
         socketMode = defaults.string(forKey: Self.socketModeKey).flatMap(MacSSHAgentSocketMode.init(rawValue:)) ?? .openVault
-        let prompt = MacSSHAgentPrompt(authenticate: authenticate, touchIDAvailable: touchIDAvailable, present: present)
+        let prompt = MacSSHAgentPrompt(authenticate: authenticate, touchIDAvailable: touchIDAvailable, present: present,
+                                       windowTouchID: windowTouchID)
         requests = MacSSHAgentRequests(backend: backend, approve: prompt.request, complete: prompt.complete,
                                        reject: prompt.reject, canOperate: consoleGate.allowsAccess)
         super.init()

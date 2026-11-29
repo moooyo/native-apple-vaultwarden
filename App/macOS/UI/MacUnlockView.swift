@@ -7,9 +7,9 @@ import UIShared
 import VaultRepository
 
 struct MacUnlockView: View {
-    typealias AuthenticateTouchID = @MainActor (MacTouchIDRequest, String) async throws -> Void
+    typealias AuthenticateTouchID = @MainActor (MacTouchIDRequest, String, @escaping @MainActor @Sendable () -> Void) async throws -> Void
 
-    private enum Phase { case idle, touchID, deriving, retryTouchID, signingOut, unlocked }
+    private enum Phase { case idle, touchID, retryTouchID, passwordRequired, deriving, signingOut, unlocked }
     private enum Failure { case password, unlock, signOut }
 
     let auth: any AuthService
@@ -18,18 +18,21 @@ struct MacUnlockView: View {
     var onCredentialActivity: () -> Void = {}
     var onVerificationChanged: (Bool) -> Void = { _ in }
     var onLoggedOut: () -> Void = {}
-    var authenticateTouchID: AuthenticateTouchID = { _, _ in throw KeychainError.unavailable }
+    var authenticateTouchID: AuthenticateTouchID = { _, _, _ in throw KeychainError.unavailable }
     var authenticatePassword: (@MainActor (String) async throws -> Void)?
+    var touchIDCoordinator: MacUnlockTouchIDCoordinator?
+    var isApplicationActive: () -> Bool = { NSApp.isActive }
     let onUnlocked: () -> Void
 
     @State private var phase = Phase.idle
     @State private var email: String?
+    @State private var windowActivity = MacUnlockWindowActivity.State.detached
     @State private var touchIDAvailable = false
     @State private var touchIDRequest: MacTouchIDRequest?
-    @State private var readyRequest: MacTouchIDRequest?
-    @State private var touchIDIncompatible = false
-    @State private var touchIDUnavailable = false
-    @State private var touchIDUsed = false
+    @State private var canRetryAutomatically = true
+    @State private var offeredSystemFallback = false
+    @State private var committingTouchID = false
+    @State private var touchIDTask: Task<Void, Never>?
     @State private var verifying: Task<Void, Never>?
     @State private var showsPassword = false
     @State private var password = ""
@@ -40,9 +43,9 @@ struct MacUnlockView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var isBusy: Bool { phase == .touchID || phase == .deriving || phase == .signingOut || phase == .unlocked }
+    private var isBusy: Bool { committingTouchID || phase == .deriving || phase == .signingOut || phase == .unlocked }
     private var allowsPassword: Bool { !isBusy && !confirmingLogout }
-    private var offersTouchID: Bool { touchIDAvailable && !touchIDUnavailable }
+    private var offersTouchID: Bool { touchIDAvailable && phase != .passwordRequired }
     private var passwordBinding: Binding<String> {
         Binding(get: { password }, set: {
             onCredentialActivity()
@@ -65,6 +68,7 @@ struct MacUnlockView: View {
                 Spacer(minLength: 0)
                 Button("退出登录…") {
                     onCredentialActivity()
+                    pauseTouchID()
                     confirmingLogout = true
                 }
                 .buttonStyle(.link)
@@ -83,32 +87,26 @@ struct MacUnlockView: View {
                     .accessibilityHidden(true)
             }
         }
+        .background {
+            MacUnlockWindowActivity(isApplicationActive: isApplicationActive, onChange: windowActivityChanged)
+        }
         .modifier(MacTouchIDAvailability(isAvailable: $touchIDAvailable, enabled: biometricsEnabled))
-        .onChange(of: touchIDAvailable, initial: true) { _, available in
-            touchIDUnavailable = false
-            if available { prepareTouchID() }
-            else {
-                if phase == .touchID {
-                    verifying?.cancel()
-                    phase = .idle
-                    onVerificationChanged(false)
-                }
-                touchIDRequest?.cancel()
-                touchIDRequest = nil
-                readyRequest = nil
-            }
+        .onChange(of: touchIDAvailable) { _, available in
+            if available { armTouchID() }
+            else { pauseTouchID() }
+        }
+        .onChange(of: confirmingLogout) { _, presented in
+            if !presented { armTouchID() }
+        }
+        .onChange(of: touchIDCoordinator?.canStart) { _, canStart in
+            if canStart == true { armTouchID() }
         }
         .task { email = await auth.accountEmail() }
         .alert("退出登录？", isPresented: $confirmingLogout) {
             Button("取消", role: .cancel) {}
             Button("退出登录", role: .destructive, action: signOut)
         } message: { Text("下次访问保险库时需要重新登录。") }
-        .onDisappear {
-            verifying?.cancel()
-            touchIDRequest?.cancel()
-            password = ""
-            onVerificationChanged(false)
-        }
+        .onDisappear { windowActivityChanged(.detached) }
     }
 
     @ViewBuilder private var mark: some View {
@@ -134,44 +132,28 @@ struct MacUnlockView: View {
 
     private var touchID: some View {
         ZStack {
-            if let request = touchIDRequest, offersTouchID {
-                if request.isEmbedded {
-                    MacEmbeddedTouchID(request: request, controlSize: .large) { ready in
-                        guard touchIDRequest === ready else { return }
-                        readyRequest = ready
-                        startTouchIDIfReady()
-                    }
-                    .id(ObjectIdentifier(request)).allowsHitTesting(false).accessibilityHidden(true)
-                } else if phase == .touchID {
-                    ProgressView().accessibilityHidden(true)
-                } else if phase == .unlocked {
-                    Image(systemName: "checkmark").font(.system(size: 27, weight: .semibold)).accessibilityHidden(true)
-                }
-                if phase != .unlocked {
-                    Button(action: unlockWithTouchID) {
-                        ZStack {
-                            Color.clear
-                            if phase == .idle || (!request.isEmbedded && phase == .retryTouchID) {
-                                MacTouchIDGlyph(size: 52)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isBusy || (request.isEmbedded && readyRequest !== request))
-                    .accessibilityLabel(text(phase == .retryTouchID ? "Try Again" : "Unlock with Touch ID"))
-                    .accessibilityIdentifier("unlock.touch-id")
-                }
+            if let request = touchIDRequest, request.isEmbedded {
+                MacEmbeddedTouchID(request: request, controlSize: .large, onReady: startTouchID)
+                    .id(ObjectIdentifier(request))
+                if phase == .idle { MacTouchIDGlyph(size: 52) }
+            } else if phase == .unlocked, touchIDAvailable {
+                Image(systemName: "checkmark").font(.system(size: 27, weight: .semibold))
+            } else if phase == .touchID {
+                ProgressView()
+            } else if offersTouchID {
+                MacTouchIDGlyph(size: 52)
             }
         }
         .frame(width: 56, height: 56)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var credentialSlot: some View {
         MacCredentialSlot(password: passwordBinding, showsPassword: showsPassword, acceptsPassword: allowsPassword,
                           progress: phase == .unlocked ? .succeeded : isBusy ? .checking : .idle,
                           prompt: text("Master password"), submitLabel: text("Unlock"), status: text(status),
-                          passwordAffordance: !offersTouchID && phase == .idle,
+                          passwordAffordance: !offersTouchID && allowsPassword,
                           identifier: "unlock", errorCount: errorCount, onReveal: revealPassword,
                           onHide: hidePassword, onSubmit: unlockWithPassword)
             .font(.system(size: 15, weight: .medium))
@@ -179,9 +161,11 @@ struct MacUnlockView: View {
 
     private var status: String {
         switch phase {
-        case .idle: offersTouchID ? "Unlock with Touch ID" : "Use Master Password"
-        case .touchID, .deriving: "Unlocking…"
+        case .touchID where committingTouchID: "Unlocking…"
+        case .idle, .touchID: offersTouchID ? "Unlock with Touch ID" : "Use Master Password"
+        case .deriving: "Unlocking…"
         case .retryTouchID: "Try Again"
+        case .passwordRequired: "Use Master Password"
         case .unlocked: "Unlocked"
         case .signingOut: "Signing out…"
         }
@@ -221,9 +205,11 @@ struct MacUnlockView: View {
 
     private func unlockWithPassword() {
         guard allowsPassword, showsPassword, !password.isEmpty else { return }
+        pauseTouchID()
         onCredentialActivity()
         onVerificationChanged(true)
         failure = nil
+        let previousPhase = phase
         phase = .deriving
         let input = password
         verifying = Task { @MainActor in
@@ -235,7 +221,7 @@ struct MacUnlockView: View {
                 await showSuccess()
             } catch {
                 guard !Task.isCancelled else { return }
-                phase = .idle
+                phase = previousPhase
                 if error as? RepositoryError == .authenticationFailed {
                     failure = .password
                     errorCount += 1
@@ -244,73 +230,136 @@ struct MacUnlockView: View {
                     failure = .unlock
                 }
                 onVerificationChanged(false)
+                armTouchID()
             }
         }
     }
 
-    private func prepareTouchID() {
-        readyRequest = nil
-        touchIDUsed = false
-        touchIDRequest = MacTouchIDRequest(embedded: !touchIDIncompatible)
-    }
-
-    private func unlockWithTouchID() {
-        guard offersTouchID, allowsPassword, let request = touchIDRequest else { return }
-        onCredentialActivity()
-        onVerificationChanged(true)
-        failure = nil
-        phase = .touchID
-        if touchIDUsed { request.cancel(); prepareTouchID() }
-        startTouchIDIfReady()
-    }
-
-    private func startTouchIDIfReady() {
-        guard phase == .touchID, !touchIDUsed, let request = touchIDRequest,
-              !request.isEmbedded || readyRequest === request else { return }
-        touchIDUsed = true
-        verifying = Task { @MainActor in
-            do { try await verifyTouchID(request) }
-            catch { touchIDFailed(error) }
+    private func windowActivityChanged(_ activity: MacUnlockWindowActivity.State) {
+        guard windowActivity != activity else { return }
+        let previousActivity = windowActivity
+        windowActivity = activity
+        switch activity {
+        case .active:
+            if previousActivity != .covered {
+                canRetryAutomatically = true
+                offeredSystemFallback = false
+                if phase == .passwordRequired { phase = .idle }
+            }
+            armTouchID()
+        case .inactive:
+            pauseTouchID()
+        case .covered:
+            // Ordinary LocalAuthentication can put a system sheet over this window.
+            if touchIDRequest?.isEmbedded != false { pauseTouchID() }
+        case .detached:
+            // Closing the window also interrupts success feedback, if it has already begun.
+            discardTouchID()
+            verifying?.cancel()
+            if phase == .deriving || (phase == .unlocked && !committingTouchID) { onVerificationChanged(false) }
+            releaseTouchIDCommit()
+            phase = .idle
+            password = ""
+            showsPassword = false
         }
+    }
+
+    private var mayStartTouchID: Bool {
+        windowActivity == .active && offersTouchID && allowsPassword && phase == .idle
+            && touchIDCoordinator?.canStart != false
+    }
+
+    private func armTouchID() {
+        guard mayStartTouchID, touchIDRequest == nil, touchIDTask == nil else { return }
+        touchIDRequest = MacTouchIDRequest(embedded: true)
+    }
+
+    private func startTouchID(_ request: MacTouchIDRequest) {
+        guard touchIDRequest === request else { return }
+        guard mayStartTouchID, touchIDCoordinator?.claim(request) != false else {
+            // The attachment callback runs once per context, so a paused request cannot be reused.
+            discardTouchID()
+            return
+        }
+        phase = .touchID
+        let task = Task { @MainActor in
+            do {
+                try await verifyTouchID(request)
+                try Task.checkCancellation()
+                onCredentialActivity()
+                await showSuccess()
+            } catch {
+                if !Task.isCancelled { await touchIDFailed(error) }
+            }
+            touchIDTask = nil
+            touchIDCoordinator?.finish(request)
+            armTouchID()
+        }
+        touchIDTask = task
+        touchIDCoordinator?.track(task, request: request, cancel: pauseTouchID)
     }
 
     private func verifyTouchID(_ request: MacTouchIDRequest) async throws {
         try Task.checkCancellation()
         let reason = text("Unlock OpenVault with Touch ID")
-        do {
-            try await authenticateTouchID(request, reason)
-        } catch is MacTouchIDRequest.IncompatiblePresentation where request.isEmbedded {
-            try Task.checkCancellation()
-            request.cancel()
-            touchIDIncompatible = true
-            prepareTouchID()
-            guard let ordinaryRequest = touchIDRequest else { throw KeychainError.unavailable }
-            touchIDUsed = true
-            try await authenticateTouchID(ordinaryRequest, reason)
+        let beginCommit: @MainActor @Sendable () -> Void = {
+            // Waiting for a finger must not hold back a workspace unlocked elsewhere.
+            guard !Task.isCancelled else { return }
+            committingTouchID = true
+            onVerificationChanged(true)
         }
-        try Task.checkCancellation()
-        await showSuccess()
+        do {
+            try await authenticateTouchID(request, reason, beginCommit)
+        } catch is MacTouchIDRequest.IncompatiblePresentation where !committingTouchID {
+            try Task.checkCancellation()
+            guard windowActivity == .active, !showsPassword, !offeredSystemFallback else { throw KeychainError.passwordFallback }
+            offeredSystemFallback = true
+            request.cancel()
+            let ordinaryRequest = MacTouchIDRequest(embedded: false)
+            touchIDRequest = ordinaryRequest
+            try await authenticateTouchID(ordinaryRequest, reason, beginCommit)
+        }
+        // The repository may return without installing keys if another surface already unlocked.
+        guard committingTouchID else { throw CancellationError() }
     }
 
-    private func touchIDFailed(_ error: Error) {
-        guard !Task.isCancelled else { return }
-        switch error {
-        case KeychainError.authenticationFailed:
-            phase = .retryTouchID
+    private func touchIDFailed(_ error: Error) async {
+        let retry = error as? KeychainError == .authenticationFailed && touchIDRequest?.isEmbedded == true
+            && canRetryAutomatically && windowActivity == .active
+        phase = retry ? .retryTouchID : .passwordRequired
+        releaseTouchIDCommit()
+        if retry {
+            canRetryAutomatically = false
             AccessibilityNotification.Announcement(text("Try Again")).post()
-        case KeychainError.userCanceled, is CancellationError:
+            // Let the native failure animation finish, but never loop indefinitely on policy errors.
+            do { try await Task.sleep(for: reduceMotion ? .milliseconds(200) : .milliseconds(500)) }
+            catch { return }
+            discardTouchID()
             phase = .idle
-            touchIDRequest?.cancel()
-            if offersTouchID { prepareTouchID() }
-        case KeychainError.unavailable, KeychainError.passwordFallback, KeychainError.notFound:
-            touchIDRequest?.cancel()
-            touchIDRequest = nil
-            touchIDUnavailable = true
-            phase = .idle
-        default:
-            phase = .retryTouchID
+            armTouchID()
+        } else {
+            discardTouchID()
         }
+    }
+
+    private func pauseTouchID() {
+        guard phase != .unlocked else { return }
+        let wasVerifying = phase == .touchID
+        discardTouchID()
+        if wasVerifying || phase == .retryTouchID { phase = .idle }
+        releaseTouchIDCommit()
+    }
+
+    private func releaseTouchIDCommit() {
+        guard committingTouchID else { return }
+        committingTouchID = false
         onVerificationChanged(false)
+    }
+
+    private func discardTouchID() {
+        touchIDTask?.cancel()
+        touchIDRequest?.cancel()
+        touchIDRequest = nil
     }
 
     private func showSuccess() async {
@@ -323,19 +372,145 @@ struct MacUnlockView: View {
 
     private func signOut() {
         guard !isBusy else { return }
+        pauseTouchID()
         onCredentialActivity()
         password = ""
         phase = .signingOut
         verifying = Task { @MainActor in
             let signedOut = await auth.logout()
             guard !Task.isCancelled else { return }
-            phase = .idle
             if signedOut { onLoggedOut() }
-            else { failure = .signOut }
+            else {
+                phase = .passwordRequired
+                failure = .signOut
+            }
         }
     }
 
     private func text(_ key: String) -> String { MacLocalization.text(key, locale: locale) }
+}
+
+/// An explicit credential flow has priority over the lock window's passive request.
+/// Drain the cancelled repository call before the competing flow starts a policy.
+@MainActor @Observable
+final class MacUnlockTouchIDCoordinator {
+    private var pauseCount = 0
+    private var owner: MacTouchIDRequest?
+    @ObservationIgnored private var current: (task: Task<Void, Never>, cancel: () -> Void)?
+
+    var canStart: Bool { pauseCount == 0 && owner == nil }
+
+    func claim(_ request: MacTouchIDRequest) -> Bool {
+        guard canStart else { return false }
+        owner = request
+        return true
+    }
+
+    func track(_ task: Task<Void, Never>, request: MacTouchIDRequest, cancel: @escaping () -> Void) {
+        guard owner === request else { task.cancel(); return }
+        current = (task, cancel)
+    }
+
+    func finish(_ request: MacTouchIDRequest) {
+        guard owner === request else { return }
+        current = nil
+        owner = nil
+    }
+
+    func pause() async {
+        pauseCount += 1
+        guard let current else { return }
+        current.cancel()
+        await current.task.value
+    }
+
+    func resume() { pauseCount -= 1 }
+}
+
+/// Only the foreground vault window may arm its embedded policy. The SSH panel has its own lifecycle.
+private struct MacUnlockWindowActivity: NSViewRepresentable {
+    enum State { case detached, inactive, active, covered }
+
+    let isApplicationActive: () -> Bool
+    let onChange: (State) -> Void
+
+    func makeNSView(context: Context) -> Host { Host(frame: .zero) }
+
+    func updateNSView(_ host: Host, context: Context) {
+        host.isApplicationActive = isApplicationActive
+        host.onChange = onChange
+        host.reportAfterLayout()
+    }
+
+    final class Host: NSView {
+        var isApplicationActive: () -> Bool = { false }
+        var onChange: ((State) -> Void)?
+        private var state = State.detached
+        private var isClosing = false
+        private var reporting = false
+        private var blockedUntilActivity = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            isClosing = false
+            blockedUntilActivity = false
+            if let window {
+                for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                             NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+                             NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                             NSWindow.willCloseNotification] {
+                    center.addObserver(self, selector: #selector(activityChanged(_:)), name: name, object: window)
+                }
+                for name in [NSApplication.didBecomeActiveNotification, NSApplication.willResignActiveNotification] {
+                    center.addObserver(self, selector: #selector(activityChanged(_:)), name: name, object: NSApp)
+                }
+            }
+            reportAfterLayout()
+        }
+
+        @objc private func activityChanged(_ notification: Notification) {
+            switch notification.name {
+            case NSWindow.willCloseNotification:
+                isClosing = true
+                report(.detached)
+            case NSApplication.willResignActiveNotification, NSWindow.didMiniaturizeNotification:
+                blockedUntilActivity = true
+                report(.inactive)
+            case NSWindow.willBeginSheetNotification:
+                blockedUntilActivity = true
+                if state == .active { report(.covered) }
+            case NSWindow.didResignKeyNotification:
+                blockedUntilActivity = true
+                if state != .covered || !isApplicationActive() { report(.inactive) }
+            default:
+                if notification.name == NSWindow.didBecomeKeyNotification { isClosing = false }
+                blockedUntilActivity = false
+                reportAfterLayout()
+            }
+        }
+
+        func reportAfterLayout() {
+            guard !reporting else { return }
+            reporting = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                reporting = false
+                guard let window, !isClosing else { report(.detached); return }
+                guard !blockedUntilActivity else { return }
+                guard isApplicationActive(), window.isVisible, !window.isMiniaturized else { report(.inactive); return }
+                if window.attachedSheet != nil { report(.covered) }
+                else { report(window.isKeyWindow ? .active : .inactive) }
+            }
+        }
+
+        private func report(_ value: State) {
+            guard value != state, let onChange else { return }
+            state = value
+            onChange(value)
+        }
+    }
 }
 
 private struct MacUnlockBadge: View {

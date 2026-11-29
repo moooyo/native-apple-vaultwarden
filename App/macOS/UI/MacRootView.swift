@@ -178,11 +178,12 @@ struct MacRootView: View {
                                   if active { holdsWorkspaceFor = generation }
                                   else if holdsWorkspaceFor == generation { holdsWorkspaceFor = nil }
                               }, onLoggedOut: { Task { await session.refresh() } },
-                              authenticateTouchID: { request, reason in
-                                  try await session.environment.unlockMacWithTouchID(request, reason: reason, generation: generation)
+                              authenticateTouchID: { request, reason, beforeInstallingKeys in
+                                  try await session.environment.unlockMacWithTouchID(request, reason: reason, generation: generation,
+                                                                                     beforeInstallingKeys: beforeInstallingKeys)
                               }, authenticatePassword: { password in
                                   try await session.environment.unlockMacWithPassword(password, generation: generation)
-                              }) {
+                              }, touchIDCoordinator: session.environment.macUnlockTouchID) {
                     Task {
                         await session.refresh()
                         guard holdsWorkspaceFor == generation else { return }

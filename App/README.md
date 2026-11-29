@@ -40,8 +40,10 @@ are stored in the encrypted database, not in separate Keychain entries. The vaul
 you can unlock the cached vault without waiting for the server. Sync renews a missing or expiring
 access token before sending vault requests. On a Mac with Touch ID set up, unlock with the master
 password and turn on **Unlock with Touch ID** in **Settings → Security**.
-This lets you unlock from the window or menu bar, including after restarting OpenVault. The
-setting applies to the current saved session, not to future sign-ins.
+In the active lock window, rest your finger on the Touch ID sensor; the fingerprint on the
+screen is a status indicator, not a button. You can also start typing your master password.
+The menu bar offers a separate unlock action. The setting survives an OpenVault restart for
+the current saved session, but does not apply to future sign-ins.
 
 Touch ID uses a Secure Enclave key restricted to the current fingerprint enrollment. Only the
 wrapped vault key and the hardware key's opaque representation are saved in the encrypted database;

@@ -60,7 +60,7 @@
       <tr><td>State replacement</td><td>Use a smooth transition around 0.34 s; crossfade text. A mobile failure can shake for 0.5 s with decreasing horizontal displacement.</td><td>0.20 s fade, no shake.</td></tr>
       <tr><td>Operation toast and inline receipt</td><td>The toast appears with opacity, 0.8 scale and 16 pt of travel; spring 0.48 / 0.3. A copy receipt arrives within its row and expires after 1.6 s.</td><td>Fade in place.</td></tr>
       <tr><td>Mobile unlock</td><td>The system owns biometric UI. On a successful callback, draw the shield checkmark and play the success haptic; then leave the lock view (0.42 s) and enter the vault (0.34 s). The password button shows progress while derivation runs.</td><td>No ripple, blur, scale, or travel. Retain the state text, result feedback and ordering.</td></tr>
-      <tr><td>Mac unlock and SSH approval</td><td>Use native embedded Touch ID when available; the secure field takes over only when requested. The vault lock view leaves in 0.30 s; a successful SSH approval stays in its own panel about 1.2 s, then fades and scales down. There is no Mac haptic.</td><td>Fade only; do not animate vault content out on lock.</td></tr>
+      <tr><td>Mac unlock and SSH approval</td><td>The active lock window waits for the physical Touch ID sensor; its fingerprint is passive. Play the unlock sequence only after authentication, then leave the lock view in 0.30 s. A successful SSH approval stays in its own panel about 1.2 s, then fades and scales down. There is no Mac haptic.</td><td>Fade only; do not animate vault content out on lock.</td></tr>
     </tbody>
   </table>
   <h2>Result haptics on iPhone and iPad</h2>

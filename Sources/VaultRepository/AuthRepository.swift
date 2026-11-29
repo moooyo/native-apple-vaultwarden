@@ -1032,7 +1032,8 @@ public actor AuthRepository {
 
     #if os(macOS)
     public func unlockWithMacTouchID(reason: String, fallbackTitle: String, expectedSession: AccountSessionLease,
-                                     request: MacTouchIDRequest? = nil, checkAuthorization: (@Sendable () throws -> Void)? = nil) async throws {
+                                     request: MacTouchIDRequest? = nil, checkAuthorization: (@Sendable () throws -> Void)? = nil,
+                                     beforeInstallingKeys: (@Sendable () async -> Void)? = nil) async throws {
         try checkAuthorization?()
         guard !needsNewLogin, usesLocalSessionStore, currentSessionLease() == expectedSession else {
             throw RepositoryError.notAuthenticated
@@ -1045,7 +1046,7 @@ public actor AuthRepository {
             }
         }
         try await unlockLocalSessionWithBiometrics(reason: reason, fallbackTitle: fallbackTitle, unwrap: open,
-                                                   checkAuthorization: checkAuthorization)
+                                                   checkAuthorization: checkAuthorization, beforeInstallingKeys: beforeInstallingKeys)
     }
     #endif
 
@@ -1054,7 +1055,8 @@ public actor AuthRepository {
     @discardableResult
     private func unlockLocalSessionWithBiometrics(reason: String, fallbackTitle: String? = nil,
                                                   unwrap: LocalBiometricUnwrap? = nil,
-                                                  checkAuthorization: (@Sendable () throws -> Void)? = nil) async throws -> AccountSessionLease {
+                                                  checkAuthorization: (@Sendable () throws -> Void)? = nil,
+                                                  beforeInstallingKeys: (@Sendable () async -> Void)? = nil) async throws -> AccountSessionLease {
         try Task.checkCancellation()
         guard let identity = localSessionIdentity, let lease = currentSessionLease(),
               lease.accountID == identity.accountID, localBiometricPolicyChange == nil, localBiometricPrompt == nil else {
@@ -1096,7 +1098,7 @@ public actor AuthRepository {
         try await loginCommitCoordinator.withLock {
             try await self.commitLocalBiometricUnlock(userKey, envelope: envelope, identity: identity,
                                                       lease: lease, policyGeneration: policyGeneration, promptID: prompt.id,
-                                                      checkAuthorization: checkAuthorization)
+                                                      checkAuthorization: checkAuthorization, beforeInstallingKeys: beforeInstallingKeys)
         }
         return lease
     }
@@ -1104,7 +1106,7 @@ public actor AuthRepository {
     private func commitLocalBiometricUnlock(
         _ userKey: SymmetricCryptoKey, envelope: Data, identity: LocalSessionIdentity,
         lease: AccountSessionLease, policyGeneration: UInt64, promptID: UUID,
-        checkAuthorization: (@Sendable () throws -> Void)?
+        checkAuthorization: (@Sendable () throws -> Void)?, beforeInstallingKeys: (@Sendable () async -> Void)?
     ) async throws {
         func checkRequest() throws {
             try checkAuthorization?()
@@ -1116,14 +1118,21 @@ public actor AuthRepository {
         guard try await localBiometricEnvelope(for: identity) == envelope else {
             throw RepositoryError.authenticationFailed
         }
-        try await installLocalUnlockedKeys(userKey, checkRequest: checkRequest)
+        try await installLocalUnlockedKeys(userKey, checkRequest: checkRequest, beforeInstallingKeys: beforeInstallingKeys)
     }
 
-    private func installLocalUnlockedKeys(_ userKey: SymmetricCryptoKey, checkRequest: () throws -> Void) async throws {
+    private func installLocalUnlockedKeys(_ userKey: SymmetricCryptoKey, checkRequest: () throws -> Void,
+                                          beforeInstallingKeys: (@Sendable () async -> Void)? = nil) async throws {
         try checkRequest()
         let alreadyUnlocked = await keyVault.isUnlocked
         try checkRequest()
         guard !alreadyUnlocked else { return }
+        if let beforeInstallingKeys {
+            // Reserve the local success transition before the workspace can observe the key.
+            // An already-unlocked session does not belong to this transition.
+            await beforeInstallingKeys()
+            try checkRequest()
+        }
         do {
             await encryptor.setUserKey(userKey)
             try checkRequest()

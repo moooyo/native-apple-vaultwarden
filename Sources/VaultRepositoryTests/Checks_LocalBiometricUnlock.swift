@@ -149,8 +149,39 @@ func checkLocalBiometricUnlock(_ runner: inout TestRunner) async {
             })
         }
         await cold.checkLocked(&runner, context: "expired SSH master password")
-        try await cold.auth.unlockWithMasterPassword(Fixtures.password, expectedSession: passwordLease)
-        runner.expect(await cold.auth.unlockedSessionLease(), passwordLease, "SSH master password: verified password unlocks exactly the expected session")
+        let commitCount = Mutex(0)
+        await wrapper.prompt.pauseNext()
+        let pendingWindowUnlock = Task {
+            try await cold.auth.unlockWithMacTouchID(reason: "Open the window", fallbackTitle: "Use Password…",
+                                                    expectedSession: passwordLease, request: MacTouchIDRequest(embedded: true),
+                                                    beforeInstallingKeys: { commitCount.withLock { $0 += 1 } })
+        }
+        runner.expectTrue(await waitForBiometricFixture { await wrapper.prompt.isSuspended },
+                          "window Touch ID: waiting for a finger does not start the commit callback")
+        runner.expect(commitCount.withLock { $0 }, 0, "window Touch ID: no transition while the biometric is pending")
+        do { try await cold.auth.unlockWithMasterPassword(Fixtures.password, expectedSession: passwordLease) }
+        catch { await wrapper.prompt.release(); throw error }
+        await wrapper.prompt.release()
+        try await pendingWindowUnlock.value
+        runner.expect(await cold.auth.unlockedSessionLease(), passwordLease, "password verification can win while window Touch ID is waiting")
+        runner.expect(commitCount.withLock { $0 }, 0, "window Touch ID: a password-owned unlock does not reserve a biometric transition")
+
+        await cold.auth.lock()
+        guard let windowLease = await cold.auth.currentSessionLease() else {
+            runner.expectTrue(false, "window Touch ID: lock issues a fresh lease")
+            return
+        }
+        let notifiedWhileLocked = Mutex(false)
+        try await cold.auth.unlockWithMacTouchID(reason: "Open the window", fallbackTitle: "Use Password…",
+                                                expectedSession: windowLease, request: MacTouchIDRequest(embedded: true),
+                                                beforeInstallingKeys: {
+            let isLocked = !(await cold.keyVault.isUnlocked)
+            notifiedWhileLocked.withLock { $0 = isLocked }
+            commitCount.withLock { $0 += 1 }
+        })
+        runner.expect(commitCount.withLock { $0 }, 1, "window Touch ID: its own authenticated commit reserves one transition")
+        runner.expect(notifiedWhileLocked.withLock { $0 }, true, "window Touch ID: transition is reserved before keys become visible")
+        try await cold.checkUsableKeys(&runner, context: "window Touch ID commit")
     } catch {
         runner.expectTrue(false, "standalone Touch ID: unexpected fixture error \(error)")
     }

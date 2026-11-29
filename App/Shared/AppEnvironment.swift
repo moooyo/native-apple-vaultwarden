@@ -47,6 +47,7 @@ final class AppEnvironment {
 
     #if os(macOS)
     let macSessionTimeoutSettings: MacSessionTimeoutModel
+    let macUnlockTouchID = MacUnlockTouchIDCoordinator()
     let supportsMacTouchID: Bool
     private var macTouchIDStatusLease: AccountSessionLease?
     private var isChangingMacTouchID = false
@@ -341,16 +342,19 @@ final class AppEnvironment {
         let authentication = MacSSHAgentAuthentication(auth: container.authRepository, beforeVerification: { [weak self] in
             await self?.enforceMacTimeoutBeforeAccess()
         }, onCredentialActivity: { [weak self] in self?.cancelMacLockedRelaunch() })
-        let agent = MacSSHAgentController(defaults: defaults, backend: backend, authenticate: authentication.verify)
+        let agent = MacSSHAgentController(defaults: defaults, backend: backend, authenticate: authentication.verify,
+                                          windowTouchID: macUnlockTouchID)
         #endif
         macSSHAgent = agent
         return agent
     }
 
-    func unlockMacWithTouchID(_ request: MacTouchIDRequest, reason: String, generation: UInt64) async throws {
+    func unlockMacWithTouchID(_ request: MacTouchIDRequest, reason: String, generation: UInt64,
+                              beforeInstallingKeys: @escaping @MainActor @Sendable () -> Void) async throws {
         let lease = try await macUnlockLease(generation: generation)
         try await container.authRepository.unlockWithMacTouchID(reason: reason, fallbackTitle: MacLocalization.text("Use Master Password"),
-                                                               expectedSession: lease, request: request)
+                                                               expectedSession: lease, request: request,
+                                                               beforeInstallingKeys: { await beforeInstallingKeys() })
     }
 
     func unlockMacWithPassword(_ password: String, generation: UInt64) async throws {

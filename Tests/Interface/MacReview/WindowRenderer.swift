@@ -128,10 +128,16 @@ struct WindowRenderer {
     }
 }
 
-private final class ReviewWindow: NSWindow {
+final class ReviewWindow: NSWindow {
     var measureContent: ((CGSize) -> CGSize)?
     // Exercises key-window guards without asking WindowServer to route any actual keyboard events.
-    var pretendsKey = false
+    var pretendsKey = false {
+        didSet {
+            guard pretendsKey != oldValue else { return }
+            NotificationCenter.default.post(name: pretendsKey ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification,
+                                            object: self)
+        }
+    }
     override var isKeyWindow: Bool { pretendsKey || super.isKeyWindow }
     static let belowDesktop = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
     override var canBecomeKey: Bool { false }

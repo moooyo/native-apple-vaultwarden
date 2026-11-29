@@ -60,7 +60,8 @@ struct TesseraMacApp: App {
                                biometricsEnabled: session.environment.settings.biometricUnlockEnabled,
                                dataRevision: session.environment.dataRevision &+ session.syncRevision,
                                onRefresh: session.refresh, onLock: session.lock,
-                               onCredentialActivity: session.environment.cancelMacLockedRelaunch)
+                               onCredentialActivity: session.environment.cancelMacLockedRelaunch,
+                               windowTouchID: session.environment.macUnlockTouchID)
                     .id(session.environment.authStateGeneration)
             }
         } label: {

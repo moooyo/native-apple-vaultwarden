@@ -8,6 +8,7 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
     private struct Pending {
         let panel: MacSSHApprovalPanel
         let model: MacSSHApprovalPanelModel
+        let resumesWindowTouchID: Bool
         var result: CheckedContinuation<MacSSHApprovalDuration?, Never>?
         var dismissal: Task<Void, Never>?
     }
@@ -19,31 +20,45 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
     private let touchIDAvailable: () -> Bool
     private let receiptTime: Duration
     private let dismissalTime: Duration
+    private let windowTouchID: MacUnlockTouchIDCoordinator?
 
     init(authenticate: @escaping MacSSHApprovalPanelModel.Authenticate, touchIDAvailable: @escaping () -> Bool = { MacTouchIDRequest.isAvailable },
          receiptTime: Duration = .milliseconds(1200), dismissalTime: Duration = .milliseconds(280),
-         present: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() }) {
+         present: @escaping (NSPanel) -> Void = { $0.orderFrontRegardless() }, windowTouchID: MacUnlockTouchIDCoordinator? = nil) {
         self.authenticate = authenticate
         self.touchIDAvailable = touchIDAvailable
         self.receiptTime = receiptTime
         self.dismissalTime = dismissalTime
         self.present = present
+        self.windowTouchID = windowTouchID
     }
 
     func request(_ approval: MacSSHAgentApproval) async -> MacSSHApprovalDuration? {
         let generation = self.generation
         if let dismissal = pending?.dismissal { await dismissal.value }
         guard generation == self.generation, pending == nil, !Task.isCancelled else { return nil }
+        let suspendedWindow = approval.locked ? windowTouchID : nil
+        // The nonactivating panel does not take the vault window's focus. Yield its passive
+        // evaluation explicitly before starting the SSH request's own authentication.
+        await suspendedWindow?.pause()
+        guard generation == self.generation, pending == nil, !Task.isCancelled else {
+            suspendedWindow?.resume()
+            return nil
+        }
         let id = approval.id
         return await withTaskCancellationHandler {
             await withCheckedContinuation { result in
-                guard !Task.isCancelled else { result.resume(returning: nil); return }
+                guard !Task.isCancelled else {
+                    suspendedWindow?.resume()
+                    result.resume(returning: nil)
+                    return
+                }
                 let model = MacSSHApprovalPanelModel(approval: approval, authenticate: authenticate, decide: { [weak self] decision in
                     self?.decide(id, duration: decision)
                 }, touchIDAvailable: touchIDAvailable())
                 let panel = MacSSHApprovalPanel(model: model)
                 panel.delegate = self
-                pending = Pending(panel: panel, model: model, result: result)
+                pending = Pending(panel: panel, model: model, resumesWindowTouchID: suspendedWindow != nil, result: result)
                 present(panel)
                 model.begin()
             }
@@ -100,6 +115,7 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
         current.dismissal?.cancel()
         current.model.dismiss()
         current.panel.orderOut(nil)
+        if current.resumesWindowTouchID { windowTouchID?.resume() }
     }
 }
 

@@ -50,59 +50,243 @@ extension ReviewBoards {
         }
 
         await service.lock()
-        var attempts: [MacTouchIDRequest] = []
-        var reasons: [String] = []
-        var unlocked = false
+        try await checkAutomaticTouchID(using: renderer, auth: service)
+        try await checkTouchIDPasswordRace(using: renderer, auth: service)
+        try await checkTouchIDFallback(using: renderer, auth: service)
+        try await checkTouchIDYieldsToSSH(using: renderer, auth: service)
+        try await checkTouchIDYieldsToMenu(using: renderer)
+        print("Touch ID: passive glyph, foreground gating, commit timing, stale results, password entry, retry, fallback, SSH and menu handoffs, and Settings passed.")
+    }
+
+    private func checkAutomaticTouchID(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
+        let prompt = ReviewTouchIDPrompt()
+        var appActive = false
+        var verification = [Bool]()
+        var credentialActivities = 0
+        var unlocks = 0
         try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
-            MacUnlockView(auth: service, biometricsEnabled: true, authenticateTouchID: { request, reason in
-                attempts.append(request)
-                reasons.append(reason)
-                if attempts.count == 1 { throw KeychainError.authenticationFailed }
-                if request.isEmbedded { throw MacTouchIDRequest.IncompatiblePresentation() }
-                throw KeychainError.passwordFallback
-            }) { unlocked = true }
-            .environment(\.macTouchIDAvailabilityOverride, true)
+            MacUnlockView(auth: auth, biometricsEnabled: true, onCredentialActivity: { credentialActivities += 1 },
+                          onVerificationChanged: { verification.append($0) }, authenticateTouchID: prompt.authenticate,
+                          isApplicationActive: { appActive }) { unlocks += 1 }
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { host in
+            defer { prompt.finish() }
+            guard let window = host as? ReviewWindow else { throw ReviewError.windowMissing }
+            try require(prompt.attempts.isEmpty, "a key window in an inactive application must not start Touch ID")
+            window.pretendsKey = false
+            appActive = true
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            try await Task.sleep(for: .milliseconds(150))
+            try require(prompt.attempts.isEmpty, "activation alone cannot start Touch ID in a non-key window")
+            window.pretendsKey = true
+            try await waitFor("the key unlock window starts the embedded policy without a click") { prompt.attempts.count == 1 }
+            guard let native = touchIDHost(in: window) else { throw CheckFailure(message: "Missing embedded Touch ID view") }
+            try require(native.window === window && !native.authenticationView.bounds.isEmpty
+                        && native.authenticationView.context === prompt.attempts[0].request.context,
+                        "the displayed SDK view is laid out and shares the evaluated context")
+            try require(reviewNode(.button, named: "unlock.touch-id", in: window) == nil
+                        && reviewNode(.button, named: "使用触控 ID 解锁", in: window) == nil
+                        && reviewNode(.staticText, named: "使用触控 ID 解锁", in: window) != nil,
+                        "Touch ID is presented as status, not an accessibility button")
+            try require(reviewNode(.button, named: "退出登录…", in: window)?.isAccessibilityEnabled?() == true
+                        || reviewNode(.link, named: "退出登录…", in: window)?.isAccessibilityEnabled?() == true,
+                        "waiting for Touch ID does not disable sign-out")
+            try require(masterUnlockField(in: window) == nil && unlocks == 0 && credentialActivities == 0
+                        && verification.isEmpty, "waiting does not reserve the workspace transition or count as input")
+
+            window.pretendsKey = false
+            window.pretendsKey = true
+            prompt.resolve(0, with: .success(()))
+            try await waitFor("the replaced request has drained and refocus starts one fresh request") {
+                prompt.completions[0] == true && prompt.attempts.count == 2
+            }
+            try require(prompt.attempts[0].request.context !== prompt.attempts[1].request.context,
+                        "a revoked request never reuses its context")
+            try require(unlocks == 0 && credentialActivities == 0 && verification.isEmpty,
+                        "late success cannot hold back the workspace or start a success animation")
+
+            appActive = false
+            NotificationCenter.default.post(name: NSApplication.willResignActiveNotification, object: NSApp)
+            prompt.resolve(1, with: .failure(KeychainError.authenticationFailed))
+            try await waitFor("application deactivation cancels before the window stops being key") { prompt.completions[1] == true }
+            appActive = true
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            try await waitFor("returning to the key window starts one current request") { prompt.attempts.count == 3 }
+            try require(reviewNode(.staticText, named: "已解锁", in: window) == nil && unlocks == 0,
+                        "no success animation plays while the current request is pending")
+            prompt.resolve(2, with: .success(()))
+            try await waitFor("authenticated success starts its feedback") {
+                reviewNode(.staticText, named: "已解锁", in: window) != nil
+            }
+            try require(unlocks == 0 && credentialActivities == 1 && verification == [true],
+                        "only an authenticated commit reserves the workspace, and feedback comes first")
+            try await waitFor("verified Touch ID finishes the unlock transition") { unlocks == 1 }
+            try require(prompt.attempts.count == 3 && prompt.attempts.allSatisfy { $0.request.isEmbedded && $0.reason == "使用触控 ID 解锁 OpenVault" },
+                        "only the current authenticated request enters and no modal fallback is used")
+        }
+
+        let closing = ReviewTouchIDPrompt()
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: closing.authenticate,
+                          isApplicationActive: { true }) { unlocks += 1 }
+                .environment(\.macTouchIDAvailabilityOverride, true)
         } perform: { window in
-            @MainActor func masterField() -> NSSecureTextField? {
-                touchIDSubviews(in: window).compactMap { $0 as? NSSecureTextField }
-                    .first { !$0.isHiddenOrHasHiddenAncestor && $0.accessibilityIdentifier() == "unlock.password" }
-            }
-            guard let native = touchIDSubviews(in: window).compactMap({ $0 as? MacEmbeddedTouchID.Host }).first else {
-                throw CheckFailure(message: "Missing SDK-native embedded Touch ID view")
-            }
-            try require(attempts.isEmpty && masterField() == nil, "window presentation does not authenticate or open the password")
-            let touchID = try await reviewAX(.button, named: "unlock.touch-id", in: window)
-            try require(touchID.accessibilityPerformPress?() == true, "activate Touch ID on the unlock form")
-            try await waitFor("a failed Touch ID attempt enables retry") {
-                attempts.count == 1 && reviewNode(.button, named: "unlock.touch-id", in: window,
-                                                  matching: { $0.isAccessibilityEnabled?() == true }) != nil
-            }
-            try require(native.authenticationView.context === attempts[0].context && !unlocked,
-                        "a rejected request uses exactly the context displayed and cannot unlock")
-            let retry = try await reviewAX(.button, named: "unlock.touch-id", in: window)
-            try require(retry.accessibilityPerformPress?() == true, "retry Touch ID explicitly")
-            _ = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
-            try require(attempts.map(\.isEmbedded) == [true, true, false] && attempts[0] !== attempts[1]
-                        && attempts[1] !== attempts[2] && reasons.allSatisfy { $0 == "使用触控 ID 解锁 OpenVault" }
-                        && masterField() == nil && !unlocked,
-                        "only an incompatible embedded attempt falls back to fresh ordinary Touch ID, then a hidden password")
+            defer { closing.finish() }
+            try await waitFor("the reopened lock view authenticates independently") { closing.attempts.count == 1 }
+            window.close()
+            closing.resolve(0, with: .success(()))
+            try await waitFor("closing cancels an outstanding request") { closing.completions[0] == true }
+            try require(unlocks == 1 && closing.attempts.count == 1, "a closed lock view cannot play a success animation or rearm")
+        }
+    }
+
+    private func checkTouchIDPasswordRace(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
+        let prompt = ReviewTouchIDPrompt()
+        let credential = "touch-id-password-fixture"
+        var unlocks = 0
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: prompt.authenticate,
+                          isApplicationActive: { true }) { unlocks += 1 }
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            defer { prompt.finish() }
+            try await waitFor("automatic Touch ID is waiting") { prompt.attempts.count == 1 }
             guard let capture = reviewCredentialKeyView(in: window) else { throw CheckFailure(message: "Missing credential input capture") }
-            let first = try reviewCredentialKey("t", in: window)
-            try require(capture.consume(first), "the first key reveals the password fallback")
-            try await waitFor("master password is focused for fallback") { masterField()?.currentEditor() != nil }
-            guard let field = masterField(), let editor = field.currentEditor() as? NSTextView else {
-                throw CheckFailure(message: "Missing the master password fallback")
+            try require(capture.consume(reviewCredentialKey("t", in: window)), "typing still opens the native password field during Touch ID")
+            try await waitFor("the first character reaches the focused secure editor") {
+                masterUnlockField(in: window)?.currentEditor() != nil && masterUnlockField(in: window)?.stringValue == "t"
             }
-            let credential = "touch-id-fallback-fixture"
+            guard let field = masterUnlockField(in: window), let editor = field.currentEditor() as? NSTextView else {
+                throw CheckFailure(message: "Missing the master password editor")
+            }
+            try require(prompt.isPending(0), "revealing the password keeps embedded authentication available")
+            editor.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+            editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            try await waitFor("Escape collapses the empty master password while Touch ID is waiting") { masterUnlockField(in: window) == nil }
+            try require(prompt.isPending(0), "hiding the empty password does not create another Touch ID request")
+            try require(capture.consume(reviewCredentialKey("t", in: window)), "the first key reopens the password field")
+            try await waitFor("the reopened master password editor is focused") { masterUnlockField(in: window)?.currentEditor() != nil }
+            guard let resumedEditor = masterUnlockField(in: window)?.currentEditor() as? NSTextView else {
+                throw CheckFailure(message: "Missing the reopened master password editor")
+            }
             let pasteboard = NSPasteboard.withUniqueName()
             defer { pasteboard.releaseGlobally() }
-            try require(pasteboard.setString(String(credential.dropFirst()), forType: .string) && editor.readSelection(from: pasteboard, type: .string),
-                        "enter the rest of the synthetic password in the native fallback field")
-            editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-            try await waitFor("master password unlock completes") { unlocked }
-            try require(await service.unlockMasterCalls == [credential], "the fallback passes the preserved first key and remaining password")
+            try require(pasteboard.setString(String(credential.dropFirst()), forType: .string)
+                        && resumedEditor.readSelection(from: pasteboard, type: .string), "enter the remainder through the native editor")
+            resumedEditor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            prompt.resolve(0, with: .success(()))
+            try await waitFor("only the submitted master password unlocks") { unlocks == 1 }
+            let passwords = await auth.unlockMasterCalls
+            try require(prompt.completions[0] == true && prompt.attempts.count == 1 && passwords == [credential],
+                        "submission cancels the outstanding biometric and preserves the full password")
         }
-        print("Touch ID: native context, fresh retry, compatibility fallback, and unchanged Settings checks passed.")
+    }
+
+    private func checkTouchIDFallback(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
+        for (error, expected) in [(KeychainError.authenticationFailed, [true, true]), (.userCanceled, [true]),
+                                  (.unavailable, [true]), (.passwordFallback, [true])] {
+            var attempts = [MacTouchIDRequest]()
+            try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+                MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: { request, _, _ in
+                    attempts.append(request)
+                    throw error
+                }, isApplicationActive: { true }) { attempts.removeAll() }
+                    .environment(\.macTouchIDAvailabilityOverride, true)
+            } perform: { window in
+                _ = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
+                try await Task.sleep(for: .milliseconds(550))
+                try require(attempts.map(\.isEmbedded) == expected && Set(attempts.map(ObjectIdentifier.init)).count == expected.count
+                            && masterUnlockField(in: window) == nil,
+                            "an embedded error never opens a dialog or starts an unbounded retry: \(error)")
+            }
+        }
+
+        var attempts = [MacTouchIDRequest]()
+        var unlocked = false
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: { request, _, _ in
+                attempts.append(request)
+                if request.isEmbedded { throw MacTouchIDRequest.IncompatiblePresentation() }
+                throw KeychainError.userCanceled
+            }, isApplicationActive: { true }) { unlocked = true }
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            let opener = try await reviewCredentialPasswordLink("unlock.use-password", in: window)
+            try require(attempts.map(\.isEmbedded) == [true, false] && attempts[0].context !== attempts[1].context && !unlocked,
+                        "only an incompatible native presentation opens one ordinary fallback using a fresh context")
+            try require(opener.accessibilityPerformPress?() == true, "cancelling the fallback leaves an accessible password entry")
+            try await waitFor("the fallback link opens the password editor") { masterUnlockField(in: window)?.currentEditor() != nil }
+        }
+    }
+
+    private func checkTouchIDYieldsToSSH(using renderer: WindowRenderer, auth: FakeAuthService) async throws {
+        let prompt = ReviewTouchIDPrompt()
+        let coordinator = MacUnlockTouchIDCoordinator()
+        var panel: MacSSHApprovalPanel?
+        let ssh = MacSSHAgentPrompt(authenticate: { _, _ in .cancelled }, touchIDAvailable: { false },
+                                    dismissalTime: .zero, present: { panel = $0 as? MacSSHApprovalPanel }, windowTouchID: coordinator)
+        var unlocks = 0
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: prompt.authenticate,
+                          touchIDCoordinator: coordinator, isApplicationActive: { true }) { unlocks += 1 }
+                .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            defer { prompt.finish() }
+            try await waitFor("the vault policy is pending before an SSH approval") { prompt.attempts.count == 1 }
+            let approval = Task { await ssh.request(MacSSHAgentChecks.panelApproval(locked: true)) }
+            defer { approval.cancel(); ssh.reject() }
+            try await waitFor("SSH revokes the vault request before presenting") { touchIDHost(in: window) == nil }
+            try require(panel == nil && window.isKeyWindow, "SSH waits for cancellation without taking the vault window's focus")
+            prompt.resolve(0, with: .success(()))
+            try await waitFor("a cancelled vault request drains before presenting the approval") { panel != nil }
+            try require(prompt.completions[0] == true && prompt.attempts.count == 1 && unlocks == 0,
+                        "a stale vault result cannot unlock, and the passive policy stays paused while the approval is open")
+            panel?.model.deny()
+            let duration = await approval.value
+            try require(duration == nil, "dismissing the SSH approval does not authorize it")
+            try await waitFor("the still-key vault window rearms after the panel is gone") { prompt.attempts.count == 2 }
+            try require(prompt.attempts[1].request !== prompt.attempts[0].request && unlocks == 0,
+                        "SSH handoff resumes only a fresh vault context")
+        }
+    }
+
+    private func checkTouchIDYieldsToMenu(using renderer: WindowRenderer) async throws {
+        let auth = FakeAuthService(email: "menu@example.invalid")
+        let prompt = ReviewTouchIDPrompt()
+        let coordinator = MacUnlockTouchIDCoordinator()
+        var menuRefreshed = false
+        var windowUnlocks = 0
+        try await renderer.inspect(width: 1280, height: 800, pretendsKey: true) {
+            HStack {
+                if !menuRefreshed {
+                    MacUnlockView(auth: auth, biometricsEnabled: true, authenticateTouchID: prompt.authenticate,
+                                  touchIDCoordinator: coordinator, isApplicationActive: { true }) { windowUnlocks += 1 }
+                }
+                MenuBarContent(auth: auth, vault: FakeVaultService(), phase: menuRefreshed ? .main : .unlock,
+                               biometricsEnabled: true, onRefresh: { menuRefreshed = true }, windowTouchID: coordinator)
+            }
+            .environment(\.macTouchIDAvailabilityOverride, true)
+        } perform: { window in
+            defer { prompt.finish() }
+            try await waitFor("the vault policy is pending before menu Touch ID") { prompt.attempts.count == 1 }
+            let menu = try await reviewAX(.button, named: "使用触控 ID 解锁", in: window)
+            try require(menu.accessibilityPerformPress?() == true, "request Touch ID from the menu bar")
+            try await waitFor("the menu first revokes the vault request") { touchIDHost(in: window) == nil }
+            try require(await auth.biometricCalls.isEmpty && !menuRefreshed, "the menu waits for the current policy to drain")
+            prompt.resolve(0, with: .success(()))
+            try await waitFor("the explicit menu request completes") { menuRefreshed }
+            try require(await auth.biometricCalls == ["使用触控 ID 解锁 OpenVault"] && prompt.completions[0] == true
+                        && windowUnlocks == 0, "only the menu's separate authentication runs after cancelling the passive request")
+        }
+    }
+
+    private func touchIDHost(in window: NSWindow) -> MacEmbeddedTouchID.Host? {
+        touchIDSubviews(in: window).compactMap { $0 as? MacEmbeddedTouchID.Host }.first
+    }
+
+    private func masterUnlockField(in window: NSWindow) -> NSSecureTextField? {
+        touchIDSubviews(in: window).compactMap { $0 as? NSSecureTextField }
+            .first { !$0.isHiddenOrHasHiddenAncestor && $0.accessibilityIdentifier() == "unlock.password" }
     }
 
     func reviewCredentialPasswordLink(_ identifier: String, in window: NSWindow) async throws -> AnyObject {
@@ -136,6 +320,37 @@ extension ReviewBoards {
             pending += view.subviews
         }
         return views
+    }
+}
+
+@MainActor private final class ReviewTouchIDPrompt {
+    struct Attempt {
+        let request: MacTouchIDRequest
+        let reason: String
+    }
+
+    private(set) var attempts: [Attempt] = []
+    private(set) var completions: [Int: Bool] = [:]
+    private var pending: [Int: CheckedContinuation<Void, any Error>] = [:]
+
+    func authenticate(_ request: MacTouchIDRequest, reason: String,
+                      beforeInstallingKeys: @escaping @MainActor @Sendable () -> Void) async throws {
+        let index = attempts.count
+        attempts.append(.init(request: request, reason: reason))
+        defer { completions[index] = Task.isCancelled }
+        // Intentionally deliver late results even when the caller has cancelled the task.
+        try await withCheckedThrowingContinuation { pending[index] = $0 }
+        beforeInstallingKeys()
+    }
+
+    func isPending(_ index: Int) -> Bool { pending[index] != nil }
+
+    func resolve(_ index: Int, with result: Result<Void, any Error>) {
+        pending.removeValue(forKey: index)?.resume(with: result)
+    }
+
+    func finish() {
+        for index in Array(pending.keys) { resolve(index, with: .failure(CancellationError())) }
     }
 }
 

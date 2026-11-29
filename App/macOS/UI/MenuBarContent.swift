@@ -15,6 +15,7 @@ struct MenuBarContent: View {
     private let onRefresh: () async -> Void
     private let onLock: () async -> Void
     private let onCredentialActivity: () -> Void
+    private let windowTouchID: MacUnlockTouchIDCoordinator?
     private var isUnlocked: Bool { phase() == .main }
 
     @Environment(\.openWindow) private var openWindow
@@ -26,6 +27,7 @@ struct MenuBarContent: View {
     @State private var readState = MenuReadState.loading
     @State private var snapshotSession: AccountSessionLease?
     @State private var panelVisible = false
+    @State private var isStartingTouchID = false
     @State private var touchIDAvailable = false
     @State private var masterFocused = false
     @State private var query = ""
@@ -36,7 +38,7 @@ struct MenuBarContent: View {
     init(auth: AuthService, vault: VaultService, phase: @autoclosure @escaping () -> MacVaultPhase,
          biometricsEnabled: Bool = false, dataRevision: UInt64 = 0,
          onRefresh: @escaping () async -> Void = {}, onLock: @escaping () async -> Void = {},
-         onCredentialActivity: @escaping () -> Void = {}) {
+         onCredentialActivity: @escaping () -> Void = {}, windowTouchID: MacUnlockTouchIDCoordinator? = nil) {
         self.auth = auth
         self.vault = vault
         self.phase = phase
@@ -45,6 +47,7 @@ struct MenuBarContent: View {
         self.onRefresh = onRefresh
         self.onLock = onLock
         self.onCredentialActivity = onCredentialActivity
+        self.windowTouchID = windowTouchID
         _unlockModel = State(initialValue: UnlockModel(auth: auth))
     }
 
@@ -160,18 +163,13 @@ struct MenuBarContent: View {
                 Button("解锁", action: unlock).disabled(unlockModel.password.isEmpty)
             }
             if biometricsEnabled && touchIDAvailable {
-                Button("使用触控 ID 解锁", systemImage: "touchid") {
-                    onCredentialActivity()
-                    Task {
-                        await unlockModel.unlockWithBiometrics(reason: MacLocalization.text("Unlock OpenVault with Touch ID", locale: locale))
-                        await onRefresh()
-                    }
-                }.buttonStyle(.borderedProminent)
+                Button("使用触控 ID 解锁", systemImage: "touchid", action: unlockWithTouchID)
+                    .buttonStyle(.borderedProminent)
             }
             Divider()
             openVaultButton
         }
-        .disabled(unlockModel.state == .unlocking)
+        .disabled(isStartingTouchID || unlockModel.state == .unlocking)
         .modifier(MacTouchIDAvailability(isAvailable: $touchIDAvailable, enabled: biometricsEnabled))
     }
 
@@ -195,6 +193,22 @@ struct MenuBarContent: View {
     private func lock() {
         clearContent()
         Task { await onLock() }
+    }
+
+    private func unlockWithTouchID() {
+        guard !isStartingTouchID, unlockModel.state != .unlocking else { return }
+        isStartingTouchID = true
+        onCredentialActivity()
+        Task {
+            await windowTouchID?.pause()
+            defer {
+                windowTouchID?.resume()
+                isStartingTouchID = false
+            }
+            guard phase() == .unlock, !Task.isCancelled else { return }
+            await unlockModel.unlockWithBiometrics(reason: MacLocalization.text("Unlock OpenVault with Touch ID", locale: locale))
+            await onRefresh()
+        }
     }
 
     private func unlock() {

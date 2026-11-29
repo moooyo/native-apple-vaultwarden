@@ -4,7 +4,7 @@ import LocalAuthenticationEmbeddedUI
 import SwiftUI
 
 /// The SDK's SwiftUI API requires a label. AppKit gives us a glyph-only view and a
-/// window/layout callback for starting the SSH policy after the UI actually attaches.
+/// window/layout callback for starting the policy after the UI actually attaches.
 struct MacEmbeddedTouchID: NSViewRepresentable {
     let request: MacTouchIDRequest
     let controlSize: NSControl.ControlSize
