@@ -1,0 +1,169 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+usage() {
+    printf '%s\n' 'Usage: package-macos.sh [--self-signed [--signing-dir DIR]] [--output-dir DIR]' \
+        'Build and verify an arm64 OpenVault Release ZIP from the current commit without installing it.' \
+        'Defaults: ad hoc signing, build/releases, and ~/Library/Application Support/OpenVault Signing.'
+}
+
+fail() {
+    printf 'package-macos: %s\n' "$*" >&2
+    exit 1
+}
+
+mode=adhoc
+signing_dir=
+output_dir=
+while (( $# )); do
+    case "$1" in
+        --self-signed) mode=self-signed ;;
+        --signing-dir|--output-dir)
+            (( $# >= 2 )) && [[ -n "$2" && "$2" != --* ]] || fail "Missing directory for $1."
+            if [[ "$1" == --signing-dir ]]; then signing_dir=$2; else output_dir=$2; fi
+            shift
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "Unknown argument: $1. See --help." ;;
+    esac
+    shift
+done
+[[ "$mode" == self-signed || -z "$signing_dir" ]] || fail '--signing-dir requires --self-signed.'
+[[ "$(/usr/bin/uname -s)" == Darwin ]] || fail 'This command requires macOS and full Xcode.'
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+command -v xcodegen >/dev/null || fail 'Install XcodeGen and put xcodegen on PATH.'
+
+app_id=dev.moooyo.tessera.local
+helper_id=dev.moooyo.tessera.relaunch-helper
+app_requirement=
+helper_requirement=
+if [[ "$mode" == self-signed ]]; then
+    signing_dir=${signing_dir:-"$HOME/Library/Application Support/OpenVault Signing"}
+    source_keychain="$signing_dir/OpenVault Local Signing.keychain"
+    pin_file="$signing_dir/Production Designated Requirement.txt"
+    [[ -f "$source_keychain" && -r "$source_keychain" && -f "$pin_file" && -r "$pin_file" ]] ||
+        fail "The existing signing keychain and production designated requirement are required in $signing_dir."
+    # Accept only the stable leaf-pinned requirement, not a build-specific cdhash or a name match.
+    saved_requirement=$(<"$pin_file")
+    [[ "$saved_requirement" =~ ^"designated => identifier \"$app_id\" and certificate leaf = H\""([0-9A-Fa-f]{40})\"$ ]] ||
+        fail 'The saved production designated requirement must pin the OpenVault bundle ID and its signing certificate.'
+    certificate=$(printf '%s' "${BASH_REMATCH[1]}" | /usr/bin/tr 'A-F' 'a-f')
+    identities=$(/usr/bin/security find-identity -p codesigning "$source_keychain") ||
+        fail 'Could not inspect the dedicated signing keychain.'
+    /usr/bin/grep -Eiq "^[[:space:]]*[0-9]+\) $certificate " <<< "$identities" ||
+        fail 'The dedicated signing keychain does not contain the pinned signing identity.'
+    app_requirement="identifier \"$app_id\" and certificate leaf = H\"$certificate\""
+    helper_requirement="identifier \"$helper_id\" and certificate leaf = H\"$certificate\""
+    [[ -t 0 ]] || fail 'Run --self-signed in a terminal to unlock the dedicated signing keychain.'
+fi
+
+repo=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
+status=$(git -C "$repo" status --porcelain --untracked-files=no)
+[[ -z "$status" ]] || fail 'Commit or set aside tracked changes before packaging a release.'
+revision=$(git -C "$repo" rev-parse --verify HEAD)
+short_revision=$(git -C "$repo" rev-parse --short "$revision")
+archive="OpenVault-$short_revision-macOS-arm64-$mode.zip"
+output_dir=${output_dir:-"$repo/build/releases"}
+mkdir -p -- "$output_dir"
+output_dir=$(cd -- "$output_dir" && pwd -P)
+[[ ! -e "$output_dir/$archive" && ! -L "$output_dir/$archive" ]] ||
+    fail "Refusing to overwrite $output_dir/$archive. Choose another --output-dir."
+
+work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/openvault-release.XXXXXX")
+output_stage=
+signing_keychain=
+cleanup() {
+    if [[ -n "$signing_keychain" ]]; then
+        /usr/bin/security lock-keychain "$signing_keychain" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$output_stage" ]]; then /bin/rm -rf -- "$output_stage"; fi
+    /bin/rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+source_dir="$work/source"
+project="$source_dir/Tessera.xcodeproj"
+mkdir "$source_dir"
+git -C "$repo" archive --format=tar "$revision" | /usr/bin/tar -xf - -C "$source_dir"
+printf 'Building OpenVault Release (%s, arm64, %s)...\n' "$short_revision" "$mode"
+xcodegen generate --spec "$source_dir/project.yml"
+resolved="$project/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+mkdir -p "$(dirname "$resolved")"
+/bin/cp "$source_dir/Package.resolved" "$resolved"
+/usr/bin/xcodebuild -project "$project" -scheme OpenVault -configuration Release \
+    -destination 'platform=macOS,arch=arm64' -derivedDataPath "$work/build" \
+    -clonedSourcePackagesDirPath "$work/packages" -onlyUsePackageVersionsFromResolvedFile -quiet build
+
+app="$work/build/Build/Products/Release/OpenVault.app"
+helper="$app/Contents/Helpers/OpenVaultRelaunchHelper"
+app_entitlements="$source_dir/App/macOS/Local/OpenVault.entitlements"
+helper_entitlements="$source_dir/App/macOS/RelaunchHelper/OpenVaultRelaunchHelper.entitlements"
+constraint="$source_dir/App/macOS/Local/Libraries.coderequirement"
+[[ -d "$app" && -x "$helper" ]] || fail 'The production app or its relaunch helper was not built.'
+
+if [[ "$mode" == self-signed ]]; then
+    # Unlock only a private staging copy, so the original keychain and settings are untouched.
+    signing_keychain="$work/Signing.keychain"
+    /bin/cp -- "$source_keychain" "$signing_keychain"
+    printf 'Unlock the dedicated signing keychain (not your login Keychain or vault).\n'
+    /usr/bin/security unlock-keychain "$signing_keychain" || fail 'Could not unlock the signing keychain.'
+    sign=(/usr/bin/codesign --force --keychain "$signing_keychain" --sign "$certificate" --options runtime --timestamp=none)
+    "${sign[@]}" --identifier "$helper_id" --requirements "=designated => $helper_requirement" \
+        --entitlements "$helper_entitlements" "$helper"
+    "${sign[@]}" --identifier "$app_id" --requirements "=designated => $app_requirement" \
+        --entitlements "$app_entitlements" --enforce-constraint-validity --library-constraint "$constraint" "$app"
+    /usr/bin/security lock-keychain "$signing_keychain"
+    /bin/rm -- "$signing_keychain"
+    signing_keychain=
+fi
+
+verify_code() {
+    local code=$1 identifier=$2 entitlements=$3 requirement=$4 details
+    details=$(/usr/bin/codesign --display -vvvv -r- "$code" 2>&1) || fail "Could not inspect $code."
+    /usr/bin/grep -Fxq "Identifier=$identifier" <<< "$details" || fail "Unexpected signing identifier for $code."
+    /usr/bin/grep -Eq '^CodeDirectory .*flags=0x[[:xdigit:]]+\([^)]*runtime[,)]' <<< "$details" ||
+        fail "Hardened Runtime is missing from $code."
+    if [[ "$mode" == self-signed ]]; then
+        /usr/bin/codesign --verify --strict -R "=$requirement" "$code"
+        /usr/bin/grep -Fxq "designated => $requirement" <<< "$details" ||
+            fail "The designated requirement changed for $code."
+    else
+        /usr/bin/grep -Fxq 'Signature=adhoc' <<< "$details" || fail "Expected an ad hoc signature for $code."
+    fi
+    if [[ "$identifier" == "$app_id" ]]; then
+        /usr/bin/grep -Fq 'Has Library Load Constraints' <<< "$details" || fail 'The library load constraint is missing.'
+    fi
+    /usr/bin/plutil -convert json -r -o "$work/expected-entitlements.json" "$entitlements"
+    /usr/bin/codesign --display --xml --entitlements - "$code" 2>/dev/null |
+        /usr/bin/plutil -convert json -r -o "$work/actual-entitlements.json" -
+    /usr/bin/cmp -s "$work/expected-entitlements.json" "$work/actual-entitlements.json" ||
+        fail "The release entitlements changed for $code."
+}
+
+printf 'Verifying the packaged app, helper and SQLCipher signatures...\n'
+output_stage=$(/usr/bin/mktemp -d "$output_dir/.openvault-release.XXXXXX")
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$output_stage/$archive"
+mkdir "$work/unpacked"
+/usr/bin/ditto -x -k "$output_stage/$archive" "$work/unpacked"
+app="$work/unpacked/OpenVault.app"
+helper="$app/Contents/Helpers/OpenVaultRelaunchHelper"
+[[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist")" == "$app_id" ]] ||
+    fail 'Unexpected app bundle identifier.'
+for executable in "$app/Contents/MacOS/OpenVault" "$helper"; do
+    [[ "$(/usr/bin/lipo -archs "$executable")" == arm64 ]] || fail "Expected arm64 code at $executable."
+done
+/usr/bin/codesign --verify --deep --strict "$app"
+verify_code "$app" "$app_id" "$app_entitlements" "$app_requirement"
+verify_code "$helper" "$helper_id" "$helper_entitlements" "$helper_requirement"
+/usr/bin/codesign --verify --strict \
+    -R '=anchor apple generic and identifier "net.zetetic.SQLCipher" and certificate leaf[subject.OU] = "PD7G6HRMGV"' \
+    "$app/Contents/Frameworks/SQLCipher.framework"
+
+# Link into the directory so even a concurrent run cannot overwrite the destination.
+/bin/ln -h "$output_stage/$archive" "$output_dir/" || fail 'Could not save the verified ZIP. Use a new destination on a local volume.'
+printf 'Verified ZIP: %s/%s\n' "$output_dir" "$archive"

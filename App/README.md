@@ -10,8 +10,8 @@ brew install xcodegen
 
 ## Mac without a developer account
 
-Use the `OpenVault` scheme on macOS 26 or later. It is the only Mac app build and uses ad hoc
-signing. No team, provisioning profile, notarization, iPhone, or App Store submission is needed
+Use the `OpenVault` scheme for the production app on macOS 26 or later. It uses ad hoc signing by
+default. No team, provisioning profile, notarization, iPhone, or App Store submission is needed
 when building for your own Mac. To build and install it for the first time, run from the
 repository root:
 
@@ -62,7 +62,9 @@ replacing it with the old build can still expose that build's saved session on t
 On updates, quit and replace the app at the same path; keep its Keychain entry and container.
 Ad hoc signing identifies a specific build, so macOS may ask to authorize the database-key entry
 after a replacement. If access fails, the app offers a retry rather than opening an unencrypted
-database or resetting the vault. Use the dedicated fixture below for repeated tests.
+database or resetting the vault. For updates on your own Mac, you can [opt in to a stable local
+signature](#mac-release-zip-with-optional-local-signing). Use the dedicated fixture below for
+repeated app tests.
 
 **Load website icons** is on by default in Mac Settings → Preferences. It asks your configured
 Vaultwarden server for icons for public-looking login domains. The request includes the domain,
@@ -70,6 +72,47 @@ not the full website URL or vault credentials. You can turn the setting off, and
 that choice. The app does not follow redirects or contact external icon services directly. Use
 Vaultwarden's `ICON_SERVICE=internal` with icon downloading enabled. Unsupported or unavailable
 icons keep the local badge; Vaultwarden can also return its own fallback image.
+
+## Mac release ZIP with optional local signing
+
+With full Xcode and XcodeGen available, run the [packaging command](../Scripts/package-macos.sh)
+from a checkout with no tracked changes. It builds the `OpenVault` Release scheme for arm64 from
+`HEAD` in a temporary directory, verifies the ZIP after extraction, and never installs or launches it.
+The script uses `/Applications/Xcode.app` unless `DEVELOPER_DIR` is set. The output defaults to
+`build/releases/`; use `--output-dir DIR` to choose another directory. An existing ZIP is never overwritten.
+
+```sh
+./Scripts/package-macos.sh               # ad hoc; no local signing material is needed
+./Scripts/package-macos.sh --self-signed  # reuse the existing local signing identity
+```
+
+Self-signing is opt-in and does not change ordinary Xcode builds, the Mac fixture, or iOS signing.
+It reuses the following files from `~/Library/Application Support/OpenVault Signing` (or
+`--signing-dir DIR`):
+
+- `OpenVault Local Signing.keychain`, containing the existing self-signed code-signing certificate
+  and its private key, usable by `codesign` without modifying system trust.
+- `Production Designated Requirement.txt`, the `designated => …` line from `codesign -d -r-`
+  for the already established production signature. It must identify `dev.moooyo.tessera.local`
+  and pin the leaf certificate (`certificate leaf = H"…"`), not a particular executable build.
+  For a new local identity that has never been shipped, use the certificate's SHA-1 fingerprint
+  (40 hex digits without colons) in this format and keep the requirement for future releases:
+  `designated => identifier "dev.moooyo.tessera.local" and certificate leaf = H"…"`.
+
+Run `--self-signed` in a terminal and enter the **signing keychain password** at the macOS
+`security` prompt, not the login Keychain password or vault master password. The script unlocks
+only a private temporary copy and does not read a stored password, create an identity, or fall back
+to ad hoc signing. Keep the keychain, its password, and the requirement backed up privately, out
+of source control and release archives. Reuse the same identity for subsequent local updates.
+Both ZIP variants retain Hardened Runtime, the app and helper sandbox entitlements, the library
+load constraint, and Zetetic's SQLCipher signature.
+
+Switching from ad hoc signing can prompt once to reauthorize the existing database key. Before
+switching, keep the old app and a backup of the encrypted database; quit the app and replace it at
+the same path without resetting the container or deleting the Keychain entry. Use `--self-signed`
+with the same certificate for later updates. A stable signature can preserve authorization across
+updates but cannot unlock a locked login Keychain. These self-signed ZIPs are for local use, not
+a substitute for Developer ID and notarization for public macOS distribution.
 
 ## Mac desktop settings
 

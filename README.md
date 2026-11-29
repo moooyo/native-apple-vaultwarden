@@ -5,8 +5,9 @@ It implements the Bitwarden client protocol without embedding the Bitwarden SDK.
 and Swift package are named `Tessera`. This project is independent of Bitwarden, Inc.
 
 [Build and install OpenVault](App/README.md#mac-without-a-developer-account) on macOS 26 or later.
-There is a single Mac build; no Apple Developer account is needed for local use. It supports
-master-password or optional Touch ID unlock and manual copy, not Apple system AutoFill.
+No Apple Developer account is needed for local use; [Mac release ZIPs](App/README.md#mac-release-zip-with-optional-local-signing)
+can optionally reuse a stable local signing identity. The Mac app supports master-password or
+optional Touch ID unlock and manual copy, not Apple system AutoFill.
 The [iPhone and iPad targets](App/README.md#ios-and-ipados-with-autofill) remain in the repository
 and require an Apple Developer team for device builds with AutoFill.
 
