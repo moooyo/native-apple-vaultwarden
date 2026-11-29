@@ -38,7 +38,8 @@
 "The Mac login password is incorrect." = "Mac 登录密码不正确";
 "Approve the SSH key request in OpenVault" = "在 OpenVault 中批准 SSH 密钥请求";
 "Verifying…" = "正在验证…";
-"Try Again" = "再试一次";
+"Try Touch ID Again" = "请再按一次触控 ID";
+"Open Touch ID Dialog…" = "打开触控 ID 系统对话框…";
 "Approved" = "已批准";
 "Local apps can reuse approval for this key without a verified host binding." = "本机应用可复用此密钥的批准，适用于没有已验证主机绑定的请求。";
 "Local apps can reuse approval for this key and the same verified host key." = "本机应用使用此密钥连接到同一已验证主机密钥时，可复用批准。";

@@ -64,14 +64,18 @@ final class MacSSHApprovalValidity: Sendable {
 
 @MainActor @Observable
 final class MacSSHApprovalPanelModel {
-    enum Phase { case waiting, touchID, retryTouchID, needsPassword, checkingPassword, authorizing, approved }
+    enum Phase { case waiting, touchID, retryingTouchID, needsPassword, checkingPassword, authorizing, approved }
     enum Factor { case touchID(MacTouchIDRequest, MacSSHApprovalValidity), password(String, MacSSHApprovalValidity) }
     enum Verification { case verified, cancelled, touchIDRejected, incompatiblePresentation, passwordRequired, passwordRejected }
     typealias Authenticate = @MainActor (MacSSHAgentApproval, Factor) async -> Verification
 
+    private static let maximumTouchIDRearms = 2
+    private static let touchIDFailureFeedback: Duration = .milliseconds(350)
+
     let approval: MacSSHAgentApproval
     private(set) var phase: Phase
     private(set) var touchIDRequest: MacTouchIDRequest?
+    private(set) var offersSystemTouchID = false
     private(set) var showsPassword = false
     private(set) var passwordRejected = false
     private(set) var errorCount = 0
@@ -99,7 +103,7 @@ final class MacSSHApprovalPanelModel {
     private var deadline: ContinuousClock.Instant? { validity.deadline.withLock { $0 } }
     @ObservationIgnored private var timeoutTask: Task<Void, Never>?
     @ObservationIgnored private var attempt: (id: UUID, task: Task<Void, Never>)?
-    @ObservationIgnored private var embedded = true
+    @ObservationIgnored private var touchIDRearms = 0
 
     init(approval: MacSSHAgentApproval, authenticate: @escaping Authenticate, decide: @escaping (MacSSHApprovalDuration?) -> Void,
          touchIDAvailable: Bool = MacTouchIDRequest.isAvailable, now: @escaping () -> ContinuousClock.Instant = { .now },
@@ -125,15 +129,14 @@ final class MacSSHApprovalPanelModel {
         startTouchID(request)
     }
 
-    func retryTouchID() {
-        guard phase == .retryTouchID, checkPending() else { return }
+    func useSystemTouchID() {
+        // Unlike the embedded policy, a system dialog requires an explicit action.
+        guard phase == .needsPassword, offersSystemTouchID, !showsPassword, checkPending() else { return }
+        offersSystemTouchID = false
         setDeadline()
-        touchIDRequest?.cancel()
-        let request = MacTouchIDRequest(embedded: embedded)
+        let request = MacTouchIDRequest(embedded: false)
         touchIDRequest = request
-        phase = .waiting
-        // Ordinary policy may show a dialog, so it is only started by this explicit retry.
-        if !request.isEmbedded { startTouchID(request) }
+        startTouchID(request)
     }
 
     @discardableResult
@@ -155,6 +158,7 @@ final class MacSSHApprovalPanelModel {
         guard canEnterPassword, showsPassword, !password.isEmpty, checkPending() else { return }
         setDeadline()
         cancelAttempt()
+        offersSystemTouchID = false
         passwordRejected = false
         phase = .checkingPassword
         verify(.password(password, validity))
@@ -204,16 +208,12 @@ final class MacSSHApprovalPanelModel {
             case .cancelled:
                 deny()
             case .touchIDRejected:
-                phase = .retryTouchID
+                scheduleTouchIDRearm()
             case .incompatiblePresentation:
-                embedded = false
-                touchIDRequest?.cancel()
-                touchIDRequest = nil
-                phase = .retryTouchID
+                let wasEmbedded = touchIDRequest?.isEmbedded == true
+                requirePassword(offersSystemTouchID: wasEmbedded)
             case .passwordRequired:
-                touchIDRequest?.cancel()
-                touchIDRequest = nil
-                phase = .needsPassword
+                requirePassword()
             case .passwordRejected:
                 phase = .needsPassword
                 passwordRejected = true
@@ -222,6 +222,36 @@ final class MacSSHApprovalPanelModel {
             }
         }
         attempt = (id, task)
+    }
+
+    private func scheduleTouchIDRearm() {
+        guard touchIDRequest?.isEmbedded == true, touchIDRearms < Self.maximumTouchIDRearms else {
+            requirePassword()
+            return
+        }
+        touchIDRearms += 1
+        phase = .retryingTouchID
+        announce(macSSHAgentText("Try Touch ID Again"))
+        let id = UUID()
+        let task = Task { [weak self] in
+            // Keep the native mismatch feedback briefly before replacing the consumed context.
+            do { try await Task.sleep(for: Self.touchIDFailureFeedback) }
+            catch { return }
+            guard let self, !Task.isCancelled, attempt?.id == id, checkPending() else { return }
+            attempt = nil
+            touchIDRequest?.cancel()
+            touchIDRequest = MacTouchIDRequest(embedded: true)
+            phase = .waiting
+            // A retry is not user input. The original inactivity deadline still applies.
+        }
+        attempt = (id, task)
+    }
+
+    private func requirePassword(offersSystemTouchID: Bool = false) {
+        touchIDRequest?.cancel()
+        touchIDRequest = nil
+        self.offersSystemTouchID = offersSystemTouchID
+        phase = .needsPassword
     }
 
     private func checkPending() -> Bool {

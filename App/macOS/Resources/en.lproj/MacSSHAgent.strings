@@ -38,7 +38,8 @@
 "The Mac login password is incorrect." = "The Mac login password is incorrect.";
 "Approve the SSH key request in OpenVault" = "Approve the SSH key request in OpenVault";
 "Verifying…" = "Verifying…";
-"Try Again" = "Try Again";
+"Try Touch ID Again" = "Try Touch ID Again";
+"Open Touch ID Dialog…" = "Open Touch ID Dialog…";
 "Approved" = "Approved";
 "Local apps can reuse approval for this key without a verified host binding." = "Local apps can reuse approval for this key without a verified host binding.";
 "Local apps can reuse approval for this key and the same verified host key." = "Local apps can reuse approval for this key and the same verified host key.";

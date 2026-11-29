@@ -18,7 +18,9 @@ enum MacSSHAgentChecks {
         try await checkCompatibilityPath()
         try await checkController()
         try await checkPromptPanel()
-        print("SSH Agent: verified binding, queued approvals, locked authorization, cache isolation, nonactivating panels and socket modes passed.")
+        try await checkPassiveTouchIDRetry()
+        try await checkTouchIDRetryLimits()
+        print("SSH Agent: verified binding, queued approvals, locked authorization, cache isolation, passive Touch ID retries, nonactivating panels and socket modes passed.")
     }
 
     static func checkNonactivation() async throws {
@@ -48,12 +50,17 @@ enum MacSSHAgentChecks {
         }
         try require(window.model.phase == .touchID && !window.model.showsPassword && !window.model.isAuthorized,
                     "presentation and Return alone cannot authorize an uncached request")
+        gate.finish(.touchIDRejected)
+        try await gate.wait(for: 2)
+        try require(!window.isKeyWindow && !NSApp.isActive && NSWorkspace.shared.frontmostApplication?.processIdentifier == activePID
+                    && gate.requests.count == 2 && gate.requests[0] !== gate.requests[1] && !window.model.isAuthorized,
+                    "the automatic retry starts a fresh evaluation without taking focus or approving the request")
         window.close()
         try require(await request.value == nil, "closing the visible window denies the panel")
         gate.finish(.verified)
         await Task.yield()
         try require(!window.model.isAuthorized, "a late biometric callback cannot approve a closed window")
-        print("SSH Agent: auto verification preserved the foreground app and non-key input could not unlock or authorize the panel.")
+        print("SSH Agent: initial and retry evaluations preserved the foreground app, and non-key input could not authorize the panel.")
     }
 
     private static func checkLockedApproval() async throws {
@@ -541,6 +548,7 @@ enum MacSSHAgentChecks {
         defer { gate.finish(.cancelled) }
         let model = MacSSHApprovalPanelModel(approval: panelApproval(locked: true), authenticate: gate.verify,
                                              decide: { results.append($0) }, touchIDAvailable: true, announce: { announcements.append($0) })
+        defer { model.dismiss() }
         model.begin()
         guard let embedded = model.touchIDRequest else { throw ReviewFailure("missing embedded context") }
         try require(model.phase == .waiting && embedded.isEmbedded && gate.locked.isEmpty && results.isEmpty,
@@ -550,39 +558,34 @@ enum MacSSHAgentChecks {
         try await gate.wait(for: 1)
         try require(model.phase == .touchID && gate.requests.first === embedded && results.isEmpty,
                     "the displayed context triggers exactly one factor evaluation, not an approval")
-        gate.finish(.touchIDRejected)
-        try await waitUntil { model.phase == .retryTouchID }
-        try require(results.isEmpty, "a mismatch does not approve or switch to ordinary policy")
-        model.retryTouchID()
-        guard let fresh = model.touchIDRequest else { throw ReviewFailure("missing retry context") }
-        try require(fresh.isEmbedded && fresh !== embedded, "a biometric retry never reuses a context")
-        model.touchIDViewDidAttach(fresh)
-        try await gate.wait(for: 2)
         gate.finish(.incompatiblePresentation)
-        try await waitUntil { model.phase == .retryTouchID && model.touchIDRequest == nil }
-        try require(gate.locked.count == 2, "incompatible embedded UI does not put a system dialog over the foreground app automatically")
-        model.retryTouchID()
-        try await gate.wait(for: 3)
-        try require(gate.requests.last?.isEmbedded == false, "explicit retry uses a fresh ordinary biometric policy")
-        gate.finish(.passwordRequired)
+        try await waitUntil { model.phase == .needsPassword && model.offersSystemTouchID }
+        try require(model.touchIDRequest == nil && gate.locked.count == 1,
+                    "incompatible embedded UI offers password without automatically opening a system dialog")
+        model.useSystemTouchID()
+        try await gate.wait(for: 2)
+        try require(gate.requests.last?.isEmbedded == false && gate.requests.last !== embedded,
+                    "only explicit consent opens a fresh ordinary biometric policy")
+        gate.finish(.touchIDRejected)
         try await waitUntil { model.phase == .needsPassword }
-        try require(!model.showsPassword, "the secure field is not presented or focused automatically")
+        try require(!model.offersSystemTouchID && !model.showsPassword,
+                    "a system-dialog mismatch does not open another dialog or focus the password automatically")
         model.revealPassword("é")
         model.password += "fixture"
         model.submitPassword()
-        try await gate.wait(for: 4)
+        try await gate.wait(for: 3)
         gate.finish(.passwordRejected)
         try await waitUntil { model.passwordRejected }
         try require(model.password == "éfixture" && results.isEmpty, "wrong password preserves the masked input without approving")
         model.password = "another-disposable-value"
         model.duration = .untilVaultLock
         model.submitPassword()
-        try await gate.wait(for: 5)
+        try await gate.wait(for: 4)
         gate.finish(.verified)
         try await waitUntil { model.isAuthorized }
         try require(model.phase == .authorizing && results == [.untilVaultLock] && model.password.isEmpty,
                     "only verified credentials authorize and freeze the selected duration; they are cleared on success")
-        try require(gate.locked == [true, true, true, true, true] && gate.leases.allSatisfy { $0 == originalLease },
+        try require(gate.locked == [true, true, true, true] && gate.leases.allSatisfy { $0 == originalLease },
                     "both factors stay bound to the locked request and exact account lease")
         model.complete(approved: true)
         try require(model.phase == .approved && announcements == [macSSHAgentText("The master password is incorrect."), macSSHAgentText("Approved")],
@@ -595,7 +598,7 @@ enum MacSSHAgentChecks {
         late.begin()
         guard let lateRequest = late.touchIDRequest else { throw ReviewFailure("missing expiry context") }
         late.touchIDViewDidAttach(lateRequest)
-        try await gate.wait(for: 6)
+        try await gate.wait(for: 5)
         now = now.advanced(by: .seconds(30))
         gate.finish(.verified)
         try await waitUntil { late.isDismissing }
@@ -606,11 +609,104 @@ enum MacSSHAgentChecks {
         timeout.begin()
         guard let timedRequest = timeout.touchIDRequest else { throw ReviewFailure("missing timed context") }
         timeout.touchIDViewDidAttach(timedRequest)
-        try await gate.wait(for: 7)
+        try await gate.wait(for: 6)
         try await waitUntil { timeout.isDismissing }
         gate.finish(.verified)
         await Task.yield()
         try require(results == [.untilVaultLock, nil, nil] && !timeout.isAuthorized, "independent idle expiry cancels an outstanding factor")
+    }
+
+    private static func checkPassiveTouchIDRetry() async throws {
+        let boards = try await ReviewBoards()
+        let size = MacSSHApprovalPanelView.size
+        let renderer = WindowRenderer(directory: FileManager.default.temporaryDirectory, dark: false)
+        for locked in [false, true] {
+            let gate = VerificationGate()
+            var results: [MacSSHApprovalDuration?] = []
+            var announced: [String] = []
+            let model = MacSSHApprovalPanelModel(approval: panelApproval(locked: locked), authenticate: gate.verify,
+                                                 decide: { results.append($0) }, touchIDAvailable: true,
+                                                 announce: { announced.append($0) })
+            defer { model.dismiss(); gate.finish(.cancelled) }
+            model.begin()
+            try await renderer.inspect(width: size.width, height: size.height) {
+                MacSSHApprovalPanelView(model: model)
+            } perform: { window in
+                try await gate.wait(for: 1)
+                let original = gate.requests[0]
+                gate.finish(.touchIDRejected)
+                _ = try await boards.reviewAX(.staticText, named: "请再按一次触控 ID", in: window)
+                try require(model.phase == .retryingTouchID && results.isEmpty && model.touchIDRequest === original
+                            && announced == [macSSHAgentText("Try Touch ID Again")],
+                            "a mismatch keeps its native feedback and does not resolve the SSH request")
+                try require(boards.reviewNode(.button, named: "ssh-agent.touch-id", in: window) == nil
+                            && boards.reviewNode(.button, named: "请再按一次触控 ID", in: window) == nil
+                            && boards.reviewNode(.button, named: "ssh-agent.system-touch-id", in: window) == nil,
+                            "retry feedback is status, not a clickable fingerprint or system dialog")
+                try await gate.wait(for: 2)
+                let retry = gate.requests[1]
+                try require(retry.isEmbedded && retry.context !== original.context && results.isEmpty && gate.locked == [locked, locked]
+                            && gate.leases.allSatisfy { $0 == originalLease },
+                            "the replacement view automatically evaluates a fresh context for the same approval")
+                gate.finish(.verified)
+                try await waitUntil { model.phase == .authorizing }
+                try require(results == [.minutes15] && announced.count == 1, "only verified credentials authorize; no success receipt precedes sending")
+                model.complete(approved: true)
+                try require(announced.last == macSSHAgentText("Approved"), "successful sending gives the approval receipt")
+            }
+        }
+    }
+
+    private static func checkTouchIDRetryLimits() async throws {
+        for outcome in ["timeout", "cancel", "password", "repeat"] {
+            let gate = VerificationGate()
+            var clock = ContinuousClock.now
+            var results: [MacSSHApprovalDuration?] = []
+            let model = MacSSHApprovalPanelModel(approval: panelApproval(locked: false), authenticate: gate.verify,
+                                                 decide: { results.append($0) }, touchIDAvailable: true,
+                                                 now: { clock }, announce: { _ in })
+            defer { model.dismiss(); gate.finish(.cancelled) }
+            model.begin()
+            guard let request = model.touchIDRequest else { throw ReviewFailure("missing context for retry limit") }
+            model.touchIDViewDidAttach(request)
+            try await gate.wait(for: 1)
+            gate.finish(.touchIDRejected)
+            try await waitUntil { model.phase == .retryingTouchID }
+            switch outcome {
+            case "timeout":
+                clock = clock.advanced(by: .seconds(30))
+                try await waitUntil { model.isDismissing }
+                try require(results == [nil] && model.touchIDRequest == nil && gate.requests.count == 1,
+                            "the original deadline can expire during retry feedback")
+            case "cancel":
+                model.deny()
+                try await Task.sleep(for: .milliseconds(400))
+                try require(results == [nil] && model.touchIDRequest == nil && gate.requests.count == 1,
+                            "cancel stops the scheduled retry")
+            case "password":
+                model.revealPassword("test-only")
+                model.submitPassword()
+                try await gate.wait(for: 2)
+                try await Task.sleep(for: .milliseconds(400))
+                try require(model.phase == .checkingPassword && results.isEmpty && gate.requests.count == 1 && model.touchIDRequest == nil,
+                            "password submission cancels the retry, without racing a second factor")
+                gate.finish(.passwordRequired)
+                try await waitUntil { model.phase == .needsPassword }
+            default:
+                for count in 2...3 {
+                    try await waitUntil { model.phase == .waiting }
+                    guard let next = model.touchIDRequest else { throw ReviewFailure("missing fresh retry context") }
+                    model.touchIDViewDidAttach(request)
+                    try require(model.phase == .waiting, "a stale view cannot start the rearmed evaluation")
+                    model.touchIDViewDidAttach(next)
+                    try await gate.wait(for: count)
+                    gate.finish(.touchIDRejected)
+                }
+                try await waitUntil { model.phase == .needsPassword }
+                try require(results.isEmpty && !model.offersSystemTouchID && model.touchIDRequest == nil && gate.requests.count == 3,
+                            "repeated failures stop rearming and leave the password or Cancel available")
+            }
+        }
     }
 
     static func panelApproval(locked: Bool,

@@ -53,6 +53,12 @@ struct MacSSHApprovalPanelView: View {
             details
             touchID.padding(.top, 20)
             credentialSlot
+            if model.offersSystemTouchID && !model.showsPassword {
+                Button(action: model.useSystemTouchID) { Text(verbatim: text("Open Touch ID Dialog…")) }
+                    .buttonStyle(.link)
+                    .font(.system(size: 12, weight: .medium))
+                    .accessibilityIdentifier("ssh-agent.system-touch-id")
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, Self.inset).padding(.top, 20).padding(.bottom, 18)
@@ -202,24 +208,16 @@ struct MacSSHApprovalPanelView: View {
         ZStack {
             if let request = model.touchIDRequest, request.isEmbedded {
                 MacEmbeddedTouchID(request: request, controlSize: .regular, onReady: model.touchIDViewDidAttach)
-                    .id(ObjectIdentifier(request)).allowsHitTesting(false).accessibilityHidden(true)
+                    .id(ObjectIdentifier(request))
             } else if model.phase == .approved {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 32)).foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
             } else if model.phase == .touchID {
-                ProgressView().accessibilityHidden(true)
-            }
-            if model.phase == .retryTouchID {
-                Button(action: model.retryTouchID) {
-                    if model.touchIDRequest == nil { Image(systemName: "touchid").font(.system(size: 32)).foregroundStyle(.pink) }
-                    else { Color.clear.contentShape(Rectangle()) }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(text("Try Again"))
-                .accessibilityIdentifier("ssh-agent.touch-id")
+                ProgressView()
             }
         }
         .frame(width: 40, height: 40)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var credentialSlot: some View {
@@ -243,9 +241,11 @@ struct MacSSHApprovalPanelView: View {
 
     private var status: String {
         switch model.phase {
-        case .waiting: request.locked ? "Unlock and Approve with Touch ID" : "Approve with Touch ID"
-        case .touchID, .checkingPassword, .authorizing: "Verifying…"
-        case .retryTouchID: "Try Again"
+        case .waiting, .touchID:
+            if model.touchIDRequest?.isEmbedded == false { "Verifying…" }
+            else { request.locked ? "Unlock and Approve with Touch ID" : "Approve with Touch ID" }
+        case .checkingPassword, .authorizing: "Verifying…"
+        case .retryingTouchID: "Try Touch ID Again"
         case .needsPassword: request.locked ? "Use Master Password" : "Use Mac Login Password"
         case .approved: "Approved"
         }
