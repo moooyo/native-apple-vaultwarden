@@ -26,7 +26,7 @@ struct MacMainView: View {
     @State private var destination: MacDestination = .all
     @State private var selectedID: String?
     @State private var searchText = ""
-    @State private var detailSearchWidth = MacDetailToolbarLayout.preferredSearchWidth
+    @State private var detailToolbarWidth = MacDetailToolbarLayout.preferredItemWidth
     @State private var detailSearchRequested = false
     @State private var detailSearchFocused = false
     @State private var sendSearchPresented = false
@@ -245,8 +245,8 @@ struct MacMainView: View {
                     .macVaultSnapshotReveal(snapshotRevealed)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: CGFloat.self) { geometry in
-                        MacDetailToolbarLayout.searchWidth(for: geometry.size.width)
-                    } action: { detailSearchWidth = $0 }
+                        MacDetailToolbarLayout.itemWidth(for: geometry.size.width)
+                    } action: { detailToolbarWidth = $0 }
                     .navigationSplitViewColumnWidth(min: MacDetailToolbarLayout.minimumColumnWidth, ideal: 720)
                     .toolbar { detailToolbar(for: cipher) }
             }
@@ -312,18 +312,25 @@ struct MacMainView: View {
         // Install the whole row once, outside the selected item's identity and reveal animation.
         ToolbarItem(placement: .primaryAction) {
             HStack(spacing: MacDetailToolbarLayout.spacing) {
-                if let cipher { detailToolbarActions(for: cipher) }
+                HStack(spacing: MacDetailToolbarLayout.spacing) {
+                    if let cipher { detailToolbarActions(for: cipher) }
+                }
+                // Leave the native search field in place when the selection is cleared.
+                .frame(width: MacDetailToolbarLayout.actionsWidth, alignment: .trailing)
                 MacDetailToolbarSearchField(text: $searchText, focusRequested: $detailSearchRequested,
                                             isFocused: $detailSearchFocused, prompt: searchPrompt)
-                    .frame(width: detailSearchWidth, height: MacDetailToolbarLayout.buttonSize)
+                    .frame(minWidth: MacDetailToolbarLayout.minimumSearchWidth, idealWidth: MacDetailToolbarLayout.preferredSearchWidth,
+                           maxWidth: MacDetailToolbarLayout.preferredSearchWidth)
+                    .frame(height: MacDetailToolbarLayout.buttonSize)
                     .glassStyle()
             }
             .labelStyle(.iconOnly)
             .buttonStyle(MacDetailToolbarButtonStyle())
             .accessibilityElement(children: .contain)
-            // AppKit measures the same slot width throughout a resize. Only the controls inside it reflow.
-            .frame(width: MacDetailToolbarLayout.slotWidth, alignment: .trailing)
-            .animation(nil, value: detailSearchWidth)
+            // Cap the whole item to the detail column; let the toolbar compress the field within that cap.
+            .frame(minWidth: MacDetailToolbarLayout.minimumItemWidth, idealWidth: detailToolbarWidth,
+                   maxWidth: detailToolbarWidth)
+            .animation(nil, value: detailToolbarWidth)
         }
         .sharedBackgroundVisibility(.hidden)
     }

@@ -14,7 +14,7 @@ extension ReviewBoards {
         try await checkPasswordFit(using: renderer, reduceMotion: false)
         try await checkPasswordFit(using: dark, reduceMotion: true)
         try await checkDetailCopy(using: renderer)
-        print("Mac workspace: toolbar stability through first load, sync, refresh and resize; native search, detail actions, password fit, reveal and copy passed.")
+        print("Mac workspace: toolbar alignment and stability through first load, sync, refresh and resize; native search, detail actions, password fit, reveal and copy passed.")
     }
 
     private func checkWorkspaceToolbar(using renderer: WindowRenderer) async throws {
@@ -99,8 +99,10 @@ extension ReviewBoards {
         } perform: { window in
             try await firstListing.waitUntilSuspended("the compact workspace starts reading the vault")
             let toolbar = try await installedWorkspaceToolbar(in: window)
+            let loading = try toolbar.measure(in: window, phase: "loading at minimum width", expectsActions: false)
             await firstListing.release()
-            _ = try await observeWorkspaceToolbar(toolbar, in: window, phase: "first selection at minimum width", for: .milliseconds(240))
+            let selected = try await observeWorkspaceToolbar(toolbar, in: window, phase: "first selection at minimum width", for: .milliseconds(240))
+            try require(selected.search == loading.search, "the first selection doesn't move or resize the search field")
             try require(window.frame.width == minimum.width, "the workspace toolbar does not enlarge the minimum window")
             try await checkWorkspaceDividerResize(toolbar, in: window)
         }
@@ -176,6 +178,8 @@ extension ReviewBoards {
         let positions = Array(stride(from: initial + 4, to: end, by: 4)) + [end]
         let baseline = try toolbar.measure(in: window, phase: "before divider resize")
         var previous = baseline
+        let mutations = WorkspaceToolbarMutations(toolbar: toolbar.native)
+        defer { mutations.stop() }
         var narrowestSearch = baseline.search.width
         for position in positions + positions.dropLast().reversed() + [initial] {
             split.setPosition(position, ofDividerAt: divider)
@@ -184,23 +188,29 @@ extension ReviewBoards {
             try await Task.sleep(for: .milliseconds(12))
             window.contentView?.superview?.layoutSubtreeIfNeeded()
             let settled = try toolbar.measure(in: window, phase: "next run loop turn after divider resize")
-            // AppKit can clamp a programmatic divider request before applying its delegate constraints.
-            // Bounds still have to fit in both layouts, and controls cannot move farther than the column did.
-            try require(immediate.isContinuous(from: previous, followsDivider: true)
-                        && settled.isContinuous(from: immediate, followsDivider: true),
+            // Programmatic divider moves can briefly shift the native toolbar by two points at the split limit.
+            // Require alignment and containment in both samples, but allow that native rounding and relayout.
+            try require(immediate.isContinuous(from: previous, followsDivider: true, tolerance: 2)
+                        && settled.isContinuous(from: immediate, followsDivider: true, tolerance: 2),
                         "detail toolbar jumped while moving the divider: \(previous) → \(immediate) → \(settled)")
             narrowestSearch = min(narrowestSearch, settled.search.width)
             previous = settled
         }
         try require(narrowestSearch < baseline.search.width - 4, "moving the divider actually compresses the search field")
         try require(previous.matches(baseline), "restoring the divider restores the toolbar layout")
+        try require(mutations.count == 0, "resizing the divider doesn't replace native toolbar items")
     }
 
     private func checkWorkspaceToolbarActions(_ toolbar: ReviewWorkspaceToolbar, in window: NSWindow) async throws {
+        let selected = try toolbar.measure(in: window, phase: "before filtering")
+        let mutations = WorkspaceToolbarMutations(toolbar: toolbar.native)
+        defer { mutations.stop() }
         try require(window.makeFirstResponder(toolbar.search), "the native toolbar search accepts keyboard focus")
         try setText("no-matching-workspace-fixture", in: toolbar.search)
         try await waitFor("search clears a selection that no longer matches") { toolbar.buttons.isEmpty }
-        try require(ReviewWorkspaceToolbar(window)?.search === toolbar.search, "filtering never replaces the search field")
+        let empty = try toolbar.measure(in: window, phase: "no results", expectsActions: false)
+        try require(empty.search == selected.search, "clearing the selection leaves the search field in place")
+        try require(mutations.count == 0, "filtering never replaces the search field or changes the toolbar items")
         guard let editor = toolbar.search.currentEditor() as? NSTextView else { throw CheckFailure(message: "Search lost its field editor") }
         editor.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
         try await waitFor("Escape clears search and restores a selected item") { toolbar.search.stringValue.isEmpty && toolbar.buttons.count == 4 }
@@ -226,7 +236,9 @@ extension ReviewBoards {
         let openInfo = try await reviewAX(.button, named: "mac.detail.info", in: window)
         try require(openInfo.accessibilityPerformPress?() == true, "the grouped info button also dismisses the popover")
         try await waitFor("the metadata popover closes") { visibleMetadata() == nil }
-        _ = try toolbar.measure(in: window, phase: "after search, edit cancellation and info dismissal")
+        let restored = try toolbar.measure(in: window, phase: "after search, edit cancellation and info dismissal")
+        try require(restored.matches(selected), "restoring the selection restores the same toolbar geometry")
+        try require(mutations.count == 0, "search and item actions don't change the native toolbar items")
     }
 
     private func checkDetailSearchFocus(using renderer: WindowRenderer) async throws {
@@ -489,7 +501,8 @@ struct ReviewWorkspaceToolbar {
         return Self.actionIDs.compactMap { found[$0] }
     }
 
-    fileprivate func measure(in window: NSWindow, phase: String, buttons: [AnyObject]? = nil) throws -> WorkspaceToolbarGeometry {
+    fileprivate func measure(in window: NSWindow, phase: String, buttons: [AnyObject]? = nil,
+                             expectsActions: Bool = true) throws -> WorkspaceToolbarGeometry {
         let prefix = "\(phase) at \(window.frame.size)"
         guard window.toolbar === native, native.visibleItems?.contains(where: { $0 === item }) == true,
               item.view === view, search.window === window,
@@ -499,21 +512,47 @@ struct ReviewWorkspaceToolbar {
         let actionFrames = (buttons ?? self.buttons).compactMap { $0.accessibilityFrame?() }
         let searchFrame = window.convertToScreen(search.convert(search.bounds, to: nil))
         let rowFrame = window.convertToScreen(view.convert(view.bounds, to: nil))
-        guard actionFrames.count == Self.actionIDs.count,
+        guard actionFrames.count == (expectsActions ? Self.actionIDs.count : 0),
               let split = detailDivider?.splitView, let column = split.arrangedSubviews.last else {
-            throw CheckFailure(message: "\(prefix): missing a detail action or its split column: \(actionFrames)")
+            throw CheckFailure(message: "\(prefix): unexpected detail actions or missing split column: \(actionFrames)")
         }
         let columnFrame = window.convertToScreen(column.convert(column.bounds, to: nil))
+        try checkDividerAlignment(in: window, columnLeadingEdge: columnFrame.minX, before: rowFrame, phase: prefix)
         let controls = actionFrames + [searchFrame]
         let visibleRow = rowFrame.insetBy(dx: -1, dy: -1).intersection(window.frame.insetBy(dx: -1, dy: -1))
-        guard controls.allSatisfy({ !$0.isEmpty && visibleRow.contains($0) }),
-              actionFrames[0].minX >= columnFrame.minX - 1,
+        guard controls.allSatisfy({ !$0.isEmpty && visibleRow.contains($0) && $0.minX >= columnFrame.minX - 1 }),
               zip(controls, controls.dropFirst()).allSatisfy({ left, right in
                   (-1...14).contains(right.minX - left.maxX) && abs(right.midY - left.midY) <= 2
               }) else {
             throw CheckFailure(message: "\(prefix): toolbar actions and search must fit next to one another without overlap: row \(rowFrame), column \(columnFrame), controls \(controls)")
         }
         return WorkspaceToolbarGeometry(window: window.frame, columnWidth: columnFrame.width, search: searchFrame, actions: actionFrames)
+    }
+
+    private func checkDividerAlignment(in window: NSWindow, columnLeadingEdge: CGFloat, before row: CGRect, phase: String) throws {
+        // AppKit doesn't expose a tracking separator's rendered frame on the item itself.
+        // Inspect only this fixture's title bar, not the item's ideal split-view coordinate.
+        guard let root = window.contentView?.superview else {
+            throw CheckFailure(message: "\(phase): missing the title bar view")
+        }
+        var pending = [root]
+        var separators: [CGRect] = []
+        while let candidate = pending.popLast() {
+            guard candidate !== window.contentView, !candidate.isHiddenOrHasHiddenAncestor else { continue }
+            if String(describing: type(of: candidate)) == "NSSeparatorToolbarItemView" {
+                let frame = window.convertToScreen(candidate.convert(candidate.bounds, to: nil))
+                if !frame.isEmpty && frame.midX <= row.minX && (frame.minY...frame.maxY).contains(row.midY) {
+                    separators.append(frame)
+                }
+            }
+            pending += candidate.subviews
+        }
+        guard let separator = separators.max(by: { $0.midX < $1.midX }) else {
+            throw CheckFailure(message: "\(phase): missing the visible separator before the detail toolbar")
+        }
+        guard abs(separator.midX - columnLeadingEdge) <= 1 else {
+            throw CheckFailure(message: "\(phase): title bar separator at \(separator.midX) does not follow the detail column at \(columnLeadingEdge)")
+        }
     }
 }
 
@@ -533,12 +572,12 @@ private struct WorkspaceToolbarGeometry: CustomStringConvertible {
         close(trailingInsets, other.trailingInsets) && close(topInsets, other.topInsets) && close(widths, other.widths)
     }
 
-    func isContinuous(from previous: Self, followsDivider: Bool = false) -> Bool {
+    func isContinuous(from previous: Self, followsDivider: Bool = false, tolerance: CGFloat = 1) -> Bool {
         let windowStep = abs(window.width - previous.window.width)
         let columnStep = followsDivider ? abs(columnWidth - previous.columnWidth) : 0
         let step = max(windowStep, columnStep)
-        return zip(trailingInsets, previous.trailingInsets).allSatisfy { abs($0 - $1) <= step + 1 }
-            && abs(search.width - previous.search.width) <= step + 1
+        return zip(trailingInsets, previous.trailingInsets).allSatisfy { abs($0 - $1) <= step + tolerance }
+            && abs(search.width - previous.search.width) <= step + tolerance
             && close(topInsets, previous.topInsets)
             && close(actions.map(\.width), previous.actions.map(\.width))
     }

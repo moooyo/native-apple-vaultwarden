@@ -6,15 +6,16 @@ enum MacDetailToolbarLayout {
     static let buttonSize: CGFloat = 36
     static let spacing: CGFloat = 8
     static let preferredSearchWidth: CGFloat = 210
-    private static let minimumSearchWidth: CGFloat = 96
-    private static let actionsWidth = 4 * buttonSize + 2 * spacing
-    static let slotWidth = actionsWidth + preferredSearchWidth
-    // Keep room for the titlebar's trailing inset and overflow affordance, in addition to the controls.
-    private static let nonSearchWidth = actionsWidth + 56
-    static let minimumColumnWidth = nonSearchWidth + minimumSearchWidth
+    static let minimumSearchWidth: CGFloat = 96
+    static let actionsWidth = 4 * buttonSize + spacing
+    // Reserve room for the native title bar insets in addition to the SwiftUI controls.
+    private static let titleBarAllowance: CGFloat = 56
+    static let minimumItemWidth = actionsWidth + spacing + minimumSearchWidth
+    static let minimumColumnWidth = minimumItemWidth + titleBarAllowance
+    static let preferredItemWidth = actionsWidth + spacing + preferredSearchWidth
 
-    static func searchWidth(for columnWidth: CGFloat) -> CGFloat {
-        min(preferredSearchWidth, max(minimumSearchWidth, columnWidth - nonSearchWidth))
+    static func itemWidth(for columnWidth: CGFloat) -> CGFloat {
+        min(preferredItemWidth, max(minimumItemWidth, columnWidth - titleBarAllowance))
     }
 }
 
