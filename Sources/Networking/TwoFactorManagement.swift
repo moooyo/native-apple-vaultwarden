@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// A provider returned by the server's account-level two-step login list.
@@ -106,7 +105,6 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
         let excluded = options.excludeCredentials ?? []
         guard options.status == "ok", options.errorMessage.isEmpty, options.rp.id == host,
               options.attestation == "none", options.attestationFormats == nil, options.extensions == nil,
-              options.hints?.isEmpty != false,
               options.authenticatorSelection.authenticatorAttachment == nil ||
                 options.authenticatorSelection.authenticatorAttachment == "cross-platform",
               options.authenticatorSelection.residentKey == "discouraged", !options.authenticatorSelection.requireResidentKey,
@@ -136,7 +134,19 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
         self.timeoutMilliseconds = options.timeout
     }
 
-    package func validate(_ attestation: TwoFactorSecurityKeyAttestation) throws {
+    package struct ValidatedCredential: Encodable, Sendable {
+        struct Response: Encodable, Sendable {
+            let attestationObject: String
+            let clientDataJson: String
+        }
+
+        let id: String
+        let rawId: String
+        let type = "public-key"
+        let response: Response
+    }
+
+    package func validatedCredential(for attestation: TwoFactorSecurityKeyAttestation) throws -> ValidatedCredential {
         guard (1...1_023).contains(attestation.credentialID.count),
               !excludedCredentialIDs.contains(attestation.credentialID),
               (1...16_384).contains(attestation.clientDataJSON.count),
@@ -147,63 +157,11 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
               RegistrationBase64URL.decode(client.challenge, size: 16...1_024) == challenge else {
             throw WebAuthnSecondFactorError.invalidAssertion
         }
-        // CBOR is bounded before reading it. WebAuthn attestation was requested as none;
-        // the credential must still prove presence and carry an ES256 P-256 public key.
-        var object = RegistrationCBOR(attestation.attestationObject)
-        guard object.length(major: 5, max: 3) == 3 else { throw WebAuthnSecondFactorError.invalidAssertion }
-        var fields: Set<String> = []
-        var authenticatorData: Data?
-        for _ in 0..<3 {
-            guard let field = object.text(max: 8), fields.insert(field).inserted else {
-                throw WebAuthnSecondFactorError.invalidAssertion
-            }
-            switch field {
-            case "fmt": guard object.text(max: 4) == "none" else { throw WebAuthnSecondFactorError.invalidAssertion }
-            case "attStmt": guard object.length(major: 5, max: 0) == 0 else { throw WebAuthnSecondFactorError.invalidAssertion }
-            case "authData": authenticatorData = object.bytes(max: 4_096)
-            default: throw WebAuthnSecondFactorError.invalidAssertion
-            }
-        }
-        guard object.atEnd, let authenticatorData, authenticatorData.count >= 56,
-              authenticatorData.prefix(32) == Data(SHA256.hash(data: Data(relyingPartyIdentifier.utf8))),
-              // Require user presence and attested credential data, without extension or backup bits.
-              authenticatorData[32] & 0xfb == 0x41 else { throw WebAuthnSecondFactorError.invalidAssertion }
-        // 32-byte RP hash, flags, counter, 16-byte AAGUID, and 2-byte credential ID length.
-        let idLength = Int(authenticatorData[53]) * 256 + Int(authenticatorData[54])
-        let idEnd = 55 + idLength
-        guard idLength == attestation.credentialID.count, idEnd < authenticatorData.count,
-              authenticatorData[55..<idEnd] == attestation.credentialID else {
-            throw WebAuthnSecondFactorError.invalidAssertion
-        }
-        var cose = RegistrationCBOR(Data(authenticatorData.dropFirst(idEnd)))
-        guard cose.length(major: 5, max: 5) == 5 else { throw WebAuthnSecondFactorError.invalidAssertion }
-        var parameters: Set<Int> = []
-        var x: Data?
-        var y: Data?
-        for _ in 0..<5 {
-            guard let key = cose.integer(), parameters.insert(key).inserted else {
-                throw WebAuthnSecondFactorError.invalidAssertion
-            }
-            switch key {
-            case 1: guard cose.integer() == 2 else { throw WebAuthnSecondFactorError.invalidAssertion }
-            case 3: guard cose.integer() == -7 else { throw WebAuthnSecondFactorError.invalidAssertion }
-            case -1: guard cose.integer() == 1 else { throw WebAuthnSecondFactorError.invalidAssertion }
-            case -2: x = cose.bytes(max: 32)
-            case -3: y = cose.bytes(max: 32)
-            default: throw WebAuthnSecondFactorError.invalidAssertion
-            }
-        }
-        guard cose.atEnd, let x, x.count == 32, let y, y.count == 32,
-              (try? P256.Signing.PublicKey(x963Representation: Data([4]) + x + y)) != nil else {
-            throw WebAuthnSecondFactorError.invalidAssertion
-        }
-    }
-
-    fileprivate func deviceResponse(for attestation: TwoFactorSecurityKeyAttestation) throws -> SecurityKeyEnrollment.Credential {
-        try validate(attestation)
         let id = RegistrationBase64URL.encode(attestation.credentialID)
-        return .init(id: id, rawId: id, response: .init(attestationObject: RegistrationBase64URL.encode(attestation.attestationObject),
-                                                     clientDataJson: RegistrationBase64URL.encode(attestation.clientDataJSON)))
+        return .init(id: id, rawId: id, response: .init(
+            attestationObject: RegistrationBase64URL.encode(attestation.attestationObject),
+            clientDataJson: RegistrationBase64URL.encode(attestation.clientDataJSON)
+        ))
     }
 
     private static func isDisplayText(_ text: String, limit: Int) -> Bool {
@@ -300,53 +258,6 @@ private enum RegistrationBase64URL {
     }
 }
 
-/// Reads only the definite-length, bounded primitives used by a none-attested ES256 key.
-private struct RegistrationCBOR {
-    private let data: Data
-    private var index = 0
-    var atEnd: Bool { index == data.count }
-
-    init(_ data: Data) { self.data = Data(data) }
-
-    mutating func length(major: UInt8, max: Int) -> Int? {
-        guard let type = readByte(), type >> 5 == major else { return nil }
-        return argument(type & 31, max: max)
-    }
-
-    mutating func integer() -> Int? {
-        guard let type = readByte(), type >> 5 <= 1, let value = argument(type & 31, max: 7) else { return nil }
-        return type >> 5 == 0 ? value : -1 - value
-    }
-
-    mutating func bytes(max: Int) -> Data? { item(major: 2, max: max) }
-    mutating func text(max: Int) -> String? { item(major: 3, max: max).flatMap { String(data: $0, encoding: .utf8) } }
-
-    private mutating func item(major: UInt8, max: Int) -> Data? {
-        guard let count = length(major: major, max: max), count <= data.count - index else { return nil }
-        defer { index += count }
-        return data.subdata(in: index..<(index + count))
-    }
-
-    private mutating func readByte() -> UInt8? {
-        guard !atEnd else { return nil }
-        defer { index += 1 }
-        return data[index]
-    }
-
-    private mutating func argument(_ extra: UInt8, max: Int) -> Int? {
-        let value: Int
-        switch extra {
-        case 0...23: value = Int(extra)
-        case 24: guard let byte = readByte(), byte >= 24 else { return nil }; value = Int(byte)
-        case 25:
-            guard let high = readByte(), high > 0, let low = readByte() else { return nil }
-            value = Int(high) * 256 + Int(low)
-        default: return nil
-        }
-        return value <= max ? value : nil
-    }
-}
-
 private struct SecurityKeyCreationOptions: Decodable, Sendable {
     struct RP: Decodable, Sendable { let id: String }
     struct User: Decodable, Sendable {
@@ -371,7 +282,6 @@ private struct SecurityKeyCreationOptions: Decodable, Sendable {
     // placeholder fails closed instead of ignoring requirements the native API cannot meet.
     let extensions: Bool?
     let attestationFormats: [String]?
-    let hints: [String]?
     let rp: RP
     let user: User
     let challenge: String
@@ -384,7 +294,7 @@ private struct SecurityKeyCreationOptions: Decodable, Sendable {
     let pubKeyCredParams: [Parameter]
 
     private enum CodingKeys: String, CodingKey {
-        case extensions, hints, rp, user, challenge, timeout, attestation, status
+        case extensions, rp, user, challenge, timeout, attestation, status
         case attestationFormats = "attestationformats", errorMessage = "errormessage"
         case authenticatorSelection = "authenticatorselection", excludeCredentials = "excludecredentials"
         case pubKeyCredParams = "pubkeycredparams"
@@ -394,21 +304,13 @@ private struct SecurityKeyCreationOptions: Decodable, Sendable {
 private struct SecurityKeyCreationResponse: Decodable, Sendable { let options: SecurityKeyCreationOptions }
 
 private struct SecurityKeyEnrollment: Encodable {
-    struct Credential: Encodable {
-        struct Response: Encodable {
-            let attestationObject: String
-            let clientDataJson: String
-        }
-        let id: String
-        let rawId: String
-        let type = "public-key"
-        let response: Response
-    }
     let id: Int32
     let name: String
-    let deviceResponse: Credential
+    let deviceResponse: TwoFactorSecurityKeyRegistrationChallenge.ValidatedCredential
     let userVerificationToken: String
 }
+
+private struct EmptyJSONObject: Decodable, Sendable {}
 
 private struct TwoFactorAuthenticatorResult: Decodable, Sendable {
     let authenticator: VerifiedTwoFactorAuthenticator.Authenticator
@@ -485,20 +387,18 @@ extension APIClient {
 
     package func sendTwoFactorSetupEmail(_ context: TwoFactorRequestContext, address: String,
                                          verified: VerifiedTwoFactorEmail) async throws {
-        let result: [String: String] = try await twoFactorJSON(
+        let _: EmptyJSONObject = try await twoFactorJSON(
             context, "POST", ["send-email"],
             body: TwoFactorEmailSend(email: address, userVerificationToken: verified.userVerificationToken)
         )
-        guard result.isEmpty else { throw Self.invalidTwoFactorResponse }
     }
 
     package func enableTwoFactorEmail(_ context: TwoFactorRequestContext, address: String, code: String,
                                       verified: VerifiedTwoFactorEmail) async throws {
-        let result: [String: String] = try await twoFactorJSON(
+        let _: EmptyJSONObject = try await twoFactorJSON(
             context, "PUT", ["email"],
             body: TwoFactorEmailActivation(email: address, token: code, userVerificationToken: verified.userVerificationToken)
         )
-        guard result.isEmpty else { throw Self.invalidTwoFactorResponse }
     }
 
     package func removeTwoFactorEmail(_ context: TwoFactorRequestContext, verified: VerifiedTwoFactorEmail) async throws {
@@ -540,10 +440,8 @@ extension APIClient {
     }
 
     package func registerTwoFactorSecurityKey(_ context: TwoFactorRequestContext, id: Int32, name: String,
-                                              challenge: TwoFactorSecurityKeyRegistrationChallenge,
-                                              attestation: TwoFactorSecurityKeyAttestation,
+                                              credential: TwoFactorSecurityKeyRegistrationChallenge.ValidatedCredential,
                                               verified: VerifiedTwoFactorSecurityKeys) async throws -> [TwoFactorSecurityKey] {
-        let credential = try challenge.deviceResponse(for: attestation)
         let result: TwoFactorKeysResult = try await twoFactorJSON(
             context, "PUT", ["webauthn"], body: SecurityKeyEnrollment(
                 id: id, name: name, deviceResponse: credential, userVerificationToken: verified.userVerificationToken

@@ -30,11 +30,8 @@ public struct ServerEnvironment: Sendable, Equatable {
     /// query/fragment components are rejected because they cannot be a stable API base.
     /// Parsing does not authorize transport; check `APIClient.allowsServer(_:)` for that.
     public init?(string: String) {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let normalized = trimmed.replacingOccurrences(of: #"/+$"#,
-                                                       with: "",
-                                                       options: .regularExpression)
+        let normalized = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
         guard let url = URL(string: normalized),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http",

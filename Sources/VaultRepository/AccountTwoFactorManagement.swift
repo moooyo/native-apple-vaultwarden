@@ -185,9 +185,9 @@ public actor AccountTwoFactorManagement {
             // native enrollment at the assertion path's allowed-credential list limit.
             guard state.keys.count < 64 else { throw AccountTwoFactorError.securityKeyLimit }
             let ids = Set(state.keys.map(\.id))
-            guard let id = (Int32(1)...Int32(ids.count + 1)).first(where: { !ids.contains($0) }) else {
-                throw AccountTwoFactorError.configurationChanged
-            }
+            var nextID: Int32 = 1
+            while ids.contains(nextID) { nextID += 1 }
+            let id = nextID
             let requestedAt = ContinuousClock.now
             let challenge = try await self.request(for: lease) {
                 try await self.api.getTwoFactorSecurityKeyChallenge($0, environment: environment, email: account.email, verified: state)
@@ -198,12 +198,12 @@ public actor AccountTwoFactorManagement {
             let attestation = try await authorize(challenge, environment)
             try await self.check(lease)
             guard .now < expiresAt else { throw AccountTwoFactorError.setupExpired }
-            try challenge.validate(attestation)
+            let credential = try challenge.validatedCredential(for: attestation)
             return try await self.confirmChange(for: lease) {
                 try await self.request(for: lease, changing: true) {
                     guard .now < expiresAt else { throw AccountTwoFactorError.setupExpired }
-                    return try await self.api.registerTwoFactorSecurityKey($0, id: id, name: keyName, challenge: challenge,
-                                                                          attestation: attestation, verified: state)
+                    return try await self.api.registerTwoFactorSecurityKey($0, id: id, name: keyName,
+                                                                          credential: credential, verified: state)
                 }
             }
         }

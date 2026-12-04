@@ -1,5 +1,4 @@
 #if os(macOS)
-import CryptoKit
 import Foundation
 import Observation
 import VaultRepository
@@ -52,8 +51,21 @@ public struct MacSessionTimeoutPolicy: Codable, Equatable, Sendable {
         self.alsoLocksOnSleepOrUserSwitch = alsoLocksOnSleepOrUserSwitch
     }
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decode(MacSessionTimeoutMode.self, forKey: .mode)
+        action = try container.decode(MacSessionTimeoutAction.self, forKey: .action)
+        let decodedMinutes = try container.decode(Int.self, forKey: .customMinutes)
+        guard decodedMinutes == Self.validCustomMinutes(decodedMinutes) else {
+            throw DecodingError.dataCorruptedError(forKey: .customMinutes, in: container,
+                                                   debugDescription: "Custom timeout minutes out of bounds")
+        }
+        customMinutes = decodedMinutes
+        alsoLocksOnSleepOrUserSwitch = try container.decode(Bool.self, forKey: .alsoLocksOnSleepOrUserSwitch)
+    }
+
     public var appInactivityDuration: Duration? {
-        let minutes = mode == .custom ? Self.validCustomMinutes(customMinutes) : mode.presetMinutes
+        let minutes = mode == .custom ? customMinutes : mode.presetMinutes
         return minutes.map { .seconds($0 * 60) }
     }
 
@@ -104,8 +116,7 @@ public final class MacSessionTimeoutModel {
     public func policy(for accountID: String) -> MacSessionTimeoutPolicy {
         if selectedAccountID == accountID { return policy }
         guard let data = defaults?.data(forKey: Self.storageKey(for: accountID)),
-              let saved = try? PropertyListDecoder().decode(MacSessionTimeoutPolicy.self, from: data),
-              saved.customMinutes == MacSessionTimeoutPolicy.validCustomMinutes(saved.customMinutes) else {
+              let saved = try? PropertyListDecoder().decode(MacSessionTimeoutPolicy.self, from: data) else {
             return .secureDefault
         }
         return saved
@@ -152,7 +163,7 @@ public final class MacSessionTimeoutModel {
     }
 
     private static func storageKey(for accountID: String) -> String {
-        "openvault.mac.sessionTimeout." + Data(SHA256.hash(data: Data(accountID.utf8))).base64EncodedString()
+        "openvault.mac.sessionTimeout.\(accountID)"
     }
 }
 

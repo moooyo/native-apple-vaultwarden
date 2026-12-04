@@ -21,7 +21,7 @@ final class WebAuthnSecurityKeyRegistration: NSObject, ASAuthorizationController
     static func authorize(_ challenge: TwoFactorSecurityKeyRegistrationChallenge, environment: ServerEnvironment) async throws
         -> TwoFactorSecurityKeyAttestation {
         try Task.checkCancellation()
-        guard isAvailable(for: environment),
+        guard WebAuthnSecurityKey.isAvailable(for: environment),
               try TwoFactorSecurityKeyRegistrationChallenge.relyingPartyIdentifier(for: environment) == challenge.relyingPartyIdentifier else {
             throw WebAuthnSecondFactorError.unsupported
         }

@@ -12,7 +12,7 @@ enum MacSSHAgentProtocol {
 
     enum Destination: Equatable, Sendable {
         case local
-        case host(fingerprint: String, name: String?)
+        case host(key: Data, name: String?)
 
         var hostName: String? {
             if case let .host(_, name) = self { return name }

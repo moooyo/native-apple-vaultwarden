@@ -122,10 +122,6 @@ public actor PasskeyRegistrationHandoff {
         let id: String
     }
 
-    private struct LegacyOwner: Decodable {
-        let accountID: String
-    }
-
     public struct LegacyMigration: Sendable {
         fileprivate let accountID: String
         fileprivate let validate: @Sendable () async throws -> Void
@@ -310,9 +306,6 @@ public actor PasskeyRegistrationHandoff {
         }
         defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
         try await migration.validate()
-        guard plaintext.count <= StagedPasskeyRegistration.maximumBytes,
-              let owner = try? JSONDecoder().decode(LegacyOwner.self, from: plaintext),
-              owner.accountID == migration.accountID else { throw PasskeyHandoffError.legacyMigrationPending }
         let registration = try StagedPasskeyRegistration.decode(
             plaintext, id: id, accountID: migration.accountID, version: Self.legacyVersion
         )
@@ -321,6 +314,7 @@ public actor PasskeyRegistrationHandoff {
             sealed = try Self.sealed(id: id, data: storedEnvelope)
         } else {
             let envelope = try await registration.seal(using: migration.seal)
+            guard Self.isSupportedEnvelope(envelope) else { throw PasskeyHandoffError.invalidRegistration }
             try await setAndConfirm(envelope, account: newAccount)
             sealed = SealedPasskeyRegistration(id: id, envelope: envelope)
         }
@@ -352,7 +346,6 @@ public actor PasskeyRegistrationHandoff {
     }
 
     private func setAndConfirm(_ envelope: EncString, account: String) async throws {
-        guard Self.isSupportedEnvelope(envelope) else { throw PasskeyHandoffError.invalidRegistration }
         let wire = Data(envelope.stringValue.utf8)
         do { try await keychain.setSecret(wire, account: account, biometryGated: false) }
         catch { throw PasskeyHandoffError.keychainUnavailable }

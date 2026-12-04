@@ -1171,10 +1171,14 @@ public actor VaultRepository {
     }
 
     private func validatedServerRow(_ cipher: CipherResponse, accountID: String) async throws -> CipherRow {
+        try await validatedServerItem(cipher, accountID: accountID).row
+    }
+
+    private func validatedServerItem(_ cipher: CipherResponse, accountID: String) async throws -> (row: CipherRow, item: PlaintextCipher) {
         guard SyncEngine.usesSupportedEncryption(cipher) else { throw RepositoryError.outboxRecoveryUnavailable }
         let row = try await makeRow(from: cipher, accountID: accountID)
-        guard (try? await decrypt(row, strict: true)) != nil else { throw RepositoryError.outboxRecoveryUnavailable }
-        return row
+        guard let item = try? await decrypt(row, strict: true) else { throw RepositoryError.outboxRecoveryUnavailable }
+        return (row, item)
     }
 
     private func passkeysForOutboxCopy(_ credentials: [PlaintextCipher.Fido2Credential], response: SyncResponse,
@@ -1184,8 +1188,7 @@ public actor VaultRepository {
         }
         var duplicates: [Data: [PlaintextCipher.Fido2Credential]] = [:]
         for cipher in response.ciphers where cipher.organizationId == nil && cipher.login?.fido2Credentials?.isEmpty == false {
-            let row = try await validatedServerRow(cipher, accountID: accountID)
-            let item = try await decrypt(row, strict: true)
+            let item = try await validatedServerItem(cipher, accountID: accountID).item
             for credential in item.login?.fido2Credentials ?? [] {
                 guard let id = credential.credentialId.flatMap(Self.decodeCredentialID) else {
                     throw RepositoryError.outboxRecoveryUnavailable

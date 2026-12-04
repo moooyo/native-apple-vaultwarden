@@ -70,12 +70,8 @@ public actor KeychainBridge {
     public func enableBiometricUnlock(userKey: SymmetricCryptoKey) throws {
         guard let secureEnclave else { throw KeychainError.unavailable }
         let combined = userKey.encKey + userKey.macKey
-        // Defensive: SymmetricCryptoKey guarantees 32+32, but the wire contract is 64.
-        guard combined.count == 64 else { throw KeychainError.invalidUserKey }
 
-        if !secureEnclave.hasKey(tag: seKeyTag, accessGroup: accessGroup) {
-            try secureEnclave.createBiometricKey(tag: seKeyTag, accessGroup: accessGroup)
-        }
+        try secureEnclave.createBiometricKey(tag: seKeyTag, accessGroup: accessGroup)
         let ciphertext = try secureEnclave.wrap(combined, tag: seKeyTag, accessGroup: accessGroup)
         // The ciphertext itself need not be biometry-gated — the SE key already is.
         try itemStore.set(ciphertext, account: wrappedKeyAccount, accessGroup: accessGroup, biometryGated: false)
@@ -92,7 +88,6 @@ public actor KeychainBridge {
             throw KeychainError.notFound
         }
         let combined = try await secureEnclave.unwrap(ciphertext, tag: seKeyTag, accessGroup: accessGroup, reason: reason)
-        guard combined.count == 64 else { throw KeychainError.invalidUserKey }
         do {
             return try SymmetricCryptoKey(combined: combined)
         } catch {

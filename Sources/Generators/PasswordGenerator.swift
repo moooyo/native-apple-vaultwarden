@@ -95,11 +95,9 @@ public enum PasswordGenerator {
         }
 
         // Fisher–Yates shuffle so the required chars aren't always in fixed positions.
-        if chars.count > 1 {
-            for i in stride(from: chars.count - 1, to: 0, by: -1) {
-                let j = source.int(upperBound: i + 1)
-                chars.swapAt(i, j)
-            }
+        for i in stride(from: chars.count - 1, to: 0, by: -1) {
+            let j = source.int(upperBound: i + 1)
+            chars.swapAt(i, j)
         }
 
         return String(chars)

@@ -309,7 +309,7 @@ final class MacSSHAgentSocket: Sendable {
             case let .sign(key, message, flags):
                 let destination: MacSSHAgentProtocol.Destination
                 if let binding, binding.matchesUserAuthentication(message, userKey: key, flags: flags) {
-                    destination = .host(fingerprint: MacSSHAgentProtocol.fingerprint(of: binding.hostKey), name: hostLookup(binding.hostKey))
+                    destination = .host(key: binding.hostKey, name: hostLookup(binding.hostKey))
                 } else {
                     destination = .local
                 }

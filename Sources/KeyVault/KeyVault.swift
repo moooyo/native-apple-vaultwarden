@@ -51,8 +51,9 @@ public actor KeyVault {
         do { raw = try SymmetricCrypto.decrypt(protectedUserKey, using: stretched) }
         catch { throw KeyVaultError.unlockFailed }
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard raw.count == 64 else { throw KeyVaultError.invalidUserKey }
-        let recovered = try SymmetricCryptoKey(combined: raw)
+        let recovered: SymmetricCryptoKey
+        do { recovered = try SymmetricCryptoKey(combined: raw) }
+        catch { throw KeyVaultError.invalidUserKey }
         lock()
         self.userKey = recovered
     }
@@ -62,8 +63,8 @@ public actor KeyVault {
         guard let userKey else { throw KeyVaultError.locked }
         var raw = try SymmetricCrypto.decrypt(protectedKey, using: userKey)
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard raw.count == 64 else { throw KeyVaultError.invalidUserKey }
-        return try SymmetricCryptoKey(combined: raw)
+        do { return try SymmetricCryptoKey(combined: raw) }
+        catch { throw KeyVaultError.invalidUserKey }
     }
 
     package func sealPasskeyHandoff(_ bytes: Data) throws -> EncString {
@@ -84,8 +85,7 @@ public actor KeyVault {
     /// The locked invariant is uniform: a locked vault rejects all decryption,
     /// even when an explicit per-cipher key is supplied.
     public func decrypt(_ encString: EncString, cipherKey: SymmetricCryptoKey?) throws -> Data {
-        guard isUnlocked else { throw KeyVaultError.locked }
-        if let cipherKey { return try SymmetricCrypto.decrypt(encString, using: cipherKey) }
-        return try decrypt(encString)
+        guard let userKey else { throw KeyVaultError.locked }
+        return try SymmetricCrypto.decrypt(encString, using: cipherKey ?? userKey)
     }
 }

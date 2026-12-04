@@ -68,9 +68,10 @@ public enum AppShared {
 /// Opaque, account-bound `ASCredentialIdentity.recordIdentifier` codec.
 ///
 /// Raw cipher UUIDs are not globally unique once cloned servers coexist in the composite-key
-/// cache. The system identity must therefore carry account provenance, but it should not expose
-/// the server URL/email account id in plaintext. A SHA-256 account tag plus base64url cipher id
-/// lets the extension validate against its active account before any row lookup.
+/// cache. The system identity must therefore carry account provenance without exposing the
+/// server URL/email account id in plaintext. A single length-prefixed SHA-256 tag over the
+/// account, credential kind, service identifier, and user plus the base64url cipher id lets
+/// the extension validate against its active account before any row lookup.
 public enum CredentialRecordIdentifier {
     public enum Kind: String, Sendable {
         case password
@@ -78,7 +79,7 @@ public enum CredentialRecordIdentifier {
         case passkey
     }
 
-    private static let version = "v3"
+    private static let version = "v4"
 
     public static func encode(
         accountID: String,
@@ -87,12 +88,13 @@ public enum CredentialRecordIdentifier {
         serviceIdentifier: String,
         user: String
     ) -> String {
-        let accountHash = Data(SHA256.hash(data: Data(accountID.utf8)))
-        let serviceHash = Data(SHA256.hash(data: Data(serviceIdentifier.utf8)))
-        let userHash = Data(SHA256.hash(data: Data(user.utf8)))
-        return "\(version).\(base64URL(accountHash)).\(kind.rawValue)."
-            + "\(base64URL(serviceHash)).\(base64URL(userHash))."
-            + base64URL(Data(cipherID.utf8))
+        let tag = bindingTag(
+            accountID: accountID,
+            kind: kind,
+            serviceIdentifier: serviceIdentifier,
+            user: user
+        )
+        return "\(version).\(base64URL(tag)).\(base64URL(Data(cipherID.utf8)))"
     }
 
     public static func decode(
@@ -103,23 +105,36 @@ public enum CredentialRecordIdentifier {
         expectedUser: String
     ) -> String? {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 6, parts[0] == Substring(version),
-              let accountHash = decodeBase64URL(String(parts[1])),
-              accountHash == Data(SHA256.hash(data: Data(expectedAccountID.utf8))),
-              parts[2] == Substring(expectedKind.rawValue),
-              let serviceHash = decodeBase64URL(String(parts[3])),
-              serviceHash == Data(SHA256.hash(
-                  data: Data(expectedServiceIdentifier.utf8)
-              )),
-              let userHash = decodeBase64URL(String(parts[4])),
-              userHash == Data(SHA256.hash(data: Data(expectedUser.utf8))),
-              let cipherData = decodeBase64URL(String(parts[5])),
+        guard parts.count == 3, parts[0] == Substring(version),
+              let tag = decodeBase64URL(String(parts[1])),
+              tag == bindingTag(
+                  accountID: expectedAccountID,
+                  kind: expectedKind,
+                  serviceIdentifier: expectedServiceIdentifier,
+                  user: expectedUser
+              ),
+              let cipherData = decodeBase64URL(String(parts[2])),
               !cipherData.isEmpty,
               let cipherID = String(data: cipherData, encoding: .utf8),
               !cipherID.isEmpty else {
             return nil
         }
         return cipherID
+    }
+
+    private static func bindingTag(
+        accountID: String,
+        kind: Kind,
+        serviceIdentifier: String,
+        user: String
+    ) -> Data {
+        var hasher = SHA256()
+        for field in [accountID, kind.rawValue, serviceIdentifier, user] {
+            var length = UInt64(field.utf8.count).bigEndian
+            withUnsafeBytes(of: &length) { hasher.update(bufferPointer: $0) }
+            hasher.update(data: Data(field.utf8))
+        }
+        return Data(hasher.finalize())
     }
 
     private static func base64URL(_ data: Data) -> String {

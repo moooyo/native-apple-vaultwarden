@@ -436,7 +436,7 @@ public actor SyncEngine {
               match.reprompt == payload.reprompt, match.notes?.stringValue == payload.notes,
               Self.usesSupportedEncryption(match) else { return nil }
 
-        let sent = try JSONDecoder().decode(BlobPayload.self, from: Data(row.payloadJSON.utf8))
+        let sent = BlobPayload(payload)
         var actual = BlobPayload(match)
         if sent.login?.passwordRevisionDate == nil { actual.login?.passwordRevisionDate = nil }
         guard sent.normalizedForCreateConfirmation() == actual.normalizedForCreateConfirmation() else { return nil }

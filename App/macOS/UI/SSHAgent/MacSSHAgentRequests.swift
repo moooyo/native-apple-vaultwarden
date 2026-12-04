@@ -26,13 +26,13 @@ final class MacSSHAgentRequests {
     private struct ApprovalScope: Hashable, Sendable {
         let itemID: String
         // nil is the separate scope for local signing without a verified host binding.
-        let hostFingerprint: String?
+        let hostKey: Data?
 
         init(itemID: String, destination: MacSSHAgentProtocol.Destination) {
             self.itemID = itemID
             switch destination {
-            case .local: hostFingerprint = nil
-            case let .host(fingerprint, _): hostFingerprint = fingerprint
+            case .local: hostKey = nil
+            case let .host(key, _): hostKey = key
             }
         }
     }

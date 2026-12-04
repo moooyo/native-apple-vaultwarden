@@ -6,9 +6,10 @@ enum PBKDF2 {
     static func deriveSHA256(password: Data, salt: Data, iterations: Int, keyLength: Int) throws -> [UInt8] {
         // The primitive also serves authorization hashes that intentionally use one or two rounds.
         guard iterations > 0 else { throw CryptoError.insufficientKdfParameters }
-        guard iterations <= KDF.maximumPBKDF2Iterations, let rounds = UInt32(exactly: iterations) else {
+        guard iterations <= KDF.maximumPBKDF2Iterations else {
             throw CryptoError.excessiveKdfParameters
         }
+        let rounds = UInt32(iterations)
         var derived = [UInt8](repeating: 0, count: keyLength)
         // Empty salt/password need a valid (non-nil) pointer; use a 1-byte scratch.
         let status: Int32 = password.withUnsafeBytesOrEmpty { pwPtr, pwLen in

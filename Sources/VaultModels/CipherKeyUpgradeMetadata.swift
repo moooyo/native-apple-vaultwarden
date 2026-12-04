@@ -42,8 +42,6 @@ package struct CipherKeyUpgradeMetadata: Sendable {
         guard Self.hasOnly(root, Self.envelope), try Self.emptyArrayOrAbsent(root, "passwordhistory") else { return nil }
         if let object = try root.decodeIfPresent(String.self, forKey: Self.key("object")),
            !["cipher", "cipherdetails", "cipherminidetails"].contains(object.lowercased()) { return nil }
-        // Server-owned organizational capability, not a personal cipher field.
-        _ = try root.decodeIfPresent(Bool.self, forKey: Self.key("organizationusetotp"))
 
         let subtype: String
         let allowed: Set<String>
@@ -155,10 +153,7 @@ package struct CipherKeyUpgradeMetadata: Sendable {
             if let object = try? decoder.container(keyedBy: AnyCodingKey.self) {
                 var values: [String: Self] = [:]
                 for key in object.allKeys {
-                    guard values.updateValue(try object.decode(Self.self, forKey: key), forKey: key.stringValue) == nil else {
-                        throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
-                                                                debugDescription: "Duplicate cipher projection field"))
-                    }
+                    values[key.stringValue] = try object.decode(Self.self, forKey: key)
                 }
                 self = .object(values)
             } else if var list = try? decoder.unkeyedContainer() {

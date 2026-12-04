@@ -1675,7 +1675,7 @@ public actor VaultStore {
                 }
                 return
             }
-            guard let latest = rows.last else { return }
+            let latest = rows[rows.count - 1]
             try updateOutboxRowInCurrentTransaction(
                 id: firstID,
                 accountID: accountID,

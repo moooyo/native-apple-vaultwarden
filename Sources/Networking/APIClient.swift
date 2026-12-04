@@ -824,7 +824,7 @@ public actor APIClient {
     }
 
     private static func isAccountActionPath(_ path: [String]) -> Bool {
-        !path.isEmpty && path.allSatisfy { $0.utf8.count <= 128 && isIdentifierPathComponent($0) }
+        !path.isEmpty && path.allSatisfy(isIdentifierPathComponent)
     }
 
     private static func configureAccountRequest(_ request: inout URLRequest, body: Data?) {

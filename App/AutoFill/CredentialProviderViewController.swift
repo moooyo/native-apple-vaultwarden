@@ -237,14 +237,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     forRecordIdentifier: recordIdentifier,
                     serviceIdentifier: identity.serviceIdentifier.identifier,
                     user: identity.user,
-                    includingOneTimeCode: copyCodeAfterFill
+                    includingOneTimeCode: copyCodeAfterFill,
+                    lease: lease
                 )
-                let use = try? await reader.completedUse(forRecordIdentifier: recordIdentifier, kind: .password,
-                    serviceIdentifier: identity.serviceIdentifier.identifier, user: identity.user, lease: lease)
-                try await reader.validateSessionLease(lease)
                 complete(
                     passwordCredential: ASPasswordCredential(user: credential.user, password: credential.password),
-                    oneTimeCode: credential.oneTimeCode, reader: reader, lease: lease, use: use
+                    oneTimeCode: credential.oneTimeCode, reader: reader, lease: lease, use: credential.use
                 )
             } catch {
                 cancel(.credentialIdentityNotFound)
@@ -267,16 +265,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 }
                 let reader = try await environment.vaultReader()
                 let lease = try await reader.currentSessionLease()
-                let code = try await reader.oneTimeCode(
+                let filled = try await reader.oneTimeCode(
                     forRecordIdentifier: recordIdentifier,
                     serviceIdentifier: identity.serviceIdentifier.identifier,
-                    user: identity.label
+                    user: identity.label,
+                    lease: lease
                 )
-                let use = try? await reader.completedUse(forRecordIdentifier: recordIdentifier, kind: .oneTimeCode,
-                    serviceIdentifier: identity.serviceIdentifier.identifier, user: identity.label, lease: lease)
-                try await reader.validateSessionLease(lease)
-                let expired = await extensionContext.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: code))
-                if !expired, let use { try? await reader.rememberCompletedFill(use) }
+                let expired = await extensionContext.completeOneTimeCodeRequest(using: ASOneTimeCodeCredential(code: filled.code))
+                if !expired { try? await reader.rememberCompletedFill(filled.use) }
             } catch {
                 cancel(.credentialIdentityNotFound)
             }
@@ -301,7 +297,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return
         }
         var use: VaultReader.CompletedUse?
-        let databaseAssertion: (authenticatorData: Data, signature: Data)?
+        let databaseAssertion: (authenticatorData: Data, signature: Data, use: VaultReader.CompletedUse)?
         if recordIdentifier.isEmpty {
             databaseAssertion = nil
         } else {
@@ -312,15 +308,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 credentialID: identity.credentialID,
                 userHandle: identity.userHandle,
                 clientDataHash: request.clientDataHash,
-                userVerified: true
+                userVerified: true,
+                lease: lease
             )
         }
         let assertion: (authenticatorData: Data, signature: Data)?
         if let databaseAssertion {
-            assertion = databaseAssertion
-            use = try? await reader.completedUse(forRecordIdentifier: recordIdentifier, kind: .passkey,
-                serviceIdentifier: identity.relyingPartyIdentifier, user: identity.userName,
-                credentialID: identity.credentialID, lease: lease)
+            assertion = (databaseAssertion.authenticatorData, databaseAssertion.signature)
+            use = databaseAssertion.use
         } else {
             assertion = try? await environment.stagedPasskeyAssertion(
                 relyingPartyIdentifier: identity.relyingPartyIdentifier,
@@ -435,7 +430,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 kind: .password,
                 serviceIdentifiers: serviceIdentifiers, searchText: query, limit: 50 - passkeys.count
             )
-            return Array((passkeys + passwords).prefix(50))
+            return passkeys + passwords
         }
     }
 

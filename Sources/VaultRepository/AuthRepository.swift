@@ -1237,7 +1237,6 @@ public actor AuthRepository {
             throw RepositoryError.notAuthenticated
         }
 
-        guard !isTransitioningAuthentication else { throw RepositoryError.notAuthenticated }
         try Task.checkCancellation()
         let tokenResponse: TokenResponse
         do {
@@ -1576,7 +1575,8 @@ public actor AuthRepository {
     }
 
     public func verifyMasterPassword(_ password: String, for lease: AccountSessionLease) async throws {
-        _ = try await authorizeAccountAction(for: lease, password: password)
+        var key = try await deriveVerifiedMasterKey(for: lease, password: password)
+        key.withUnsafeMutableBytes(SecureBytes.erase)
     }
 
     package func accountActionContext(for lease: AccountSessionLease) async throws -> UUID {
@@ -1588,13 +1588,25 @@ public actor AuthRepository {
     }
 
     package func authorizeAccountAction(for lease: AccountSessionLease, password: String) async throws -> String {
+        var key = try await deriveVerifiedMasterKey(for: lease, password: password)
+        defer { key.withUnsafeMutableBytes(SecureBytes.erase) }
+        do {
+            return try KDF.masterPasswordHash(masterKey: key, password: password, purpose: .serverAuthorization)
+        } catch { throw RepositoryError.authenticationFailed }
+    }
+
+    private func deriveVerifiedMasterKey(for lease: AccountSessionLease, password: String) async throws -> [UInt8] {
         guard await unlockedSessionLease() == lease, let session else { throw RepositoryError.locked }
         do {
             let protected = try EncString(parsing: session.protectedUserKey)
             var key = try KDF.deriveMasterKey(password: password, email: session.email, iterations: session.kdfIterations)
-            defer { key.withUnsafeMutableBytes(SecureBytes.erase) }
-            _ = try Self.decryptUserKey(masterKey: key, protectedKey: protected)
-            return try KDF.masterPasswordHash(masterKey: key, password: password, purpose: .serverAuthorization)
+            do {
+                _ = try Self.decryptUserKey(masterKey: key, protectedKey: protected)
+            } catch {
+                key.withUnsafeMutableBytes(SecureBytes.erase)
+                throw error
+            }
+            return key
         } catch { throw RepositoryError.authenticationFailed }
     }
 

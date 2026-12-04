@@ -56,7 +56,7 @@ actor ExtensionEnvironment {
     /// extension is a separate process from the app, so the fast path almost always needs unlock).
     var isUnlocked: Bool {
         get async {
-            guard let storedReader, await keyVault.isUnlocked else { return false }
+            guard let storedReader else { return false }
             return (try? await storedReader.currentSessionLease()) != nil
         }
     }

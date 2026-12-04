@@ -383,7 +383,7 @@ final class AppEnvironment {
         let revision = biometricSettingGeneration
         let enabled = if lease != nil { await container.authRepository.localBiometricUnlockEnabled() } else { false }
         guard await container.authRepository.currentSessionLease() == lease,
-              revision == biometricSettingGeneration, !isChangingMacTouchID else { return false }
+              revision == biometricSettingGeneration else { return false }
         macTouchIDStatusLease = lease
         settings.biometricUnlockEnabled = enabled
         #endif

@@ -34,7 +34,7 @@ public enum SymmetricCrypto {
     private enum Operation { case encrypt, decrypt }
 
     private static func aesCBC(_ op: Operation, data: Data, key: UnsafeRawBufferPointer, iv: Data) throws -> Data {
-        guard key.count == kCCKeySizeAES256, iv.count == kCCBlockSizeAES128 else {
+        guard iv.count == kCCBlockSizeAES128 else {
             throw CryptoError.invalidKeyLength
         }
         let ccOp = (op == .encrypt) ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt)

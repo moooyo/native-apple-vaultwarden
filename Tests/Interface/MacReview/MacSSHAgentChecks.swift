@@ -145,10 +145,10 @@ enum MacSSHAgentChecks {
         let core = MacSSHAgentRequests(backend: fixture.backend, approve: gate.request, reject: { gate.resolve(nil) }, now: { now })
         let terminal = MacSSHAgentPeer(pid: 100, appName: "Terminal")
         let otherApp = MacSSHAgentPeer(pid: 102, appName: "iTerm")
-        let fingerprint = MacSSHAgentProtocol.fingerprint(of: HostFixture().blob)
-        let host = MacSSHAgentProtocol.Destination.host(fingerprint: fingerprint, name: "destination.test")
-        let unnamedHost = MacSSHAgentProtocol.Destination.host(fingerprint: fingerprint, name: nil)
-        let otherHost = MacSSHAgentProtocol.Destination.host(fingerprint: MacSSHAgentProtocol.fingerprint(of: HostFixture().blob), name: "destination.test")
+        let hostKey = HostFixture().blob
+        let host = MacSSHAgentProtocol.Destination.host(key: hostKey, name: "destination.test")
+        let unnamedHost = MacSSHAgentProtocol.Destination.host(key: hostKey, name: nil)
+        let otherHost = MacSSHAgentProtocol.Destination.host(key: HostFixture().blob, name: "destination.test")
         let blob = try MacSSHSigningKey.publicKeyBlob(publicKey: fixture.originalIdentity.publicKey)
         let otherBlob = try MacSSHSigningKey.publicKeyBlob(publicKey: fixture.secondIdentity.publicKey)
         let request = MacSSHAgentProtocol.Request.sign(key: blob, data: message, flags: 0)
@@ -303,8 +303,8 @@ enum MacSSHAgentChecks {
         }.value
         try require(try identityBlob(list, count: 2) == publicBlob, "fragmented frames list public keys")
         try require(peers.observed.first?.peer.pid == getpid(), "the displayed peer PID comes from the kernel")
-        let named = MacSSHAgentProtocol.Destination.host(fingerprint: MacSSHAgentProtocol.fingerprint(of: host.blob), name: "destination.test")
-        let unnamed = MacSSHAgentProtocol.Destination.host(fingerprint: MacSSHAgentProtocol.fingerprint(of: otherHost.blob), name: nil)
+        let named = MacSSHAgentProtocol.Destination.host(key: host.blob, name: "destination.test")
+        let unnamed = MacSSHAgentProtocol.Destination.host(key: otherHost.blob, name: nil)
         let observedDestinations = await fixture.destinations
         try require(observedDestinations == [named, .local, .local, unnamed, unnamed],
                     "binding applies only to matching authentication on that connection")
@@ -713,8 +713,8 @@ enum MacSSHAgentChecks {
     }
 
     static func panelApproval(locked: Bool,
-                              destination: MacSSHAgentProtocol.Destination = .host(fingerprint: "SHA256:fixture", name: "github.com"),
-                              peer: MacSSHAgentPeer = .init(commandName: "git", appName: "终端", chain: ["终端", "zsh", "git"]),
+                              destination: MacSSHAgentProtocol.Destination = .host(key: Data("fixture-host".utf8), name: "github.com"),
+                              peer: MacSSHAgentPeer = .init(commandName: "git", appName: "终端"),
                               duration: MacSSHApprovalDuration = .minutes15) -> MacSSHAgentApproval {
         MacSSHAgentApproval(keyName: "GitHub", keyAlgorithm: "ed25519", fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
                             destination: destination, peer: peer, locked: locked, lease: originalLease, defaultDuration: duration)

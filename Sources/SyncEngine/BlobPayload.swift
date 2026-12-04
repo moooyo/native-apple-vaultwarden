@@ -181,4 +181,45 @@ struct BlobPayload: Codable, Sendable, Equatable {
             }
         }
     }
+
+    init(_ payload: OutboxCipherPayload) {
+        if let l = payload.login {
+            login = Login(
+                username: l.username,
+                password: l.password,
+                totp: l.totp,
+                uris: l.uris?.map { Uri(uri: $0.uri, match: $0.match, uriChecksum: $0.uriChecksum) },
+                fido2Credentials: l.fido2Credentials?.map {
+                    Fido2(credentialId: $0.credentialId, keyType: $0.keyType,
+                          keyAlgorithm: $0.keyAlgorithm, keyCurve: $0.keyCurve,
+                          keyValue: $0.keyValue, rpId: $0.rpId, rpName: $0.rpName,
+                          userHandle: $0.userHandle, userName: $0.userName,
+                          userDisplayName: $0.userDisplayName, counter: $0.counter,
+                          discoverable: $0.discoverable, creationDate: $0.creationDate)
+                },
+                passwordRevisionDate: l.passwordRevisionDate
+            )
+        }
+        if let c = payload.card {
+            card = Card(cardholderName: c.cardholderName, brand: c.brand, number: c.number,
+                        expMonth: c.expMonth, expYear: c.expYear, code: c.code)
+        }
+        if let i = payload.identity {
+            identity = Identity(title: i.title, firstName: i.firstName, middleName: i.middleName,
+                                lastName: i.lastName, address1: i.address1, address2: i.address2,
+                                address3: i.address3, city: i.city, state: i.state,
+                                postalCode: i.postalCode, country: i.country, company: i.company,
+                                email: i.email, phone: i.phone, ssn: i.ssn, username: i.username,
+                                passportNumber: i.passportNumber, licenseNumber: i.licenseNumber)
+        }
+        if let n = payload.secureNote {
+            secureNote = SecureNote(type: n.type)
+        }
+        if let s = payload.sshKey {
+            sshKey = SshKey(privateKey: s.privateKey, publicKey: s.publicKey, keyFingerprint: s.keyFingerprint)
+        }
+        if let f = payload.fields {
+            fields = f.map { Field(type: $0.type, name: $0.name, value: $0.value, linkedId: $0.linkedId) }
+        }
+    }
 }

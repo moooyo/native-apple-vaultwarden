@@ -93,7 +93,6 @@ public final class SyncStatusModel {
             resolutionError = nil
         }
         guard syncAccess == nil || scope != nil else {
-            outboxStatus = VaultOutboxStatus()
             isOutboxStatusUnavailable = true
             return
         }

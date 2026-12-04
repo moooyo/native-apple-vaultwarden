@@ -269,7 +269,7 @@ public actor EmergencyAccessRepository {
         let protected: EncString
         do {
             guard let wire = try await store.account(id: lease.accountID)?.encPrivateKey,
-                  let value = try? EncString(parsing: wire), value.type == .aesCbc256_HmacSha256_B64 else {
+                  let value = try? EncString(parsing: wire) else {
                 throw EmergencyAccessError.unsupportedKey
             }
             protected = value

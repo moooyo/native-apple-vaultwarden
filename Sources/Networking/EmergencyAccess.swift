@@ -123,8 +123,7 @@ package struct EmergencyAccessViewResponse: Decodable, Sendable {
         package init(from decoder: any Decoder) throws {
             cipher = try? CipherResponse(from: decoder)
             if let container = try? decoder.container(keyedBy: CodingKeys.self) {
-                isExplicitlyPersonal = container.contains(.organizationID)
-                    && (try? container.decodeNil(forKey: .organizationID)) == true
+                isExplicitlyPersonal = (try? container.decodeNil(forKey: .organizationID)) == true
             } else {
                 isExplicitlyPersonal = false
             }
