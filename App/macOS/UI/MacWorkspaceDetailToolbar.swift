@@ -2,6 +2,72 @@ import AppKit
 import SwiftUI
 import DesignSystem
 
+/// Resigns first responder before SwiftUI tears down or replaces a window's `NSToolbar`.
+///
+/// Removing an `NSToolbar` while a toolbar `NSSearchField` holds an active IMK input session
+/// can spin a nested `CFRunLoop` during `-[NSWindow setToolbar:]`, re-entering SwiftUI's
+/// `AppKitWindowController.updateToolbarIfNeeded` and throwing a duplicate KVO removal exception.
+@MainActor
+enum MacToolbarFocusGuard {
+    static func endToolbarEditing(in windows: [NSWindow] = NSApplication.shared.windows) {
+        for window in windows {
+            endToolbarEditing(in: window)
+        }
+    }
+
+    static func endToolbarEditing(in window: NSWindow) {
+        guard isToolbarResponder(window.firstResponder, in: window) else { return }
+        resign(window)
+    }
+
+    /// End text editing in regular windows (and any attached sheets) before locking or tearing
+    /// down the workspace. Skips `NSPanel` windows such as the floating SSH approval panel.
+    static func endEditingBeforeLock(in windows: [NSWindow] = NSApplication.shared.windows) {
+        for window in windows where !(window is NSPanel) {
+            if let sheet = window.attachedSheet {
+                endTextOrToolbarEditing(in: sheet)
+            }
+            endTextOrToolbarEditing(in: window)
+        }
+    }
+
+    private static func endTextOrToolbarEditing(in window: NSWindow) {
+        guard isTextOrToolbarResponder(window.firstResponder, in: window) else { return }
+        resign(window)
+    }
+
+    private static func resign(_ window: NSWindow) {
+        if !window.makeFirstResponder(nil) {
+            window.endEditing(for: nil)
+        }
+    }
+
+    private static func isToolbarResponder(_ responder: NSResponder?, in window: NSWindow) -> Bool {
+        if responder is NSSearchField { return true }
+        if let editor = responder as? NSTextView, editor.isFieldEditor {
+            if editor.delegate is NSSearchField { return true }
+            if let delegateView = editor.delegate as? NSView, isInToolbar(delegateView, in: window) {
+                return true
+            }
+        }
+        if let view = responder as? NSView, isInToolbar(view, in: window) {
+            return true
+        }
+        return false
+    }
+
+    private static func isTextOrToolbarResponder(_ responder: NSResponder?, in window: NSWindow) -> Bool {
+        if isToolbarResponder(responder, in: window) { return true }
+        if responder is NSTextView || responder is NSTextField { return true }
+        return false
+    }
+
+    private static func isInToolbar(_ view: NSView, in window: NSWindow) -> Bool {
+        guard let contentView = window.contentView else { return false }
+        return !view.isDescendant(of: contentView)
+    }
+}
+
 enum MacDetailToolbarLayout {
     static let buttonSize: CGFloat = 36
     static let spacing: CGFloat = 8
@@ -77,7 +143,13 @@ struct MacDetailToolbarSearchField: NSViewRepresentable {
 
     static func dismantleNSView(_ field: Field, coordinator: Coordinator) {
         let owner = coordinator.owner
+        coordinator.cancelPendingFocus()
         coordinator.field = nil
+        field.didAttach = nil
+        field.didFocus = nil
+        field.delegate = nil
+        field.target = nil
+        field.action = nil
         // The coordinator can be released before AppKit finishes detaching the view.
         Task { if owner.isFocused { owner.isFocused = false } }
     }
@@ -107,13 +179,25 @@ struct MacDetailToolbarSearchField: NSViewRepresentable {
         var owner: MacDetailToolbarSearchField
         weak var field: NSSearchField?
         private weak var previousResponder: NSView?
+        private var focusTask: Task<Void, Never>?
 
         init(owner: MacDetailToolbarSearchField) { self.owner = owner }
 
+        func cancelPendingFocus() {
+            focusTask?.cancel()
+            focusTask = nil
+        }
+
         func focusIfRequested(_ field: NSSearchField) {
-            guard owner.focusRequested else { return }
-            Task { [weak self, weak field] in
-                guard let self, owner.focusRequested, let field, field === self.field, let window = field.window else { return }
+            guard owner.focusRequested else {
+                cancelPendingFocus()
+                return
+            }
+            cancelPendingFocus()
+            focusTask = Task { [weak self, weak field] in
+                guard let self, !Task.isCancelled, owner.focusRequested,
+                      let field, field === self.field, let window = field.window else { return }
+                focusTask = nil
                 if !ownsFocus(field) {
                     let previous = window.firstResponder as? NSView
                     guard window.makeFirstResponder(field), ownsFocus(field) else { return }

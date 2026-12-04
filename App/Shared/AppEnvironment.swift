@@ -420,6 +420,7 @@ final class AppEnvironment {
                                                                   systemEventAt: systemEventAt)
         guard result != .superseded else { return result }
         lifecycleSyncTask?.cancel()
+        MacToolbarFocusGuard.endEditingBeforeLock()
         authStateGeneration &+= 1
         if result == .logoutFailedLocked {
             macTimeoutSignOutFailure = lease.accountID
@@ -451,12 +452,16 @@ final class AppEnvironment {
 
     func lock() async {
         #if os(macOS)
+        MacToolbarFocusGuard.endEditingBeforeLock()
         macSSHAgent?.invalidateApprovals()
         let activity = macLockedRelaunch.activityGeneration
         let unlocked = await container.authRepository.unlockedSessionLease()
         #endif
         lifecycleSyncTask?.cancel()
         await container.authRepository.lock()
+        #if os(macOS)
+        MacToolbarFocusGuard.endEditingBeforeLock()
+        #endif
         authStateGeneration &+= 1
         #if os(macOS)
         if let unlocked { await scheduleMacRelaunch(after: unlocked, activity: activity) }

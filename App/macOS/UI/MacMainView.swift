@@ -29,8 +29,6 @@ struct MacMainView: View {
     @State private var detailToolbarWidth = MacDetailToolbarLayout.preferredItemWidth
     @State private var detailSearchRequested = false
     @State private var detailSearchFocused = false
-    @State private var sendSearchPresented = false
-    @FocusState private var sendSearchFocused: Bool
     @State private var sort: MacItemSort = .name
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var sheet: WorkspaceSheet?
@@ -189,7 +187,7 @@ struct MacMainView: View {
             .onChange(of: destination) { _, next in
                 searchText = ""
                 showingItemInfo = false
-                if !next.hasList { detailSearchRequested = false; detailSearchFocused = false }
+                if next == .generator { detailSearchRequested = false; detailSearchFocused = false }
                 normalizeSelection()
             }
             .onChange(of: searchText) { _, _ in normalizeSelection() }
@@ -210,6 +208,8 @@ struct MacMainView: View {
                 }
             }
             .onDisappear {
+                detailSearchRequested = false
+                detailSearchFocused = false
                 operationTask?.cancel()
                 quickCopyTask?.cancel()
                 copyReceipt = nil
@@ -220,12 +220,26 @@ struct MacMainView: View {
             }
     }
 
-    private func searchableSend<Content: View>(_ content: Content) -> some View {
-        content
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background { MacWorkspaceSearchSizing().allowsHitTesting(false) }
-            .searchable(text: $searchText, isPresented: $sendSearchPresented, placement: .toolbar, prompt: Text(searchPrompt))
-            .searchFocused($sendSearchFocused)
+    private func selectDestination(_ next: MacDestination) {
+        guard destination != next else { return }
+        detailSearchRequested = false
+        detailSearchFocused = false
+        MacToolbarFocusGuard.endToolbarEditing()
+        destination = next
+    }
+
+    @ToolbarContentBuilder private var sendToolbar: some ToolbarContent {
+        ToolbarSpacer(.flexible, placement: .primaryAction)
+        ToolbarItem(placement: .primaryAction) {
+            MacDetailToolbarSearchField(text: $searchText, focusRequested: $detailSearchRequested,
+                                        isFocused: $detailSearchFocused, prompt: searchPrompt)
+                .frame(minWidth: MacDetailToolbarLayout.minimumSearchWidth,
+                       idealWidth: MacDetailToolbarLayout.preferredSearchWidth,
+                       maxWidth: MacDetailToolbarLayout.preferredSearchWidth)
+                .frame(height: MacDetailToolbarLayout.buttonSize)
+                .glassStyle()
+        }
+        .sharedBackgroundVisibility(.hidden)
     }
 
     @ViewBuilder private var layout: some View {
@@ -255,12 +269,14 @@ struct MacMainView: View {
                 sidebar
             } detail: {
                 if destination == .send {
-                    searchableSend(MacSendView(vault: vault, showComposer: $showingNewSend,
-                                           query: SendWorkspaceSelection.scopedQuery($searchText) { destination == .send },
-                                           onCountChange: { count in
-                                               if destination == .send { observedSends = (syncModel.syncAttempt, count) }
-                                           }, dataRevision: dataRevision, syncAccess: syncModel.syncAccess))
+                    MacSendView(vault: vault, showComposer: $showingNewSend,
+                                query: SendWorkspaceSelection.scopedQuery($searchText) { destination == .send },
+                                onCountChange: { count in
+                                    if destination == .send { observedSends = (syncModel.syncAttempt, count) }
+                                }, dataRevision: dataRevision, syncAccess: syncModel.syncAccess)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .navigationTitle("Send")
+                        .toolbar { sendToolbar }
                 } else {
                     MacGeneratorView(model: generatorModel).navigationTitle("生成器")
                 }
@@ -364,7 +380,8 @@ struct MacMainView: View {
     }
 
     private var sidebar: some View {
-        MacSidebarView(selection: $destination, counts: counts, folders: listModel.folders,
+        MacSidebarView(selection: Binding(get: { destination }, set: { selectDestination($0) }),
+                       counts: counts, folders: listModel.folders,
                        onNewFolder: { editFolder(nil) }, onRenameFolder: editFolder) { folder in
             let allItems = listModel.items + listModel.archivedItems + listModel.trashedItems
             confirmation = .folder(id: folder.id, count: allItems.count { $0.folderID == folder.id })
@@ -407,7 +424,7 @@ struct MacMainView: View {
             MacAuthenticatorDetailView(entry: entry, clock: codeClock, onCopy: {
                 if let id = entry.cipher.id { Task { await vault.recordUse(id: id) } }
             }) {
-                destination = .all
+                selectDestination(.all)
                 selectedID = entry.id
             }.id(entry.id)
         } else if let cipher {
@@ -502,11 +519,11 @@ struct MacMainView: View {
                 Task {
                     await reloadVault()
                     if origin == .authenticator {
-                        destination = .authenticator
+                        selectDestination(.authenticator)
                         if !visibleEntries.contains(where: { $0.id == id }) { searchText = "" }
                     } else {
                         searchText = ""
-                        if !visibleItems.contains(where: { $0.id == id }) { destination = .all }
+                        if !visibleItems.contains(where: { $0.id == id }) { selectDestination(.all) }
                     }
                     selectedID = id
                 }
@@ -522,7 +539,7 @@ struct MacMainView: View {
         MacWorkspaceActions(
             newItemTitle: MacLocalization.text(destination == .authenticator ? "New verification code…" : "New item…"),
             newItem: newItem, newFolder: { editFolder(nil) },
-            newSend: { destination = .send; showingNewSend = true },
+            newSend: { selectDestination(.send); showingNewSend = true },
             showImport: { sheet = .transfer(.importItems) }, showExport: { sheet = .transfer(.exportItems) },
             search: openSearch, sync: MacWorkspaceActions.sync(using: syncModel) { failure = $0 },
             archive: selectionAction(.archive), trash: selectionAction(.trash),
@@ -560,13 +577,8 @@ struct MacMainView: View {
     }
 
     private func openSearch() {
-        if destination == .send {
-            sendSearchPresented = true
-            sendSearchFocused = true
-        } else {
-            if destination == .generator { destination = .all }
-            detailSearchRequested = true
-        }
+        if destination == .generator { selectDestination(.all) }
+        detailSearchRequested = true
     }
 
     private func toggleFavorite(_ cipher: PlaintextCipher) {
@@ -602,7 +614,7 @@ struct MacMainView: View {
                 try await vault.renameFolder(id: existing, name: name)
             } else {
                 let id = try await vault.createFolder(name: name)
-                destination = .folder(id)
+                selectDestination(.folder(id))
             }
         }
     }
@@ -636,7 +648,7 @@ struct MacMainView: View {
                 message = MacLocalization.trashReceipt(count)
             case .folder(let id, _):
                 try await vault.deleteFolder(id: id)
-                if destination == .folder(id) { destination = .unfiled }
+                if destination == .folder(id) { selectDestination(.unfiled) }
                 message = MacLocalization.text("Folder deleted")
             }
             feedback = OperationFeedback(message: message)
@@ -681,7 +693,10 @@ struct MacMainView: View {
     private func lock() {
         guard !locking else { return }
         locking = true
+        detailSearchRequested = false
+        detailSearchFocused = false
         quickCopyTask?.cancel()
+        MacToolbarFocusGuard.endEditingBeforeLock()
         Task {
             await onLock()
             locking = false
@@ -703,7 +718,7 @@ struct MacMainView: View {
             let refreshedEntries = MacTOTPEntry.entries(from: listModel.items)
             if entries != refreshedEntries { entries = refreshedEntries }
             if let id = destination.folderID, !listModel.folders.contains(where: { $0.id == id }) {
-                destination = .all
+                selectDestination(.all)
             }
             normalizeSelection()
             if !snapshotRevealed { snapshotRevealed = true }

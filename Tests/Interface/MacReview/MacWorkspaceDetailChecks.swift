@@ -10,6 +10,7 @@ extension ReviewBoards {
         try await checkNarrowWorkspaceToolbar(using: dark)
         try await checkWorkspaceToolbar(using: renderer)
         try await checkDetailSearchFocus(using: renderer)
+        try checkToolbarFocusGuard()
         try await checkCollectionToolbars(using: renderer)
         try await checkPasswordFit(using: renderer, reduceMotion: false)
         try await checkPasswordFit(using: dark, reduceMotion: true)
@@ -287,6 +288,56 @@ extension ReviewBoards {
             state.installed = false
             try await waitFor("unmounting the field clears its focus state") { !state.isFocused }
         }
+    }
+
+    private func checkToolbarFocusGuard() throws {
+        let regular = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 220),
+                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let searchField = NSSearchField(frame: NSRect(x: 12, y: 120, width: 200, height: 28))
+        let bodyField = NSTextField(frame: NSRect(x: 12, y: 60, width: 200, height: 24))
+        regular.contentView?.addSubview(searchField)
+        regular.contentView?.addSubview(bodyField)
+
+        // Search field composing marked text: endToolbarEditing must release the field editor
+        // before SwiftUI tears down or replaces the toolbar.
+        try require(regular.makeFirstResponder(searchField), "focus search field")
+        guard let searchEditor = searchField.currentEditor() as? NSTextView else {
+            throw CheckFailure(message: "Missing search field editor")
+        }
+        searchEditor.setMarkedText("候选", selectedRange: NSRange(location: 2, length: 0),
+                                   replacementRange: NSRange(location: NSNotFound, length: 0))
+        try require(searchEditor.hasMarkedText(), "search field enters IME composition")
+        MacToolbarFocusGuard.endToolbarEditing(in: regular)
+        try require(searchField.currentEditor() == nil && regular.firstResponder !== searchEditor,
+                    "endToolbarEditing resigns search field composition")
+
+        // Regular body text field: endToolbarEditing leaves it untouched, while
+        // endEditingBeforeLock releases it so lock teardown does not deactivate IME mid-layout.
+        try require(regular.makeFirstResponder(bodyField), "focus body text field")
+        guard let bodyEditor = bodyField.currentEditor() as? NSTextView else {
+            throw CheckFailure(message: "Missing body field editor")
+        }
+        bodyEditor.setMarkedText("正文", selectedRange: NSRange(location: 2, length: 0),
+                                 replacementRange: NSRange(location: NSNotFound, length: 0))
+        MacToolbarFocusGuard.endToolbarEditing(in: regular)
+        try require(bodyField.currentEditor() === bodyEditor,
+                    "endToolbarEditing does not disturb non-toolbar content fields")
+
+        // Floating NSPanel (such as the locked SSH approval panel): endEditingBeforeLock must skip it.
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+                            styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panelField = NSTextField(frame: NSRect(x: 12, y: 40, width: 200, height: 24))
+        panel.contentView?.addSubview(panelField)
+        try require(panel.makeFirstResponder(panelField), "focus panel text field")
+        guard let panelEditor = panelField.currentEditor() as? NSTextView else {
+            throw CheckFailure(message: "Missing panel field editor")
+        }
+
+        MacToolbarFocusGuard.endEditingBeforeLock(in: [regular, panel])
+        try require(bodyField.currentEditor() == nil && regular.firstResponder !== bodyEditor,
+                    "endEditingBeforeLock resigns regular-window text editing")
+        try require(panelField.currentEditor() === panelEditor,
+                    "endEditingBeforeLock leaves floating NSPanel input undisturbed")
     }
 
     private func checkCollectionToolbars(using renderer: WindowRenderer) async throws {

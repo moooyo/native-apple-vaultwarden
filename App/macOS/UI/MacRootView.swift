@@ -65,6 +65,9 @@ final class MacWindowSession {
                 websiteIconServer = ServerEnvironment(string: server)
             }
         }
+        if presentedPhase == .main && (next != .main || workspaceChanged) {
+            MacToolbarFocusGuard.endEditingBeforeLock()
+        }
         if next != .main {
             websiteIconServer = nil
             resetWebsiteIcons()
