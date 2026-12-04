@@ -213,9 +213,10 @@ struct MacSettingsView: View {
                 Section("Account Security") { VaultSecurityActions(auth: auth, tools: securityTools, isUnlocked: isVaultUnlocked) }
             }
             MacSessionTimeoutSettings(settings: timeoutSettings)
-            if onSetTouchID != nil {
+            if let onSetTouchID {
                 Section {
-                    Toggle(isOn: Binding(get: { settings.biometricUnlockEnabled }, set: changeTouchID)) {
+                    Toggle(isOn: Binding(get: { settings.biometricUnlockEnabled },
+                                         set: { changeTouchID($0, using: onSetTouchID) })) {
                         Text("Unlock with Touch ID", tableName: "MacSettings")
                     }
                     .disabled(changingTouchID || (!touchIDAvailable && !settings.biometricUnlockEnabled))
@@ -234,8 +235,8 @@ struct MacSettingsView: View {
         }
     }
 
-    private func changeTouchID(_ enabled: Bool) {
-        guard let onSetTouchID, !changingTouchID, enabled != settings.biometricUnlockEnabled else { return }
+    private func changeTouchID(_ enabled: Bool, using onSetTouchID: @escaping (Bool) async throws -> Void) {
+        guard !changingTouchID, enabled != settings.biometricUnlockEnabled else { return }
         changingTouchID = true
         touchIDChangeFailed = false
         Task {

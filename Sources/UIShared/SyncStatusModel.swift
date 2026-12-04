@@ -1,4 +1,5 @@
 import Foundation
+import Networking
 import Observation
 import SyncEngine
 import VaultRepository
@@ -33,8 +34,8 @@ public final class SyncStatusModel {
         guard let email, let profile = lastOutcome?.profile,
               profile.email.caseInsensitiveCompare(email) == .orderedSame,
               let profileServer = profile.serverURL,
-              profileServer.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ==
-                serverURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")),
+              let expected = ServerEnvironment(string: serverURL),
+              ServerEnvironment(string: profileServer) == expected,
               let name = profile.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
             return nil
         }

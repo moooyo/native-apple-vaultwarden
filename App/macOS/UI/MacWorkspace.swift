@@ -155,7 +155,7 @@ extension PlaintextCipher {
             || macSubtitle?.localizedCaseInsensitiveContains(query) == true
             || login?.uris.contains(where: { $0.uri.localizedCaseInsensitiveContains(query) }) == true { return true }
         guard destination.isHiddenCollection else { return false }
-        let folderLabel = folderID.flatMap { folderNames[$0] } ?? (folderID == nil ? MacDestination.unfiled.title : nil)
+        let folderLabel: String? = if let folderID { folderNames[folderID] } else { MacDestination.unfiled.title }
         return macTypeLabel.localizedCaseInsensitiveContains(query) || folderLabel?.localizedCaseInsensitiveContains(query) == true
     }
 

@@ -61,8 +61,7 @@ extension PlaintextCipher {
     }
 
     var openVaultTOTPConfiguration: TOTPConfiguration? {
-        guard let raw = login?.totp, !raw.isEmpty else { return nil }
-        return try? TOTP.configuration(from: raw)
+        login?.totp.flatMap { try? TOTP.configuration(from: $0) }
     }
 
     var openVaultKindLabel: String {

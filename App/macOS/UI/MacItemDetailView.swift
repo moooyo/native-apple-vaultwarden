@@ -27,8 +27,9 @@ struct MacItemDetailView: View {
     }
 
     var body: some View {
-        installedDetail
-            .focusedSceneValue(\.macItemCommands, commands)
+        let totp = configuration
+        installedDetail(totp: totp)
+            .focusedSceneValue(\.macItemCommands, commands(totp: totp))
             .task(id: copyReceipt?.token) { [receipt = $copyReceipt] in
                 guard let token = receipt.wrappedValue?.token else { return }
                 do { try await Task.sleep(for: .milliseconds(1600)) } catch { return }
@@ -39,8 +40,8 @@ struct MacItemDetailView: View {
             }
     }
 
-    private var installedDetail: some View {
-        detail
+    private func installedDetail(totp: TOTPConfiguration?) -> some View {
+        detail(totp: totp)
             .scrollEdgeEffectStyle(.soft, for: .top)
             .contextMenu {
                 if isActiveItem {
@@ -53,8 +54,8 @@ struct MacItemDetailView: View {
             }
     }
 
-    private var detail: some View {
-        MacDetailColumn(layout: .item) { detailContents }
+    private func detail(totp: TOTPConfiguration?) -> some View {
+        MacDetailColumn(layout: .item) { detailContents(totp: totp) }
             .overlayPreferenceValue(MacPasswordAnchorKey.self, alignment: .topLeading) { anchor in
                 passwordOverlay(anchor: anchor)
             }
@@ -66,11 +67,11 @@ struct MacItemDetailView: View {
         }
     }
 
-    private var detailContents: some View {
+    private func detailContents(totp: TOTPConfiguration?) -> some View {
         VStack(alignment: .leading, spacing: 22) {
             MacItemDetailHeader(cipher: cipher, removeFavorite: onToggleFavorite)
             VStack(alignment: .leading, spacing: 14) {
-                credentialFields
+                credentialFields(totp: totp)
                 if let note = cipher.notes?.nilIfBlank { notes(note) }
                 if !cipher.fields.isEmpty { customFields }
             }
@@ -105,10 +106,10 @@ struct MacItemDetailView: View {
         }
     }
 
-    @ViewBuilder private var credentialFields: some View {
+    @ViewBuilder private func credentialFields(totp: TOTPConfiguration?) -> some View {
         switch CipherType(rawValue: cipher.type) {
         case .login:
-            let fields = loginFields
+            let fields = loginFields(totp: totp)
             if !fields.isEmpty {
                 MacDetailCard {
                     VStack(alignment: .leading, spacing: 0) {
@@ -150,12 +151,12 @@ struct MacItemDetailView: View {
         }
     }
 
-    private var loginFields: [MacLoginDetailField] {
+    private func loginFields(totp: TOTPConfiguration?) -> [MacLoginDetailField] {
         guard let login = cipher.login else { return [] }
         var fields = [MacItemField("username", "用户名", login.username),
                       MacItemField("password", "密码", login.password, secret: true)]
             .filter { $0.value != nil }.map(MacLoginDetailField.copy)
-        if let configuration { fields.append(.code(configuration)) }
+        if let totp { fields.append(.code(totp)) }
         if !login.fido2Credentials.isEmpty { fields.append(.passkey) }
         fields += login.uris.enumerated().compactMap { index, uri in
             uri.uri.nilIfBlank.map { .website(index, $0) }
@@ -191,18 +192,16 @@ struct MacItemDetailView: View {
     }
 
     @ViewBuilder private func fieldCard(for fields: [MacItemField]) -> some View {
-        if fields.contains(where: { $0.value != nil }) {
-            MacDetailCard {
-                VStack(alignment: .leading, spacing: 0) { rows(fields) }
-            }
-        }
-    }
-
-    private func rows(_ fields: [MacItemField]) -> some View {
         let visible = fields.filter { $0.value != nil }
-        return ForEach(visible) { field in
-            if visible.first?.id != field.id { divider }
-            fieldRow(field)
+        if !visible.isEmpty {
+            MacDetailCard {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(visible) { field in
+                        if visible.first?.id != field.id { divider }
+                        fieldRow(field)
+                    }
+                }
+            }
         }
     }
 
@@ -214,12 +213,12 @@ struct MacItemDetailView: View {
 
     private var divider: some View { Divider().padding(.leading, 16) }
 
-    private var commands: MacItemCommandActions {
+    private func commands(totp: TOTPConfiguration?) -> MacItemCommandActions {
         MacItemCommandActions(edit: onEdit,
                               info: onInfo,
                               username: copyAction(cipher.login?.username, field: "username"),
                               password: copyAction(cipher.login?.password, field: "password"),
-                              code: configuration.map { config in { copyCode(config) } })
+                              code: totp.map { config in { copyCode(config) } })
     }
 
     private func copyAction(_ value: String?, field: String) -> (() -> Void)? {
@@ -541,8 +540,9 @@ struct MacCodeCopyRow: View {
 
 func macWebsiteURL(_ value: String) -> URL? {
     guard let input = value.nilIfBlank else { return nil }
-    let address = URLComponents(string: input)?.scheme == nil ? "https://\(input)" : input
-    guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+    let parsed = URL(string: input)
+    let url = parsed?.scheme == nil ? URL(string: "https://\(input)") : parsed
+    guard let url, let scheme = url.scheme?.lowercased(),
           ["https", "http"].contains(scheme), url.host?.isEmpty == false else { return nil }
     return url
 }

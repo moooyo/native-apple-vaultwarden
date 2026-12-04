@@ -90,11 +90,15 @@ struct MacMasterPasswordField: NSViewRepresentable {
         fileprivate func update(owner: MacMasterPasswordField, host: Host) {
             self.owner = owner
             self.host = host
-            if host.field == nil || owner.isRevealed == (host.field is NSSecureTextField) {
+            let field: NSTextField
+            if let existing = host.field, owner.isRevealed != (existing is NSSecureTextField) {
+                field = existing
+            } else {
                 selectionToRestore = host.field?.currentEditor()?.selectedRange
-                host.install(makeField(revealed: owner.isRevealed))
+                let created = makeField(revealed: owner.isRevealed)
+                host.install(created)
+                field = created
             }
-            guard let field = host.field else { return }
             field.isEnabled = owner.isEnabled
             if field.placeholderString != owner.prompt {
                 field.placeholderString = owner.prompt

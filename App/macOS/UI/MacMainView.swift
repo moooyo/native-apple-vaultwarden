@@ -94,10 +94,17 @@ struct MacMainView: View {
         return selectedCipher
     }
 
+    private func changeableDetailID(_ cipher: PlaintextCipher) -> String? {
+        guard let id = cipher.id,
+              allowsDetailInteraction, listModel.canPresentCounts, !changing, !destination.isHiddenCollection,
+              cipher.deletedDate == nil, cipher.archivedDate == nil, !updatingFavorites.contains(id) else {
+            return nil
+        }
+        return id
+    }
+
     private func canChangeDetailItem(_ cipher: PlaintextCipher) -> Bool {
-        guard let id = cipher.id else { return false }
-        return allowsDetailInteraction && listModel.canPresentCounts && !changing && !destination.isHiddenCollection
-            && cipher.deletedDate == nil && cipher.archivedDate == nil && !updatingFavorites.contains(id)
+        changeableDetailID(cipher) != nil
     }
 
     private var title: String {
@@ -582,7 +589,7 @@ struct MacMainView: View {
     }
 
     private func toggleFavorite(_ cipher: PlaintextCipher) {
-        guard canChangeDetailItem(cipher), let id = cipher.id else { return }
+        guard let id = changeableDetailID(cipher) else { return }
         updatingFavorites.insert(id)
         Task {
             defer { updatingFavorites.remove(id) }

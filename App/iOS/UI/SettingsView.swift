@@ -175,57 +175,64 @@ public struct SettingsView: View {
             VaultFoldersView(model: model, vault: vault)
         case .transfer:
             transfer
-        default:
-            List {
-                switch category {
-                case .account:
-                    Section { accountRows }
-                    recoverySection
-                    Section { accountActions }
-                case .security:
-                    Section { securityRows } footer: {
-                        if signsOutOnTimeout { Text("超时后需要重新登录才能访问保险库。") }
-                    }
-                case .autofill:
-                    Section {
-                        autoFillRow
-                        Toggle(isOn: $copyCodeAfterFill) {
-                            settingsLabel("填充后拷贝验证码", systemImage: "number", color: .teal)
-                        }
-                    } footer: { Text("在“设置 › 通用 › 自动填充与密码”中选择 OpenVault。") }
-                case .appearance:
-                    Section { themePicker }
-                    Section {
-                        Toggle("显示条目图标", isOn: $showsItemIcons)
-                        Toggle("列表中显示用户名", isOn: $showsUsernames)
-                    }
-                case .about:
-                    Section {
-                        VStack(spacing: Spacing.xs) {
-                            OpenVaultMark(size: 84).padding(.bottom, Spacing.sm)
-                            Text("OpenVault").font(Typography.sectionTitle)
-                            Text("版本 \(buildDescription)").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, Spacing.sm)
-                        .listRowBackground(Color.clear)
-                    }
-                    Section {
-                        if let host = settings.serverHost { LabeledContent("服务器", value: host) }
-                        if let kdfIterations { LabeledContent("密钥派生", value: "PBKDF2 · \(kdfIterations.formatted()) 次") }
-                        if let source = URL(string: "https://github.com/moooyo/native-apple-vaultwarden") {
-                            Link("源代码", destination: source)
-                            Link("报告问题", destination: source.appending(path: "issues"))
-                        }
-                    }
-                case .folders, .transfer:
-                    EmptyView()
+        case .account:
+            categoryList {
+                Section { accountRows }
+                recoverySection
+                Section { accountActions }
+            }
+        case .security:
+            categoryList {
+                Section { securityRows } footer: {
+                    if signsOutOnTimeout { Text("超时后需要重新登录才能访问保险库。") }
                 }
             }
+        case .autofill:
+            categoryList {
+                Section {
+                    autoFillRow
+                    Toggle(isOn: $copyCodeAfterFill) {
+                        settingsLabel("填充后拷贝验证码", systemImage: "number", color: .teal)
+                    }
+                } footer: { Text("在“设置 › 通用 › 自动填充与密码”中选择 OpenVault。") }
+            }
+        case .appearance:
+            categoryList {
+                Section { themePicker }
+                Section {
+                    Toggle("显示条目图标", isOn: $showsItemIcons)
+                    Toggle("列表中显示用户名", isOn: $showsUsernames)
+                }
+            }
+        case .about:
+            categoryList {
+                Section {
+                    VStack(spacing: Spacing.xs) {
+                        OpenVaultMark(size: 84).padding(.bottom, Spacing.sm)
+                        Text("OpenVault").font(Typography.sectionTitle)
+                        Text("版本 \(buildDescription)").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Spacing.sm)
+                    .listRowBackground(Color.clear)
+                }
+                Section {
+                    if let host = settings.serverHost { LabeledContent("服务器", value: host) }
+                    if let kdfIterations { LabeledContent("密钥派生", value: "PBKDF2 · \(kdfIterations.formatted()) 次") }
+                    if let source = URL(string: "https://github.com/moooyo/native-apple-vaultwarden") {
+                        Link("源代码", destination: source)
+                        Link("报告问题", destination: source.appending(path: "issues"))
+                    }
+                }
+            }
+        }
+    }
+
+    private func categoryList<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        List { content() }
             .listStyle(.insetGrouped)
             .listSectionSpacing(20)
             .environment(\.defaultMinListRowHeight, 52)
-        }
     }
 
     @ViewBuilder private var recoverySection: some View {
@@ -295,7 +302,7 @@ public struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button("立即同步", systemImage: "arrow.triangle.2.circlepath") {
-                Task { if await syncModel.sync() { await onSync() } }
+                Task { await syncModel.sync() }
             }
             .buttonStyle(.bordered)
             .disabled(syncModel.isSyncing || syncModel.isResolving)

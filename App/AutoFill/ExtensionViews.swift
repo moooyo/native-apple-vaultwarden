@@ -152,9 +152,9 @@ struct ExtensionCredentialListView: View {
                             .frame(maxWidth: .infinity, minHeight: 66)
                     } else {
                         let rows = visibleCandidates
-                        let recentID = rows.filter { $0.recentUseRank != nil }.min {
-                            ($0.recentUseRank ?? .max) < ($1.recentUseRank ?? .max)
-                        }?.id
+                        let recentID = rows.compactMap { row in
+                            row.recentUseRank.map { (row.id, $0) }
+                        }.min { $0.1 < $1.1 }?.0
                         if rows.isEmpty {
                             Text(searching ? "没有找到凭据" : "没有匹配的凭据")
                                 .foregroundStyle(.secondary)

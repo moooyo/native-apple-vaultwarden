@@ -212,14 +212,15 @@ public struct ItemDetailView: View {
             if let login = cipher.login {
                 let rows = [DetailField("username", "用户名", login.username),
                             DetailField("password", "密码", login.password, secret: true)].filter { $0.value != nil }
-                if !rows.isEmpty || model.hasTOTP {
+                let totp = model.totpConfiguration
+                if !rows.isEmpty || totp != nil {
                     OpenVaultCard(cornerRadius: radius, padding: 0) {
                         VStack(spacing: 0) {
                             ForEach(rows) { row in
                                 DetailCopyRow(field: row, copy: copyValue)
-                                if row.id != rows.last?.id || model.hasTOTP { divider }
+                                if row.id != rows.last?.id || totp != nil { divider }
                             }
-                            if let configuration = model.totpConfiguration { codeRow(configuration) }
+                            if let totp { codeRow(totp) }
                         }
                         .clipShape(.rect(cornerRadius: radius))
                     }

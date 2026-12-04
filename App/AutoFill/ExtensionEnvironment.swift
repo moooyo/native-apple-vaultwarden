@@ -24,13 +24,17 @@ private enum ExtensionEnvironmentError: Error {
 }
 
 actor ExtensionEnvironment {
+    private struct SharedStorage {
+        let container: URL
+        let ownerGate: AutoFillAccessGate
+        let passkeyHandoff: PasskeyRegistrationHandoff
+    }
+
     private static let handoffLog = Logger(subsystem: "dev.moooyo.tessera", category: "PasskeyHandoff")
     private var storedReader: VaultReader?
     private let keyVault: KeyVault
     private let keychain: KeychainBridge
-    private let container: URL?
-    private let ownerGate: AutoFillAccessGate?
-    private let passkeyHandoff: PasskeyRegistrationHandoff?
+    private let sharedStorage: SharedStorage?
 
     /// Reason string shown in the biometric prompt.
     private let unlockReason = "使用 OpenVault 解锁并安全填充凭据"
@@ -40,16 +44,18 @@ actor ExtensionEnvironment {
                                       service: "dev.moooyo.tessera")
         self.keychain = keychain
         self.keyVault = KeyVault()
-        let container = FileManager.default
+        self.sharedStorage = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: AppShared.appGroupID)
-        self.container = container
-        self.ownerGate = container.map { AutoFillAccessGate(url: $0.appendingPathComponent("autofill-owner")) }
-        self.passkeyHandoff = container.map {
-            PasskeyRegistrationHandoff(
-                directoryURL: $0.appendingPathComponent("passkey-handoff", isDirectory: true),
-                keychain: keychain
-            )
-        }
+            .map { container in
+                SharedStorage(
+                    container: container,
+                    ownerGate: AutoFillAccessGate(url: container.appendingPathComponent("autofill-owner")),
+                    passkeyHandoff: PasskeyRegistrationHandoff(
+                        directoryURL: container.appendingPathComponent("passkey-handoff", isDirectory: true),
+                        keychain: keychain
+                    )
+                )
+            }
     }
 
     /// Whether the vault key is already in memory (it won't be on a cold extension launch — the
@@ -63,13 +69,13 @@ actor ExtensionEnvironment {
 
     func vaultReader() throws -> VaultReader {
         if let storedReader { return storedReader }
-        guard let container, let ownerGate else { throw ExtensionEnvironmentError.unavailable }
+        guard let sharedStorage else { throw ExtensionEnvironmentError.unavailable }
         do {
             let reader = VaultReader(
-                store: try ExtensionEnvironment.makeStore(container: container),
+                store: try ExtensionEnvironment.makeStore(container: sharedStorage.container),
                 keyVault: keyVault,
                 keychain: keychain,
-                activePermit: ownerGate
+                activePermit: sharedStorage.ownerGate
             )
             storedReader = reader
             return reader
@@ -103,7 +109,7 @@ actor ExtensionEnvironment {
         privateKeyPKCS8: Data,
         for lease: VaultReader.SessionLease
     ) async throws {
-        guard let passkeyHandoff, let ownerGate else { throw PasskeyHandoffError.storageUnavailable }
+        guard let sharedStorage else { throw PasskeyHandoffError.storageUnavailable }
         let reader = try vaultReader()
         let registration = StagedPasskeyRegistration(
             accountID: lease.accountID,
@@ -116,8 +122,8 @@ actor ExtensionEnvironment {
             privateKeyPKCS8: privateKeyPKCS8
         )
         let envelope = try await registration.seal { try await reader.sealPasskeyHandoff($0, for: lease) }
-        try await passkeyHandoff.stage(id: registration.id, envelope: envelope, sessionID: lease.sessionID,
-                                       ownerGate: ownerGate) {
+        try await sharedStorage.passkeyHandoff.stage(id: registration.id, envelope: envelope, sessionID: lease.sessionID,
+                                                     ownerGate: sharedStorage.ownerGate) {
             try await reader.validateSessionLease(lease)
         }
     }
@@ -133,7 +139,7 @@ actor ExtensionEnvironment {
         reader: VaultReader,
         lease: VaultReader.SessionLease
     ) async throws -> (authenticatorData: Data, signature: Data) {
-        guard let passkeyHandoff else { throw VaultReaderError.noPasskey }
+        guard let passkeyHandoff = sharedStorage?.passkeyHandoff else { throw VaultReaderError.noPasskey }
         guard let registration = try await matchingPendingPasskey(
             in: passkeyHandoff, reader: reader, lease: lease, relyingPartyIdentifier: relyingPartyIdentifier,
             credentialIDs: [credentialID], userHandle: userHandle
@@ -164,7 +170,7 @@ actor ExtensionEnvironment {
     ) async throws -> Bool {
         guard !credentialIDs.isEmpty else { return false }
         let reader = try vaultReader()
-        guard let passkeyHandoff else { throw PasskeyHandoffError.storageUnavailable }
+        guard let passkeyHandoff = sharedStorage?.passkeyHandoff else { throw PasskeyHandoffError.storageUnavailable }
         try await reader.validateSessionLease(lease)
         let queueError: Error?
         do {

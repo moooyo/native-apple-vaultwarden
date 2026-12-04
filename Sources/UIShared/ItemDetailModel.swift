@@ -49,8 +49,7 @@ public final class ItemDetailModel {
     /// (rather than throwing) when there is no secret or it fails to parse, so the view can
     /// simply hide the TOTP row.
     public var totpConfiguration: TOTPConfiguration? {
-        guard let raw = cipher.login?.totp, !raw.isEmpty else { return nil }
-        return try? TOTP.configuration(from: raw)
+        cipher.login?.totp.flatMap { try? TOTP.configuration(from: $0) }
     }
 
     /// Whether this item exposes a TOTP code.

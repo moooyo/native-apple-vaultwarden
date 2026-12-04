@@ -1788,17 +1788,13 @@ public actor AuthRepository {
         guard authenticationIntentGeneration == intent else { return false }
         await encryptor.clear()
         guard authenticationIntentGeneration == intent else { return false }
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.activeSessionID)
-        guard authenticationIntentGeneration == intent else { return false }
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.activeAccountID)
-        guard authenticationIntentGeneration == intent else { return false }
 
         let removed: Bool
         do {
-            let accountMarker = try await keychain.getSecret(account: AppShared.KeychainAccount.activeAccountID)
+            try await keychain.removeSecret(account: AppShared.KeychainAccount.activeSessionID)
             guard authenticationIntentGeneration == intent else { return false }
-            let sessionMarker = try await keychain.getSecret(account: AppShared.KeychainAccount.activeSessionID)
-            removed = accountMarker == nil && sessionMarker == nil
+            try await keychain.removeSecret(account: AppShared.KeychainAccount.activeAccountID)
+            removed = true
         } catch {
             removed = false
         }

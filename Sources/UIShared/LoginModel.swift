@@ -57,7 +57,12 @@ public final class LoginModel {
     public var canRequestHint: Bool {
         !isChallenged && !isBusy && validAddress && ServerEnvironment(string: serverURL) != nil
     }
-    public var canSubmit: Bool { canRequestHint && !password.isEmpty }
+    public var canSubmit: Bool { submissionInput != nil }
+    private var submissionInput: (email: String, password: String, server: ServerEnvironment)? {
+        guard !isChallenged, !isBusy, validAddress, !password.isEmpty,
+              let server = ServerEnvironment(string: serverURL) else { return nil }
+        return (address, password, server)
+    }
     public var errorMessage: String? {
         if case .error(let message) = state { return message }
         return nil
@@ -74,18 +79,16 @@ public final class LoginModel {
     }
 
     public func submit() async {
-        guard !isChallenged, !isBusy, validAddress, !password.isEmpty,
-              let server = ServerEnvironment(string: serverURL) else { return }
+        guard let input = submissionInput else { return }
         // Consume the submitted credential before suspending; completion must not clear later input.
-        let submittedPassword = password
         password = ""
         deviceSignIn = false
-        serverURL = server.base.absoluteString
-        email = address
+        serverURL = input.server.base.absoluteString
+        email = input.email
         state = .submitting
         do {
             try Task.checkCancellation()
-            apply(try await auth.login(email: email, password: submittedPassword, serverURL: serverURL))
+            apply(try await auth.login(email: email, password: input.password, serverURL: serverURL))
         } catch {
             state = Task.isCancelled || error is CancellationError ? .idle : .error(Self.message(for: error))
         }
@@ -93,7 +96,7 @@ public final class LoginModel {
 
     public func submitTwoFactor(code: String, provider: TwoFactorProvider? = nil, remember: Bool = false) async {
         guard !isBusy, let chosen = provider ?? codeProviders.first, codeProviders.contains(chosen),
-              code.count == 6, Self.digits(from: code) == code else { return }
+              code.count == 6, code.allSatisfy({ $0.isASCII && $0.isNumber }) else { return }
         state = .submitting
         do {
             apply(try await auth.submitTwoFactor(provider: chosen, code: code, remember: remember, serverURL: serverURL))

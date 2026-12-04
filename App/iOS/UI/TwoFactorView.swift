@@ -111,7 +111,9 @@ struct TwoFactorView: View {
     }
 
     private func verify() {
-        guard !model.isBusy, code.count == 6 else { return }
-        Task { await model.submitTwoFactor(code: code, provider: provider, remember: remember) }
+        let submittedCode = code
+        let submittedProvider = provider
+        let shouldRemember = remember
+        Task { await model.submitTwoFactor(code: submittedCode, provider: submittedProvider, remember: shouldRemember) }
     }
 }
