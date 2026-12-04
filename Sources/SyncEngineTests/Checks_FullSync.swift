@@ -240,7 +240,7 @@ func checkFullSyncSkipsPendingUpsert(_ r: inout TestRunner) async {
             revisionDate: current.revisionDate, creationDate: current.creationDate,
             encName: Fixtures.enc("Local edit"), encBlob: current.encBlob)
         try await store.upsertCiphers([locallyEdited])
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "update",
             entityType: "cipher", entityID: "cipher-1",
             payloadJSON: "{}", lastKnownRevisionDate: current.revisionDate))
@@ -282,7 +282,7 @@ func checkFullSyncKeepsPendingOmitted(_ r: inout TestRunner) async {
 
     do {
         _ = try await engine.fullSync(accountID: Fixtures.accountID)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "update",
             entityType: "cipher", entityID: "cipher-b",
             payloadJSON: "{}", lastKnownRevisionDate: nil))
@@ -323,7 +323,7 @@ func checkFullSyncScopesPendingOutbox(_ r: inout TestRunner) async {
 
     do {
         try await Fixtures.seedAccounts([accountB], in: store)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: accountB, opType: "update", entityType: "cipher",
             entityID: "shared-entity-id", payloadJSON: "{}"))
 

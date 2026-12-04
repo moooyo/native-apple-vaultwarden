@@ -34,7 +34,7 @@ func checkFlushOutboxCreate(_ r: inout TestRunner) async {
                          uris: [.init(uri: Fixtures.enc("https://new.test"), match: nil)])
         )
         let json = try payload.encodedJSON()
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create", entityType: "cipher",
             entityID: "local-temp-1", payloadJSON: json, lastKnownRevisionDate: nil))
 
@@ -74,7 +74,7 @@ func checkConcurrentFlushCoalescesCreate(_ r: inout TestRunner) async {
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         let payload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Exactly Once"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID,
             opType: "create",
             entityType: "cipher",
@@ -121,11 +121,11 @@ func checkLegacyCreateSequenceRemapsServerID(_ r: inout TestRunner) async {
         let oldPayload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Old"))
         let latestName = Fixtures.enc("Latest")
         let latestPayload = OutboxCipherPayload(type: 1, name: latestName)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create", entityType: "cipher",
             entityID: "legacy-local", payloadJSON: try oldPayload.encodedJSON()
         ))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "update", entityType: "cipher",
             entityID: "legacy-local", payloadJSON: try latestPayload.encodedJSON(),
             lastKnownRevisionDate: "2026-07-16T00:00:00.000Z"
@@ -169,11 +169,11 @@ func checkLegacyCreateDeleteRemapsServerID(_ r: inout TestRunner) async {
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         let payload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Delete"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create", entityType: "cipher",
             entityID: "legacy-delete", payloadJSON: try payload.encodedJSON()
         ))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "delete", entityType: "cipher",
             entityID: "legacy-delete", payloadJSON: "{}"
         ))
@@ -212,9 +212,9 @@ func checkPasskeyReceiptFinalizationPreventsReplay(_ r: inout TestRunner) async 
     let localID = "passkey-\(receiptID)"
     let nameWire = Fixtures.enc("Pending Passkey")
     let payload = OutboxCipherPayload(type: 1, name: nameWire)
-    let operation: OutboxRow
+    let operation: OutboxDraft
     do {
-        operation = OutboxRow(
+        operation = OutboxDraft(
             accountID: accountID,
             opType: "create",
             entityType: "cipher",
@@ -305,7 +305,7 @@ func checkFlushOutboxConflict(_ r: inout TestRunner) async {
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         let payload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Conflicted"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create", entityType: "cipher",
             entityID: "local-temp-2", payloadJSON: try payload.encodedJSON()))
 
@@ -334,14 +334,14 @@ func checkFlushOutboxUpdateAndDelete(_ r: inout TestRunner) async {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         // Update op for an existing server id, with a lastKnownRevisionDate.
         let updatePayload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Edited"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "update",
             entityType: "cipher", entityID: "cipher-1",
             payloadJSON: try updatePayload.encodedJSON(),
             lastKnownRevisionDate: "2026-01-02T03:04:05.123Z"))
 
         // Delete op.
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "delete",
             entityType: "cipher", entityID: "cipher-2",
             payloadJSON: "{}"))
@@ -379,7 +379,7 @@ func checkFlushOutboxMalformedPayload(_ r: inout TestRunner) async {
 
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create",
             entityType: "cipher", entityID: "x",
             payloadJSON: "{ this is not valid json"))
@@ -409,7 +409,7 @@ func checkFlushOutboxDelete404Clears(_ r: inout TestRunner) async {
 
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "delete",
             entityType: "cipher", entityID: "gone-1",
             payloadJSON: "{}"))
@@ -440,7 +440,7 @@ func checkFlushOutboxTransportLeavesQueued(_ r: inout TestRunner) async {
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         let payload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Offline"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "create",
             entityType: "cipher", entityID: "local-temp-3",
             payloadJSON: try payload.encodedJSON()))
@@ -473,7 +473,7 @@ func checkFlushOutboxCorruptToken(_ r: inout TestRunner) async {
     do {
         try await Fixtures.seedAccounts([Fixtures.accountID], in: store)
         let payload = OutboxCipherPayload(type: 1, name: Fixtures.enc("Edited"))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: Fixtures.accountID, opType: "update",
             entityType: "cipher", entityID: "cipher-1",
             payloadJSON: try payload.encodedJSON(),
@@ -511,10 +511,10 @@ func checkFlushOutboxAccountIsolation(_ r: inout TestRunner) async {
         try await Fixtures.seedAccounts([accountA, accountB], in: store)
         let accountAName = Fixtures.enc("Account A only")
         let accountAPayload = OutboxCipherPayload(type: 1, name: accountAName)
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: accountA, opType: "create", entityType: "cipher",
             entityID: "local-a", payloadJSON: try accountAPayload.encodedJSON()))
-        try await store.enqueueOutbox(OutboxRow(
+        try await store.enqueueOutbox(OutboxDraft(
             accountID: accountB, opType: "create", entityType: "cipher",
             entityID: "local-b", payloadJSON: "{ malformed account-b payload"))
 

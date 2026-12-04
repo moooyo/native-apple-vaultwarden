@@ -1001,11 +1001,11 @@ public actor VaultStore {
     // MARK: - Outbox
 
     @discardableResult
-    public func enqueueOutbox(_ op: OutboxRow) throws -> Int64 {
+    public func enqueueOutbox(_ op: OutboxDraft) throws -> Int64 {
         try insertOutboxInCurrentTransaction(op)
     }
 
-    private func insertOutboxInCurrentTransaction(_ op: OutboxRow) throws -> Int64 {
+    private func insertOutboxInCurrentTransaction(_ op: OutboxDraft) throws -> Int64 {
         let sql = """
         INSERT INTO outbox
           (account_id, op_type, entity_type, entity_id, payload_json, last_known_revision_date, issue)
@@ -1051,7 +1051,7 @@ public actor VaultStore {
     /// create+update replaces the create payload, create+delete cancels both, repeated updates
     /// retain the original server revision, and update+delete becomes one delete.
     public func persistOfflineCipherMutation(
-        operation: OutboxRow,
+        operation: OutboxDraft,
         localCipher: CipherRow?
     ) throws {
         let hasLocalCipher = localCipher != nil
@@ -1177,7 +1177,8 @@ public actor VaultStore {
         entityID: String
     ) throws {
         let rows = try outboxRows(accountID: accountID, entityType: entityType, entityID: entityID)
-        guard let first = rows.first, let firstID = first.id else { return }
+        guard let first = rows.first else { return }
+        let firstID = first.id
         guard rows.count == 1 || rows.allSatisfy({ $0.issue == nil }) else {
             throw VaultStoreError.stepFailed("resolve the pending outbox issue before editing")
         }
@@ -1385,14 +1386,13 @@ public actor VaultStore {
     }
 
     package func setOutboxIssue(expected: OutboxRow, issue: OutboxRow.Issue?) throws -> Bool {
-        guard let id = expected.id else { return false }
         let stmt = try prepare("""
         UPDATE outbox SET issue=?9
         WHERE id=?1 AND account_id=?2 AND op_type=?3 AND entity_type=?4
           AND entity_id=?5 AND payload_json=?6 AND last_known_revision_date IS ?7 AND issue IS ?8;
         """)
         defer { sqlite3_finalize(stmt) }
-        try bindInt(stmt, 1, id)
+        try bindInt(stmt, 1, expected.id)
         try bindText(stmt, 2, expected.accountID)
         try bindText(stmt, 3, expected.opType)
         try bindText(stmt, 4, expected.entityType)
@@ -1409,9 +1409,10 @@ public actor VaultStore {
         expected: OutboxRow,
         serverCipher: CipherRow?,
         copy: CipherRow? = nil,
-        copyOperation: OutboxRow? = nil
+        copyOperation: OutboxDraft? = nil
     ) throws {
-        guard let operationID = expected.id, expected.entityType == "cipher",
+        let operationID = expected.id
+        guard expected.entityType == "cipher",
               ["create", "update", "delete"].contains(expected.opType),
               (copy == nil) == (copyOperation == nil),
               serverCipher == nil || (serverCipher?.id == expected.entityID
@@ -1430,7 +1431,7 @@ public actor VaultStore {
             let newOutboxID: Int64?
             if let copy, let copyOperation {
                 guard copy.id != expected.entityID, copy.accountID == accountID,
-                      copyOperation.id == nil, copyOperation.accountID == accountID,
+                      copyOperation.accountID == accountID,
                       copyOperation.opType == "create", copyOperation.entityType == "cipher",
                       copyOperation.entityID == copy.id, copyOperation.lastKnownRevisionDate == nil,
                       copyOperation.issue == nil,
@@ -1640,7 +1641,7 @@ public actor VaultStore {
     package func enqueueOutboxForPasskeyImport(
         receiptID: String,
         accountID: String,
-        operation: OutboxRow
+        operation: OutboxDraft
     ) throws -> Bool {
         guard operation.accountID == accountID else {
             throw VaultStoreError.stepFailed("passkey import outbox account mismatch")
@@ -1665,7 +1666,7 @@ public actor VaultStore {
     public func enqueueOutboxForPasskeyImport(
         receiptID: String,
         accountID: String,
-        operation: OutboxRow,
+        operation: OutboxDraft,
         localCipher: CipherRow
     ) throws -> Bool {
         guard operation.accountID == accountID,
@@ -1703,7 +1704,7 @@ public actor VaultStore {
     private func ensurePasskeyImportOutbox(
         receiptID: String,
         accountID: String,
-        operation: OutboxRow,
+        operation: OutboxDraft,
         coalesceExistingEntity: Bool
     ) throws -> Bool {
         let insertReceipt = try prepare("""

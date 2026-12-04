@@ -70,8 +70,8 @@ private func checkLegacyCipherKeyUpgradePreservesFields(_ r: inout TestRunner) a
         guard let lease = await h.auth.currentSessionLease() else {
             r.expectTrue(false, "key upgrade: missing account session"); return
         }
-        let pending = OutboxRow(accountID: lease.accountID, opType: OutboxOp.update.rawValue,
-                                entityType: OutboxEntity.cipher.rawValue, entityID: upgradeTestID(2), payloadJSON: "{}")
+        let pending = OutboxDraft(accountID: lease.accountID, opType: OutboxOp.update.rawValue,
+                                  entityType: OutboxEntity.cipher.rawValue, entityID: upgradeTestID(2), payloadJSON: "{}")
         _ = try await h.store.enqueueOutbox(pending)
         let invalidUTF8 = try SymmetricCrypto.encrypt(Data([0xff]), using: Fixtures.userKey()).stringValue
         let skipped: [[String: Any]] = [
@@ -206,8 +206,8 @@ private func checkLegacyCipherKeyUpgradeStopsOnAccountChange(_ r: inout TestRunn
             r.expectTrue(false, "Key upgrade rotation fixture has an active session")
             return
         }
-        let pending = OutboxRow(accountID: lease.accountID, opType: OutboxOp.update.rawValue,
-                                entityType: OutboxEntity.cipher.rawValue, entityID: upgradeTestID(2), payloadJSON: "{}")
+        let pending = OutboxDraft(accountID: lease.accountID, opType: OutboxOp.update.rawValue,
+                                  entityType: OutboxEntity.cipher.rawValue, entityID: upgradeTestID(2), payloadJSON: "{}")
         _ = try await harness.store.enqueueOutbox(pending)
         let newKey = try SymmetricCrypto.encrypt(Fixtures.cipherKeyData(), using: Fixtures.stretchedMasterKey())
         await harness.api.setSyncResponse(try upgradeSyncResponse([upgradeWireCipher(1)], accountKey: newKey))

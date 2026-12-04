@@ -43,9 +43,9 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
             runner.expect(try await store.setLocalBiometricEnvelope(biometricEnvelope, accountID: firstAccountID, sessionID: first.id),
                           true, "biometric enrollment updates the current session")
             try await store.upsertCiphers([cachedItem])
-            let pendingID = try await store.enqueueOutbox(OutboxRow(accountID: firstAccountID, opType: "update",
-                                                                    entityType: "cipher", entityID: cachedItem.id,
-                                                                    payloadJSON: "{}"))
+            let pendingID = try await store.enqueueOutbox(OutboxDraft(accountID: firstAccountID, opType: "update",
+                                                                      entityType: "cipher", entityID: cachedItem.id,
+                                                                      payloadJSON: "{}"))
 
             let orphan = LocalVaultSession(accountID: "missing-account", id: UUID(), localAuthHash: firstVerifier,
                                            refreshToken: nil)

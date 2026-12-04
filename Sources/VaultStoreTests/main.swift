@@ -278,14 +278,14 @@ func runAllTests() async -> Int {
                  "2026-06-13T00:00:00Z", "setSyncState upserts")
 
         // --- Outbox enqueue/read/clear ---
-        let id1 = try await store.enqueueOutbox(OutboxRow(
+        let id1 = try await store.enqueueOutbox(OutboxDraft(
             accountID: "acct1", opType: "update", entityType: "cipher", entityID: "c1",
             payloadJSON: "{\"a\":1}", lastKnownRevisionDate: "2026-06-12T00:00:00Z"))
-        let id2 = try await store.enqueueOutbox(OutboxRow(
+        let id2 = try await store.enqueueOutbox(OutboxDraft(
             accountID: "acct1", opType: "create", entityType: "folder", entityID: "f9",
             payloadJSON: "{\"b\":2}"))
         try await store.upsertAccounts([AccountRow(id: "acct2", email: "two@example.com")])
-        let id3 = try await store.enqueueOutbox(OutboxRow(
+        let id3 = try await store.enqueueOutbox(OutboxDraft(
             accountID: "acct2", opType: "delete", entityType: "cipher", entityID: "other-c",
             payloadJSON: "{}"))
         r.expectTrue(id2 > id1, "outbox ids autoincrement")

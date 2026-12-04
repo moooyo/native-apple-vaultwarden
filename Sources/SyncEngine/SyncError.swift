@@ -22,7 +22,7 @@ public enum SyncError: Error, Equatable, Sendable {
     case vaultLocked
     case accountUnlockChanged
     /// An outbox row's `payload_json` could not be decoded into a request DTO.
-    case malformedOutboxPayload(id: Int64?)
+    case malformedOutboxPayload(id: Int64)
     /// An outbox row carried an unrecognized `op_type`.
     case unknownOutboxOp(String)
 }

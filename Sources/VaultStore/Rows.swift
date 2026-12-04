@@ -163,8 +163,36 @@ public struct SyncStateRow: Sendable, Equatable {
     }
 }
 
-/// A row in the `outbox` table (a pending outbound write). `id` is the autoincrement
-/// rowid; it is `nil` before insertion and populated when read back.
+/// An unsaved outbound mutation to insert into the `outbox` table.
+public struct OutboxDraft: Sendable, Equatable {
+    public let accountID: String
+    public let opType: String
+    public let entityType: String
+    public let entityID: String
+    public let payloadJSON: String
+    public let lastKnownRevisionDate: String?
+    public let issue: OutboxRow.Issue?
+
+    public init(
+        accountID: String,
+        opType: String,
+        entityType: String,
+        entityID: String,
+        payloadJSON: String,
+        lastKnownRevisionDate: String? = nil,
+        issue: OutboxRow.Issue? = nil
+    ) {
+        self.accountID = accountID
+        self.opType = opType
+        self.entityType = entityType
+        self.entityID = entityID
+        self.payloadJSON = payloadJSON
+        self.lastKnownRevisionDate = lastKnownRevisionDate
+        self.issue = issue
+    }
+}
+
+/// A persisted row in the `outbox` table (a pending outbound write).
 public struct OutboxRow: Sendable, Equatable {
     public enum Issue: String, Sendable {
         case updateConflict
@@ -174,7 +202,7 @@ public struct OutboxRow: Sendable, Equatable {
         case accountKeyChanged
     }
 
-    public let id: Int64?
+    public let id: Int64
     public let accountID: String
     public let opType: String
     public let entityType: String
@@ -184,7 +212,7 @@ public struct OutboxRow: Sendable, Equatable {
     public let issue: Issue?
 
     public init(
-        id: Int64? = nil,
+        id: Int64,
         accountID: String,
         opType: String,
         entityType: String,

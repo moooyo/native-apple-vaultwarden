@@ -304,18 +304,17 @@ public actor SyncEngine {
             let blocked = Set(rows.filter { $0.issue != nil && $0.entityType == OutboxEntity.cipher.rawValue }.map(\.entityID))
             guard let row = rows.first(where: {
                 if $0.entityType == OutboxEntity.cipher.rawValue, blocked.contains($0.entityID) { return false }
-                guard let id = $0.id else { return true }
-                return !deferredRowIDs.contains(id)
+                return !deferredRowIDs.contains($0.id)
             }) else { break }
             guard let op = OutboxOp(rawValue: row.opType) else {
                 throw SyncError.unknownOutboxOp(row.opType)
             }
             // M1 only flushes ciphers; ignore (leave queued) any other entity type.
             guard OutboxEntity(rawValue: row.entityType) == .cipher else {
-                if let id = row.id { deferredRowIDs.insert(id) }
+                deferredRowIDs.insert(row.id)
                 continue
             }
-            guard let rowID = row.id else { throw SyncError.malformedOutboxPayload(id: nil) }
+            let rowID = row.id
 
             if op == .create {
                 let payload = try decodePayload(row)
@@ -396,7 +395,7 @@ public actor SyncEngine {
     }
 
     package func dispatchClaimedCreate(_ row: OutboxRow, request: CipherRequest) async throws -> ClaimedCreateResult {
-        guard let id = row.id else { throw SyncError.malformedOutboxPayload(id: nil) }
+        let id = row.id
         let accountID = row.accountID
         let created: CipherResponse
         do {
@@ -447,11 +446,11 @@ public actor SyncEngine {
         let rows = try await store.outbox(accountID: accountID)
         let entityCounts = Dictionary(grouping: rows, by: \.entityID).mapValues(\.count)
         for row in rows where row.issue == .unconfirmedCreate && row.opType == OutboxOp.create.rawValue {
-            guard let id = row.id, entityCounts[row.entityID] == 1,
+            guard entityCounts[row.entityID] == 1,
                   let matched = try? confirmedCreate(in: ciphers, for: row),
                   matched.id == row.entityID || entityCounts[matched.id] == nil else { continue }
             let cipher = try Self.makeCipherRow(matched, accountID: accountID)
-            try await store.finalizeOutboxWrite(id: id, accountID: accountID, localEntityID: row.entityID, serverCipher: cipher)
+            try await store.finalizeOutboxWrite(id: row.id, accountID: accountID, localEntityID: row.entityID, serverCipher: cipher)
         }
     }
 

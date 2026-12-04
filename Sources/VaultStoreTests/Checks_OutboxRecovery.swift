@@ -12,10 +12,10 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
     let server = makeRow(id: original.id, name: "Server", revision: "2026-11-23T00:00:00Z")
     let copy = makeRow(id: "new-copy", name: "Local", revision: original.revisionDate)
     let foreign = makeRow(id: original.id, account: "acct2", name: "Other", revision: original.revisionDate)
-    let update = OutboxRow(accountID: original.accountID, opType: "update", entityType: "cipher",
-                           entityID: original.id, payloadJSON: "{}", lastKnownRevisionDate: server.revisionDate)
-    let createCopy = OutboxRow(accountID: copy.accountID, opType: "create", entityType: "cipher",
-                               entityID: copy.id, payloadJSON: "{}")
+    let update = OutboxDraft(accountID: original.accountID, opType: "update", entityType: "cipher",
+                             entityID: original.id, payloadJSON: "{}", lastKnownRevisionDate: server.revisionDate)
+    let createCopy = OutboxDraft(accountID: copy.accountID, opType: "create", entityType: "cipher",
+                                 entityID: copy.id, payloadJSON: "{}")
 
     do {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -25,12 +25,13 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
         runner.expectTrue(try await store.enqueueOutboxForPasskeyImport(receiptID: "keep-receipt",
                                                                         accountID: original.accountID, operation: update),
                           "interrupted receipt points to the conflicting update")
-        let otherID = try await store.enqueueOutbox(OutboxRow(accountID: foreign.accountID, opType: "update",
-                                                              entityType: "cipher", entityID: original.id, payloadJSON: "{}"))
-        guard let initial = try await store.outbox(accountID: original.accountID).first, let initialID = initial.id else {
+        let otherID = try await store.enqueueOutbox(OutboxDraft(accountID: foreign.accountID, opType: "update",
+                                                                entityType: "cipher", entityID: original.id, payloadJSON: "{}"))
+        guard let initial = try await store.outbox(accountID: original.accountID).first else {
             runner.expectTrue(false, "conflict fixture has a queued update")
             return
         }
+        let initialID = initial.id
 
         do {
             try await store.setOutboxIssue(id: otherID, accountID: original.accountID, issue: .deleteConflict)
@@ -101,12 +102,13 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
         runner.expectTrue(!(try await store.enqueueOutboxForPasskeyImport(receiptID: "keep-receipt",
                                                                          accountID: original.accountID, operation: update)),
                           "replaying the original handoff cannot alter the staged copy")
-        runner.expect((try await store.outbox(accountID: foreign.accountID)).compactMap(\.id), [otherID],
+        runner.expect((try await store.outbox(accountID: foreign.accountID)).map(\.id), [otherID],
                       "recovery preserves the other account's outbox")
         runner.expect((try await store.outbox(accountID: foreign.accountID)).first?.issue, nil,
                       "marking an issue never changes another account's outbox")
 
-        if let pendingCopy = pendingCopies.first, let copyID = pendingCopy.id {
+        if let pendingCopy = pendingCopies.first {
+            let copyID = pendingCopy.id
             let otherPending = try await store.enqueueOutbox(update)
             do {
                 try await store.finalizeOutboxWrite(id: copyID, accountID: copy.accountID,
@@ -115,7 +117,7 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
             } catch VaultStoreError.stepFailed {
                 runner.expect(try await store.cipher(id: copy.id, accountID: copy.accountID), copy,
                               "failed reconciliation retains the optimistic copy")
-                runner.expect((try await store.outbox(accountID: copy.accountID)).compactMap(\.id), [copyID, otherPending],
+                runner.expect((try await store.outbox(accountID: copy.accountID)).map(\.id), [copyID, otherPending],
                               "failed reconciliation retains both outbox operations")
             }
             try await store.clearOutbox(id: otherPending, accountID: copy.accountID)
@@ -125,11 +127,11 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
         runner.expectTrue(try await store.enqueueOutboxForPasskeyImport(receiptID: "discard-receipt",
                                                                         accountID: original.accountID, operation: update),
                           "discard fixture starts with a pending passkey receipt")
-        guard let discard = try await store.outbox(accountID: original.accountID).first, let discardID = discard.id else {
+        guard let discard = try await store.outbox(accountID: original.accountID).first else {
             runner.expectTrue(false, "discard fixture has a queued operation")
             return
         }
-        runner.expectTrue(discardID > initialID, "replaced operations never reuse the original id")
+        runner.expectTrue(discard.id > initialID, "replaced operations never reuse the original id")
         try await store.resolveCipherOutbox(expected: discard, serverCipher: nil)
         runner.expect(try await store.cipher(id: original.id, accountID: original.accountID), nil,
                       "accepting server absence drops the local version")
@@ -138,14 +140,14 @@ func checkOutboxRecovery(_ runner: inout TestRunner) async {
         runner.expectTrue(try await store.isPasskeyImportCompleted(id: "discard-receipt", accountID: original.accountID),
                           "discard completes the linked receipt instead of re-enqueueing the handoff")
 
-        let unconfirmed = OutboxRow(accountID: copy.accountID, opType: "create", entityType: "cipher",
-                                    entityID: copy.id, payloadJSON: "{\"submitted\":true}", issue: .unconfirmedCreate)
+        let unconfirmed = OutboxDraft(accountID: copy.accountID, opType: "create", entityType: "cipher",
+                                      entityID: copy.id, payloadJSON: "{\"submitted\":true}", issue: .unconfirmedCreate)
         try await store.persistOfflineCipherMutation(operation: unconfirmed, localCipher: copy)
         let blockedCreate = try await reopened.outbox(accountID: copy.accountID)
         runner.expect(blockedCreate.map(\.issue), [.unconfirmedCreate],
                       "staging a create durably records its dispatch issue")
-        let queuedUpdate = OutboxRow(accountID: copy.accountID, opType: "update", entityType: "cipher",
-                                     entityID: copy.id, payloadJSON: "{\"modified\":true}")
+        let queuedUpdate = OutboxDraft(accountID: copy.accountID, opType: "update", entityType: "cipher",
+                                       entityID: copy.id, payloadJSON: "{\"modified\":true}")
         let editedCopy = makeRow(id: copy.id, name: "Edited", revision: copy.revisionDate)
         do {
             try await store.persistOfflineCipherMutation(operation: queuedUpdate, localCipher: editedCopy)

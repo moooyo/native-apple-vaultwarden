@@ -762,8 +762,8 @@ public actor VaultRepository {
         try await requireCurrentOperationLease(lease)
         let preview = OutboxDeletePreview(name: row.encName, key: row.encCipherKey, organizationID: row.organizationID)
         let payload = String(decoding: try JSONEncoder().encode(preview), as: UTF8.self)
-        let operation = OutboxRow(accountID: lease.accountID, opType: OutboxOp.delete.rawValue,
-                                  entityType: OutboxEntity.cipher.rawValue, entityID: resolvedID, payloadJSON: payload)
+        let operation = OutboxDraft(accountID: lease.accountID, opType: OutboxOp.delete.rawValue,
+                                    entityType: OutboxEntity.cipher.rawValue, entityID: resolvedID, payloadJSON: payload)
         let pending: Bool
         do {
             pending = try await store.hasPendingOutbox(
@@ -1045,8 +1045,9 @@ public actor VaultRepository {
         let byEntity = Dictionary(grouping: rows, by: \.entityID)
         var issues: [VaultOutboxIssue] = []
         for operation in rows {
-            guard let id = operation.id, let flag = operation.issue,
+            guard let flag = operation.issue,
                   let kind = VaultOutboxIssue.Kind(rawValue: flag.rawValue) else { continue }
+            let id = operation.id
             let row = try await store.cipher(id: operation.entityID, accountID: lease.accountID)
             let itemName: String?
             if let row {
@@ -1152,7 +1153,7 @@ public actor VaultRepository {
         }
 
         var copy: CipherRow?
-        var copyOperation: OutboxRow?
+        var copyOperation: OutboxDraft?
         if action == .keepLocalCopy {
             guard issue.canKeepLocalCopy, queued.opType != OutboxOp.delete.rawValue,
                   let local, local.organizationID == nil else { throw RepositoryError.outboxRecoveryUnavailable }
@@ -1172,9 +1173,9 @@ public actor VaultRepository {
             let encrypted = try await encryptCipher(item, keyPolicy: .freshPersonal)
             let copyID = UUID().uuidString
             copy = encrypted.localRow(id: copyID, accountID: lease.accountID)
-            copyOperation = OutboxRow(accountID: lease.accountID, opType: OutboxOp.create.rawValue,
-                                      entityType: OutboxEntity.cipher.rawValue, entityID: copyID,
-                                      payloadJSON: try Self.outboxPayload(from: encrypted).encodedJSON())
+            copyOperation = OutboxDraft(accountID: lease.accountID, opType: OutboxOp.create.rawValue,
+                                        entityType: OutboxEntity.cipher.rawValue, entityID: copyID,
+                                        payloadJSON: try Self.outboxPayload(from: encrypted).encodedJSON())
         }
         try Task.checkCancellation()
         try await requireCurrentOperationLease(lease)
@@ -1714,10 +1715,10 @@ public actor VaultRepository {
         let payload = try Self.outboxPayload(from: encrypted)
         let json: String
         do { json = try payload.encodedJSON() } catch { throw RepositoryError.crypto(error) }
-        let row = OutboxRow(accountID: accountID, opType: op.rawValue,
-                            entityType: OutboxEntity.cipher.rawValue,
-                            entityID: entityID, payloadJSON: json,
-                            lastKnownRevisionDate: lastKnownRevisionDate, issue: issue)
+        let row = OutboxDraft(accountID: accountID, opType: op.rawValue,
+                              entityType: OutboxEntity.cipher.rawValue,
+                              entityID: entityID, payloadJSON: json,
+                              lastKnownRevisionDate: lastKnownRevisionDate, issue: issue)
         do {
             try await store.persistOfflineCipherMutation(
                 operation: row,
@@ -1752,7 +1753,7 @@ public actor VaultRepository {
         let json: String
         do { json = try payload.encodedJSON() }
         catch { throw RepositoryError.crypto(error) }
-        let outbox = OutboxRow(
+        let outbox = OutboxDraft(
             accountID: accountID,
             opType: operation.rawValue,
             entityType: OutboxEntity.cipher.rawValue,
