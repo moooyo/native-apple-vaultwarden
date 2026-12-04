@@ -280,7 +280,7 @@ func checkLocalBiometricInterruption(_ runner: inout TestRunner) async {
             await wrapper.prompt.release()
             runner.expect(try await interruption.value.get(), true, "standalone Touch ID \(action): revocation operation succeeds")
             await runner.expectThrowsAsync("standalone Touch ID \(action): a late successful unwrap is discarded") {
-                try await pendingUnlock.value
+                _ = try await pendingUnlock.value
             }
             await fixture.checkLocked(&runner, context: "late successful unwrap after \(action)")
             runner.expect(await fixture.auth.localBiometricUnlockEnabled(), action == .lock || action == .peerReenroll,

@@ -54,11 +54,6 @@ extra Keychain entry is required. If Touch ID is temporarily unavailable, use yo
 After changing your enrolled fingerprints, unlock with your master password and turn Touch ID off
 and back on in Settings → Security to enroll again.
 
-If upgrading from a build that stored the session in separate Keychain entries, sign in online
-once using the same account and server URL. The database key, existing vault cache and pending
-uploads are preserved. The new build does not read, migrate or remove the old session entries;
-replacing it with the old build can still expose that build's saved session on this Mac.
-
 On updates, quit and replace the app at the same path; keep its Keychain entry and container.
 Ad hoc signing identifies a specific build, so macOS may ask to authorize the database-key entry
 after a replacement. If access fails, the app offers a retry rather than opening an unencrypted

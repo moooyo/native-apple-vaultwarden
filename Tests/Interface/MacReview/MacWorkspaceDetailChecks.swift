@@ -246,6 +246,7 @@ extension ReviewBoards {
         try await renderer.inspect(width: 720, height: 200) {
             WorkspaceSearchFixture(state: state)
         } perform: { window in
+            @MainActor
             func nativeSearch(in view: NSView) -> NSSearchField? {
                 if let field = view as? NSSearchField { return field }
                 return view.subviews.lazy.compactMap(nativeSearch).first

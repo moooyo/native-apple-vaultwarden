@@ -277,7 +277,7 @@ func checkBiometricKeyIsAccountBound(_ r: inout TestRunner) async {
         await h.auth.lock()
         await enclave.unwrapPause.resume()
         await r.expectThrowsAsync("a delayed biometric success after cancellation and lock is discarded") {
-            try await pending.value
+            _ = try await pending.value
         }
         r.expectTrue(!(await h.keyVault.isUnlocked), "late success cannot re-open the vault")
 
