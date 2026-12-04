@@ -33,12 +33,15 @@ public enum VaultTransferFiles {
     }
 
     @concurrent public static func decode(_ data: Data, format: VaultTransferImportFormat,
-                                           password: String = "") async throws -> VaultTransferArchive {
+                                           password: String = "", isEncrypted: Bool? = nil) async throws -> VaultTransferArchive {
         switch format {
         case .csv(let source): return try VaultTransferCodec.decodeCSV(data, source: source)
         case .onePassword: return try OnePasswordTransfer.decode(data)
         case .bitwardenJSON:
-            if try VaultTransferCodec.isEncryptedJSON(data) {
+            let encrypted: Bool
+            if let isEncrypted { encrypted = isEncrypted }
+            else { encrypted = try VaultTransferCodec.isEncryptedJSON(data) }
+            if encrypted {
                 return try VaultTransferCodec.decodeJSON(PasswordProtectedExport.decrypt(data, password: password))
             }
             return try VaultTransferCodec.decodeJSON(data)

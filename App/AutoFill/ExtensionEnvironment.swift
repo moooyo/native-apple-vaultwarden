@@ -211,10 +211,6 @@ actor ExtensionEnvironment {
             return registration
         }
         try await reader.validateSessionLease(lease)
-        if pending.requiresLegacyMigration {
-            Self.handoffLog.notice("Legacy passkey handoff data must be migrated by the unlocked app.")
-            throw PasskeyHandoffError.legacyMigrationPending
-        }
         // An unavailable encrypted item cannot be safely treated as a negative match.
         if pending.hasUnreadableEntries { throw PasskeyHandoffError.storageUnavailable }
         return nil

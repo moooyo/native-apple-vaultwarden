@@ -62,16 +62,15 @@ public struct StagedPasskeyRegistration: Codable, Sendable, Equatable {
     }
 
     fileprivate static func decode(
-        _ bytes: Data, id: String, accountID: String, version: Int
+        _ bytes: Data, id: String, accountID: String
     ) throws -> Self {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard bytes.count <= maximumBytes,
-              var value = try? decoder.decode(Self.self, from: bytes),
-              value.version == version, value.id == id, value.accountID == accountID, value.isValid else {
+              let value = try? decoder.decode(Self.self, from: bytes),
+              value.version == currentVersion, value.id == id, value.accountID == accountID, value.isValid else {
             throw PasskeyHandoffError.invalidRegistration
         }
-        value.version = currentVersion
         return value
     }
 
@@ -86,7 +85,6 @@ public enum PasskeyHandoffError: Error, Sendable, Equatable {
     case sessionChanged
     case keychainUnavailable
     case storageUnavailable
-    case legacyMigrationPending
 }
 
 public struct SealedPasskeyRegistration: Sendable, Equatable {
@@ -99,17 +97,12 @@ public struct SealedPasskeyRegistration: Sendable, Equatable {
     ) async throws -> StagedPasskeyRegistration {
         var bytes = try await decrypt(envelope)
         defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try StagedPasskeyRegistration.decode(
-            bytes, id: id, accountID: accountID, version: StagedPasskeyRegistration.currentVersion
-        )
+        return try StagedPasskeyRegistration.decode(bytes, id: id, accountID: accountID)
     }
 }
 
 public struct PendingPasskeyRegistrations: Sendable {
     public fileprivate(set) var registrations: [SealedPasskeyRegistration] = []
-    /// Some v1 entries still require their owner's unlocked app, or a Keychain retry. No v1
-    /// plaintext is returned and these entries are not consumed or discarded as corruption.
-    public fileprivate(set) var requiresLegacyMigration = false
     public fileprivate(set) var hasUnreadableEntries = false
 }
 
@@ -122,26 +115,6 @@ public actor PasskeyRegistrationHandoff {
         let id: String
     }
 
-    public struct LegacyMigration: Sendable {
-        fileprivate let accountID: String
-        fileprivate let validate: @Sendable () async throws -> Void
-        fileprivate let seal: @Sendable (Data) async throws -> EncString
-        fileprivate let open: @Sendable (EncString) async throws -> Data
-
-        public init(
-            accountID: String,
-            validate: @escaping @Sendable () async throws -> Void,
-            seal: @escaping @Sendable (Data) async throws -> EncString,
-            open: @escaping @Sendable (EncString) async throws -> Data
-        ) {
-            self.accountID = accountID
-            self.validate = validate
-            self.seal = seal
-            self.open = open
-        }
-    }
-
-    private static let legacyVersion = 1
     private static let currentVersion = StagedPasskeyRegistration.currentVersion
     private static let maximumEnvelopeBytes = 2 * StagedPasskeyRegistration.maximumBytes
 
@@ -224,9 +197,7 @@ public actor PasskeyRegistrationHandoff {
         }
     }
 
-    /// Return opaque records. Only the main app may opt in to one-way v1 migration, using
-    /// seal/open operations bound to an unlocked lease for the same account.
-    public func pendingRegistrations(migrating legacy: LegacyMigration? = nil) async throws -> PendingPasskeyRegistrations {
+    public func pendingRegistrations() async throws -> PendingPasskeyRegistrations {
         var result = PendingPasskeyRegistrations()
         guard let files = try await HandoffQueueFiles.open(directoryURL, create: false) else { return result }
         defer { files.close() }
@@ -237,26 +208,12 @@ public actor PasskeyRegistrationHandoff {
             let id = String(name.dropLast(8)) // .staging and .pending are both eight bytes.
             guard Self.isValidID(id) else { continue }
             do {
-                guard let marker = try readMarker(name, id: id, files: files) else { continue }
+                guard try readMarker(name, id: id, files: files) != nil else { continue }
                 if isStaging {
                     // A crash before the ready rename cannot have returned an attestation.
                     // In particular, never recover a rejected lease's failed rollback as ready.
-                    if marker.version == Self.legacyVersion, legacy == nil {
-                        result.requiresLegacyMigration = true
-                        continue
-                    }
-                    let account = marker.version == Self.legacyVersion
-                        ? Self.legacyAccount(id) : Self.sealedAccount(id)
-                    try await deleteAndConfirm(account)
+                    try await deleteAndConfirm(Self.sealedAccount(id))
                     try files.remove(name)
-                } else if marker.version == Self.legacyVersion {
-                    do {
-                        if let sealed = try await migrateLegacy(id: id, using: legacy, files: files) {
-                            result.registrations.append(sealed)
-                        }
-                    } catch {
-                        result.requiresLegacyMigration = true
-                    }
                 } else if let data = try await getSecret(Self.sealedAccount(id)) {
                     result.registrations.append(try Self.sealed(id: id, data: data))
                 } else {
@@ -277,64 +234,15 @@ public actor PasskeyRegistrationHandoff {
         guard let files = try await HandoffQueueFiles.open(directoryURL, create: false) else { return }
         defer { files.close() }
         let name = Self.readyName(id)
-        guard let marker = try readMarker(name, id: id, files: files) else { return }
-        guard marker.version == Self.currentVersion else { throw PasskeyHandoffError.legacyMigrationPending }
+        guard try readMarker(name, id: id, files: files) != nil else { return }
         try await deleteAndConfirm(Self.sealedAccount(id))
         try files.remove(name)
-    }
-
-    /// Keep v1 and v2 items separate because a Keychain replacement can delete its predecessor
-    /// before failing. Read back and authenticate the replacement before removing the legacy
-    /// item. The original opaque marker covers either item through interrupted migration.
-    private func migrateLegacy(
-        id: String, using migration: LegacyMigration?, files: HandoffQueueFiles
-    ) async throws -> SealedPasskeyRegistration? {
-        let oldAccount = Self.legacyAccount(id)
-        let newAccount = Self.sealedAccount(id)
-        guard let migration else { throw PasskeyHandoffError.legacyMigrationPending }
-        let storedEnvelope = try await getSecret(newAccount)
-        try await migration.validate()
-        guard var plaintext = try await getSecret(oldAccount) else {
-            if let storedEnvelope {
-                let sealed = try Self.sealed(id: id, data: storedEnvelope)
-                _ = try await sealed.open(for: migration.accountID, using: migration.open)
-                try promoteLegacyMarker(id: id, files: files)
-                return sealed
-            }
-            try files.remove(Self.readyName(id))
-            return nil
-        }
-        defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
-        try await migration.validate()
-        let registration = try StagedPasskeyRegistration.decode(
-            plaintext, id: id, accountID: migration.accountID, version: Self.legacyVersion
-        )
-        let sealed: SealedPasskeyRegistration
-        if let storedEnvelope {
-            sealed = try Self.sealed(id: id, data: storedEnvelope)
-        } else {
-            let envelope = try await registration.seal(using: migration.seal)
-            guard Self.isSupportedEnvelope(envelope) else { throw PasskeyHandoffError.invalidRegistration }
-            try await setAndConfirm(envelope, account: newAccount)
-            sealed = SealedPasskeyRegistration(id: id, envelope: envelope)
-        }
-        guard try await sealed.open(for: migration.accountID, using: migration.open) == registration else {
-            throw PasskeyHandoffError.invalidRegistration
-        }
-        try await deleteAndConfirm(oldAccount)
-        try promoteLegacyMarker(id: id, files: files)
-        return sealed
-    }
-
-    private func promoteLegacyMarker(id: String, files: HandoffQueueFiles) throws {
-        let marker = try JSONEncoder().encode(Marker(version: Self.currentVersion, id: id))
-        try files.writeMarker(marker, named: Self.readyName(id))
     }
 
     private func readMarker(_ name: String, id: String, files: HandoffQueueFiles) throws -> Marker? {
         guard let data = try files.read(name) else { return nil }
         guard let value = try? JSONDecoder().decode(Marker.self, from: data),
-              value.id == id, value.version == Self.currentVersion || value.version == Self.legacyVersion else {
+              value.id == id, value.version == Self.currentVersion else {
             throw PasskeyHandoffError.invalidRegistration
         }
         return value
@@ -375,6 +283,5 @@ public actor PasskeyRegistrationHandoff {
     private static func readyName(_ id: String) -> String { "\(id).pending" }
     private static func stagingName(_ id: String) -> String { "\(id).staging" }
     private static func sealedAccount(_ id: String) -> String { AppShared.KeychainAccount.passkeyRegistrationPrefix + "v2." + id }
-    private static func legacyAccount(_ id: String) -> String { AppShared.KeychainAccount.passkeyRegistrationPrefix + id }
     fileprivate static func isValidID(_ id: String) -> Bool { UUID(uuidString: id)?.uuidString.lowercased() == id }
 }

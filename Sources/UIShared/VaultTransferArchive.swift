@@ -5,10 +5,16 @@ import VaultRepository
 public struct VaultTransferArchive: Sendable {
     public let folders: [PlaintextFolder]
     public let items: [PlaintextCipher]
+    let isValidated: Bool
 
     public init(folders: [PlaintextFolder], items: [PlaintextCipher]) {
+        self.init(folders: folders, items: items, isValidated: false)
+    }
+
+    init(folders: [PlaintextFolder], items: [PlaintextCipher], isValidated: Bool) {
         self.folders = folders
         self.items = items
+        self.isValidated = isValidated
     }
 }
 
@@ -93,7 +99,7 @@ public enum VaultTransferCodec {
                   (item.secureNote != nil) == (type == .secureNote),
                   (item.sshKey != nil) == (type == .sshKey) else { throw VaultTransferError.invalidFile }
         }
-        return archive
+        return VaultTransferArchive(folders: archive.folders, items: archive.items, isValidated: true)
     }
 
     static func checkSize(_ data: Data) throws {
@@ -182,7 +188,7 @@ public enum VaultTransferWriter {
         guard !input.items.contains(where: {
             $0.type == CipherType.sshKey.rawValue && $0.sshKey?.isComplete != true
         }) else { throw RepositoryError.incompleteSSHKey }
-        let archive = try VaultTransferCodec.validated(input)
+        let archive = input.isValidated ? input : try VaultTransferCodec.validated(input)
         if let destination, !existingFolders.contains(where: { $0.id == destination }) {
             throw VaultTransferError.invalidFile
         }

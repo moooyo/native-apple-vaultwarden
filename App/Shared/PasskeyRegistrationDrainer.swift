@@ -29,20 +29,9 @@ actor PasskeyRegistrationDrainer {
         let open: @Sendable (EncString) async throws -> Data = { [auth] envelope in
             try await auth.openPasskeyHandoff(envelope, for: lease)
         }
-        let migration = PasskeyRegistrationHandoff.LegacyMigration(
-            accountID: lease.accountID,
-            validate: { [auth] in
-                guard await auth.unlockedSessionLease() == lease else { throw PasskeyHandoffError.sessionChanged }
-            },
-            seal: { [auth] in try await auth.sealPasskeyHandoff($0, for: lease) },
-            open: open
-        )
         let pending: PendingPasskeyRegistrations
-        do { pending = try await handoff.pendingRegistrations(migrating: migration) }
+        do { pending = try await handoff.pendingRegistrations() }
         catch { return false }
-        if pending.requiresLegacyMigration {
-            Self.log.notice("Legacy passkey handoff data remains queued for its owner or a Keychain retry.")
-        }
         if pending.hasUnreadableEntries {
             Self.log.error("Unreadable passkey handoff entries remain queued for retry.")
         }

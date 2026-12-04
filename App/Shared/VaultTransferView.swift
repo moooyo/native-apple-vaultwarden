@@ -318,17 +318,27 @@ struct VaultTransferView: View {
     private func importSelection() async throws {
         guard let lease, await auth.transferSession() == lease, let selectedURL else { throw RepositoryError.locked }
         let data: Data
-        if let protectedInput { data = protectedInput }
-        else { data = try await VaultTransferFiles.read(selectedURL) }
+        var knownEncrypted: Bool?
+        if let protectedInput {
+            data = protectedInput
+            knownEncrypted = true
+        } else {
+            data = try await VaultTransferFiles.read(selectedURL)
+        }
         try Task.checkCancellation()
-        if source == .bitwarden, filePassword.isEmpty, try await VaultTransferFiles.isEncrypted(data) {
-            protectedInput = data
-            feedback = "请输入此文件的导出密码。"
-            return
+        if source == .bitwarden, knownEncrypted == nil, filePassword.isEmpty {
+            let encrypted = try await VaultTransferFiles.isEncrypted(data)
+            if encrypted {
+                protectedInput = data
+                feedback = "请输入此文件的导出密码。"
+                return
+            }
+            knownEncrypted = false
         }
         let password = filePassword
         filePassword = ""
-        let archive = try await VaultTransferFiles.decode(data, format: source.fileFormat, password: password)
+        let archive = try await VaultTransferFiles.decode(data, format: source.fileFormat,
+                                                          password: password, isEncrypted: knownEncrypted)
         try Task.checkCancellation()
         guard await auth.transferSession() == lease else { throw RepositoryError.locked }
         protectedInput = nil

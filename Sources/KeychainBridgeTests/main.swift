@@ -17,7 +17,6 @@ func runAllTests() async -> Int {
     await checkPasskeyHandoffRejectsSessionSwitch(&r)
     await checkPasskeyHandoffKeepsCommittedRegistrationAfterSessionSwitch(&r)
     await checkPasskeyHandoffAcknowledgementReadback(&r)
-    await checkPasskeyHandoffLegacyMigration(&r)
     await checkPasskeyHandoffFilesystemHardening(&r)
     return r.summary()
 }

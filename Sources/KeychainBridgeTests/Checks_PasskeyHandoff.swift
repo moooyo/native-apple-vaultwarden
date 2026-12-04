@@ -82,7 +82,6 @@ private struct HandoffFixture {
 }
 
 private func sealedAccount(_ id: String = fixedID) -> String { AppShared.KeychainAccount.passkeyRegistrationPrefix + "v2." + id }
-private func legacyAccount(_ id: String = fixedID) -> String { AppShared.KeychainAccount.passkeyRegistrationPrefix + id }
 
 private func payload(id: String = fixedID, accountID: String = ownerID) -> StagedPasskeyRegistration {
     StagedPasskeyRegistration(id: id, accountID: accountID, cipherID: "cipher-1", relyingPartyID: "example.test",
@@ -119,8 +118,6 @@ func checkPasskeyHandoff(_ r: inout TestRunner) async {
             && secret.range(of: Data(value.credentialID.base64EncodedString().utf8)) == nil
             && secret.range(of: Data(value.privateKeyPKCS8.base64EncodedString().utf8)) == nil,
                      "passkey handoff: Keychain wire contains no unwrapped metadata or credential private key")
-        r.expectTrue(try await fixture.keychain.getSecret(account: legacyAccount()) == nil,
-                     "passkey handoff: new stage never writes legacy plaintext")
 
         // Simulate extension exit: instantiate a fresh queue and open with the account key.
         let restarted = fixture.queue()
@@ -291,77 +288,6 @@ func checkPasskeyHandoffAcknowledgementReadback(_ r: inout TestRunner) async {
                      "passkey handoff: later confirmed absence completes cleanup")
     } catch {
         r.expectTrue(false, "passkey handoff acknowledgement fixture threw: \(error)")
-    }
-}
-
-func checkPasskeyHandoffLegacyMigration(_ r: inout TestRunner) async {
-    let fixture = HandoffFixture()
-    defer { fixture.remove() }
-    let queue = fixture.queue()
-    let original = payload()
-    let owner = PasskeyRegistrationHandoff.LegacyMigration(accountID: ownerID, validate: {}, seal: sealForTest, open: openForTest)
-    let another = PasskeyRegistrationHandoff.LegacyMigration(accountID: anotherID, validate: {}, seal: sealForTest, open: openForTest)
-    do {
-        try fixture.writeMarker(version: 1)
-        var unwrapped = try JSONSerialization.jsonObject(with: original.encoded()) as? [String: Any] ?? [:]
-        unwrapped["version"] = 1
-        let plaintext = try JSONSerialization.data(withJSONObject: unwrapped)
-        try await fixture.keychain.setSecret(plaintext, account: legacyAccount(), biometryGated: false)
-        let extensionView = try await queue.pendingRegistrations()
-        r.expectTrue(extensionView.requiresLegacyMigration && extensionView.registrations.isEmpty,
-                     "passkey handoff: extension fails closed for old unwrapped entries")
-        r.expect(fixture.store.readsOf(legacyAccount()), 0, "passkey handoff: extension never reads the legacy raw item")
-        let expired = PasskeyRegistrationHandoff.LegacyMigration(
-            accountID: ownerID, validate: { throw PasskeyHandoffError.sessionChanged }, seal: sealForTest, open: openForTest
-        )
-        let expiredView = try await queue.pendingRegistrations(migrating: expired)
-        r.expectTrue(expiredView.requiresLegacyMigration && expiredView.registrations.isEmpty,
-                     "passkey handoff: migration fails closed after lease expiry")
-        r.expect(fixture.store.readsOf(legacyAccount()), 0, "passkey handoff: expired lease cannot read the legacy raw item")
-        let foreignView = try await queue.pendingRegistrations(migrating: another)
-        r.expectTrue(foreignView.requiresLegacyMigration && foreignView.registrations.isEmpty,
-                     "passkey handoff: wrong account cannot migrate someone else's legacy item")
-        r.expect(try await fixture.keychain.getSecret(account: legacyAccount()), plaintext,
-                 "passkey handoff: wrong account does not destroy a website-accepted legacy credential")
-        r.expectTrue(try await fixture.keychain.getSecret(account: sealedAccount()) == nil,
-                     "passkey handoff: wrong account did not publish a replacement")
-        await r.expectThrowsErrorAsync(PasskeyHandoffError.legacyMigrationPending,
-                                       "passkey handoff: no acknowledgement of unmigrated registration") {
-            try await queue.acknowledge(id: fixedID)
-        }
-
-        fixture.store.addFault(.retainOnDelete, for: legacyAccount())
-        let failedMigration = try await queue.pendingRegistrations(migrating: owner)
-        r.expectTrue(failedMigration.requiresLegacyMigration && failedMigration.registrations.isEmpty,
-                     "passkey handoff: failed deletion of raw item keeps migration pending")
-        r.expect(try await fixture.keychain.getSecret(account: legacyAccount()), plaintext,
-                 "passkey handoff: failed legacy deletion leaves the credential discoverable")
-        let replacement = try await fixture.keychain.getSecret(account: sealedAccount())
-        r.expectTrue(replacement != nil, "passkey handoff: verifies a separate encrypted replacement before deleting raw item")
-        fixture.store.addFault(.none, for: legacyAccount())
-        let migrated = try await fixture.queue().pendingRegistrations(migrating: owner)
-        r.expectTrue(!migrated.requiresLegacyMigration && migrated.registrations.count == 1,
-                     "passkey handoff: completes interrupted owner migration after process restart")
-        r.expect(try await fixture.keychain.getSecret(account: sealedAccount()), replacement,
-                 "passkey handoff: restart reuses the authenticated replacement")
-        r.expectTrue(try await fixture.keychain.getSecret(account: legacyAccount()) == nil,
-                     "passkey handoff: no raw item remains after owner migration")
-
-        // Restore the old marker to simulate a crash after deleting plaintext but before
-        // atomically replacing the marker. The replacement must still be available.
-        try fixture.writeMarker(version: 1)
-        let resumed = try await fixture.queue().pendingRegistrations(migrating: owner)
-        r.expectTrue(!resumed.requiresLegacyMigration && resumed.registrations.count == 1,
-                     "passkey handoff: v1 marker locates a replacement after raw bytes are gone")
-        let reopened = try await fixture.queue().pendingRegistrations()
-        if let entry = reopened.registrations.first {
-            r.expect(try await entry.open(for: ownerID, using: openForTest), original,
-                     "passkey handoff: migrated credentials preserve all fields and are now readable by the extension")
-        } else {
-            r.expectTrue(false, "passkey handoff: migrated marker remained hidden from extension")
-        }
-    } catch {
-        r.expectTrue(false, "passkey handoff migration fixture threw: \(error)")
     }
 }
 
