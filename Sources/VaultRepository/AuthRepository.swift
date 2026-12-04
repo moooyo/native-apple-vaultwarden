@@ -314,6 +314,55 @@ public actor AuthRepository {
     /// Must be called after a `login` that returned `.twoFactorRequired`.
     public func submitTwoFactor(provider: TwoFactorProvider, token: String, remember: Bool = false,
                                 server: ServerEnvironment, enableBiometrics: Bool = false) async throws -> LoginResult {
+        try await executeTwoFactorSubmission(server: server, enableBiometrics: enableBiometrics) { pending in
+            let submittedToken: String
+            if provider == .webAuthn {
+                guard let challenge = offeredWebAuthn else { throw RepositoryError.authenticationFailed }
+                submittedToken = try challenge.validate(token: token, environment: server)
+                offeredWebAuthn = nil
+            } else if provider == .recoveryCode {
+                guard pending.approvedDevice == nil, !remember else { throw RepositoryError.authenticationFailed }
+                submittedToken = token.filter { $0 != " " }.lowercased()
+                guard (16...128).contains(submittedToken.utf8.count), submittedToken.utf8.allSatisfy({
+                    (97...122).contains($0) || (48...57).contains($0)
+                }) else { throw RepositoryError.authenticationFailed }
+            } else {
+                submittedToken = token
+            }
+            return TwoFactorPayload(provider: provider, token: submittedToken, remember: remember)
+        }
+    }
+
+    public struct SecurityKeyAttempt: Sendable {
+        fileprivate let id: UUID
+        public let challenge: WebAuthnSecondFactorChallenge
+    }
+
+    public func securityKeyAttempt(server: ServerEnvironment) throws -> SecurityKeyAttempt {
+        guard let pending, pending.server == server, let challenge = offeredWebAuthn else {
+            throw RepositoryError.authenticationFailed
+        }
+        try requireCurrentLoginAttempt(pending.attemptID)
+        return SecurityKeyAttempt(id: pending.attemptID, challenge: challenge)
+    }
+
+    public func submitSecurityKey(_ attempt: SecurityKeyAttempt, assertion: WebAuthnSecondFactorAssertion,
+                                  remember: Bool, server: ServerEnvironment,
+                                  enableBiometrics: Bool = false) async throws -> LoginResult {
+        try requireCurrentLoginAttempt(attempt.id)
+        guard offeredWebAuthn == attempt.challenge else { throw RepositoryError.authenticationFailed }
+        return try await executeTwoFactorSubmission(server: server, enableBiometrics: enableBiometrics) { _ in
+            let submittedToken = try attempt.challenge.token(for: assertion, environment: server)
+            offeredWebAuthn = nil
+            return TwoFactorPayload(provider: .webAuthn, token: submittedToken, remember: remember)
+        }
+    }
+
+    private func executeTwoFactorSubmission(
+        server: ServerEnvironment,
+        enableBiometrics: Bool,
+        preparePayload: (PendingLogin) throws -> TwoFactorPayload
+    ) async throws -> LoginResult {
         guard let pending else { throw RepositoryError.notAuthenticated }
         guard activeTwoFactorSubmissionID == nil else {
             throw RepositoryError.underlying(
@@ -335,44 +384,9 @@ public actor AuthRepository {
                 description: "Server changed during two-factor authentication"
             )
         }
-        let submittedToken: String
-        if provider == .webAuthn {
-            guard let challenge = offeredWebAuthn else { throw RepositoryError.authenticationFailed }
-            submittedToken = try challenge.validate(token: token, environment: server)
-            offeredWebAuthn = nil
-        } else if provider == .recoveryCode {
-            guard pending.approvedDevice == nil, !remember else { throw RepositoryError.authenticationFailed }
-            submittedToken = token.filter { $0 != " " }.lowercased()
-            guard (16...128).contains(submittedToken.utf8.count), submittedToken.utf8.allSatisfy({
-                (97...122).contains($0) || (48...57).contains($0)
-            }) else { throw RepositoryError.authenticationFailed }
-        } else {
-            submittedToken = token
-        }
-        let payload = TwoFactorPayload(provider: provider, token: submittedToken, remember: remember)
+        let payload = try preparePayload(pending)
         return try await requestToken(pending: pending, twoFactor: payload,
                                       enableBiometrics: enableBiometrics)
-    }
-
-    public struct SecurityKeyAttempt: Sendable {
-        fileprivate let id: UUID
-        public let challenge: WebAuthnSecondFactorChallenge
-    }
-
-    public func securityKeyAttempt(server: ServerEnvironment) throws -> SecurityKeyAttempt {
-        guard let pending, pending.server == server, let challenge = offeredWebAuthn else {
-            throw RepositoryError.authenticationFailed
-        }
-        try requireCurrentLoginAttempt(pending.attemptID)
-        return SecurityKeyAttempt(id: pending.attemptID, challenge: challenge)
-    }
-
-    public func submitSecurityKey(_ attempt: SecurityKeyAttempt, token: String, remember: Bool,
-                                  server: ServerEnvironment, enableBiometrics: Bool) async throws -> LoginResult {
-        try requireCurrentLoginAttempt(attempt.id)
-        guard offeredWebAuthn == attempt.challenge else { throw RepositoryError.authenticationFailed }
-        return try await submitTwoFactor(provider: .webAuthn, token: token, remember: remember,
-                                         server: server, enableBiometrics: enableBiometrics)
     }
 
     /// Shared token-grant + post-success unlock/persist path.

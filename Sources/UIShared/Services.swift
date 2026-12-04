@@ -120,7 +120,7 @@ public extension AuthService {
 }
 
 public struct AuthServiceAdapter: AuthService {
-    public typealias SecurityKeyAuthorizer = @MainActor @Sendable (WebAuthnSecondFactorChallenge, ServerEnvironment) async throws -> String
+    public typealias SecurityKeyAuthorizer = @MainActor @Sendable (WebAuthnSecondFactorChallenge, ServerEnvironment) async throws -> WebAuthnSecondFactorAssertion
 
     private let repository: AuthRepository
     private let securityKeyAuthorizer: SecurityKeyAuthorizer?
@@ -203,7 +203,7 @@ public struct AuthServiceAdapter: AuthService {
         let attempt = try await repository.securityKeyAttempt(server: server)
         let assertion = try await securityKeyAuthorizer(attempt.challenge, server)
         try Task.checkCancellation()
-        let result = try await repository.submitSecurityKey(attempt, token: assertion, remember: remember,
+        let result = try await repository.submitSecurityKey(attempt, assertion: assertion, remember: remember,
                                                             server: server, enableBiometrics: await biometricPolicy())
         if result == .success { await onAccountChanged() }
         return result

@@ -24,7 +24,7 @@ public struct WebAuthnSecondFactorChallenge: Sendable, Equatable {
         guard let rpID = metadata["rpId"] as? String,
               let host = HTTPSOrigin.dnsHost(rpID),
               let encodedChallenge = metadata["challenge"] as? String,
-              let challenge = Base64URL.decode(encodedChallenge, size: Size.challenge),
+              let challenge = WebAuthnBase64URL.decode(encodedChallenge, size: Size.challenge),
               let descriptors = metadata["allowCredentials"] as? [[String: Any]],
               (1...64).contains(descriptors.count) else { return nil }
 
@@ -33,7 +33,7 @@ public struct WebAuthnSecondFactorChallenge: Sendable, Equatable {
         for descriptor in descriptors {
             guard descriptor["type"] as? String == "public-key",
                   let encodedID = descriptor["id"] as? String,
-                  let id = Base64URL.decode(encodedID, size: Size.credentialID),
+                  let id = WebAuthnBase64URL.decode(encodedID, size: Size.credentialID),
                   seen.insert(id).inserted else { return nil }
             credentialIDs.append(id)
         }
@@ -80,12 +80,12 @@ public struct WebAuthnSecondFactorChallenge: Sendable, Equatable {
     /// client/authenticator data is preserved byte-for-byte instead of rewritten.
     public func token(for assertion: WebAuthnSecondFactorAssertion, environment: ServerEnvironment) throws -> String {
         try validate(assertion, expectedOrigin: expectedOrigin(for: environment))
-        let id = Base64URL.encode(assertion.credentialID)
+        let id = WebAuthnBase64URL.encode(assertion.credentialID)
         let wire = WireAssertion(id: id, rawId: id, type: "public-key", extensions: [:], response: .init(
-            authenticatorData: Base64URL.encode(assertion.authenticatorData),
-            clientDataJson: Base64URL.encode(assertion.clientDataJSON),
-            signature: Base64URL.encode(assertion.signature),
-            userHandle: assertion.userHandle.map(Base64URL.encode)
+            authenticatorData: WebAuthnBase64URL.encode(assertion.authenticatorData),
+            clientDataJson: WebAuthnBase64URL.encode(assertion.clientDataJSON),
+            signature: WebAuthnBase64URL.encode(assertion.signature),
+            userHandle: assertion.userHandle.map(WebAuthnBase64URL.encode)
         ))
         return String(decoding: try JSONEncoder().encode(wire), as: UTF8.self)
     }
@@ -97,15 +97,15 @@ public struct WebAuthnSecondFactorChallenge: Sendable, Equatable {
         guard token.utf8.count <= Size.token,
               let wire = try? JSONDecoder().decode(WireAssertion.self, from: Data(token.utf8)),
               wire.type == "public-key", wire.extensions.isEmpty, wire.id == wire.rawId,
-              let id = Base64URL.decode(wire.rawId, size: Size.credentialID),
-              let authenticatorData = Base64URL.decode(wire.response.authenticatorData, size: Size.authenticatorData),
-              let clientData = Base64URL.decode(wire.response.clientDataJson, size: Size.clientDataJSON),
-              let signature = Base64URL.decode(wire.response.signature, size: Size.signature) else {
+              let id = WebAuthnBase64URL.decode(wire.rawId, size: Size.credentialID),
+              let authenticatorData = WebAuthnBase64URL.decode(wire.response.authenticatorData, size: Size.authenticatorData),
+              let clientData = WebAuthnBase64URL.decode(wire.response.clientDataJson, size: Size.clientDataJSON),
+              let signature = WebAuthnBase64URL.decode(wire.response.signature, size: Size.signature) else {
             throw WebAuthnSecondFactorError.invalidAssertion
         }
         let userHandle: Data?
         if let encoded = wire.response.userHandle {
-            guard let decoded = Base64URL.decode(encoded, size: Size.userHandle) else {
+            guard let decoded = WebAuthnBase64URL.decode(encoded, size: Size.userHandle) else {
                 throw WebAuthnSecondFactorError.invalidAssertion
             }
             userHandle = decoded
@@ -142,7 +142,7 @@ public struct WebAuthnSecondFactorChallenge: Sendable, Equatable {
               assertion.userHandle.map({ Size.userHandle.contains($0.count) }) ?? true,
               let clientData = try? JSONDecoder().decode(ClientData.self, from: assertion.clientDataJSON),
               clientData.type == "webauthn.get", clientData.crossOrigin != true, clientData.topOrigin == nil,
-              Base64URL.decode(clientData.challenge, size: Size.challenge) == challenge,
+              WebAuthnBase64URL.decode(clientData.challenge, size: Size.challenge) == challenge,
               HTTPSOrigin(serialized: clientData.origin) == expectedOrigin else {
             throw WebAuthnSecondFactorError.invalidAssertion
         }
@@ -245,7 +245,7 @@ private struct HTTPSOrigin: Equatable {
     }
 }
 
-private enum Base64URL {
+enum WebAuthnBase64URL {
     static func encode(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")

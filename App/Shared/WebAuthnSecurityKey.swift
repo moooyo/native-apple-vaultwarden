@@ -19,7 +19,8 @@ enum WebAuthnSecurityKey {
         return hosts.contains(host)
     }
 
-    static func authorize(challenge: WebAuthnSecondFactorChallenge, environment: ServerEnvironment) async throws -> String {
+    static func authorize(challenge: WebAuthnSecondFactorChallenge,
+                          environment: ServerEnvironment) async throws -> WebAuthnSecondFactorAssertion {
         try Task.checkCancellation()
         guard isAvailable(for: environment) else { throw WebAuthnSecondFactorError.unsupported }
         try challenge.validate(environment: environment)
@@ -47,7 +48,7 @@ enum WebAuthnSecurityKey {
         defer { activeRequest = nil }
         let assertion = try await operation.perform(timeout: .milliseconds(challenge.timeoutMilliseconds))
         try Task.checkCancellation()
-        return try challenge.token(for: assertion, environment: environment)
+        return assertion
     }
 
     private static var presentationAnchor: ASPresentationAnchor? {

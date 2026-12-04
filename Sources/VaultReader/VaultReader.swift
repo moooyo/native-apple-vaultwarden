@@ -246,9 +246,7 @@ public actor VaultReader {
         case .passkey:
             let expectedRP = Self.normalizedRPID(serviceIdentifier)
             var matches = false
-            for credential in (login.fido2Credentials ?? []).prefix(
-                Self.maximumFieldsPerCipher
-            ) {
+            for credential in login.fido2Credentials ?? [] {
                 if let rpID = try await candidateDecrypt(
                     credential.rpId,
                     cipherKey: cipherKey
@@ -366,7 +364,10 @@ public actor VaultReader {
     ) async throws -> Bool {
         let expected = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !expected.isEmpty else { return false }
-        for uri in (uris ?? []).prefix(Self.maximumFieldsPerCipher) where uri.match != 5 {
+        let entries = registeredIdentity
+            ? (uris ?? [])[...]
+            : (uris ?? []).prefix(Self.maximumFieldsPerCipher)
+        for uri in entries where uri.match != 5 {
             guard let value = try await candidateURI(uri, cipherKey: cipherKey) else { continue }
             if registeredIdentity {
                 if AutoFillWebsiteIdentity.value(for: value, match: uri.match)?.lowercased() == expected { return true }

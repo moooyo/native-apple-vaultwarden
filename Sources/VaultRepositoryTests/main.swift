@@ -39,6 +39,7 @@ func runAllTests() async -> Int {
     await checkFailedLoginCommitRollsBackTransition(&r)
     await checkArgon2idRejected(&r)
     await checkTwoFactorRequired(&r)
+    await checkWebAuthnSecurityKeyTypedSubmission(&r)
     await checkRememberedTwoFactorDevice(&r)
     await checkMultiProviderEmailCodeRequest(&r)
     await checkConcurrentTwoFactorSubmissionIsRejected(&r)

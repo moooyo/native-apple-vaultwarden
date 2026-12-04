@@ -641,6 +641,70 @@ func checkTwoFactorRequired(_ r: inout TestRunner) async {
     }
 }
 
+func checkWebAuthnSecurityKeyTypedSubmission(_ r: inout TestRunner) async {
+    let host = Fixtures.server.base.host!
+    let encodedChallenge = "AAECAwQFBgcICQoLDA0ODw"
+    let credentialID = Data([0xfb, 0xff])
+    let challengeJSON = """
+    {"TwoFactorProviders":["7"],"TwoFactorProviders2":{"7":{
+      "rpId":"\(host)","challenge":"\(encodedChallenge)","timeout":60000,
+      "allowCredentials":[{"type":"public-key","id":"-_8","transports":["usb"]}],
+      "userVerification":"discouraged"
+    }}}
+    """
+    guard let providers = TwoFactorProviders(errorResponseData: Data(challengeJSON.utf8)) else {
+        r.expectTrue(false, "webauthn login: challenge fixture decodes")
+        return
+    }
+    let h: Fixtures.Harness
+    do {
+        h = try await Fixtures.makeHarness(tokenResults: [
+            .twoFactorRequired(providers),
+            .success(Fixtures.tokenResponse()),
+        ])
+    } catch { r.expectTrue(false, "webauthn login: makeHarness threw: \(error)"); return }
+    defer { Fixtures.cleanup(h.dir) }
+
+    do {
+        let first = try await h.auth.login(email: Fixtures.email, password: Fixtures.password, server: Fixtures.server)
+        r.expect(first, .twoFactorRequired([.webAuthn]), "webauthn login: login returns .twoFactorRequired([.webAuthn])")
+        let attempt = try await h.auth.securityKeyAttempt(server: Fixtures.server)
+
+        let wrongOrigin = WebAuthnSecondFactorAssertion(
+            credentialID: credentialID,
+            authenticatorData: Data(repeating: 0x42, count: 37),
+            clientDataJSON: Data("{\"type\":\"webauthn.get\",\"challenge\":\"\(encodedChallenge)\",\"origin\":\"https://other.example.test\"}".utf8),
+            signature: Data([0xff])
+        )
+        await r.expectThrowsErrorAsync(WebAuthnSecondFactorError.invalidAssertion,
+                                       "webauthn login: rejects assertion with mismatched origin without consuming challenge") {
+            _ = try await h.auth.submitSecurityKey(attempt, assertion: wrongOrigin, remember: false, server: Fixtures.server)
+        }
+
+        let valid = WebAuthnSecondFactorAssertion(
+            credentialID: credentialID,
+            authenticatorData: Data(repeating: 0x42, count: 37),
+            clientDataJSON: Data("{\"type\":\"webauthn.get\",\"challenge\":\"\(encodedChallenge)\",\"origin\":\"https://\(host)\"}".utf8),
+            signature: Data([0xff])
+        )
+        let result = try await h.auth.submitSecurityKey(attempt, assertion: valid, remember: true, server: Fixtures.server)
+        r.expect(result, .success, "webauthn login: typed assertion completes sign-in")
+        let tokenCalls = await h.api.tokenCalls
+        r.expect(tokenCalls.count, 2, "webauthn login: sends initial grant plus single WebAuthn retry")
+        r.expect(tokenCalls.last?.twoFactor?.provider, .webAuthn, "webauthn login: retry carries provider 7")
+        r.expect(tokenCalls.last?.twoFactor?.remember, true, "webauthn login: retry preserves remember flag")
+        if let wireToken = tokenCalls.last?.twoFactor?.token,
+           let json = try? JSONSerialization.jsonObject(with: Data(wireToken.utf8)) as? [String: Any] {
+            r.expect(json["id"] as? String, "-_8", "webauthn login: serialized assertion encodes credential id")
+            r.expect(json["type"] as? String, "public-key", "webauthn login: serialized assertion encodes type")
+        } else {
+            r.expectTrue(false, "webauthn login: wire token is valid JSON")
+        }
+    } catch {
+        r.expectTrue(false, "webauthn login: unexpected error \(error)")
+    }
+}
+
 func checkMultiProviderEmailCodeRequest(_ r: inout TestRunner) async {
     let h: Fixtures.Harness
     do {

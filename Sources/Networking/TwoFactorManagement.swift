@@ -114,13 +114,13 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
               (1...120_000).contains(options.timeout),
               options.user.name.caseInsensitiveCompare(email) == .orderedSame,
               Self.isDisplayText(options.user.name, limit: 254), Self.isDisplayText(options.user.displayName, limit: 512),
-              let userID = RegistrationBase64URL.decode(options.user.id, size: 16...16),
-              let challenge = RegistrationBase64URL.decode(options.challenge, size: 16...1_024),
+              let userID = WebAuthnBase64URL.decode(options.user.id, size: 16...16),
+              let challenge = WebAuthnBase64URL.decode(options.challenge, size: 16...1_024),
               excluded.count == existingKeyCount, excluded.count <= 64 else {
             throw NetworkingError.decoding("Unsupported security key creation options")
         }
         let ids = excluded.compactMap { descriptor in
-            descriptor.type == "public-key" ? RegistrationBase64URL.decode(descriptor.id, size: 1...1_023) : nil
+            descriptor.type == "public-key" ? WebAuthnBase64URL.decode(descriptor.id, size: 1...1_023) : nil
         }
         guard ids.count == excluded.count, Set(ids).count == ids.count else {
             throw NetworkingError.decoding("Invalid security key exclusion list")
@@ -154,13 +154,13 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
               let client = try? JSONDecoder().decode(RegistrationClientData.self, from: attestation.clientDataJSON),
               client.type == "webauthn.create", client.crossOrigin != true, client.topOrigin == nil,
               client.origin == "https://\(relyingPartyIdentifier)",
-              RegistrationBase64URL.decode(client.challenge, size: 16...1_024) == challenge else {
+              WebAuthnBase64URL.decode(client.challenge, size: 16...1_024) == challenge else {
             throw WebAuthnSecondFactorError.invalidAssertion
         }
-        let id = RegistrationBase64URL.encode(attestation.credentialID)
+        let id = WebAuthnBase64URL.encode(attestation.credentialID)
         return .init(id: id, rawId: id, response: .init(
-            attestationObject: RegistrationBase64URL.encode(attestation.attestationObject),
-            clientDataJson: RegistrationBase64URL.encode(attestation.clientDataJSON)
+            attestationObject: WebAuthnBase64URL.encode(attestation.attestationObject),
+            clientDataJson: WebAuthnBase64URL.encode(attestation.clientDataJSON)
         ))
     }
 
@@ -234,28 +234,6 @@ private struct RegistrationClientData: Decodable {
     let origin: String
     let crossOrigin: Bool?
     let topOrigin: String?
-}
-
-private enum RegistrationBase64URL {
-    static func encode(_ bytes: Data) -> String {
-        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-    }
-
-    static func decode(_ text: String, size: ClosedRange<Int>) -> Data? {
-        let count = text.utf8.count
-        guard (1...(size.upperBound * 4 + 2) / 3).contains(count), count % 4 != 1,
-              text.utf8.allSatisfy({ byte in
-                  switch byte {
-                  case 45, 48...57, 65...90, 95, 97...122: true
-                  default: false
-                  }
-              }) else { return nil }
-        let encoded = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            + String(repeating: "=", count: (4 - count % 4) % 4)
-        guard let data = Data(base64Encoded: encoded), size.contains(data.count), encode(data) == text else { return nil }
-        return data
-    }
 }
 
 private struct SecurityKeyCreationOptions: Decodable, Sendable {

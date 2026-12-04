@@ -355,6 +355,80 @@ func checkCredentialCandidates(_ r: inout TestRunner) async {
             clientDataHash: Data(repeating: 0xA5, count: 32),
             userVerified: true
         )
+
+        // System-registered identities published past the 16-entry manual-picker scan cap
+        // must still validate and fulfill cleanly on single-row lookup.
+        let manyURIs = (1...17).map { "https://site\($0).example/login" }
+        let manyPasskeys = (1...17).map { index in
+            Fixtures.PasskeyRecord(
+                credentialIDValue: "b64.\(Fixtures.base64URL(Data([UInt8(index), 0x42])))",
+                rpId: "rp\(index).example",
+                userName: "user-\(index)",
+                userHandle: Data([0x99, UInt8(index)]),
+                pkcs8: CredentialKey().exportPKCS8()
+            )
+        }
+        try await store.upsertCiphers([
+            Fixtures.loginRow(
+                id: "many-uris",
+                name: "Enterprise SSO",
+                username: "sso-user",
+                password: "sso-password",
+                totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                uris: manyURIs
+            ),
+            Fixtures.passkeyRow(
+                id: "many-passkeys",
+                name: "Many Passkeys",
+                credentials: manyPasskeys
+            ),
+        ])
+        let seventeenthPasswordRecord = CredentialRecordIdentifier.encode(
+            accountID: Fixtures.accountID,
+            cipherID: "many-uris",
+            kind: .password,
+            serviceIdentifier: "https://site17.example",
+            user: "sso-user"
+        )
+        let seventeenthPassword = try await reader.passwordCredential(
+            forRecordIdentifier: seventeenthPasswordRecord,
+            serviceIdentifier: "https://site17.example",
+            user: "sso-user"
+        )
+        r.expect(seventeenthPassword.password, "sso-password",
+                 "system identity: fulfills 17th published URI for password")
+        let seventeenthOTPRecord = CredentialRecordIdentifier.encode(
+            accountID: Fixtures.accountID,
+            cipherID: "many-uris",
+            kind: .oneTimeCode,
+            serviceIdentifier: "https://site17.example",
+            user: "sso-user"
+        )
+        let seventeenthOTP = try await reader.oneTimeCode(
+            forRecordIdentifier: seventeenthOTPRecord,
+            serviceIdentifier: "https://site17.example",
+            user: "sso-user"
+        )
+        r.expect(seventeenthOTP.count, 6,
+                 "system identity: fulfills 17th published URI for one-time code")
+        let seventeenthPasskeyRecord = CredentialRecordIdentifier.encode(
+            accountID: Fixtures.accountID,
+            cipherID: "many-passkeys",
+            kind: .passkey,
+            serviceIdentifier: "rp17.example",
+            user: "user-17"
+        )
+        let seventeenthPasskey = try await reader.passkeyAssertion(
+            forRecordIdentifier: seventeenthPasskeyRecord,
+            serviceIdentifier: "rp17.example",
+            user: "user-17",
+            credentialID: Data([17, 0x42]),
+            userHandle: Data([0x99, 17]),
+            clientDataHash: Data(repeating: 0x5A, count: 32),
+            userVerified: true
+        )
+        r.expectTrue(seventeenthPasskey.authenticatorData.count >= 37,
+                     "system identity: fulfills 17th published passkey")
     } catch {
         r.expectTrue(false, "credentialCandidates flow threw: \(error)")
     }
