@@ -9,8 +9,6 @@ public enum VaultStoreError: Error, Equatable, Sendable {
     case encryptionUnavailable
     case keyFailed(String)
     case keyValidationFailed(String)
-    case migrationLockTimedOut
-    case plaintextMigrationFailed(String)
     case prepareFailed(String)
     case stepFailed(String)
     case notFound

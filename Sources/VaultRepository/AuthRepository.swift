@@ -662,12 +662,6 @@ public actor AuthRepository {
             }
             try requireCurrentLoginAttempt(pending.attemptID)
         }
-        // Never read these legacy global names again: they cannot be safely attributed when a
-        // previous write was interrupted during an account switch.
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.legacyRefreshToken)
-        try requireCurrentLoginAttempt(pending.attemptID)
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.legacyLocalAuthHash)
-        try requireCurrentLoginAttempt(pending.attemptID)
 
         try await installLoginAuthorization(userKey: userKey, tokenResponse: tokenResponse,
                                             pending: pending, accountID: accountID)
@@ -1795,10 +1789,6 @@ public actor AuthRepository {
             )
             guard authenticationIntentGeneration == logoutIntent else { return }
         }
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.legacyRefreshToken)
-        guard authenticationIntentGeneration == logoutIntent else { return }
-        await keychain.deleteSecret(account: AppShared.KeychainAccount.legacyLocalAuthHash)
-        guard authenticationIntentGeneration == logoutIntent else { return }
         await keychain.deleteSecret(account: AppShared.KeychainAccount.biometricAccountID)
         guard authenticationIntentGeneration == logoutIntent else { return }
         await keychain.disableBiometricUnlock()

@@ -135,7 +135,6 @@ enum Fixtures {
         var userHandle: Data
         var pkcs8: Data
         var counter: UInt32 = 0
-        var storesLegacyRawKeyValue = false
     }
 
     static func base64URL(_ data: Data) -> String {
@@ -174,9 +173,7 @@ enum Fixtures {
     static func passkeyRow(id: String, name: String,
                            credentials: [PasskeyRecord]) -> CipherRow {
         let credentialItems = credentials.map { credential in
-            let keyValue = credential.storesLegacyRawKeyValue
-                ? encData(credential.pkcs8)
-                : enc(base64URL(credential.pkcs8))
+            let keyValue = enc(base64URL(credential.pkcs8))
             return """
             {
               "credentialId":"\(enc(credential.credentialIDValue))",

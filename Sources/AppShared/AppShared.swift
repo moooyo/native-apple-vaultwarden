@@ -43,9 +43,6 @@ public enum AppShared {
         /// extension process cannot survive an A -> B -> A account/session transition.
         public static let activeSessionID = "tessera.active-session-id"
         public static let biometricAccountID = "tessera.biometric-account-id"
-        /// Legacy single-account names retained only for one-way cleanup/migration.
-        public static let legacyRefreshToken = "tessera.refresh-token"
-        public static let legacyLocalAuthHash = "tessera.local-auth-hash"
         public static let passkeyRegistrationPrefix = "tessera.passkey-registration."
 
         public static func refreshToken(accountID: String) -> String {

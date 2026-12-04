@@ -225,16 +225,7 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
                           "logout does not remove the cached account")
             runner.expect(try await afterLogout.localVaultRememberedDevice(accountID: secondAccountID), secondRememberedDevice,
                           "logout preserves the opt-in remembered device")
-            try await afterLogout.installLocalVaultSession(first, rememberedDevice: nil)
         }
-        try executeLocalSessionFixtureSQL(database, passphrase: passphrase,
-                                          sql: "ALTER TABLE local_vault_session DROP COLUMN biometric_envelope;")
-        let migrated = try VaultStore(databaseURL: database, passphrase: passphrase)
-        runner.expect(try await migrated.localVaultSession(), first, "the biometric schema migration preserves an existing local session")
-        runner.expect(try await migrated.localBiometricEnvelope(accountID: firstAccountID, sessionID: first.id), nil,
-                      "the biometric schema migration does not enroll an existing session")
-        runner.expect(try await migrated.setLocalBiometricEnvelope(biometricEnvelope, accountID: firstAccountID, sessionID: first.id),
-                      true, "an existing session can enroll after the schema migration")
     } catch {
         runner.expectTrue(false, "standalone session persistence test threw: \(error)")
     }

@@ -684,17 +684,14 @@ public actor SyncEngine {
         return out.isEmpty ? nil : out
     }
 
-    /// Mirror `VaultReader`'s accepted passkey-key formats before publishing an identity:
-    /// current Bitwarden rows contain unpadded-base64url PKCS#8 plaintext, while early
-    /// Tessera rows encrypted the raw DER bytes. An identity is useful only if one form can
-    /// be imported as the P-256 signing key needed to fulfill an assertion.
+    /// Verify that a stored passkey keyValue decodes from Bitwarden's unpadded-base64url
+    /// PKCS#8 plaintext into a usable P-256 signing key before publishing an identity.
     private static func isUsablePasskeyPrivateKey(_ plaintext: Data) -> Bool {
-        if let encoded = String(data: plaintext, encoding: .utf8),
-           let pkcs8 = decodeBase64URL(encoded),
-           (try? CredentialKey(pkcs8: pkcs8)) != nil {
-            return true
+        guard let encoded = String(data: plaintext, encoding: .utf8),
+              let pkcs8 = decodeBase64URL(encoded) else {
+            return false
         }
-        return (try? CredentialKey(pkcs8: plaintext)) != nil
+        return (try? CredentialKey(pkcs8: pkcs8)) != nil
     }
 
     // MARK: - Helpers

@@ -79,8 +79,7 @@ func checkPasskeyAssertion(_ r: inout TestRunner) async {
 }
 
 /// Multiple credentials may share one cipher and RP. The assertion must select by the
-/// raw credential id, including both official UUID and `b64.` plaintext forms. This also
-/// covers Bitwarden's base64url `keyValue` and legacy raw-DER compatibility.
+/// raw credential id, including both official UUID and `b64.` plaintext forms.
 func checkPasskeyExactCredentialSelection(_ r: inout TestRunner) async {
     let (store, dir): (VaultStore, URL)
     do { (store, dir) = try await Fixtures.freshStore() }
@@ -94,10 +93,8 @@ func checkPasskeyExactCredentialSelection(_ r: inout TestRunner) async {
         0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
     ])
     let b64CredentialID = Data([0xfb, 0xff, 0x00, 0x10, 0x20, 0x30])
-    let legacyCredentialID = Data("legacy-id".utf8)
     let uuidKey = CredentialKey()
     let b64Key = CredentialKey()
-    let legacyKey = CredentialKey()
 
     let row = Fixtures.passkeyRow(
         id: "multi-passkey",
@@ -116,14 +113,6 @@ func checkPasskeyExactCredentialSelection(_ r: inout TestRunner) async {
                 userName: "b64-user",
                 userHandle: Data("b64-handle".utf8),
                 pkcs8: b64Key.exportPKCS8()
-            ),
-            Fixtures.PasskeyRecord(
-                credentialIDValue: "b64.\(Fixtures.base64URL(legacyCredentialID))",
-                rpId: rpId,
-                userName: "legacy-user",
-                userHandle: Data("legacy-handle".utf8),
-                pkcs8: legacyKey.exportPKCS8(),
-                storesLegacyRawKeyValue: true
             ),
         ]
     )
@@ -175,22 +164,6 @@ func checkPasskeyExactCredentialSelection(_ r: inout TestRunner) async {
                      "UUID credential id decodes to RFC-4122 bytes")
     } catch {
         r.expectTrue(false, "UUID credential assertion threw: \(error)")
-    }
-
-    do {
-        let (authData, signature) = try await reader.passkeyAssertion(
-            recordID: row.id,
-            rpId: rpId,
-            credentialID: legacyCredentialID,
-            clientDataHash: clientDataHash,
-            userVerified: true
-        )
-        let parsed = try P256.Signing.ECDSASignature(derRepresentation: signature)
-        let publicKey = try P256.Signing.PublicKey(x963Representation: legacyKey.publicKeyX963)
-        r.expectTrue(publicKey.isValidSignature(parsed, for: authData + clientDataHash),
-                     "legacy encrypted raw PKCS#8 remains readable")
-    } catch {
-        r.expectTrue(false, "legacy keyValue assertion threw: \(error)")
     }
 
     await r.expectThrowsErrorAsync(

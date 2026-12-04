@@ -832,16 +832,9 @@ public actor VaultReader {
             throw VaultReaderError.malformed
         }
 
-        let credentialKey: CredentialKey
-        if let encoded = String(data: decryptedKeyValue, encoding: .utf8),
-           let pkcs8 = Self.decodeBase64URL(encoded),
-           let decodedKey = try? CredentialKey(pkcs8: pkcs8) {
-            credentialKey = decodedKey
-        } else if let legacyKey = try? CredentialKey(pkcs8: decryptedKeyValue) {
-            // Compatibility with early Tessera test/local data, which encrypted raw DER
-            // instead of Bitwarden's base64url plaintext representation.
-            credentialKey = legacyKey
-        } else {
+        guard let encoded = String(data: decryptedKeyValue, encoding: .utf8),
+              let pkcs8 = Self.decodeBase64URL(encoded),
+              let credentialKey = try? CredentialKey(pkcs8: pkcs8) else {
             throw VaultReaderError.malformed
         }
 
