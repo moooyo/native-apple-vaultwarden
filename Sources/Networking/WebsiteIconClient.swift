@@ -35,7 +35,7 @@ public struct WebsiteIconLocation: Hashable, Sendable {
 
         let domain = host.hasSuffix(".") ? String(host.dropLast()) : host
         let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...253).contains(domain.utf8.count), labels.count >= 2,
+        guard domain.utf8.count <= 253, labels.count >= 2,
               let suffix = labels.last, !privateSuffixes.contains(suffix),
               suffix.hasPrefix("xn--") || suffix.utf8.allSatisfy(isASCIILetter),
               labels.allSatisfy({ label in

@@ -71,14 +71,16 @@ package struct CipherKeyUpgradeMetadata: Sendable {
         var primaryURI: String?
         if subtype == "login" {
             guard try Self.isAbsent(payload, "autofillonpageload") else { return nil }
-            for uri in try Self.objects(payload, "uris") {
-                guard Self.hasOnly(uri, ["uri", "match", "urichecksum"]),
-                      try Self.isAbsent(uri, "urichecksum") else { return nil }
-                let wire = try uri.decode(String.self, forKey: Self.key("uri"))
-                if primaryURI == nil { primaryURI = wire }
+            let rawURIs = try Self.objects(payload, "uris")
+            for uri in rawURIs {
+                guard Self.hasOnly(uri, ["uri", "match", "urichecksum"]) else { return nil }
             }
             for uri in cipher.login?.uris ?? [] {
+                guard uri.uri != nil, uri.uriChecksum == nil else { return nil }
                 if case .unknown? = uri.match { return nil }
+            }
+            if let firstURI = rawURIs.first {
+                primaryURI = try firstURI.decode(String.self, forKey: Self.key("uri"))
             }
             if let singular = try payload.decodeIfPresent(String.self, forKey: Self.key("uri")),
                singular != primaryURI { return nil }

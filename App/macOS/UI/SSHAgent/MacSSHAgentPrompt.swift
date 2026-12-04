@@ -70,8 +70,7 @@ final class MacSSHAgentPrompt: NSObject, NSWindowDelegate {
     func complete(_ id: UUID, approved: Bool) {
         guard let current = pending, current.model.approval.id == id, current.dismissal == nil else { return }
         pending?.result = nil
-        let showSuccess = approved && current.model.isAuthorized
-        current.model.complete(approved: showSuccess)
+        let showSuccess = current.model.complete(approved: approved)
         pending?.dismissal = Task { [weak self, receiptTime, dismissalTime] in
             do {
                 if showSuccess { try await Task.sleep(for: receiptTime) }
@@ -175,7 +174,7 @@ final class MacSSHApprovalPanel: NSPanel {
                 let intersections = screens.compactMap { screen -> (NSScreen, CGFloat)? in
                     guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
                     let overlap = CGDisplayBounds(number.uint32Value).intersection(bounds)
-                    guard !overlap.isNull, !overlap.isEmpty else { return nil }
+                    guard !overlap.isEmpty else { return nil }
                     return (screen, overlap.width * overlap.height)
                 }
                 if let screen = intersections.max(by: { $0.1 < $1.1 })?.0 { return screen }

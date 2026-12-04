@@ -38,6 +38,8 @@ public struct SyncResponse: Decodable, Sendable {
     /// Error descriptions for ciphers that failed to decode (e.g. invalid EncString).
     public var droppedCipherErrors: [String] { cipherSlots.compactMap(\.decoded.error) }
 
+    package static let collectUpgradeMetadataKey = CodingUserInfoKey(rawValue: "tessera.sync.collectUpgradeMetadata")!
+
     /// Wire shapes the normal item decoder did not discard anything writable from.
     /// Duplicate IDs, including a duplicate in a failed slot, cannot be used for an update.
     package var cipherKeyUpgradeMetadata: [String: CipherKeyUpgradeMetadata] {
@@ -58,6 +60,11 @@ public struct SyncResponse: Decodable, Sendable {
 
         init(from decoder: any Decoder) throws {
             decoded = try Failable(from: decoder)
+            guard decoder.userInfo[SyncResponse.collectUpgradeMetadataKey] as? Bool == true else {
+                id = nil
+                upgradeMetadata = nil
+                return
+            }
             if let cipher = decoded.value {
                 id = cipher.id
                 upgradeMetadata = try? CipherKeyUpgradeMetadata(from: decoder, cipher: cipher)

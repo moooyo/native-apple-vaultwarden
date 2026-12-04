@@ -223,8 +223,8 @@ extension APIClient {
                                                                     requestApproved: wrapped != nil))
         let response: DeviceLoginRequest = try await authenticatedJSON(accountID: accountID, contextID: contextID,
                                                                       method: .put, path: DeviceLoginWire.path(id), body: body)
-        guard response.id == id, response.responseDate != nil, (response.requestApproved == true) == (wrapped != nil),
-              response.key == wrapped, response.masterPasswordHash == nil else { throw DeviceLoginError.invalidResponse }
+        guard response.id == id, response.key == wrapped, response.masterPasswordHash == nil,
+              wrapped != nil || response.responseDate != nil else { throw DeviceLoginError.invalidResponse }
         return response
     }
 

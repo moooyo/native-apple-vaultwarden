@@ -44,7 +44,7 @@ struct ReaderBlob: Decodable, Sendable {
     /// Parse a stored `enc_blob` JSON string. Returns `nil` on absent/malformed JSON so
     /// callers can map to the appropriate `VaultReaderError`.
     static func parse(_ blob: String?) -> ReaderBlob? {
-        guard let blob, let data = blob.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(ReaderBlob.self, from: data)
+        guard let blob else { return nil }
+        return try? JSONDecoder().decode(ReaderBlob.self, from: Data(blob.utf8))
     }
 }

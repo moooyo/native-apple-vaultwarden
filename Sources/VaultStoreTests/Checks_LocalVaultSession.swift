@@ -13,19 +13,18 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
     let secondAccountID = "https://vault.example.test/second|owner@example.test"
     let firstAccount = AccountRow(id: firstAccountID, kdfIters: 600_000, encUserKey: "test-protected-key-a")
     let secondAccount = AccountRow(id: secondAccountID, kdfIters: 650_000, encUserKey: "test-protected-key-b")
-    let firstVerifier = "test-verifier-\(nonce)"
     let firstRefreshToken = "test-refresh-\(nonce)"
     let rotatedRefresh = "test-rotated-\(nonce)\u{0}with-suffix"
     let firstRememberedDevice = "test-remembered-\(nonce)"
     let secondRememberedDevice = "test-other-remembered-\(nonce)"
     let biometricEnvelope = Data("test-envelope-\(nonce)\u{0}with-suffix".utf8)
-    let first = LocalVaultSession(accountID: firstAccountID, id: UUID(), localAuthHash: firstVerifier,
+    let first = LocalVaultSession(accountID: firstAccountID, id: UUID(),
                                   refreshToken: firstRefreshToken)
-    let refreshedFirst = LocalVaultSession(accountID: firstAccountID, id: first.id, localAuthHash: firstVerifier,
+    let refreshedFirst = LocalVaultSession(accountID: firstAccountID, id: first.id,
                                            refreshToken: rotatedRefresh)
-    let second = LocalVaultSession(accountID: secondAccountID, id: UUID(), localAuthHash: "other-verifier",
+    let second = LocalVaultSession(accountID: secondAccountID, id: UUID(),
                                    refreshToken: nil)
-    let fixtureSecrets = [firstVerifier, firstRefreshToken, firstRememberedDevice, rotatedRefresh].map { Data($0.utf8) }
+    let fixtureSecrets = [firstRefreshToken, firstRememberedDevice, rotatedRefresh].map { Data($0.utf8) }
         + [biometricEnvelope]
     let cachedItem = makeRow(id: "pending-item", account: firstAccountID, name: "Cached",
                              revision: "2026-11-23T00:00:00Z")
@@ -47,7 +46,7 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
                                                                       entityType: "cipher", entityID: cachedItem.id,
                                                                       payloadJSON: "{}"))
 
-            let orphan = LocalVaultSession(accountID: "missing-account", id: UUID(), localAuthHash: firstVerifier,
+            let orphan = LocalVaultSession(accountID: "missing-account", id: UUID(),
                                            refreshToken: nil)
             do {
                 try await store.installLocalVaultSession(orphan, rememberedDevice: secondRememberedDevice)
@@ -79,7 +78,7 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
             }
 
             let malformedID = firstAccountID + "\u{0}extra"
-            let malformedSession = LocalVaultSession(accountID: malformedID, id: UUID(), localAuthHash: firstVerifier,
+            let malformedSession = LocalVaultSession(accountID: malformedID, id: UUID(),
                                                        refreshToken: nil)
             do {
                 let malformedAccount = AccountRow(id: malformedID, kdfIters: 700_000)
@@ -149,7 +148,7 @@ func checkLocalVaultSessionPersistence(_ runner: inout TestRunner) async {
             runner.expect(try await reopened.localVaultRememberedDevice(accountID: secondAccountID), nil,
                           "the same email at another server path does not share the remembered device")
 
-            let replacement = LocalVaultSession(accountID: firstAccountID, id: UUID(), localAuthHash: firstVerifier,
+            let replacement = LocalVaultSession(accountID: firstAccountID, id: UUID(),
                                                 refreshToken: nil)
             try await reopened.installLocalVaultSession(replacement, rememberedDevice: nil)
             runner.expect(try await reopened.localVaultSession(), replacement, "a nil refresh does not inherit the previous token")

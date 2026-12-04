@@ -85,7 +85,7 @@ public actor DeviceApprovalRepository {
         guard .now < attempt.expiresAt, response.publicKey == attempt.key.publicKey,
               response.masterPasswordHash == nil else { cancel(); throw DeviceLoginError.invalidResponse }
         if response.isPending { return nil }
-        guard response.requestApproved == true, let protectedKey = response.key else { cancel(); throw DeviceLoginError.requestUnavailable }
+        guard let protectedKey = response.key else { cancel(); throw DeviceLoginError.requestUnavailable }
         let key = try attempt.key.unwrap(protectedKey)
         let grant = DeviceLoginGrant(requestID: requestID, accessCode: attempt.code, userKey: key, expiresAt: attempt.expiresAt)
         // The server grant is one-use; don't resubmit after an uncertain response.
@@ -118,7 +118,7 @@ public actor DeviceApprovalRepository {
         guard let session = await auth.session, session.accountID == lease.accountID else { throw RepositoryError.locked }
         let requests = try await api.pendingDeviceLoginRequests(accountID: lease.accountID, contextID: context)
         guard await auth.unlockedSessionLease() == lease else { throw RepositoryError.locked }
-        return try requests.filter { $0.isPending && $0.creationDate.addingTimeInterval(300) > .now }.map {
+        return try requests.filter { $0.creationDate.addingTimeInterval(300) > .now }.map {
             Approval(request: $0, fingerprint: try DeviceLoginKey.fingerprint(email: session.email, publicKey: $0.publicKey, words: words),
                      lease: lease, email: session.email)
         }

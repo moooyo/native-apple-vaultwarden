@@ -226,7 +226,7 @@ public actor AccountTwoFactorManagement {
         try await exclusively {
             let proof = try await self.passwordProof(for: lease, password: password)
             let verified = try await self.request(for: lease) { try await self.api.getTwoFactorSecurityKeys($0, proof: proof) }
-            guard verified.enabled, verified.keys.contains(key) else { throw AccountTwoFactorError.configurationChanged }
+            guard verified.keys.contains(key) else { throw AccountTwoFactorError.configurationChanged }
             return try await self.confirmChange(for: lease) {
                 let remaining = try await self.request(for: lease, changing: true) {
                     try await self.api.removeTwoFactorSecurityKey($0, id: key.id, verified: verified)

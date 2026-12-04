@@ -31,11 +31,11 @@ enum MacSSHAgentProtocol {
             var reader = MacSSHKeyReader(message)
             var key = MacSSHKeyReader(userKey)
             do {
-                guard try reader.string(maximum: 256) == sessionID, try reader.bytes(1).first == 50,
+                guard try reader.string(maximum: 256) == sessionID, try reader.byte() == 50,
                       !(try reader.string(maximum: 1024)).isEmpty, try reader.name() == "ssh-connection" else { return false }
                 let method = try reader.name()
                 guard method == "publickey" || method == "publickey-hostbound-v00@openssh.com",
-                      try reader.bytes(1).first == 1 else { return false }
+                      try reader.byte() == 1 else { return false }
                 let format = try key.name()
                 let algorithm = switch (format, flags) {
                 case ("ssh-rsa", 2), ("ssh-rsa", 6): "rsa-sha2-256"
@@ -56,8 +56,10 @@ enum MacSSHAgentProtocol {
     static func request(_ packet: Data) -> Request {
         guard !packet.isEmpty, packet.count <= maximumPacketSize else { return .unsupported }
         var reader = MacSSHKeyReader(packet)
+        let opcode: UInt8
+        do { opcode = try reader.byte() } catch { return .unsupported }
         do {
-            switch try reader.bytes(1).first {
+            switch opcode {
             case 11:
                 return reader.isEmpty ? .list : .unsupported
             case 13:
@@ -71,7 +73,7 @@ enum MacSSHAgentProtocol {
                 let hostKey = try reader.string(maximum: 16 * 1024)
                 let session = try reader.string(maximum: 256)
                 let signature = try reader.string(maximum: 16 * 1024)
-                let forwarding = try reader.bytes(1).first
+                let forwarding = try reader.byte()
                 guard reader.isEmpty, !hostKey.isEmpty, !session.isEmpty, !signature.isEmpty, forwarding == 0 else {
                     return .rejectedBinding
                 }
@@ -79,7 +81,7 @@ enum MacSSHAgentProtocol {
             default: return .unsupported
             }
         } catch {
-            return packet.first == 27 ? .rejectedBinding : .unsupported
+            return opcode == 27 ? .rejectedBinding : .unsupported
         }
     }
 

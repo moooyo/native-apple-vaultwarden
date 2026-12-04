@@ -264,12 +264,8 @@ func checkLogoutSupersedesLoginCommit(_ r: inout TestRunner) async {
     let refresh = try? await h.keychain.getSecret(
         account: AppShared.KeychainAccount.refreshToken(accountID: accountID)
     )
-    let localHash = try? await h.keychain.getSecret(
-        account: AppShared.KeychainAccount.localAuthHash(accountID: accountID)
-    )
     r.expectTrue(activeMarker == nil, "logout race: active marker stays deleted")
     r.expectTrue(refresh == nil, "logout race: pre-session refresh secret is deleted")
-    r.expectTrue(localHash == nil, "logout race: pre-session local hash is deleted")
     await r.expectThrowsErrorAsync(
         NetworkingError.accountContextChanged,
         "logout race: API account lease stays revoked"
@@ -453,16 +449,11 @@ func checkConcurrentLogoutTakesOverCleanup(_ r: inout TestRunner) async {
         let refresh = try await h.keychain.getSecret(
             account: AppShared.KeychainAccount.refreshToken(accountID: accountID)
         )
-        let localHash = try await h.keychain.getSecret(
-            account: AppShared.KeychainAccount.localAuthHash(accountID: accountID)
-        )
         let activeAccount = try await h.keychain.getSecret(
             account: AppShared.KeychainAccount.activeAccountID
         )
         r.expectTrue(refresh == nil,
                      "concurrent logout: takeover deletes account refresh token")
-        r.expectTrue(localHash == nil,
-                     "concurrent logout: takeover deletes account local-auth hash")
         r.expectTrue(activeAccount == nil,
                      "concurrent logout: active account marker remains revoked")
     } catch {

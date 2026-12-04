@@ -132,15 +132,14 @@ public actor SendRepository: VaultSendService {
                 try await api.uploadSendFile(accountID: lease.accountID, id: record.id, fileID: file.id,
                                              multipart: upload.url, boundary: upload.boundary)
                 if request.disabled {
-                    result = record
-                } else {
-                    try await check(lease)
-                    var publish = request
-                    publish.file = nil
-                    publish.fileLength = nil
-                    publish.password = nil
-                    result = try await api.updateSend(accountID: lease.accountID, id: record.id, request: publish)
+                    return try await finish(record, base: base, lease: lease)
                 }
+                try await check(lease)
+                var publish = request
+                publish.file = nil
+                publish.fileLength = nil
+                publish.password = nil
+                result = try await api.updateSend(accountID: lease.accountID, id: record.id, request: publish)
             } catch {
                 if await auth.currentSessionLease() == lease {
                     do {

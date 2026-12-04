@@ -26,7 +26,7 @@ final class MacLockedRelaunch {
         let task = Task { [weak self, sleep] in
             defer { if !Task.isCancelled { self?.pending = nil } }
             do { try await sleep(Self.delay) } catch { return }
-            guard !Task.isCancelled, self != nil else { return }
+            guard !Task.isCancelled else { return }
             let valid = await ifStillLocked()
             // Credential activity or a replacement lock may have arrived during validation.
             guard valid, !Task.isCancelled else { return }

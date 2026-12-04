@@ -38,8 +38,8 @@ func checkStandaloneVaultSession(_ runner: inout TestRunner) async {
         runner.expect(await original.auth.session?.accountID, accountID, "standalone session: sign-in uses the canonical account ID")
         let savedSession = try await store.localVaultSession()
         runner.expect(savedSession?.accountID, accountID, "standalone session: the SQL session owns the canonical cache")
-        runner.expectTrue(savedSession?.refreshToken == initialRefresh && savedSession?.localAuthHash.isEmpty == false,
-                          "standalone session: the SQL row contains the refresh secret and local verifier")
+        runner.expectTrue(savedSession?.refreshToken == initialRefresh,
+                          "standalone session: the SQL row contains the refresh secret")
 
         let saved = PlaintextCipher(type: CipherType.secureNote.rawValue, name: "Standalone cache fixture",
                                     notes: "A confirmed record", secureNote: .init())
@@ -300,7 +300,6 @@ private func legacyLocalVaultMarkers(accountID: String) -> [String: Data] {
         AppShared.KeychainAccount.activeAccountID: Data(accountID.utf8),
         AppShared.KeychainAccount.activeSessionID: Data(UUID().uuidString.utf8),
         AppShared.KeychainAccount.refreshToken(accountID: accountID): Data("legacy-fixture-refresh".utf8),
-        AppShared.KeychainAccount.localAuthHash(accountID: accountID): Data("legacy-fixture-verifier".utf8),
         AppShared.KeychainAccount.rememberedDevice(accountID: accountID): Data("legacy-fixture-device".utf8),
     ]
 }

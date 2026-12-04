@@ -40,20 +40,28 @@ extension VaultTransferCodec {
         try checkSize(data)
         let rows = try csvRows(data)
         guard let header = rows.first else { throw VaultTransferError.emptyFile }
-        let keys = header.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        guard Set(keys).count == keys.count else { throw VaultTransferError.invalidFile }
-        let required: Set<String> = switch source {
+        var columns: [String: Int] = Dictionary(minimumCapacity: header.count)
+        for (index, raw) in header.enumerated() {
+            let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard columns.updateValue(index, forKey: key) == nil else { throw VaultTransferError.invalidFile }
+        }
+        let required: [String] = switch source {
         case .bitwarden: ["type", "name", "login_username", "login_password"]
         case .apple: ["title", "url", "username", "password"]
         case .browser: ["name", "url", "username", "password"]
         }
-        guard required.isSubset(of: Set(keys)), !keys.contains("collections") else { throw VaultTransferError.unsupportedFile }
+        guard required.allSatisfy({ columns[$0] != nil }), columns["collections"] == nil else {
+            throw VaultTransferError.unsupportedFile
+        }
         var folderIDs: [String: String] = [:]
         var items: [PlaintextCipher] = []
         for row in rows.dropFirst() {
-            guard row.count == keys.count else { throw VaultTransferError.invalidFile }
-            let values = Dictionary(uniqueKeysWithValues: zip(keys, row))
-            func value(_ key: String) -> String? { values[key].flatMap { $0.isEmpty ? nil : $0 } }
+            guard row.count == header.count else { throw VaultTransferError.invalidFile }
+            func value(_ key: String) -> String? {
+                guard let index = columns[key] else { return nil }
+                let cell = row[index]
+                return cell.isEmpty ? nil : cell
+            }
             if source == .bitwarden {
                 let folderID = value("folder").map { name -> String in
                     let id = folderIDs[name] ?? UUID().uuidString

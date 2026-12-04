@@ -316,7 +316,8 @@ public actor SyncEngine {
             }
             let rowID = row.id
 
-            if op == .create {
+            switch op {
+            case .create:
                 let payload = try decodePayload(row)
                 let request = try payload.cipherRequest(lastKnownRevisionDate: nil)
                 guard try await store.setOutboxIssue(expected: row, issue: .unconfirmedCreate) else { continue }
@@ -325,66 +326,60 @@ public actor SyncEngine {
                 case .pending: throw NetworkingError.serverUnreachable
                 case .issue: conflicts += 1
                 }
-                continue
-            }
 
-            do {
-                switch op {
-                case .create: break
-                case .update:
-                    let payload = try decodePayload(row)
-                    if let existing = try await store.cipher(id: row.entityID, accountID: accountID),
-                       existing.deletedDate != nil || existing.archivedDate != nil {
-                        _ = try await store.setOutboxIssue(expected: row, issue: .updateConflict)
-                        conflicts += 1
-                        continue
+            case .update, .delete:
+                do {
+                    if op == .update {
+                        let payload = try decodePayload(row)
+                        if let existing = try await store.cipher(id: row.entityID, accountID: accountID),
+                           existing.deletedDate != nil || existing.archivedDate != nil {
+                            _ = try await store.setOutboxIssue(expected: row, issue: .updateConflict)
+                            conflicts += 1
+                            continue
+                        }
+                        guard let last = row.lastKnownRevisionDate.flatMap(Self.parseDate) else {
+                            _ = try await store.setOutboxIssue(expected: row, issue: .updateConflict)
+                            conflicts += 1
+                            continue
+                        }
+                        let req = try payload.cipherRequest(lastKnownRevisionDate: last)
+                        let updated = try await api.updateCipher(
+                            accountID: accountID,
+                            id: row.entityID,
+                            req
+                        )
+                        let updatedRow = try Self.makeCipherRow(updated, accountID: accountID)
+                        try await store.finalizeOutboxWrite(
+                            id: rowID,
+                            accountID: accountID,
+                            localEntityID: row.entityID,
+                            serverCipher: updatedRow
+                        )
+                        flushed += 1
+                    } else {
+                        try await api.deleteCipher(accountID: accountID, id: row.entityID)
+                        try? await store.deleteCipher(id: row.entityID, accountID: accountID)
+                        try await store.clearOutbox(id: rowID, accountID: accountID)
+                        flushed += 1
                     }
-                    guard let last = row.lastKnownRevisionDate.flatMap(Self.parseDate) else {
-                        _ = try await store.setOutboxIssue(expected: row, issue: .updateConflict)
+                } catch let NetworkingError.http(status, body) {
+                    if op == .delete && Self.isAlreadyDeleted(status) {
+                        // Server already removed it → desired end state. Clear locally too.
+                        try? await store.deleteCipher(id: row.entityID, accountID: accountID)
+                        try await store.clearOutbox(id: rowID, accountID: accountID)
+                        flushed += 1
+                    } else if Self.isConflict(status) {
+                        _ = try await store.setOutboxIssue(expected: row, issue: op == .delete ? .deleteConflict : .updateConflict)
                         conflicts += 1
-                        continue
+                    } else {
+                        // A non-conflict HTTP error (e.g. 500) is a genuine failure; re-throw
+                        // so the caller can surface it and the row stays queued.
+                        throw NetworkingError.http(status: status, body: body)
                     }
-                    let req = try payload.cipherRequest(lastKnownRevisionDate: last)
-                    let updated = try await api.updateCipher(
-                        accountID: accountID,
-                        id: row.entityID,
-                        req
-                    )
-                    let updatedRow = try Self.makeCipherRow(updated, accountID: accountID)
-                    try await store.finalizeOutboxWrite(
-                        id: rowID,
-                        accountID: accountID,
-                        localEntityID: row.entityID,
-                        serverCipher: updatedRow
-                    )
-                    flushed += 1
-
-                case .delete:
-                    try await api.deleteCipher(accountID: accountID, id: row.entityID)
-                    try? await store.deleteCipher(id: row.entityID, accountID: accountID)
-                    try await store.clearOutbox(id: rowID, accountID: accountID)
-                    flushed += 1
                 }
-            } catch let NetworkingError.http(status, body) {
-                if op == .delete && Self.isAlreadyDeleted(status) {
-                    // Server already removed it → desired end state. Clear locally too.
-                    try? await store.deleteCipher(id: row.entityID, accountID: accountID)
-                    try await store.clearOutbox(id: rowID, accountID: accountID)
-                    flushed += 1
-                } else if Self.isConflict(status) {
-                    _ = try await store.setOutboxIssue(expected: row, issue: op == .delete ? .deleteConflict : .updateConflict)
-                    conflicts += 1
-                } else {
-                    // A non-conflict HTTP error (e.g. 500) is a genuine failure; re-throw
-                    // so the caller can surface it and the row stays queued.
-                    throw NetworkingError.http(status: status, body: body)
-                }
-            } catch NetworkingError.unauthorized {
-                // Token expired mid-flush — stop; the auth layer will refresh and retry.
-                throw NetworkingError.unauthorized
+                // Unauthorized / transport / serverUnreachable / SyncError intentionally
+                // propagate: the row stays queued for retry after refresh or recovery.
             }
-            // Transport / serverUnreachable / SyncError (malformed payload, unknown op,
-            // missing row id) intentionally propagate: the row stays queued for retry.
         }
 
         return FlushOutcome(flushed: flushed, conflicts: conflicts)

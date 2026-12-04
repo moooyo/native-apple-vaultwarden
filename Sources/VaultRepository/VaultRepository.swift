@@ -526,7 +526,7 @@ public actor VaultRepository {
         try await requireUnlockedSyncLease(lease)
         try Task.checkCancellation()
         let snapshot: SyncResponse
-        do { snapshot = try await api.sync(accountID: lease.accountID, excludeDomains: true) }
+        do { snapshot = try await api.syncForCipherKeyUpgrade(accountID: lease.accountID) }
         catch NetworkingError.accountContextChanged { throw RepositoryError.notAuthenticated }
         catch let error as NetworkingError where error.deniesVaultListingAccess { throw RepositoryError.vaultAccessDenied }
         catch { throw RepositoryError.network(error) }
@@ -646,10 +646,7 @@ public actor VaultRepository {
               updated.edit != false, updated.viewPassword != false,
               updated.attachments?.isEmpty != false, updated.collectionIds?.isEmpty != false,
               updated.name == request.name, updated.notes == request.notes else { return false }
-        let decoder = JSONDecoder()
-        let actual = try decoder.decode(BlobRoot.self, from: Data(encodeBlob(updated).utf8))
-        let expected = try decoder.decode(BlobRoot.self, from: Data(encrypted.blobJSON.utf8))
-        return actual.normalizedForKeyUpgrade() == expected.normalizedForKeyUpgrade()
+        return Self.blobRoot(from: updated).normalizedForKeyUpgrade() == encrypted.blob.normalizedForKeyUpgrade()
     }
 
     public func createFolder(name: String, expectedSession: AccountSessionLease? = nil) async throws -> String {
@@ -1045,8 +1042,14 @@ public actor VaultRepository {
         let byEntity = Dictionary(grouping: rows, by: \.entityID)
         var issues: [VaultOutboxIssue] = []
         for operation in rows {
-            guard let flag = operation.issue,
-                  let kind = VaultOutboxIssue.Kind(rawValue: flag.rawValue) else { continue }
+            guard let flag = operation.issue else { continue }
+            let kind: VaultOutboxIssue.Kind = switch flag {
+            case .updateConflict: .updateConflict
+            case .deleteConflict: .deleteConflict
+            case .rejectedCreate: .rejectedCreate
+            case .unconfirmedCreate: .unconfirmedCreate
+            case .accountKeyChanged: .accountKeyChanged
+            }
             let id = operation.id
             let row = try await store.cipher(id: operation.entityID, accountID: lease.accountID)
             let itemName: String?
@@ -1198,24 +1201,58 @@ public actor VaultRepository {
         guard response.droppedCipherErrors.isEmpty else {
             throw RepositoryError.outboxRecoveryUnavailable
         }
-        var duplicates: [Data: [PlaintextCipher.Fido2Credential]] = [:]
+        let targetIDs = Set(try credentials.map { credential -> Data in
+            guard let id = credential.credentialId.flatMap(Self.decodeCredentialID) else {
+                throw RepositoryError.outboxRecoveryUnavailable
+            }
+            return id
+        })
+        func readOptional(_ wire: EncString?, cipherKey: SymmetricCryptoKey?) async throws -> String? {
+            guard let wire else { return nil }
+            return try await decryptField(wire, cipherKey: cipherKey)
+        }
+
+        var duplicates: [Data: [(keyValue: String?, rpId: String?, userHandle: String?)]] = [:]
         for cipher in response.ciphers where cipher.organizationId == nil && cipher.login?.fido2Credentials?.isEmpty == false {
-            let item = try await validatedServerItem(cipher, accountID: accountID).item
-            for credential in item.login?.fido2Credentials ?? [] {
-                guard let id = credential.credentialId.flatMap(Self.decodeCredentialID) else {
+            let cipherKey: SymmetricCryptoKey?
+            do { cipherKey = try await unwrapCipherKey(cipher.key, organizationID: nil) }
+            catch { throw RepositoryError.outboxRecoveryUnavailable }
+            for credential in cipher.login?.fido2Credentials ?? [] {
+                let rawID: String?
+                do { rawID = try await readOptional(credential.credentialId, cipherKey: cipherKey) }
+                catch { throw RepositoryError.outboxRecoveryUnavailable }
+                guard let id = rawID.flatMap(Self.decodeCredentialID) else {
                     throw RepositoryError.outboxRecoveryUnavailable
                 }
-                duplicates[id, default: []].append(credential)
+                guard targetIDs.contains(id) else { continue }
+                do {
+                    duplicates[id, default: []].append((
+                        keyValue: try await readOptional(credential.keyValue, cipherKey: cipherKey),
+                        rpId: try await readOptional(credential.rpId, cipherKey: cipherKey),
+                        userHandle: try await readOptional(credential.userHandle, cipherKey: cipherKey)
+                    ))
+                } catch {
+                    throw RepositoryError.outboxRecoveryUnavailable
+                }
             }
         }
         var otherPendingCredentials = Set<Data>()
         for id in otherPendingIDs {
             guard let row = try await store.cipher(id: id, accountID: accountID),
                   row.type == CipherType.login.rawValue, row.organizationID == nil else { continue }
-            let item = try await decrypt(row, strict: true)
-            otherPendingCredentials.formUnion((item.login?.fido2Credentials ?? []).compactMap {
-                $0.credentialId.flatMap(Self.decodeCredentialID)
-            })
+            guard let blobJSON = row.encBlob,
+                  let blob = try? JSONDecoder().decode(BlobRoot.self, from: Data(blobJSON.utf8)) else {
+                throw RepositoryError.outboxRecoveryUnavailable
+            }
+            guard let fido2 = blob.login?.fido2Credentials, !fido2.isEmpty else { continue }
+            let cipherKey = try await unwrapCipherKey(try parseProtectedCipherKey(row.encCipherKey), organizationID: nil)
+            for credential in fido2 {
+                guard let wire = credential.credentialId else { continue }
+                let raw = try await decryptWire(wire, cipherKey: cipherKey)
+                if let decoded = Self.decodeCredentialID(raw) {
+                    otherPendingCredentials.insert(decoded)
+                }
+            }
         }
         return try credentials.filter { credential in
             guard let id = credential.credentialId.flatMap(Self.decodeCredentialID),
@@ -1290,6 +1327,7 @@ public actor VaultRepository {
         let reprompt: Int
         let nameWire: String
         let notesWire: String?
+        let blob: BlobRoot
         let blobJSON: String
         let protectedCipherKeyWire: String?
 
@@ -1518,7 +1556,7 @@ public actor VaultRepository {
             request: request, type: p.type, folderID: p.folderID,
             organizationID: p.organizationID, favorite: p.favorite,
             reprompt: p.reprompt, nameWire: nameEnc.stringValue, notesWire: notesEnc?.stringValue,
-            blobJSON: blobJSON,
+            blob: blob, blobJSON: blobJSON,
             protectedCipherKeyWire: protectedCipherKey?.stringValue
         )
     }
@@ -1712,7 +1750,7 @@ public actor VaultRepository {
         localCipher: CipherRow,
         issue: OutboxRow.Issue? = nil
     ) async throws {
-        let payload = try Self.outboxPayload(from: encrypted)
+        let payload = Self.outboxPayload(from: encrypted)
         let json: String
         do { json = try payload.encodedJSON() } catch { throw RepositoryError.crypto(error) }
         let row = OutboxDraft(accountID: accountID, opType: op.rawValue,
@@ -1747,9 +1785,7 @@ public actor VaultRepository {
             lastKnownRevisionDate: lastKnown
         )
         try await requireCurrentOperationLease(lease)
-        let payload: OutboxCipherPayload
-        do { payload = try Self.outboxPayload(from: encrypted) }
-        catch { throw RepositoryError.crypto(error) }
+        let payload = Self.outboxPayload(from: encrypted)
         let json: String
         do { json = try payload.encodedJSON() }
         catch { throw RepositoryError.crypto(error) }
@@ -1817,6 +1853,10 @@ public actor VaultRepository {
     private func decryptWire(_ wire: String, cipherKey: SymmetricCryptoKey?) async throws -> String {
         let enc: EncString
         do { enc = try EncString(parsing: wire) } catch { throw RepositoryError.crypto(error) }
+        return try await decryptField(enc, cipherKey: cipherKey)
+    }
+
+    private func decryptField(_ enc: EncString, cipherKey: SymmetricCryptoKey?) async throws -> String {
         do {
             var data = try await keyVault.decrypt(enc, cipherKey: cipherKey)
             defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
@@ -1923,6 +1963,10 @@ public actor VaultRepository {
     /// Encode every server cipher sub-payload as JSON of EncString wire strings. This shape
     /// matches `SyncEngine.BlobPayload`, so a row written by either component is lossless.
     static func encodeBlob(_ cipher: CipherResponse) throws -> String {
+        try blobRoot(from: cipher).json()
+    }
+
+    private static func blobRoot(from cipher: CipherResponse) -> BlobRoot {
         let login = cipher.login.map { l in
             BlobLogin(
                 username: l.username?.stringValue, password: l.password?.stringValue,
@@ -1978,13 +2022,12 @@ public actor VaultRepository {
             BlobField(type: $0.type.rawValue, name: $0.name?.stringValue,
                       value: $0.value?.stringValue, linkedId: $0.linkedId)
         }
-        let root = BlobRoot(login: login, card: card, identity: identity,
-                            secureNote: secureNote, sshKey: sshKey, fields: fields)
-        return try root.json()
+        return BlobRoot(login: login, card: card, identity: identity,
+                        secureNote: secureNote, sshKey: sshKey, fields: fields)
     }
 
     /// Build an `OutboxCipherPayload` from an already-encrypted cipher request.
-    private static func outboxPayload(from encrypted: EncryptedCipher) throws -> OutboxCipherPayload {
+    private static func outboxPayload(from encrypted: EncryptedCipher) -> OutboxCipherPayload {
         let req = encrypted.request
         let login = req.login.map { l in
             OutboxCipherPayload.Login(

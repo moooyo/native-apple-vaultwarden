@@ -8,7 +8,7 @@ public enum PasswordProtectedExportError: Error, Equatable {
 public enum PasswordProtectedExport {
     private static let fileSizeLimit = 32 * 1_024 * 1_024
     private static let exportIterations = 600_000
-    private static let acceptedIterations = KDF.minimumPBKDF2Iterations...2_000_000
+    private static let acceptedIterations = KDF.minimumPBKDF2Iterations...KDF.maximumPBKDF2Iterations
 
     public static func encrypt(_ data: Data, password: String) throws -> Data {
         try validatePassword(password)
@@ -63,11 +63,7 @@ public enum PasswordProtectedExport {
     private static func deriveKey(password: String, salt: String, iterations: Int) throws -> SymmetricCryptoKey {
         var key = try PBKDF2.deriveSHA256(password: Data(password.utf8), salt: Data(salt.utf8),
                                           iterations: iterations, keyLength: 32)
-        defer {
-            key.withUnsafeMutableBytes { buffer in
-                if let address = buffer.baseAddress { memset_s(address, buffer.count, 0, buffer.count) }
-            }
-        }
+        defer { key.withUnsafeMutableBytes(SecureBytes.erase) }
         return KeyStretch.stretchMasterKey(key)
     }
 

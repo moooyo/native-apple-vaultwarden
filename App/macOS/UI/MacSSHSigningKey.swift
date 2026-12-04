@@ -109,9 +109,9 @@ enum MacSSHSigningKey {
     private static func matchingPrivateKey(_ text: String, expected: PublicMaterial) throws -> PrivateMaterial {
         guard text.utf8.count <= maximumPEMSize else { throw Failure.invalidKey }
         let lines = text.split(whereSeparator: \.isNewline)
-        guard lines.count >= 3, let header = lines.first, let footer = lines.last else { throw Failure.invalidKey }
+        guard lines.count >= 3 else { throw Failure.invalidKey }
         let isOpenSSH: Bool
-        switch (header, footer) {
+        switch (lines[0], lines[lines.count - 1]) {
         case ("-----BEGIN OPENSSH PRIVATE KEY-----", "-----END OPENSSH PRIVATE KEY-----"): isOpenSSH = true
         case ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"): isOpenSSH = false
         default: throw Failure.unsupportedKey
@@ -143,10 +143,11 @@ enum MacSSHSigningKey {
         let magic = Data("openssh-key-v1\0".utf8)
         guard try reader.bytes(magic.count) == magic else { throw Failure.invalidKey }
         guard try reader.name() == "none", try reader.name() == "none" else { throw Failure.unsupportedKey }
-        guard try reader.string(maximum: 0).isEmpty, try reader.uint32() == 1 else { throw Failure.invalidKey }
+        _ = try reader.string(maximum: 0)
+        guard try reader.uint32() == 1 else { throw Failure.invalidKey }
         guard try reader.string(maximum: maximumPublicBlobSize) == expected.blob else { throw Failure.mismatchedKey }
         let payload = try reader.string(maximum: maximumPEMSize)
-        guard reader.isEmpty, payload.count >= 8, payload.count % 8 == 0 else { throw Failure.invalidKey }
+        guard reader.isEmpty, payload.count % 8 == 0 else { throw Failure.invalidKey }
         var fields = MacSSHKeyReader(payload)
         let check = try fields.uint32()
         guard try fields.uint32() == check else { throw Failure.invalidKey }
@@ -382,27 +383,34 @@ enum MacSSHSigningKey {
 
         var publicMaterial: PublicMaterial {
             switch self {
-            case .ed25519(let key): .ed25519(key.publicKey.rawRepresentation)
-            case .p256(let key): .ecdsa(.p256, .p256(key.publicKey, key.publicKey.x963Representation))
-            case .p384(let key): .ecdsa(.p384, .p384(key.publicKey, key.publicKey.x963Representation))
-            case .p521(let key): .ecdsa(.p521, .p521(key.publicKey, key.publicKey.x963Representation))
-            case .rsa(let key): .rsa(key.components)
+            case .ed25519(let key):
+                return .ed25519(key.publicKey.rawRepresentation)
+            case .p256(let key):
+                let pub = key.publicKey
+                return .ecdsa(.p256, .p256(pub, pub.x963Representation))
+            case .p384(let key):
+                let pub = key.publicKey
+                return .ecdsa(.p384, .p384(pub, pub.x963Representation))
+            case .p521(let key):
+                let pub = key.publicKey
+                return .ecdsa(.p521, .p521(pub, pub.x963Representation))
+            case .rsa(let key):
+                return .rsa(key.components)
             }
         }
 
         func signature(for data: Data, flags: UInt32) throws -> (String, Data) {
             switch self {
             case .ed25519(let key): return (ed25519Name, try key.signature(for: data))
-            case .p256(let key): return try ecdsaSignature(.p256, key.signature(for: SHA256.hash(data: data)).rawRepresentation)
-            case .p384(let key): return try ecdsaSignature(.p384, key.signature(for: SHA384.hash(data: data)).rawRepresentation)
-            case .p521(let key): return try ecdsaSignature(.p521, key.signature(for: SHA512.hash(data: data)).rawRepresentation)
+            case .p256(let key): return ecdsaSignature(.p256, try key.signature(for: SHA256.hash(data: data)).rawRepresentation)
+            case .p384(let key): return ecdsaSignature(.p384, try key.signature(for: SHA384.hash(data: data)).rawRepresentation)
+            case .p521(let key): return ecdsaSignature(.p521, try key.signature(for: SHA512.hash(data: data)).rawRepresentation)
             case .rsa(let key): return try key.signature(for: data, flags: flags)
             }
         }
 
-        private func ecdsaSignature(_ curve: Curve, _ raw: Data) throws -> (String, Data) {
-            guard raw.count == curve.width * 2 else { throw Failure.signingFailed }
-            return (curve.algorithm, MacSSHKeyEncoding.mpint(raw.prefix(curve.width)) + MacSSHKeyEncoding.mpint(raw.suffix(curve.width)))
+        private func ecdsaSignature(_ curve: Curve, _ raw: Data) -> (String, Data) {
+            (curve.algorithm, MacSSHKeyEncoding.mpint(raw.prefix(curve.width)) + MacSSHKeyEncoding.mpint(raw.suffix(curve.width)))
         }
     }
 }

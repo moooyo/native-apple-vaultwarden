@@ -78,8 +78,7 @@ let package = Package(
             dependencies: ["KeyVault", "CryptoCore"]
         ),
         .target(
-            name: "Generators",
-            dependencies: ["CryptoCore"]
+            name: "Generators"
         ),
         .executableTarget(
             name: "GeneratorsTests",

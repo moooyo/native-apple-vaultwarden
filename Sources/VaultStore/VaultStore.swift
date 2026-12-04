@@ -19,7 +19,7 @@ package enum SendCacheUpdate {
 /// caller-supplied values, so the store is not susceptible to SQL injection.
 public actor VaultStore {
     private static let maximumLocalBiometricEnvelopeSize: Int64 = 8_192
-    private let db: OpaquePointer
+    private nonisolated(unsafe) let db: OpaquePointer
 
     /// Opens (creating if needed) the database at `databaseURL`, applies its SQLCipher
     /// key, verifies that the key can read the database, enables WAL, and creates the
@@ -46,6 +46,10 @@ public actor VaultStore {
             sqlite3_close(handle)
             throw error
         }
+    }
+
+    deinit {
+        sqlite3_close(db)
     }
 
     /// Applies the raw Keychain-supplied key and forces a page read so an incorrect key
@@ -117,7 +121,6 @@ public actor VaultStore {
             try bindText(stmt, 9, row.encPrivateKey)
             try step(stmt)
             sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
         }
     }
 
@@ -153,7 +156,7 @@ public actor VaultStore {
 
     package func localVaultSession() throws -> LocalVaultSession? {
         let statement = try prepare("""
-        SELECT account_id, session_id, local_auth_hash, refresh_token
+        SELECT account_id, session_id, refresh_token
         FROM local_vault_session WHERE singleton=1;
         """)
         defer { sqlite3_finalize(statement) }
@@ -161,12 +164,11 @@ public actor VaultStore {
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
         guard let accountID = try localVaultTextColumn(statement, 0),
-              let rawID = try localVaultTextColumn(statement, 1), let id = UUID(uuidString: rawID),
-              let localAuthHash = try localVaultTextColumn(statement, 2) else {
+              let rawID = try localVaultTextColumn(statement, 1), let id = UUID(uuidString: rawID) else {
             throw VaultStoreError.stepFailed("Invalid standalone session record")
         }
-        return LocalVaultSession(accountID: accountID, id: id, localAuthHash: localAuthHash,
-                                 refreshToken: try localVaultTextColumn(statement, 3))
+        return LocalVaultSession(accountID: accountID, id: id,
+                                 refreshToken: try localVaultTextColumn(statement, 2))
     }
 
     package func installLocalVaultSession(_ session: LocalVaultSession, rememberedDevice: String?, account: AccountRow? = nil) throws {
@@ -181,17 +183,16 @@ public actor VaultStore {
         try transaction {
             if let account { try upsertAccountsInCurrentTransaction([account]) }
             let statement = try prepare("""
-            INSERT INTO local_vault_session (singleton, account_id, session_id, local_auth_hash, refresh_token)
-            VALUES (1,?1,?2,?3,?4)
+            INSERT INTO local_vault_session (singleton, account_id, session_id, refresh_token)
+            VALUES (1,?1,?2,?3)
             ON CONFLICT(singleton) DO UPDATE SET account_id=excluded.account_id,
-                session_id=excluded.session_id, local_auth_hash=excluded.local_auth_hash,
-                refresh_token=excluded.refresh_token, biometric_envelope=NULL;
+                session_id=excluded.session_id, refresh_token=excluded.refresh_token,
+                biometric_envelope=NULL;
             """)
             defer { sqlite3_finalize(statement) }
             try bindText(statement, 1, session.accountID)
             try bindText(statement, 2, session.id.uuidString)
-            try bindText(statement, 3, session.localAuthHash)
-            try bindText(statement, 4, session.refreshToken)
+            try bindText(statement, 3, session.refreshToken)
             try step(statement)
 
             if let rememberedDevice {
@@ -362,7 +363,6 @@ public actor VaultStore {
             try bindText(stmt, 17, row.archivedDate)
             try step(stmt)
             sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
         }
     }
 
@@ -459,7 +459,6 @@ public actor VaultStore {
                 try bindText(stmt, 4, entry.publicKey)
                 try step(stmt)
                 sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
             }
         }
     }
@@ -620,7 +619,6 @@ public actor VaultStore {
                 try bindOptionalInt(stmt, 5, row.matchType)
                 try step(stmt)
                 sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
             }
         }
     }
@@ -671,7 +669,6 @@ public actor VaultStore {
                 try bindText(stmt, 4, row.revisionDate)
                 try step(stmt)
                 sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
             }
         }
     }
@@ -922,7 +919,6 @@ public actor VaultStore {
                 try bindText(insert, 3, blob)
                 try step(insert)
                 sqlite3_reset(insert)
-                sqlite3_clear_bindings(insert)
             }
             try advanceSendCache(accountID: accountID, complete: update == .mutation ? nil : update == .completeListing)
             applied = previous + 1
@@ -1022,6 +1018,19 @@ public actor VaultStore {
         try bindText(stmt, 7, op.issue?.rawValue)
         try step(stmt)
         return sqlite3_last_insert_rowid(db)
+    }
+
+    package func hasUnblockedOutbox(accountID: String) throws -> Bool {
+        let stmt = try prepare("""
+        SELECT 1 FROM outbox WHERE account_id=?1 AND issue IS NULL LIMIT 1;
+        """)
+        defer { sqlite3_finalize(stmt) }
+        try bindText(stmt, 1, accountID)
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw VaultStoreError.stepFailed(lastErrorMessage())
+        }
     }
 
     /// Whether an entity already has durable work waiting. Repository mutations use this
@@ -1359,12 +1368,16 @@ public actor VaultStore {
     }
 
     public func clearOutbox(id: Int64, accountID: String) throws {
+        try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
+        if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
+    }
+
+    private func deleteOutboxInCurrentTransaction(id: Int64, accountID: String) throws {
         let stmt = try prepare("DELETE FROM outbox WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
         try bindInt(stmt, 1, id)
         try bindText(stmt, 2, accountID)
         try step(stmt)
-        if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
 
     package func parkOutboxForChangedAccountKey(accountID: String) throws {
@@ -1463,7 +1476,7 @@ public actor VaultStore {
             if let newOutboxID { try bindInt(receipt, 3, newOutboxID) }
             else if sqlite3_bind_null(receipt, 3) != SQLITE_OK { throw VaultStoreError.stepFailed(lastErrorMessage()) }
             try step(receipt)
-            try clearOutbox(id: operationID, accountID: accountID)
+            try deleteOutboxInCurrentTransaction(id: operationID, accountID: accountID)
         }
     }
 
@@ -1707,74 +1720,83 @@ public actor VaultStore {
         operation: OutboxDraft,
         coalesceExistingEntity: Bool
     ) throws -> Bool {
-        let insertReceipt = try prepare("""
-        INSERT INTO passkey_import_receipt (id, account_id, completed)
-        VALUES (?1, ?2, 0) ON CONFLICT(account_id, id) DO NOTHING;
-        """)
-        defer { sqlite3_finalize(insertReceipt) }
-        try bindText(insertReceipt, 1, receiptID)
-        try bindText(insertReceipt, 2, accountID)
-        try step(insertReceipt)
-
-        let receipt = try prepare("""
-        SELECT outbox_id, completed
-        FROM passkey_import_receipt WHERE id=?1 AND account_id=?2;
-        """)
-        defer { sqlite3_finalize(receipt) }
-        try bindText(receipt, 1, receiptID)
-        try bindText(receipt, 2, accountID)
-        guard sqlite3_step(receipt) == SQLITE_ROW else {
-            throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
-        }
-        if sqlite3_column_int64(receipt, 1) != 0 { return false }
-
-        if sqlite3_column_type(receipt, 0) != SQLITE_NULL {
-            let outboxID = sqlite3_column_int64(receipt, 0)
-            let linked = try prepare("""
-            SELECT account_id, op_type, entity_type, entity_id, issue
-            FROM outbox WHERE id=?1;
+        let inserted: Bool
+        do {
+            let insertReceipt = try prepare("""
+            INSERT INTO passkey_import_receipt (id, account_id, completed)
+            VALUES (?1, ?2, 0) ON CONFLICT(account_id, id) DO NOTHING RETURNING id;
             """)
-            defer { sqlite3_finalize(linked) }
-            try bindInt(linked, 1, outboxID)
-            guard sqlite3_step(linked) == SQLITE_ROW,
-                  textColumn(linked, 0) == accountID else {
-                throw VaultStoreError.stepFailed("passkey import outbox link mismatch")
+            defer { sqlite3_finalize(insertReceipt) }
+            try bindText(insertReceipt, 1, receiptID)
+            try bindText(insertReceipt, 2, accountID)
+            switch sqlite3_step(insertReceipt) {
+            case SQLITE_ROW: inserted = true
+            case SQLITE_DONE: inserted = false
+            default: throw VaultStoreError.stepFailed(lastErrorMessage())
             }
-            guard sqlite3_column_type(linked, 4) == SQLITE_NULL else {
-                throw VaultStoreError.stepFailed("resolve the pending outbox issue before importing a passkey")
+        }
+
+        if !inserted {
+            let receipt = try prepare("""
+            SELECT outbox_id, completed
+            FROM passkey_import_receipt WHERE id=?1 AND account_id=?2;
+            """)
+            defer { sqlite3_finalize(receipt) }
+            try bindText(receipt, 1, receiptID)
+            try bindText(receipt, 2, accountID)
+            guard sqlite3_step(receipt) == SQLITE_ROW else {
+                throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
             }
-            let tupleMatches = textColumn(linked, 1) == operation.opType
-                && textColumn(linked, 2) == operation.entityType
-                && textColumn(linked, 3) == operation.entityID
-            if !tupleMatches {
-                guard coalesceExistingEntity else {
+            if sqlite3_column_int64(receipt, 1) != 0 { return false }
+
+            if sqlite3_column_type(receipt, 0) != SQLITE_NULL {
+                let outboxID = sqlite3_column_int64(receipt, 0)
+                let linked = try prepare("""
+                SELECT account_id, op_type, entity_type, entity_id, issue
+                FROM outbox WHERE id=?1;
+                """)
+                defer { sqlite3_finalize(linked) }
+                try bindInt(linked, 1, outboxID)
+                guard sqlite3_step(linked) == SQLITE_ROW,
+                      textColumn(linked, 0) == accountID else {
                     throw VaultStoreError.stepFailed("passkey import outbox link mismatch")
                 }
-                let destinationRows = try outboxRows(accountID: accountID, entityType: operation.entityType,
-                                                     entityID: operation.entityID)
-                guard destinationRows.allSatisfy({ $0.issue == nil }) else {
+                guard sqlite3_column_type(linked, 4) == SQLITE_NULL else {
                     throw VaultStoreError.stepFailed("resolve the pending outbox issue before importing a passkey")
                 }
-                // Recover a pre-fix pending receipt whose selected target disappeared.
-                // The still-pending linked row is rewritten to the deterministic fallback
-                // create in the same transaction as its local row + completion bit.
-                let rewrite = try prepare("""
-                UPDATE outbox
-                SET op_type=?1, entity_type=?2, entity_id=?3,
-                    payload_json=?4, last_known_revision_date=?5
-                WHERE id=?6 AND account_id=?7;
-                """)
-                defer { sqlite3_finalize(rewrite) }
-                try bindText(rewrite, 1, operation.opType)
-                try bindText(rewrite, 2, operation.entityType)
-                try bindText(rewrite, 3, operation.entityID)
-                try bindText(rewrite, 4, operation.payloadJSON)
-                try bindText(rewrite, 5, operation.lastKnownRevisionDate)
-                try bindInt(rewrite, 6, outboxID)
-                try bindText(rewrite, 7, accountID)
-                try step(rewrite)
+                let tupleMatches = textColumn(linked, 1) == operation.opType
+                    && textColumn(linked, 2) == operation.entityType
+                    && textColumn(linked, 3) == operation.entityID
+                if !tupleMatches {
+                    guard coalesceExistingEntity else {
+                        throw VaultStoreError.stepFailed("passkey import outbox link mismatch")
+                    }
+                    let destinationRows = try outboxRows(accountID: accountID, entityType: operation.entityType,
+                                                         entityID: operation.entityID)
+                    guard destinationRows.allSatisfy({ $0.issue == nil }) else {
+                        throw VaultStoreError.stepFailed("resolve the pending outbox issue before importing a passkey")
+                    }
+                    // Recover a pre-fix pending receipt whose selected target disappeared.
+                    // The still-pending linked row is rewritten to the deterministic fallback
+                    // create in the same transaction as its local row + completion bit.
+                    let rewrite = try prepare("""
+                    UPDATE outbox
+                    SET op_type=?1, entity_type=?2, entity_id=?3,
+                        payload_json=?4, last_known_revision_date=?5
+                    WHERE id=?6 AND account_id=?7;
+                    """)
+                    defer { sqlite3_finalize(rewrite) }
+                    try bindText(rewrite, 1, operation.opType)
+                    try bindText(rewrite, 2, operation.entityType)
+                    try bindText(rewrite, 3, operation.entityID)
+                    try bindText(rewrite, 4, operation.payloadJSON)
+                    try bindText(rewrite, 5, operation.lastKnownRevisionDate)
+                    try bindInt(rewrite, 6, outboxID)
+                    try bindText(rewrite, 7, accountID)
+                    try step(rewrite)
+                }
+                return true
             }
-            return true
         }
 
         if coalesceExistingEntity {
@@ -1990,7 +2012,6 @@ public actor VaultStore {
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL,
-            local_auth_hash TEXT NOT NULL,
             refresh_token TEXT,
             biometric_envelope BLOB
         );

@@ -80,18 +80,19 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
 public enum KeyStretch {
     /// HKDF-Expand (RFC 5869, no extract step) with SHA-256. PRK is used directly.
     public static func hkdfExpand(prk: [UInt8], info: String, length: Int) -> [UInt8] {
-        let key = SymmetricKey(data: prk)
-        let okm = HKDF<SHA256>.expand(pseudoRandomKey: key,
-                                      info: Data(info.utf8),
-                                      outputByteCount: length)
-        return okm.withUnsafeBytes { Array($0) }
+        expand(SymmetricKey(data: prk), info: info, length: length).withUnsafeBytes { Array($0) }
     }
 
     /// Bitwarden stretched master key: HKDF-Expand("enc") || HKDF-Expand("mac").
     public static func stretchMasterKey(_ masterKey: [UInt8]) -> SymmetricCryptoKey {
         let key = SymmetricKey(data: masterKey)
-        let enc = HKDF<SHA256>.expand(pseudoRandomKey: key, info: Data("enc".utf8), outputByteCount: 32)
-        let mac = HKDF<SHA256>.expand(pseudoRandomKey: key, info: Data("mac".utf8), outputByteCount: 32)
-        return SymmetricCryptoKey(encryptionKey: enc, authenticationKey: mac)
+        return SymmetricCryptoKey(
+            encryptionKey: expand(key, info: "enc", length: 32),
+            authenticationKey: expand(key, info: "mac", length: 32)
+        )
+    }
+
+    private static func expand(_ prk: SymmetricKey, info: String, length: Int) -> SymmetricKey {
+        HKDF<SHA256>.expand(pseudoRandomKey: prk, info: Data(info.utf8), outputByteCount: length)
     }
 }

@@ -30,11 +30,11 @@ public enum KDF {
 
     public enum HashPurpose: Int {
         case serverAuthorization = 1   // sent to server (OAuth `password` field)
-        case localAuthorization = 2    // persisted for offline unlock verification
     }
 
     /// base64(PBKDF2-HMAC-SHA256(payload = masterKey, salt = password, iterations = purpose.rawValue)).
-    public static func masterPasswordHash(masterKey: [UInt8], password: String, purpose: HashPurpose) throws -> String {
+    public static func masterPasswordHash(masterKey: [UInt8], password: String,
+                                          purpose: HashPurpose = .serverAuthorization) throws -> String {
         let out = try PBKDF2.deriveSHA256(password: Data(masterKey),
                                           salt: Data(password.utf8),
                                           iterations: purpose.rawValue, keyLength: 32)

@@ -332,8 +332,7 @@ public actor APIClient {
         } catch let NetworkingError.http(status, body) where status == 400 {
             // A 400 whose body carries TwoFactorProviders2 is the 2FA challenge,
             // not a real error. Anything else (bad credentials, etc.) re-throws.
-            if let data = body.data(using: .utf8),
-               let providers = TwoFactorProviders(errorResponseData: data) {
+            if let providers = TwoFactorProviders(errorResponseData: Data(body.utf8)) {
                 return .twoFactorRequired(providers)
             }
             throw NetworkingError.http(status: status, body: body)
@@ -402,6 +401,15 @@ public actor APIClient {
     }
 
     public func sync(accountID: String, excludeDomains: Bool) async throws -> SyncResponse {
+        try await sync(accountID: accountID, excludeDomains: excludeDomains, collectUpgradeMetadata: false)
+    }
+
+    public func syncForCipherKeyUpgrade(accountID: String) async throws -> SyncResponse {
+        try await sync(accountID: accountID, excludeDomains: true, collectUpgradeMetadata: true)
+    }
+
+    private func sync(accountID: String, excludeDomains: Bool,
+                      collectUpgradeMetadata: Bool) async throws -> SyncResponse {
         let lease = try accountLease(for: accountID)
         var components = URLComponents(url: environment.apiURL(path: "sync"),
                                        resolvingAgainstBaseURL: false)!
@@ -409,7 +417,14 @@ public actor APIClient {
                                               value: excludeDomains ? "true" : "false")]
         var request = authedRequest(url: components.url!, method: "GET")
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let response = try await sendDecoding(request, as: SyncResponse.self)
+        let response: SyncResponse
+        if collectUpgradeMetadata {
+            let (data, _) = try await perform(request)
+            do { response = try VaultJSON.decoder(collectUpgradeMetadata: true).decode(SyncResponse.self, from: data) }
+            catch { throw NetworkingError.decoding("\(error)") }
+        } else {
+            response = try await sendDecoding(request, as: SyncResponse.self)
+        }
         try requireAccountLease(lease)
         let userID = response.profile.id
         activeServerUserID = userID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : userID
@@ -780,13 +795,21 @@ public actor APIClient {
                                         codeQuery: String? = nil, deviceIdentifier: String? = nil,
                                         requestEmail: String? = nil, body: Data? = nil) async throws -> Data {
         try Task.checkCancellation()
-        guard HTTPOrigin(server.apiBase) == HTTPOrigin(server.base),
-              var components = URLComponents(url: path.reduce(server.apiBase, { $0.appendingPathComponent($1) }),
-                                             resolvingAgainstBaseURL: false) else {
+        guard HTTPOrigin(server.apiBase) == HTTPOrigin(server.base) else {
             throw TransportDestinationPolicy.denied
         }
-        if let codeQuery { components.queryItems = [URLQueryItem(name: "code", value: codeQuery)] }
-        guard let url = components.url else { throw TransportDestinationPolicy.denied }
+        let endpoint = path.reduce(server.apiBase) { $0.appendingPathComponent($1) }
+        let url: URL
+        if let codeQuery {
+            guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+                throw TransportDestinationPolicy.denied
+            }
+            components.queryItems = [URLQueryItem(name: "code", value: codeQuery)]
+            guard let withQuery = components.url else { throw TransportDestinationPolicy.denied }
+            url = withQuery
+        } else {
+            url = endpoint
+        }
         var request = baseRequest(url: url, method: method.rawValue)
         if let deviceIdentifier { request.setValue(deviceIdentifier, forHTTPHeaderField: "X-Device-Identifier") }
         if let requestEmail { request.setValue(requestEmail, forHTTPHeaderField: "X-Request-Email") }

@@ -56,21 +56,22 @@ public struct VaultHealthReport: Equatable, Sendable {
     package static func analyze(_ ciphers: [PlaintextCipher]) throws -> Self {
         func password(at index: Int) -> String { ciphers[index].login?.password ?? "" }
 
-        var candidates: [Int] = []
+        var candidates: [(index: Int, id: String)] = []
         for index in ciphers.indices {
             try Task.checkCancellation()
             let cipher = ciphers[index]
             guard cipher.type == CipherType.login.rawValue, cipher.organizationID == nil,
                   cipher.deletedDate == nil, cipher.archivedDate == nil,
-                  cipher.id?.isEmpty == false, !password(at: index).isEmpty else { continue }
-            candidates.append(index)
+                  let id = cipher.id, !id.isEmpty,
+                  let secret = cipher.login?.password, !secret.isEmpty else { continue }
+            candidates.append((index, id))
         }
 
         // Sort indices into the existing snapshot rather than copying passwords or creating
         // reusable fingerprints. Swift String equality would conflate canonically equivalent bytes.
         try candidates.sort { lhs, rhs in
             try Task.checkCancellation()
-            return password(at: lhs).utf8.lexicographicallyPrecedes(password(at: rhs).utf8)
+            return password(at: lhs.index).utf8.lexicographicallyPrecedes(password(at: rhs.index).utf8)
         }
 
         var findings: [Finding] = []
@@ -79,10 +80,10 @@ public struct VaultHealthReport: Equatable, Sendable {
         var start = 0
         while start < candidates.count {
             try Task.checkCancellation()
-            let value = password(at: candidates[start])
+            let value = password(at: candidates[start].index)
             let bytes = value.utf8
             var end = start + 1
-            while end < candidates.count, bytes.elementsEqual(password(at: candidates[end]).utf8) {
+            while end < candidates.count, bytes.elementsEqual(password(at: candidates[end].index).utf8) {
                 try Task.checkCancellation()
                 end += 1
             }
@@ -91,12 +92,10 @@ public struct VaultHealthReport: Equatable, Sendable {
             if !reasons.isEmpty { weakCount += count }
             if count > 1 { reusedCount += count }
             if !reasons.isEmpty || count > 1 {
-                for index in candidates[start..<end] {
+                for candidate in candidates[start..<end] {
                     try Task.checkCancellation()
-                    let item = ciphers[index]
-                    if let id = item.id {
-                        findings.append(Finding(id: id, name: item.name, weaknesses: reasons, reuseCount: count))
-                    }
+                    findings.append(Finding(id: candidate.id, name: ciphers[candidate.index].name,
+                                            weaknesses: reasons, reuseCount: count))
                 }
             }
             start = end

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import AppShared
+import Networking
 
 public enum SettingsPreference {
     public static let showsMenuBar = "openvault.mac.showMenuBarExtra"
@@ -50,25 +51,11 @@ public final class SettingsModel {
     }
 
     public var serverHost: String? {
-        validatedServerURL?.host(percentEncoded: false)
+        ServerEnvironment(string: serverURL)?.base.host(percentEncoded: false)
     }
 
     /// Whether the entered server URL is well-formed enough to use.
     public var isServerURLValid: Bool {
-        validatedServerURL != nil
-    }
-
-    private var validatedServerURL: URL? {
-        let trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false,
-              url.user == nil,
-              url.password == nil,
-              url.query == nil,
-              url.fragment == nil else {
-            return nil
-        }
-        return url
+        ServerEnvironment(string: serverURL) != nil
     }
 }

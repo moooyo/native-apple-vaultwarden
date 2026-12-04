@@ -284,7 +284,8 @@ private struct SecurityKeyEnrollment: Encodable {
 private struct EmptyJSONObject: Decodable, Sendable {}
 
 private struct TwoFactorAuthenticatorResult: Decodable, Sendable {
-    let authenticator: VerifiedTwoFactorAuthenticator.Authenticator
+    struct State: Decodable, Sendable { let enabled: Bool }
+    let authenticator: State
 }
 
 private struct TwoFactorKeysResult: Decodable, Sendable {
@@ -415,7 +416,7 @@ extension APIClient {
                 id: id, name: name, deviceResponse: credential, userVerificationToken: verified.userVerificationToken
             )
         )
-        guard result.webAuthn.isConsistent, result.webAuthn.enabled,
+        guard result.webAuthn.isConsistent,
               Set(result.webAuthn.keys.map(\.id)) == Set(verified.keys.map(\.id) + [id]) else {
             throw Self.invalidTwoFactorResponse
         }

@@ -209,6 +209,7 @@ public actor EmergencyAccessRepository {
     }
 
     public func viewIndex(for contact: EmergencyAccessContact, lease: AccountSessionLease) async throws -> EmergencyAccessViewIndex {
+        guard Self.canView(contact) else { throw EmergencyAccessError.actionUnavailable }
         let response = try await fetchView(contact, lease: lease)
         return try await withGrantorKey(response, lease: lease) { key in
             var items: [EmergencyAccessItemSummary] = []
@@ -256,7 +257,6 @@ public actor EmergencyAccessRepository {
     }
 
     private func fetchView(_ contact: EmergencyAccessContact, lease: AccountSessionLease) async throws -> EmergencyAccessViewResponse {
-        guard Self.canView(contact) else { throw EmergencyAccessError.actionUnavailable }
         let context = try await context(for: lease)
         try await requireUnchanged(contact, context: context)
         let response: EmergencyAccessViewResponse = try await json(.post, Self.path(contact.id, "view"), context)
@@ -330,7 +330,6 @@ public actor EmergencyAccessRepository {
     }
 
     private static func itemDetails(id: UUID, cipher: CipherResponse, key: SymmetricCryptoKey) throws -> EmergencyAccessItemDetails {
-        let summary = try itemSummary(id: id, cipher: cipher, key: key)
         var fields: [EmergencyAccessItemDetails.Field] = []
         func append(_ values: [(String, EncString?)]) throws {
             for (label, encrypted) in values {
@@ -363,14 +362,15 @@ public actor EmergencyAccessRepository {
         case .unknown:
             throw EmergencyAccessError.unsupportedItem
         }
+        let name = try text(cipher.name, key: key)
         try append([("Notes", cipher.notes)])
         for field in cipher.fields ?? [] {
             guard let value = field.value else { continue }
             // Custom field labels are encrypted data too; never reinterpret them as URL or Markdown.
-            let name = try field.name.map { try text($0, key: key) } ?? "Custom field"
-            fields.append(.init(label: name, value: try text(value, key: key)))
+            let label = try field.name.map { try text($0, key: key) } ?? "Custom field"
+            fields.append(.init(label: label, value: try text(value, key: key)))
         }
-        return EmergencyAccessItemDetails(name: summary.name, fields: fields)
+        return EmergencyAccessItemDetails(name: name, fields: fields)
     }
 
     private func contacts(_ direction: EmergencyAccessDirection, context: Context) async throws -> [EmergencyAccessContact] {
@@ -503,11 +503,11 @@ package enum EmergencyAccessCryptography {
 
     package static func wrap(_ key: SymmetricCryptoKey, spki: Data) throws -> EncString {
         try withPublicRSAKey(spki) { publicKey in
-            let algorithm = SecKeyAlgorithm.rsaEncryptionOAEPSHA1
-            guard SecKeyIsAlgorithmSupported(publicKey, .encrypt, algorithm) else { throw EmergencyAccessError.unsupportedKey }
             return try key.withCombinedBytes { bytes in
-                guard let raw = noCopyCFData(bytes), let wrapped = SecKeyCreateEncryptedData(publicKey, algorithm, raw, nil),
-                      CFDataGetLength(wrapped) == 256 else { throw EmergencyAccessError.unsupportedKey }
+                guard let raw = noCopyCFData(bytes),
+                      let wrapped = SecKeyCreateEncryptedData(publicKey, .rsaEncryptionOAEPSHA1, raw, nil) else {
+                    throw EmergencyAccessError.unsupportedKey
+                }
                 return EncString(type: .rsa2048_OaepSha1_B64, iv: nil, ciphertext: wrapped as Data, mac: nil)
             }
         }
@@ -528,16 +528,17 @@ package enum EmergencyAccessCryptography {
             let pkcs1 = try sequence.read(0x04)
             guard sequence.isAtEnd else { throw EmergencyAccessError.unsupportedKey }
             let privateKey = try importRSA(pkcs1, keyClass: kSecAttrKeyClassPrivate)
-            guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, algorithm),
-                  let raw = SecKeyCreateDecryptedData(privateKey, algorithm, key.ciphertext as CFData, nil),
-                  CFDataGetLength(raw) == 64, let pointer = CFDataGetBytePtr(raw) else {
+            guard let raw = SecKeyCreateDecryptedData(privateKey, algorithm, key.ciphertext as CFData, nil),
+                  let pointer = CFDataGetBytePtr(raw) else {
                 throw EmergencyAccessError.unsupportedKey
             }
             return try withExtendedLifetime(raw) {
                 // The Security result is immutable. Copy directly to the owned secure key
                 // while it is alive; do not materialize a separate Swift plaintext buffer.
-                let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: 64, deallocator: .none)
-                return try SymmetricCryptoKey(combined: data)
+                let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer),
+                                count: CFDataGetLength(raw), deallocator: .none)
+                do { return try SymmetricCryptoKey(combined: data) }
+                catch { throw EmergencyAccessError.unsupportedKey }
             }
         }
     }

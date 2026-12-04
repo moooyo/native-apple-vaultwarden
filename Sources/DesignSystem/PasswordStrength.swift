@@ -37,7 +37,13 @@ public enum PasswordStrength: Int, Equatable, Sendable, CaseIterable {
 
     /// Map a raw zxcvbn-style score (0–4) directly. Out-of-range values clamp.
     public static func level(forRawScore raw: Int) -> PasswordStrength {
-        PasswordStrength(rawValue: min(max(raw, 0), 4)) ?? .veryWeak
+        switch raw {
+        case ...0: .veryWeak
+        case 1: .weak
+        case 2: .fair
+        case 3: .good
+        default: .strong
+        }
     }
 
     public static func estimate(_ password: String) -> PasswordStrength {

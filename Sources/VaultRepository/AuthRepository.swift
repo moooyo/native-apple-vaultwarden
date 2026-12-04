@@ -33,12 +33,15 @@ public actor AuthRepository {
     private let autoFillAccess: AutoFillAccessGate?
     private let onUnlockInvalidated: @Sendable () async -> Void
 
+    private struct PublishedSession: Sendable {
+        let session: AccountSession
+        let protectedUserKey: EncString
+    }
+    private var publishedSession: PublishedSession?
+
     /// The active session after a successful login (account id, email, KDF iters,
     /// protected user key). `nil` until login succeeds / after `logout`.
-    public private(set) var session: AccountSession? {
-        didSet { if session == nil { sessionProtectedUserKey = nil } }
-    }
-    private var sessionProtectedUserKey: EncString?
+    public var session: AccountSession? { publishedSession?.session }
     private var needsNewLogin = false
 
     public func requiresNewLogin() -> Bool { needsNewLogin }
@@ -70,19 +73,36 @@ public actor AuthRepository {
     private var keychainBiometricPrompt: (id: UUID, task: Task<SymmetricCryptoKey, Error>)?
     private var localBiometricPolicyChange: UInt64?
 
+    private enum LoginInput: Sendable {
+        case password(String)
+        case device(DeviceLoginGrant)
+    }
+
     /// In-flight login state retained between the first `login` and a `submitTwoFactor`
     /// retry: the credentials + derived hashes so the retry doesn't re-run the KDF.
     private struct PendingLogin: Sendable {
+        enum Mode: Sendable {
+            case password(wrappingKey: SymmetricCryptoKey, serverHash: String)
+            case device(DeviceLoginGrant)
+        }
+
         let attemptID: UUID
         let email: String
-        let wrappingKey: SymmetricCryptoKey?
         let iterations: Int
-        let serverHash: String?
-        let localHash: String?
-        let approvedDevice: DeviceLoginGrant?
+        let mode: Mode
         /// The server that produced the prelogin/KDF parameters. A 2FA retry must use
         /// this exact environment; switching servers mid-challenge is rejected.
         let server: ServerEnvironment
+
+        var wrappingKey: SymmetricCryptoKey? {
+            if case .password(let key, _) = mode { return key }
+            return nil
+        }
+
+        var approvedDevice: DeviceLoginGrant? {
+            if case .device(let grant) = mode { return grant }
+            return nil
+        }
     }
     private var pending: PendingLogin? {
         didSet {
@@ -172,7 +192,7 @@ public actor AuthRepository {
     public func login(email: String, password: String, server: ServerEnvironment,
                       enableBiometrics: Bool = false,
                       reservedIntent: UInt64? = nil) async throws -> LoginResult {
-        try await startLogin(email: email, password: password, server: server, approvedDevice: nil,
+        try await startLogin(email: email, input: .password(password), server: server,
                              enableBiometrics: enableBiometrics, reservedIntent: reservedIntent)
     }
 
@@ -181,12 +201,12 @@ public actor AuthRepository {
         guard session == nil, !isTransitioningAuthentication, currentLoginAttemptID == nil else {
             throw RepositoryError.notAuthenticated
         }
-        return try await startLogin(email: email, password: nil, server: server, approvedDevice: grant,
+        return try await startLogin(email: email, input: .device(grant), server: server,
                                     enableBiometrics: false, reservedIntent: nil)
     }
 
-    private func startLogin(email: String, password: String?, server: ServerEnvironment,
-                            approvedDevice: DeviceLoginGrant?, enableBiometrics: Bool,
+    private func startLogin(email: String, input: LoginInput, server: ServerEnvironment,
+                            enableBiometrics: Bool,
                             reservedIntent: UInt64?) async throws -> LoginResult {
         guard !isLocking else {
             if let reservedIntent,
@@ -231,7 +251,7 @@ public actor AuthRepository {
             // environment as part of this operation.
             pending = nil
             offeredWebAuthn = nil
-            session = nil
+            publishedSession = nil
             sessionAuthenticationContextID = nil
             advanceSessionGeneration()
             // Withdraw the published account at the start of the transition. A failed or
@@ -263,25 +283,22 @@ public actor AuthRepository {
 
             let pending: PendingLogin
             do {
-                if let password {
+                let mode: PendingLogin.Mode
+                switch input {
+                case .password(let password):
                     var masterKey = try KDF.deriveMasterKey(password: password, email: normalizedEmail,
-                                                           iterations: prelogin.kdfIterations)
+                                                            iterations: prelogin.kdfIterations)
                     defer { masterKey.withUnsafeMutableBytes(SecureBytes.erase) }
-                    pending = PendingLogin(
-                        attemptID: attemptID, email: normalizedEmail, wrappingKey: KeyStretch.stretchMasterKey(masterKey),
-                        iterations: prelogin.kdfIterations,
-                        serverHash: try KDF.masterPasswordHash(masterKey: masterKey, password: password, purpose: .serverAuthorization),
-                        localHash: try KDF.masterPasswordHash(masterKey: masterKey, password: password, purpose: .localAuthorization),
-                        approvedDevice: nil, server: server
+                    mode = .password(
+                        wrappingKey: KeyStretch.stretchMasterKey(masterKey),
+                        serverHash: try KDF.masterPasswordHash(masterKey: masterKey, password: password, purpose: .serverAuthorization)
                     )
-                } else if let approvedDevice {
+                case .device(let approvedDevice):
                     try KDF.validatePBKDF2Iterations(prelogin.kdfIterations)
-                    pending = PendingLogin(attemptID: attemptID, email: normalizedEmail, wrappingKey: nil,
-                                           iterations: prelogin.kdfIterations, serverHash: nil, localHash: nil,
-                                           approvedDevice: approvedDevice, server: server)
-                } else {
-                    throw RepositoryError.authenticationFailed
+                    mode = .device(approvedDevice)
                 }
+                pending = PendingLogin(attemptID: attemptID, email: normalizedEmail,
+                                       iterations: prelogin.kdfIterations, mode: mode, server: server)
             } catch {
                 throw RepositoryError.crypto(error)
             }
@@ -397,14 +414,15 @@ public actor AuthRepository {
                               enableBiometrics: Bool) async throws -> LoginResult {
         let result: TokenResult
         do {
-            if let approvedDevice = pending.approvedDevice {
+            switch pending.mode {
+            case .device(let approvedDevice):
                 try approvedDevice.checkExpiry()
                 result = try await api.deviceLoginToken(email: pending.email, accessCode: approvedDevice.accessCode,
                     requestID: approvedDevice.requestID, twoFactor: twoFactor, server: pending.server)
-            } else if let serverHash = pending.serverHash {
+            case .password(_, let serverHash):
                 result = try await api.token(email: pending.email, passwordHash: serverHash,
                                              twoFactor: twoFactor, server: pending.server)
-            } else { throw RepositoryError.authenticationFailed }
+            }
         } catch NetworkingError.unauthorized {
             throw RepositoryError.authenticationFailed
         } catch NetworkingError.http(status: 400, body: _) {
@@ -493,13 +511,14 @@ public actor AuthRepository {
     }
 
     private func sendEmail(for pending: PendingLogin) async throws {
-        if let device = pending.approvedDevice {
+        switch pending.mode {
+        case .device(let device):
             try device.checkExpiry()
             try await api.sendDeviceLoginEmailCode(email: pending.email, accessCode: device.accessCode,
-                                                  requestID: device.requestID, server: pending.server)
-        } else if let serverHash = pending.serverHash {
+                                                   requestID: device.requestID, server: pending.server)
+        case .password(_, let serverHash):
             try await api.sendEmailLoginCode(email: pending.email, masterPasswordHash: serverHash, server: pending.server)
-        } else { throw RepositoryError.authenticationFailed }
+        }
     }
 
     public func requestPasswordHint(email: String, server: ServerEnvironment) async throws {
@@ -531,7 +550,8 @@ public actor AuthRepository {
         // (needed to SE-wrap it for biometric unlock), then unlock the KeyVault directly.
         let userKey: SymmetricCryptoKey
         do {
-            if let device = pending.approvedDevice {
+            switch pending.mode {
+            case .device(let device):
                 try device.checkExpiry()
                 guard tokenResponse.kdf == 0, tokenResponse.kdfIterations == pending.iterations,
                       let privateKey = tokenResponse.privateKey else { throw RepositoryError.authenticationFailed }
@@ -539,9 +559,9 @@ public actor AuthRepository {
                 defer { verified.withUnsafeMutableBytes(SecureBytes.erase) }
                 guard !verified.isEmpty else { throw RepositoryError.authenticationFailed }
                 userKey = device.userKey
-            } else if let wrappingKey = pending.wrappingKey {
+            case .password(let wrappingKey, _):
                 userKey = try Self.unwrapUserKey(protectedKey, using: wrappingKey)
-            } else { throw RepositoryError.authenticationFailed }
+            }
         } catch { throw RepositoryError.authenticationFailed }
         let accountID = Self.accountID(server: pending.server, email: pending.email)
         completingAccountID = accountID
@@ -569,7 +589,6 @@ public actor AuthRepository {
                                                 pending: pending, accountID: accountID)
             try Task.checkCancellation()
             let localRecord = LocalVaultSession(accountID: accountID, id: pending.attemptID,
-                                                localAuthHash: pending.localHash ?? "",
                                                 refreshToken: tokenResponse.refreshToken)
             do {
                 try await store.installLocalVaultSession(localRecord, rememberedDevice: rememberedToken,
@@ -621,18 +640,6 @@ public actor AuthRepository {
             }
             try requireCurrentLoginAttempt(pending.attemptID)
         }
-        do {
-            // No offline password proof exists after a device grant. An empty sentinel
-            // selects authenticated key unwrapping instead of reusing an older proof.
-            try await keychain.setSecret(
-                Data((pending.localHash ?? "").utf8),
-                account: AppShared.KeychainAccount.localAuthHash(accountID: accountID),
-                biometryGated: false
-            )
-        } catch {
-            canPublishActiveAccount = false
-        }
-        try requireCurrentLoginAttempt(pending.attemptID)
         if canPublishActiveAccount {
             do {
                 try await keychain.setSecret(
@@ -720,13 +727,15 @@ public actor AuthRepository {
     private func publishLogin(_ pending: PendingLogin, accountID: String, protectedKey: EncString) {
         needsNewLogin = false
         sessionAuthenticationContextID = pending.attemptID
-        sessionProtectedUserKey = protectedKey
-        session = AccountSession(
-            accountID: accountID,
-            email: pending.email,
-            serverURL: pending.server.base.absoluteString,
-            kdfIterations: pending.iterations,
-            protectedUserKey: protectedKey.stringValue
+        publishedSession = PublishedSession(
+            session: AccountSession(
+                accountID: accountID,
+                email: pending.email,
+                serverURL: pending.server.base.absoluteString,
+                kdfIterations: pending.iterations,
+                protectedUserKey: protectedKey.stringValue
+            ),
+            protectedUserKey: protectedKey
         )
         #if os(macOS)
         sessionPublishedAt = .now
@@ -847,13 +856,15 @@ public actor AuthRepository {
         try requireRestoreLease(generation: restoreGeneration)
         advanceSessionGeneration()
         sessionAuthenticationContextID = authenticationContextID
-        sessionProtectedUserKey = parsedProtectedKey
-        session = AccountSession(
-            accountID: accountID,
-            email: email,
-            serverURL: server.base.absoluteString,
-            kdfIterations: iterations,
-            protectedUserKey: protectedUserKey
+        publishedSession = PublishedSession(
+            session: AccountSession(
+                accountID: accountID,
+                email: email,
+                serverURL: server.base.absoluteString,
+                kdfIterations: iterations,
+                protectedUserKey: protectedUserKey
+            ),
+            protectedUserKey: parsedProtectedKey
         )
         #if os(macOS)
         sessionPublishedAt = .now
@@ -910,53 +921,29 @@ public actor AuthRepository {
                                              checkAuthorization: (@Sendable () throws -> Void)?) async throws {
         try checkAuthorization?()
         guard !isLocking, !isTransitioningAuthentication,
-              let session else { throw RepositoryError.notAuthenticated }
+              let published = publishedSession else { throw RepositoryError.notAuthenticated }
+        let session = published.session
         let expectedGeneration = sessionGeneration
-        let protectedKey: EncString
         var masterKey: [UInt8]
         do {
-            protectedKey = try sessionProtectedUserKey ?? EncString(parsing: session.protectedUserKey)
             masterKey = try KDF.deriveMasterKey(password: password, email: session.email, iterations: session.kdfIterations)
         } catch { throw RepositoryError.crypto(error) }
         defer { masterKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        do {
-            let storedHash: String?
-            if usesLocalSessionStore {
-                storedHash = try await requireLocalSession(accountID: session.accountID).localAuthHash
-            } else if let data = try? await keychain.getSecret(
-                account: AppShared.KeychainAccount.localAuthHash(accountID: session.accountID)
-            ) {
-                guard let existingHash = String(data: data, encoding: .utf8) else {
-                    throw RepositoryError.authenticationFailed
-                }
-                storedHash = existingHash
-            } else {
-                storedHash = nil
+        if usesLocalSessionStore {
+            do {
+                _ = try await requireLocalSession(accountID: session.accountID)
+            } catch let error as RepositoryError {
+                throw error
+            } catch {
+                throw RepositoryError.authenticationFailed
             }
-            if let storedHash, !storedHash.isEmpty {
-                try requireCurrentSession(
-                    accountID: session.accountID,
-                    generation: expectedGeneration
-                )
-                let candidate = try KDF.masterPasswordHash(
-                    masterKey: masterKey,
-                    password: password,
-                    purpose: .localAuthorization
-                )
-                guard Self.constantTimeEqual(storedHash, candidate) else {
-                    throw RepositoryError.authenticationFailed
-                }
-            }
-        } catch let error as RepositoryError {
-            throw error
-        } catch {
-            throw RepositoryError.authenticationFailed
+            try requireCurrentSession(accountID: session.accountID, generation: expectedGeneration)
         }
 
         let userKey: SymmetricCryptoKey
         do {
-            userKey = try Self.decryptUserKey(masterKey: masterKey, protectedKey: protectedKey)
+            userKey = try Self.decryptUserKey(masterKey: masterKey, protectedKey: published.protectedUserKey)
         } catch {
             throw RepositoryError.authenticationFailed
         }
@@ -1605,12 +1592,11 @@ public actor AuthRepository {
     }
 
     private func deriveVerifiedMasterKey(for lease: AccountSessionLease, password: String) async throws -> [UInt8] {
-        guard await unlockedSessionLease() == lease, let session else { throw RepositoryError.locked }
+        guard await unlockedSessionLease() == lease, let published = publishedSession else { throw RepositoryError.locked }
         do {
-            let protected = try sessionProtectedUserKey ?? EncString(parsing: session.protectedUserKey)
-            var key = try KDF.deriveMasterKey(password: password, email: session.email, iterations: session.kdfIterations)
+            var key = try KDF.deriveMasterKey(password: password, email: published.session.email, iterations: published.session.kdfIterations)
             do {
-                _ = try Self.decryptUserKey(masterKey: key, protectedKey: protected)
+                _ = try Self.decryptUserKey(masterKey: key, protectedKey: published.protectedUserKey)
             } catch {
                 key.withUnsafeMutableBytes(SecureBytes.erase)
                 throw error
@@ -1667,7 +1653,7 @@ public actor AuthRepository {
         // Revoke login/session ownership before the first suspension. Any in-flight login
         // commit or refresh observes this marker and cannot republish state after logout.
         if !usesLocalSessionStore && !verifySharedRevocation {
-            session = nil
+            publishedSession = nil
             sessionAuthenticationContextID = nil
         }
         pending = nil
@@ -1733,7 +1719,7 @@ public actor AuthRepository {
             return false
         }
 
-        session = nil
+        publishedSession = nil
         sessionAuthenticationContextID = nil
         if let cleanupLease, let contextID = cleanupLease.authenticationContextID {
             await api.clearAccountContext(accountID: cleanupLease.accountID, contextID: contextID)
@@ -1785,10 +1771,6 @@ public actor AuthRepository {
                 account: AppShared.KeychainAccount.refreshToken(accountID: accountID)
             )
             guard authenticationIntentGeneration == logoutIntent else { return }
-            await keychain.deleteSecret(
-                account: AppShared.KeychainAccount.localAuthHash(accountID: accountID)
-            )
-            guard authenticationIntentGeneration == logoutIntent else { return }
         }
         await keychain.deleteSecret(account: AppShared.KeychainAccount.biometricAccountID)
         guard authenticationIntentGeneration == logoutIntent else { return }
@@ -1822,7 +1804,7 @@ public actor AuthRepository {
         }
         guard authenticationIntentGeneration == intent else { return false }
         if removed {
-            session = nil
+            publishedSession = nil
             sessionAuthenticationContextID = nil
         } else {
             if let cleanupLease, let contextID = cleanupLease.authenticationContextID {
@@ -1876,10 +1858,6 @@ public actor AuthRepository {
         guard isCurrentLoginAttempt(pending.attemptID) else { return }
         await keychain.deleteSecret(
             account: AppShared.KeychainAccount.refreshToken(accountID: accountID)
-        )
-        guard isCurrentLoginAttempt(pending.attemptID) else { return }
-        await keychain.deleteSecret(
-            account: AppShared.KeychainAccount.localAuthHash(accountID: accountID)
         )
         guard isCurrentLoginAttempt(pending.attemptID) else { return }
         await keyVault.lock()
@@ -2023,15 +2001,6 @@ public actor AuthRepository {
         guard let wrappingKey, let protected = try? EncString(parsing: previousKey),
               let previous = try? unwrapUserKey(protected, using: wrappingKey) else { return false }
         return previous == current
-    }
-
-    private static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
-        let left = Array(lhs.utf8)
-        let right = Array(rhs.utf8)
-        guard left.count == right.count else { return false }
-        var difference: UInt8 = 0
-        for index in left.indices { difference |= left[index] ^ right[index] }
-        return difference == 0
     }
 }
 

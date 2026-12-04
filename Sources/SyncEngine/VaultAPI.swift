@@ -14,6 +14,7 @@ import Networking
 public protocol VaultAPI: Sendable {
     /// `GET /api/sync`.
     func sync(accountID: String, excludeDomains: Bool) async throws -> SyncResponse
+    func syncForCipherKeyUpgrade(accountID: String) async throws -> SyncResponse
     /// `POST /api/ciphers`.
     func createCipher(accountID: String, _ req: CipherRequest) async throws -> CipherResponse
     /// `PUT /api/ciphers/{id}`.
@@ -26,4 +27,10 @@ public protocol VaultAPI: Sendable {
     func createFolder(accountID: String, _ req: FolderRequest) async throws -> FolderResponse
     func updateFolder(accountID: String, id: String, _ req: FolderRequest) async throws -> FolderResponse
     func deleteFolder(accountID: String, id: String) async throws
+}
+
+public extension VaultAPI {
+    func syncForCipherKeyUpgrade(accountID: String) async throws -> SyncResponse {
+        try await sync(accountID: accountID, excludeDomains: true)
+    }
 }

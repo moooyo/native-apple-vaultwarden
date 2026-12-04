@@ -54,13 +54,15 @@ package final class DeviceLoginKey: Sendable, CustomStringConvertible, CustomRef
             guard let key = privateKey else { throw CryptoError.decryptionFailed }
             // SHA-1 is part of the RSA-OAEP type 4 wire format, not a password hash.
             guard let decrypted = SecKeyCreateDecryptedData(key, .rsaEncryptionOAEPSHA1, encryptedKey.ciphertext as CFData, nil),
-                  CFDataGetLength(decrypted) == 64, let pointer = CFDataGetBytePtr(decrypted) else {
+                  let pointer = CFDataGetBytePtr(decrypted) else {
                 throw DeviceLoginError.invalidWrappedKey
             }
             let userKey = try withExtendedLifetime(decrypted) {
                 // Borrow Security's immutable bytes until they are copied to the owned secure key.
-                let bytes = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: 64, deallocator: .none)
-                return try SymmetricCryptoKey(combined: bytes)
+                let bytes = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer),
+                                 count: CFDataGetLength(decrypted), deallocator: .none)
+                do { return try SymmetricCryptoKey(combined: bytes) }
+                catch { throw DeviceLoginError.invalidWrappedKey }
             }
             privateKey = nil
             return userKey

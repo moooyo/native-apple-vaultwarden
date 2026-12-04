@@ -35,16 +35,6 @@ func checkKDF(_ r: inout TestRunner) {
         r.expectTrue(false, "KDF.masterPasswordHash server threw: \(error)")
     }
 
-    // test_localAuthHash_goldenVector
-    do {
-        let mk = try KDF.deriveMasterKey(password: password, email: email, iterations: iters)
-        let hash = try KDF.masterPasswordHash(masterKey: mk, password: password, purpose: .localAuthorization)
-        r.expect(hash, "TX2MDMqyhAyYAET/GN1etxjUsD/22fWXWT9YOkktUA4=",
-                 "KDF.masterPasswordHash localAuthorization golden vector")
-    } catch {
-        r.expectTrue(false, "KDF.masterPasswordHash local threw: \(error)")
-    }
-
     for invalid in [Int.min, -1, 0, 4_999] {
         r.expectThrowsError(CryptoError.insufficientKdfParameters, "KDF rejects \(invalid) iterations below the minimum") {
             _ = try KDF.deriveMasterKey(password: password, email: email, iterations: invalid)

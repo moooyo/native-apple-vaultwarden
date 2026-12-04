@@ -18,12 +18,19 @@ import Foundation
 ///   silently decodes as nil and nothing catches it.
 public enum VaultJSON {
     public static func decoder() -> JSONDecoder {
+        decoder(collectUpgradeMetadata: false)
+    }
+
+    package static func decoder(collectUpgradeMetadata: Bool) -> JSONDecoder {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .custom { keys in
             let last = keys.last!
             return AnyCodingKey(stringValue: last.stringValue.lowercasedFirstScalarFold())
         }
         d.dateDecodingStrategy = .iso8601WithFractionalSeconds
+        if collectUpgradeMetadata {
+            d.userInfo[SyncResponse.collectUpgradeMetadataKey] = true
+        }
         return d
     }
 

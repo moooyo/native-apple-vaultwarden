@@ -49,10 +49,6 @@ public enum AppShared {
             "tessera.refresh-token|\(accountID)"
         }
 
-        public static func localAuthHash(accountID: String) -> String {
-            "tessera.local-auth-hash|\(accountID)"
-        }
-
         public static func rememberedDevice(accountID: String) -> String {
             "openvault.remembered-device|\(accountID)"
         }
@@ -111,7 +107,6 @@ public enum CredentialRecordIdentifier {
                   user: expectedUser
               ),
               let cipherData = decodeBase64URL(String(parts[2])),
-              !cipherData.isEmpty,
               let cipherID = String(data: cipherData, encoding: .utf8),
               !cipherID.isEmpty else {
             return nil

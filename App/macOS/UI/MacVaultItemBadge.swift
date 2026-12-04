@@ -31,9 +31,8 @@ final class MacWebsiteIcons {
         guard isActive, images[location] == nil, await sessionIsCurrent(), isActive, !Task.isCancelled else { return }
         guard let image = await loadIcon(location), isActive, !Task.isCancelled,
               await sessionIsCurrent(), isActive, !Task.isCancelled, images[location] == nil else { return }
-        if order.count == 128, let oldest = order.first {
-            order.removeFirst()
-            images.removeValue(forKey: oldest)
+        if order.count == 128 {
+            images.removeValue(forKey: order.removeFirst())
         }
         order.append(location)
         images[location] = image

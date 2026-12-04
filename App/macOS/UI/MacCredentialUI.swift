@@ -236,7 +236,7 @@ struct MacCredentialSlot: View {
             .buttonBorderShape(.circle)
             .controlSize(.small)
             .frame(width: 28, height: 28)
-            .disabled((password.isEmpty && progress == .idle) || progress != .idle)
+            .disabled(password.isEmpty || progress != .idle)
             .accessibilityLabel(submitLabel)
             .accessibilityIdentifier("\(identifier).submit")
         }

@@ -92,12 +92,14 @@ struct HandoffQueueFiles: Sendable {
 
     func writeMarker(_ marker: Data, named name: String) throws {
         try requireLiveDirectory()
-        let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let temp = ".tmp.\(UUID().uuidString.lowercased())"
+        let fd = openat(directory, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PasskeyHandoffError.storageUnavailable }
-        var committed = false
+        var closed = false
+        var published = false
         defer {
-            Darwin.close(fd)
-            if !committed { _ = unlinkat(directory, name, 0) }
+            if !closed { Darwin.close(fd) }
+            if !published { _ = unlinkat(directory, temp, 0) }
         }
         guard fchmod(fd, 0o600) == 0 else { throw PasskeyHandoffError.storageUnavailable }
         let written = marker.withUnsafeBytes { buffer -> Int in
@@ -111,13 +113,19 @@ struct HandoffQueueFiles: Sendable {
             return total
         }
         guard written == marker.count else { throw PasskeyHandoffError.storageUnavailable }
+        Darwin.close(fd)
+        closed = true
         #if os(iOS)
         try? FileManager.default.setAttributes(
             [.protectionKey: FileProtectionType.complete],
-            ofItemAtPath: url.appendingPathComponent(name).path
+            ofItemAtPath: url.appendingPathComponent(temp).path
         )
         #endif
-        committed = true
+        try requireLiveDirectory()
+        guard renameatx_np(directory, temp, directory, name, UInt32(RENAME_EXCL)) == 0 else {
+            throw PasskeyHandoffError.storageUnavailable
+        }
+        published = true
     }
 
     func promote(_ staging: String, to ready: String) throws {

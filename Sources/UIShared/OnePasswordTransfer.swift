@@ -7,7 +7,8 @@ public enum OnePasswordTransfer {
         do {
             let payload = try OnePasswordArchive.payload(data)
             let document = try JSONDecoder().decode(Document.self, from: payload)
-            guard document.accounts.count == 1, let account = document.accounts.first else { throw VaultTransferError.unsupportedFile }
+            guard document.accounts.count == 1 else { throw VaultTransferError.unsupportedFile }
+            let account = document.accounts[0]
             var folders: [PlaintextFolder] = []
             var items: [PlaintextCipher] = []
             for vault in account.vaults {
@@ -60,7 +61,7 @@ public enum OnePasswordTransfer {
             else { append(password, named: "Password", secret: true, to: &cipher) }
         }
         for section in item.details.sections ?? [] {
-            for field in section.fields ?? [] { try apply(field, section: section.title ?? "", to: &cipher) }
+            for field in section.fields ?? [] { apply(field, section: section.title ?? "", to: &cipher) }
         }
         for entry in item.details.passwordHistory ?? [] {
             append(entry.value, named: "Previous password (\(entry.time))", secret: true, to: &cipher)
@@ -68,7 +69,7 @@ public enum OnePasswordTransfer {
         return cipher
     }
 
-    private static func apply(_ field: SectionField, section: String, to cipher: inout PlaintextCipher) throws {
+    private static func apply(_ field: SectionField, section: String, to cipher: inout PlaintextCipher) {
         let name = [section, field.title?.isEmpty == false ? field.title : field.id]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " / ")
         let label = name.isEmpty ? "Field" : name
@@ -200,7 +201,9 @@ private struct FieldValue: Decodable {
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: AnyKey.self)
-        guard container.allKeys.count == 1, let key = container.allKeys.first else { throw VaultTransferError.unsupportedItem }
+        let keys = container.allKeys
+        guard keys.count == 1 else { throw VaultTransferError.unsupportedItem }
+        let key = keys[0]
         kind = key.stringValue
         switch kind {
         case "string", "concealed", "phone", "menu", "gender", "url", "totp", "creditCardType", "creditCardNumber":

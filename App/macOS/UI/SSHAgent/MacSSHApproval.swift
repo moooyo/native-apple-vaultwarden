@@ -170,11 +170,13 @@ final class MacSSHApprovalPanelModel {
         decide(nil)
     }
 
-    func complete(approved: Bool) {
-        guard approved, phase == .authorizing, !isDismissing else { dismiss(); return }
+    @discardableResult
+    func complete(approved: Bool) -> Bool {
+        guard approved, phase == .authorizing, !isDismissing else { dismiss(); return false }
         phase = .approved
         showsPassword = false
         announce(macSSHAgentText("Approved"))
+        return true
     }
 
     func dismiss() {

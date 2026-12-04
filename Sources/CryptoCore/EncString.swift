@@ -26,7 +26,7 @@ public struct EncString: Equatable, Sendable {
             // An empty component is structurally invalid: `Data(base64Encoded: "")`
             // succeeds with empty Data, which would let "2.|ct|mac" or "2.iv|ct|"
             // parse, so reject zero-length components explicitly.
-            guard !s.isEmpty, let d = Data(base64Encoded: s), !d.isEmpty else {
+            guard let d = Data(base64Encoded: s), !d.isEmpty else {
                 throw CryptoError.invalidEncString
             }
             return d

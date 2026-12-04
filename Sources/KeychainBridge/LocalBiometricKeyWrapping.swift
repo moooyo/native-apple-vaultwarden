@@ -215,8 +215,7 @@ package struct LocalBiometricEnvelope: Sendable {
         let sealed = try userKey.withCombinedBytes { bytes in
             try AES.GCM.seal(bytes, using: key, authenticating: context)
         }
-        guard let combined = sealed.combined else { throw KeychainError.invalidUserKey }
-        return header + combined
+        return header + Data(sealed.nonce) + sealed.ciphertext + sealed.tag
     }
 
     package func open(secret: SharedSecret, binding: Data) throws -> SymmetricCryptoKey {

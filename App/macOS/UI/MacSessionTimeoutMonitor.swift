@@ -196,7 +196,8 @@ final class MacSessionTimeoutMonitor: NSObject {
         let now = now()
         let policy = settings.policy(for: lease.accountID)
         if let remaining = inactivity.timeRemaining(for: policy, at: now), remaining <= .zero,
-           request(.appInactivity, for: lease) { return false }
+           let action = policy.action(for: .appInactivity),
+           request(action, for: lease) { return false }
         inactivity.recordInput(at: now)
         if policy.appInactivityDuration != nil, timer == nil { evaluateAndSchedule() }
         return true
@@ -234,7 +235,9 @@ final class MacSessionTimeoutMonitor: NSObject {
         let next: Duration
         if let remaining = inactivity.timeRemaining(for: policy, at: now()) {
             if remaining <= .zero {
-                request(.appInactivity, for: lease)
+                if let action = policy.action(for: .appInactivity) {
+                    request(action, for: lease)
+                }
                 return
             }
             next = remaining
@@ -273,7 +276,14 @@ final class MacSessionTimeoutMonitor: NSObject {
     @discardableResult
     private func request(_ trigger: MacSessionTimeoutTrigger, for lease: AccountSessionLease,
                          systemEventAt: ContinuousClock.Instant? = nil) -> Bool {
-        guard pending == nil, let action = settings.policy(for: lease.accountID).action(for: trigger) else { return false }
+        guard let action = settings.policy(for: lease.accountID).action(for: trigger) else { return false }
+        return request(action, for: lease, systemEventAt: systemEventAt)
+    }
+
+    @discardableResult
+    private func request(_ action: MacSessionTimeoutAction, for lease: AccountSessionLease,
+                         systemEventAt: ContinuousClock.Instant? = nil) -> Bool {
+        guard pending == nil else { return false }
         timer?.cancel()
         timer = nil
         pending = Task { [weak self, apply] in

@@ -53,7 +53,7 @@ struct MacRelaunchHelper {
         guard queue >= 0 else { return false }
         defer { close(queue) }
 
-        var registration = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT),
+        var registration = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD),
                                   fflags: NOTE_EXIT, data: 0, udata: nil)
         if kevent(queue, &registration, 1, nil, 0, nil) == -1 {
             // The only safe registration failure is when the old process is already gone.

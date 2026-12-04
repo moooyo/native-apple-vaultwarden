@@ -67,10 +67,7 @@ public struct SystemSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     }
 
     public func deleteKey(tag: String, accessGroup: String) {
-        var query = baseKeyQuery(tag: tag, accessGroup: accessGroup, returnRef: false)
-        query.removeValue(forKey: kSecReturnAttributes as String)
-        query.removeValue(forKey: kSecMatchLimit as String)
-        SecItemDelete(query as CFDictionary)
+        SecItemDelete(keyMatchQuery(tag: tag, accessGroup: accessGroup) as CFDictionary)
     }
 
     // MARK: - ECIES wrap / unwrap
@@ -145,13 +142,17 @@ public struct SystemSecureEnclaveKeyStore: SecureEnclaveKeyStore {
 
     // MARK: - Private helpers
 
-    private func baseKeyQuery(tag: String, accessGroup: String, returnRef: Bool) -> [String: Any] {
-        var query: [String: Any] = [
+    private func keyMatchQuery(tag: String, accessGroup: String) -> [String: Any] {
+        [
             kSecClass as String: kSecClassKey,
             kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrApplicationTag as String: Data(tag.utf8),
             kSecAttrAccessGroup as String: accessGroup,
         ]
+    }
+
+    private func baseKeyQuery(tag: String, accessGroup: String, returnRef: Bool) -> [String: Any] {
+        var query = keyMatchQuery(tag: tag, accessGroup: accessGroup)
         if returnRef {
             query[kSecReturnRef as String] = true
         } else {

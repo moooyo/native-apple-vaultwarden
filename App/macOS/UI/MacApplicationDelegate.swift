@@ -19,9 +19,8 @@ final class MacApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        guard let application = notification.object as? NSApplication else { return }
         let theme = defaults.string(forKey: OpenVaultPreferenceKey.theme).flatMap(OpenVaultTheme.init(rawValue:)) ?? .system
-        MacAppAppearance.apply(theme, to: application)
+        MacAppAppearance.apply(theme, to: NSApplication.shared)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

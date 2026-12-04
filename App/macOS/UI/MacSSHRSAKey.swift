@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -124,18 +125,21 @@ struct MacSSHRSAKey {
     func signature(for data: Data, flags: UInt32) throws -> (String, Data) {
         let format: String
         let algorithm: SecKeyAlgorithm
+        let digest: Data
         switch flags {
         case 2, 6:
             format = "rsa-sha2-256"
-            algorithm = .rsaSignatureMessagePKCS1v15SHA256
+            algorithm = .rsaSignatureDigestPKCS1v15SHA256
+            digest = Data(SHA256.hash(data: data))
         case 4:
             format = "rsa-sha2-512"
-            algorithm = .rsaSignatureMessagePKCS1v15SHA512
+            algorithm = .rsaSignatureDigestPKCS1v15SHA512
+            digest = Data(SHA512.hash(data: data))
         default: throw MacSSHSigningKey.Failure.unsupportedFlags
         }
-        guard let signature = SecKeyCreateSignature(key, algorithm, data as CFData, nil) as Data?,
+        guard let signature = SecKeyCreateSignature(key, algorithm, digest as CFData, nil) as Data?,
               signature.count == components.modulus.count,
-              SecKeyVerifySignature(verificationKey, algorithm, data as CFData, signature as CFData, nil) else {
+              SecKeyVerifySignature(verificationKey, algorithm, digest as CFData, signature as CFData, nil) else {
             throw MacSSHSigningKey.Failure.signingFailed
         }
         return (format, signature)

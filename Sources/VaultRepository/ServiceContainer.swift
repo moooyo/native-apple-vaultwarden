@@ -69,11 +69,12 @@ public final class ServiceContainer: Sendable {
             mutationCoordinator: mutationCoordinator,
             accountLease: { await authRepository.currentSessionLease() },
             prepareSyncAuthentication: { lease in
-                try await authRepository.ensureAccessToken(for: lease)
-                if try await store.outboxForFlush(accountID: lease.accountID).contains(where: { $0.issue == nil }) {
+                if try await store.hasUnblockedOutbox(accountID: lease.accountID) {
                     let context = try await authRepository.accountActionContext(for: lease)
                     let key = try await apiClient.currentProtectedAccountKey(accountID: lease.accountID, contextID: context)
                     try await authRepository.checkRemoteAccountKey(key, for: lease)
+                } else {
+                    try await authRepository.ensureAccessToken(for: lease)
                 }
             },
             accountUnlockChanged: { lease in _ = await authRepository.revokeChangedAccount(for: lease) },

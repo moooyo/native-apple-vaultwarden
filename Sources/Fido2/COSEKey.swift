@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Encodes a P-256 public key as a COSE_Key map (RFC 8152) for WebAuthn
@@ -15,7 +16,16 @@ public enum COSEKey {
         let base = point.startIndex
         let x = point.subdata(in: point.index(base, offsetBy: 1)..<point.index(base, offsetBy: 33))
         let y = point.subdata(in: point.index(base, offsetBy: 33)..<point.index(base, offsetBy: 65))
-        return CBOR.map([
+        return encode(x: x, y: y)
+    }
+
+    static func encode(publicKey: P256.Signing.PublicKey) -> Data {
+        let raw = publicKey.rawRepresentation
+        return encode(x: raw.prefix(32), y: raw.suffix(32))
+    }
+
+    private static func encode(x: Data, y: Data) -> Data {
+        CBOR.map([
             (.int(1), .int(2)),    // kty: EC2
             (.int(3), .int(-7)),   // alg: ES256
             (.int(-1), .int(1)),   // crv: P-256

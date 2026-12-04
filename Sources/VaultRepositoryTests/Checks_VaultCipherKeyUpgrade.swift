@@ -54,7 +54,7 @@ private func upgradeSyncResponse(_ ciphers: [[String: Any]], accountKey: EncStri
     var profile: [String: Any] = ["Id": "profile-1", "Email": Fixtures.email, "Organizations": []]
     if let accountKey { profile["Key"] = accountKey.stringValue }
     let data = try JSONSerialization.data(withJSONObject: ["Profile": profile, "Folders": [], "Ciphers": ciphers])
-    return try VaultJSON.decoder().decode(SyncResponse.self, from: data)
+    return try VaultJSON.decoder(collectUpgradeMetadata: true).decode(SyncResponse.self, from: data)
 }
 
 private func checkLegacyCipherKeyUpgradePreservesFields(_ r: inout TestRunner) async {
