@@ -40,8 +40,6 @@ package struct CipherKeyUpgradeMetadata: Sendable {
 
         let root = try decoder.container(keyedBy: AnyCodingKey.self)
         guard Self.hasOnly(root, Self.envelope), try Self.emptyArrayOrAbsent(root, "passwordhistory") else { return nil }
-        if let object = try root.decodeIfPresent(String.self, forKey: Self.key("object")),
-           !["cipher", "cipherdetails", "cipherminidetails"].contains(object.lowercased()) { return nil }
 
         let subtype: String
         let allowed: Set<String>

@@ -48,7 +48,7 @@ enum MacSSHSigningKey {
         let parts = trimmed.split(maxSplits: 2, whereSeparator: \.isWhitespace)
         guard !trimmed.contains(where: \.isNewline), parts.count >= 2,
               parts[1].utf8.count <= ((maximumPublicBlobSize + 2) / 3) * 4,
-              let blob = Data(base64Encoded: String(parts[1])), blob.count <= maximumPublicBlobSize else {
+              let blob = Data(base64Encoded: String(parts[1])) else {
             throw Failure.invalidKey
         }
         let material = try parsePublicBlob(blob)
@@ -74,8 +74,8 @@ enum MacSSHSigningKey {
             guard let curve = Curve(algorithm: format) else { throw Failure.unsupportedKey }
             guard try reader.name() == curve.rawValue else { throw Failure.mismatchedKey }
             let point = try reader.string(maximum: curve.width * 2 + 1)
-            try curve.validate(point: point)
-            material = .ecdsa(curve, point)
+            let key = try curve.publicKey(point: point)
+            material = .ecdsa(curve, key)
         }
         guard reader.isEmpty else { throw Failure.invalidKey }
         return material
@@ -92,21 +92,14 @@ enum MacSSHSigningKey {
             case let .ed25519(bytes):
                 guard algorithm == key.format, raw.count == 64 else { return false }
                 return try Curve25519.Signing.PublicKey(rawRepresentation: bytes).isValidSignature(raw, for: session)
-            case let .ecdsa(curve, point):
+            case let .ecdsa(curve, verifiedKey):
                 guard algorithm == key.format else { return false }
                 var pair = MacSSHKeyReader(raw)
                 let r = try pair.mpint(maximum: curve.width)
                 let s = try pair.mpint(maximum: curve.width)
                 guard pair.isEmpty else { return false }
                 let padded = Data(count: curve.width - r.count) + r + Data(count: curve.width - s.count) + s
-                switch curve {
-                case .p256: return try P256.Signing.PublicKey(x963Representation: point)
-                    .isValidSignature(P256.Signing.ECDSASignature(rawRepresentation: padded), for: SHA256.hash(data: session))
-                case .p384: return try P384.Signing.PublicKey(x963Representation: point)
-                    .isValidSignature(P384.Signing.ECDSASignature(rawRepresentation: padded), for: SHA384.hash(data: session))
-                case .p521: return try P521.Signing.PublicKey(x963Representation: point)
-                    .isValidSignature(P521.Signing.ECDSASignature(rawRepresentation: padded), for: SHA512.hash(data: session))
-                }
+                return try verifiedKey.verify(paddedSignature: padded, for: session)
             case let .rsa(components):
                 return MacSSHRSAKey.verifyHostSignature(raw, for: session, algorithm: algorithm, components: components)
             }
@@ -132,6 +125,10 @@ enum MacSSHSigningKey {
         defer { bytes.resetBytes(in: bytes.indices) }
         do {
             let material = try isOpenSSH ? parseOpenSSH(bytes, expected: expected) : parsePKCS8(bytes, expected: expected)
+            if case .rsa = material {
+                // `MacSSHRSAKey.init` already validated the imported key's public DER against `expected`.
+                return material
+            }
             guard material.publicMaterial == expected else { throw Failure.mismatchedKey }
             return material
         } catch let error as Failure {
@@ -162,9 +159,9 @@ enum MacSSHSigningKey {
             guard keypair.count == 64 else { throw Failure.invalidKey }
             guard declared == publicBytes, keypair.suffix(32) == publicBytes else { throw Failure.mismatchedKey }
             material = .ed25519(try Curve25519.Signing.PrivateKey(rawRepresentation: keypair.prefix(32)))
-        case .ecdsa(let curve, let point):
+        case .ecdsa(let curve, let verifiedKey):
             guard try fields.name() == curve.rawValue,
-                  try fields.string(maximum: curve.width * 2 + 1) == point else { throw Failure.mismatchedKey }
+                  try fields.string(maximum: curve.width * 2 + 1) == verifiedKey.point else { throw Failure.mismatchedKey }
             let encoded = try fields.string(maximum: curve.width + 1)
             let scalar: Data
             if encoded.count == curve.width, encoded.first == 0 {
@@ -225,7 +222,8 @@ enum MacSSHSigningKey {
             }
             guard declaredPublic.map({ $0 == components.der }) ?? true else { throw Failure.mismatchedKey }
             return .rsa(try parsePKCS8RSA(privateData, components: components))
-        case .ecdsa(let curve, let point):
+        case .ecdsa(let curve, let verifiedKey):
+            let point = verifiedKey.point
             guard oid == Data([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
                   try algorithm.derValue(tag: 0x06) == curve.oid, algorithm.isEmpty,
                   declaredPublic.map({ $0 == point }) ?? true else { throw Failure.mismatchedKey }
@@ -294,13 +292,13 @@ enum MacSSHSigningKey {
             }
         }
 
-        func validate(point: Data) throws {
+        func publicKey(point: Data) throws -> VerifiedECDSAPublicKey {
             guard point.count == width * 2 + 1, point.first == 4 else { throw Failure.invalidKey }
             do {
                 switch self {
-                case .p256: _ = try P256.Signing.PublicKey(x963Representation: point)
-                case .p384: _ = try P384.Signing.PublicKey(x963Representation: point)
-                case .p521: _ = try P521.Signing.PublicKey(x963Representation: point)
+                case .p256: return .p256(try P256.Signing.PublicKey(x963Representation: point), point)
+                case .p384: return .p384(try P384.Signing.PublicKey(x963Representation: point), point)
+                case .p521: return .p521(try P521.Signing.PublicKey(x963Representation: point), point)
                 }
             } catch {
                 throw Failure.invalidKey
@@ -317,9 +315,44 @@ enum MacSSHSigningKey {
         }
     }
 
+    private enum VerifiedECDSAPublicKey: Equatable {
+        case p256(P256.Signing.PublicKey, Data)
+        case p384(P384.Signing.PublicKey, Data)
+        case p521(P521.Signing.PublicKey, Data)
+
+        var point: Data {
+            switch self {
+            case .p256(_, let point), .p384(_, let point), .p521(_, let point): point
+            }
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case let (.p256(_, a), .p256(_, b)), let (.p384(_, a), .p384(_, b)), let (.p521(_, a), .p521(_, b)):
+                return a == b
+            default:
+                return false
+            }
+        }
+
+        func verify(paddedSignature: Data, for session: Data) throws -> Bool {
+            switch self {
+            case .p256(let key, _):
+                return key.isValidSignature(try P256.Signing.ECDSASignature(rawRepresentation: paddedSignature),
+                                            for: SHA256.hash(data: session))
+            case .p384(let key, _):
+                return key.isValidSignature(try P384.Signing.ECDSASignature(rawRepresentation: paddedSignature),
+                                            for: SHA384.hash(data: session))
+            case .p521(let key, _):
+                return key.isValidSignature(try P521.Signing.ECDSASignature(rawRepresentation: paddedSignature),
+                                            for: SHA512.hash(data: session))
+            }
+        }
+    }
+
     private enum PublicMaterial: Equatable {
         case ed25519(Data)
-        case ecdsa(Curve, Data)
+        case ecdsa(Curve, VerifiedECDSAPublicKey)
         case rsa(MacSSHRSAKey.Components)
 
         var format: String {
@@ -334,7 +367,7 @@ enum MacSSHSigningKey {
             let name = MacSSHKeyEncoding.string(format)
             switch self {
             case .ed25519(let key): return name + MacSSHKeyEncoding.string(key)
-            case .ecdsa(let curve, let key): return name + MacSSHKeyEncoding.string(curve.rawValue) + MacSSHKeyEncoding.string(key)
+            case .ecdsa(let curve, let key): return name + MacSSHKeyEncoding.string(curve.rawValue) + MacSSHKeyEncoding.string(key.point)
             case .rsa(let key): return name + MacSSHKeyEncoding.mpint(key.exponent) + MacSSHKeyEncoding.mpint(key.modulus)
             }
         }
@@ -350,9 +383,9 @@ enum MacSSHSigningKey {
         var publicMaterial: PublicMaterial {
             switch self {
             case .ed25519(let key): .ed25519(key.publicKey.rawRepresentation)
-            case .p256(let key): .ecdsa(.p256, key.publicKey.x963Representation)
-            case .p384(let key): .ecdsa(.p384, key.publicKey.x963Representation)
-            case .p521(let key): .ecdsa(.p521, key.publicKey.x963Representation)
+            case .p256(let key): .ecdsa(.p256, .p256(key.publicKey, key.publicKey.x963Representation))
+            case .p384(let key): .ecdsa(.p384, .p384(key.publicKey, key.publicKey.x963Representation))
+            case .p521(let key): .ecdsa(.p521, .p521(key.publicKey, key.publicKey.x963Representation))
             case .rsa(let key): .rsa(key.components)
             }
         }

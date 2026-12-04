@@ -3,8 +3,8 @@ import Foundation
 struct SendHTTPTransport {
     let session: URLSession
 
-    func perform(_ request: URLRequest, uploading file: URL? = nil, expectsEmptyBody: Bool = false) async throws -> Data {
-        guard session.configuration.identifier == nil, let expectedURL = request.url else {
+    func perform(_ request: URLRequest, expectedURL: URL, uploading file: URL? = nil, expectsEmptyBody: Bool = false) async throws -> Data {
+        guard session.configuration.identifier == nil else {
             throw NetworkingError.transport("Send requires a foreground URL session")
         }
         let delegate = DirectHTTPDelegate.shared

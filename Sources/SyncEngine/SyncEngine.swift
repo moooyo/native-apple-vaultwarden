@@ -168,8 +168,10 @@ public actor SyncEngine {
             }
         }
 
-        if response.droppedCipherErrors.isEmpty {
-            try await reconcileUnconfirmedCreates(response.ciphers, accountID: accountID)
+        let serverCiphers = response.ciphers
+        let droppedCipherErrors = response.droppedCipherErrors
+        if droppedCipherErrors.isEmpty {
+            try await reconcileUnconfirmedCreates(serverCiphers, accountID: accountID)
         }
 
         // 3. Ciphers — apply the incremental rule against the stored revision dates.
@@ -185,7 +187,7 @@ public actor SyncEngine {
         var serverIDs = Set<String>()
         var deletedLocally = 0
         var cipherMappingDrops: [String] = []
-        for cipher in response.ciphers {
+        for cipher in serverCiphers {
             serverIDs.insert(cipher.id)
             // A cipher with a queued (unflushed) local write must never be clobbered by
             // a pull — its local edit hasn't reached the server yet, so the server copy
@@ -217,15 +219,13 @@ public actor SyncEngine {
             }
             toUpsert.append(try Self.makeCipherRow(cipher, accountID: accountID))
         }
-        if !toUpsert.isEmpty {
-            try await store.upsertCiphers(toUpsert)
-        }
+        try await store.upsertCiphers(toUpsert)
 
         // 4. Local ciphers the server no longer has (and not pending) → delete.
         // As with folders, a dropped cipher's id is unavailable. Defer all omission-based
         // deletion until a clean response so a malformed server element cannot erase the
         // last locally readable copy.
-        if response.droppedCipherErrors.isEmpty {
+        if droppedCipherErrors.isEmpty {
             for row in stored where !serverIDs.contains(row.id) && !pendingIDs.contains(row.id) {
                 try await store.deleteCipher(id: row.id, accountID: accountID)
                 deletedLocally += 1
@@ -245,7 +245,7 @@ public actor SyncEngine {
             expectedGeneration: identityLease
         )
 
-        let droppedMessages = response.droppedCipherErrors.map { "Cipher: \($0)" }
+        let droppedMessages = droppedCipherErrors.map { "Cipher: \($0)" }
             + cipherMappingDrops
             + response.droppedFolderErrors.map { "Folder: \($0)" }
             + folderMappingDrops
@@ -568,7 +568,7 @@ public actor SyncEngine {
 
         let rows = (try? await store.allCiphers(accountID: accountID)) ?? []
         var identities: [CredentialIdentity] = []
-        for row in rows where row.type == CipherType.login.rawValue && row.deletedDate == nil && row.archivedDate == nil && row.organizationID == nil {
+        for row in rows where row.type == CipherType.login.rawValue && row.organizationID == nil {
             guard identityWriteGeneration == expectedGeneration else { return 0 }
             guard let built = await buildIdentities(for: row) else { continue }
             identities.append(contentsOf: built)

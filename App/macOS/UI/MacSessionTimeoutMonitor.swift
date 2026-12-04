@@ -218,10 +218,12 @@ final class MacSessionTimeoutMonitor: NSObject {
         }
     }
 
-    private func confirmScreenLock(at now: ContinuousClock.Instant) {
-        guard !hasDispatchedConfirmedLock else { return }
+    @discardableResult
+    private func confirmScreenLock(at now: ContinuousClock.Instant) -> Bool {
+        guard !hasDispatchedConfirmedLock else { return false }
         hasDispatchedConfirmedLock = true
         enqueue(.systemLock(confirmed: true), at: now)
+        return true
     }
 
     private func evaluateAndSchedule() {
@@ -252,10 +254,7 @@ final class MacSessionTimeoutMonitor: NSObject {
             }
         } else if policy.mode == .onSystemLock {
             if isScreenLocked() {
-                if !hasDispatchedConfirmedLock {
-                    confirmScreenLock(at: now())
-                    return
-                }
+                if confirmScreenLock(at: now()) { return }
             } else {
                 hasDispatchedConfirmedLock = false
             }

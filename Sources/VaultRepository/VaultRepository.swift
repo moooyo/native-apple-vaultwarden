@@ -922,14 +922,13 @@ public actor VaultRepository {
                 }
                 login.fido2Credentials.append(credential)
                 item.login = login
-                let protectedKey = try parseProtectedCipherKey(row.encCipherKey)
                 try await persistPasskeyImport(
                     registrationID: registrationID,
                     accountID: expectedAccountID,
                     operation: .update,
                     entityID: resolvedCipherID,
                     plaintext: item,
-                    protectedCipherKey: protectedKey,
+                    protectedCipherKey: item.protectedCipherKey,
                     lastKnownRevisionDate: row.revisionDate,
                     lease: lease
                 )
@@ -947,19 +946,31 @@ public actor VaultRepository {
         let rows: [CipherRow]
         do { rows = try await store.allCiphers(accountID: expectedAccountID) }
         catch { throw RepositoryError.store(error) }
-        var existing: [PlaintextCipher] = []
-        for row in rows {
-            if let item = try? await decrypt(row) { existing.append(item) }
+        var foundDuplicate = false
+        for row in rows where row.type == CipherType.login.rawValue {
+            guard let blobJSON = row.encBlob,
+                  let credentials = (try? JSONDecoder().decode(BlobRoot.self, from: Data(blobJSON.utf8)))?.login?.fido2Credentials,
+                  !credentials.isEmpty else { continue }
+            let cipherKey: SymmetricCryptoKey?
+            if let wrapped = row.encCipherKey {
+                guard let enc = try? EncString(parsing: wrapped),
+                      let key = try? await keyVault.cipherKey(fromProtected: enc) else { continue }
+                cipherKey = key
+            } else {
+                cipherKey = nil
+            }
+            for entry in credentials {
+                guard let rp = await optionalDecrypt(entry.rpId, cipherKey: cipherKey),
+                      rp == relyingPartyID,
+                      let rawID = await optionalDecrypt(entry.credentialId, cipherKey: cipherKey),
+                      Self.decodeCredentialID(rawID) == credentialID else { continue }
+                foundDuplicate = true
+                break
+            }
+            if foundDuplicate { break }
         }
         try await requireCurrentOperationLease(lease)
-        if existing.contains(where: {
-            Self.containsPasskey(
-                $0.login?.fido2Credentials ?? [],
-                relyingPartyID: relyingPartyID,
-                credentialID: credentialID
-            )
-        }) {
-            try await requireCurrentOperationLease(lease)
+        if foundDuplicate {
             do {
                 try await store.completePasskeyImport(
                     id: registrationID,
@@ -1827,23 +1838,24 @@ public actor VaultRepository {
     }
 
     public func exportSnapshot(expectedSession: AccountSessionLease) async throws -> (items: [PlaintextCipher], folders: [PlaintextFolder]) {
-        let lease = try await requireOperationLease()
-        guard lease.session == expectedSession, await keyVault.isUnlocked else { throw RepositoryError.locked }
-        try Task.checkCancellation()
         let snapshot = try await mutationCoordinator.withLock {
             try Task.checkCancellation()
-            try await self.requireCurrentOperationLease(lease)
-            return try await self.store.transferSnapshot(accountID: lease.accountID)
+            let lease = try await self.requireOperationLease()
+            guard lease.session == expectedSession, await self.keyVault.isUnlocked else {
+                throw RepositoryError.locked
+            }
+            return (lease: lease, data: try await self.store.transferSnapshot(accountID: lease.accountID))
         }
+        let lease = snapshot.lease
         var folders: [PlaintextFolder] = []
-        for row in snapshot.folders {
+        for row in snapshot.data.folders {
             try Task.checkCancellation()
             guard let encrypted = row.encName else { throw RepositoryError.crypto(CryptoError.invalidEncString) }
             let name = try await decryptWire(encrypted, cipherKey: nil)
             folders.append(.init(id: row.id, name: name))
         }
         var items: [PlaintextCipher] = []
-        for row in snapshot.items where row.deletedDate == nil && row.organizationID == nil {
+        for row in snapshot.data.items where row.deletedDate == nil && row.organizationID == nil {
             try Task.checkCancellation()
             items.append(try await decrypt(row, strict: true))
         }

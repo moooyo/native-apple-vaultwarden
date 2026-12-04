@@ -194,6 +194,13 @@ public actor VaultReader {
         try await store.recordUse(of: use.cipherID, accountID: use.lease.accountID, context: use.context)
     }
 
+    private struct ValidatedLogin {
+        let row: CipherRow
+        let login: ReaderBlob.Login
+        let cipherKey: SymmetricCryptoKey?
+        let loginUser: String
+    }
+
     /// Decode a system identity only when its opaque account tag matches the account that
     /// currently owns the unlocked key. Legacy raw UUID identifiers deliberately fail closed.
     private func validatedSystemCipherRow(
@@ -201,7 +208,7 @@ public actor VaultReader {
         kind: CredentialRecordIdentifier.Kind,
         serviceIdentifier: String,
         user: String
-    ) async throws -> CipherRow {
+    ) async throws -> ValidatedLogin {
         let accountID = try await activeAccountID()
         guard let cipherID = CredentialRecordIdentifier.decode(
             recordIdentifier,
@@ -264,7 +271,52 @@ public actor VaultReader {
         }
         guard serviceIsCurrent else { throw VaultReaderError.notFound }
         try await requireCurrentBinding(accountID: accountID)
-        return row
+        return ValidatedLogin(row: row, login: login, cipherKey: cipherKey, loginUser: loginUser)
+    }
+
+    private func validatedSystemPasskey(
+        forRecordIdentifier recordIdentifier: String,
+        serviceIdentifier: String,
+        user: String,
+        credentialID: Data,
+        userHandle: Data
+    ) async throws -> (row: CipherRow, cipherKey: SymmetricCryptoKey?, credential: ReaderBlob.Fido2) {
+        let accountID = try await activeAccountID()
+        guard let cipherID = CredentialRecordIdentifier.decode(
+            recordIdentifier,
+            expectedAccountID: accountID,
+            expectedKind: .passkey,
+            expectedServiceIdentifier: serviceIdentifier,
+            expectedUser: user
+        ) else {
+            throw VaultReaderError.notFound
+        }
+        let resolvedID = try await store.resolveCipherID(cipherID, accountID: accountID)
+        guard let row = try await store.cipher(id: resolvedID, accountID: accountID),
+              row.deletedDate == nil, row.archivedDate == nil,
+              let login = ReaderBlob.parse(row.encBlob)?.login,
+              let expectedRP = Self.normalizedRPID(serviceIdentifier) else {
+            throw VaultReaderError.notFound
+        }
+        let cipherKey = try await resolveCipherKey(row)
+        let loginUser = try await candidateDecrypt(login.username, cipherKey: cipherKey) ?? ""
+        for credential in login.fido2Credentials ?? [] {
+            guard let rpID = try await candidateDecrypt(credential.rpId, cipherKey: cipherKey),
+                  Self.normalizedRPID(rpID) == expectedRP,
+                  let encodedID = try await candidateDecrypt(credential.credentialId, cipherKey: cipherKey),
+                  Self.decodeCredentialID(encodedID) == credentialID else {
+                continue
+            }
+            let passkeyUser = try await candidateDecrypt(credential.userName, cipherKey: cipherKey) ?? loginUser
+            guard passkeyUser == user else { throw VaultReaderError.notFound }
+            guard let encodedHandle = try await candidateDecrypt(credential.userHandle, cipherKey: cipherKey),
+                  Self.decodeBase64URL(encodedHandle) == userHandle else {
+                throw VaultReaderError.noPasskey
+            }
+            try await requireCurrentBinding(accountID: accountID)
+            return (row, cipherKey, credential)
+        }
+        throw VaultReaderError.notFound
     }
 
     public func cipherID(
@@ -278,7 +330,7 @@ public actor VaultReader {
             kind: kind,
             serviceIdentifier: serviceIdentifier,
             user: user
-        ).id
+        ).row.id
     }
 
     /// Atomically validate the current system identity metadata against one row snapshot,
@@ -289,13 +341,13 @@ public actor VaultReader {
         user: String,
         includingOneTimeCode: Bool = false
     ) async throws -> (user: String, password: String, oneTimeCode: String?) {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemCipherRow(
             forRecordIdentifier: recordIdentifier,
             kind: .password,
             serviceIdentifier: serviceIdentifier,
             user: user
         )
-        return try await passwordFill(from: row, includingOneTimeCode: includingOneTimeCode)
+        return try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
     }
 
     public func passwordCredential(
@@ -305,14 +357,14 @@ public actor VaultReader {
         includingOneTimeCode: Bool = false,
         lease: SessionLease
     ) async throws -> (user: String, password: String, oneTimeCode: String?, use: CompletedUse) {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemCipherRow(
             forRecordIdentifier: recordIdentifier,
             kind: .password,
             serviceIdentifier: serviceIdentifier,
             user: user
         )
-        let fill = try await passwordFill(from: row, includingOneTimeCode: includingOneTimeCode)
-        let use = try await completedUse(cipherID: row.id, kind: .password, serviceIdentifier: serviceIdentifier, lease: lease)
+        let fill = try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
+        let use = try await completedUse(cipherID: validated.row.id, kind: .password, serviceIdentifier: serviceIdentifier, lease: lease)
         return (fill.user, fill.password, fill.oneTimeCode, use)
     }
 
@@ -322,13 +374,13 @@ public actor VaultReader {
         user: String,
         at date: Date = Date()
     ) async throws -> String {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemCipherRow(
             forRecordIdentifier: recordIdentifier,
             kind: .oneTimeCode,
             serviceIdentifier: serviceIdentifier,
             user: user
         )
-        return try await oneTimeCode(from: row, at: date)
+        return try await oneTimeCode(from: validated, at: date)
     }
 
     public func oneTimeCode(
@@ -338,14 +390,14 @@ public actor VaultReader {
         at date: Date = Date(),
         lease: SessionLease
     ) async throws -> (code: String, use: CompletedUse) {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemCipherRow(
             forRecordIdentifier: recordIdentifier,
             kind: .oneTimeCode,
             serviceIdentifier: serviceIdentifier,
             user: user
         )
-        let code = try await oneTimeCode(from: row, at: date)
-        let use = try await completedUse(cipherID: row.id, kind: .oneTimeCode, serviceIdentifier: serviceIdentifier, lease: lease)
+        let code = try await oneTimeCode(from: validated, at: date)
+        let use = try await completedUse(cipherID: validated.row.id, kind: .oneTimeCode, serviceIdentifier: serviceIdentifier, lease: lease)
         return (code, use)
     }
 
@@ -573,7 +625,7 @@ public actor VaultReader {
 
     private func validatedManualCandidateRow(
         _ candidate: CredentialCandidate
-    ) async throws -> CipherRow {
+    ) async throws -> ValidatedLogin {
         let row = try await fetchRow(candidate.recordID)
         guard let login = ReaderBlob.parse(row.encBlob)?.login else {
             throw VaultReaderError.notFound
@@ -592,7 +644,7 @@ public actor VaultReader {
             throw VaultReaderError.notFound
         }
         try await requireCurrentBinding(accountID: row.accountID)
-        return row
+        return ValidatedLogin(row: row, login: login, cipherKey: cipherKey, loginUser: loginUser)
     }
 
     private func validatedManualPasskeyCandidate(
@@ -653,8 +705,8 @@ public actor VaultReader {
         includingOneTimeCode: Bool = false
     ) async throws -> (user: String, password: String, oneTimeCode: String?) {
         guard candidate.kind == .password else { throw VaultReaderError.notFound }
-        let row = try await validatedManualCandidateRow(candidate)
-        return try await passwordFill(from: row, includingOneTimeCode: includingOneTimeCode)
+        let validated = try await validatedManualCandidateRow(candidate)
+        return try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
     }
 
     public func oneTimeCode(
@@ -662,19 +714,28 @@ public actor VaultReader {
         at date: Date = Date()
     ) async throws -> String {
         guard candidate.kind == .oneTimeCode else { throw VaultReaderError.notFound }
-        let row = try await validatedManualCandidateRow(candidate)
-        return try await oneTimeCode(from: row, at: date)
+        let validated = try await validatedManualCandidateRow(candidate)
+        return try await oneTimeCode(from: validated, at: date)
     }
 
     // MARK: - Password credential
 
     private func passwordFill(
-        from row: CipherRow, includingOneTimeCode: Bool
+        from validated: ValidatedLogin, includingOneTimeCode: Bool
     ) async throws -> (user: String, password: String, oneTimeCode: String?) {
-        let password = try await passwordCredential(from: row)
-        let code = includingOneTimeCode ? (try? await oneTimeCode(from: row, at: Date())) : nil
-        try await requireCurrentBinding(accountID: row.accountID)
-        return (password.user, password.password, code)
+        guard let passWire = validated.login.password else {
+            throw VaultReaderError.noPasswordField
+        }
+        let user: String
+        if let userWire = validated.login.username {
+            user = try await decryptWire(userWire, cipherKey: validated.cipherKey)
+        } else {
+            user = ""
+        }
+        let password = try await decryptWire(passWire, cipherKey: validated.cipherKey)
+        let code = includingOneTimeCode ? (try? await oneTimeCode(from: validated, at: Date())) : nil
+        try await requireCurrentBinding(accountID: validated.row.accountID)
+        return (user, password, code)
     }
 
     /// Decrypt and return the username + password for the single login cipher `recordID`.
@@ -725,11 +786,18 @@ public actor VaultReader {
     }
 
     private func oneTimeCode(from row: CipherRow, at date: Date) async throws -> String {
-        guard let totpWire = ReaderBlob.parse(row.encBlob)?.login?.totp else {
+        guard let login = ReaderBlob.parse(row.encBlob)?.login else {
             throw VaultReaderError.noOneTimeCode
         }
         let cipherKey = try await resolveCipherKey(row)
-        let storedValue = try await decryptWire(totpWire, cipherKey: cipherKey)
+        return try await oneTimeCode(from: ValidatedLogin(row: row, login: login, cipherKey: cipherKey, loginUser: ""), at: date)
+    }
+
+    private func oneTimeCode(from validated: ValidatedLogin, at date: Date) async throws -> String {
+        guard let totpWire = validated.login.totp else {
+            throw VaultReaderError.noOneTimeCode
+        }
+        let storedValue = try await decryptWire(totpWire, cipherKey: validated.cipherKey)
         let code: String
         do {
             let configuration = try TOTP.configuration(from: storedValue)
@@ -737,7 +805,7 @@ public actor VaultReader {
         } catch {
             throw VaultReaderError.malformed
         }
-        try await requireCurrentBinding(accountID: row.accountID)
+        try await requireCurrentBinding(accountID: validated.row.accountID)
         return code
     }
 
@@ -865,17 +933,18 @@ public actor VaultReader {
         clientDataHash: Data,
         userVerified: Bool
     ) async throws -> (authenticatorData: Data, signature: Data) {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemPasskey(
             forRecordIdentifier: recordIdentifier,
-            kind: .passkey,
             serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        return try await passkeyAssertion(
-            from: row,
-            rpId: serviceIdentifier,
+            user: user,
             credentialID: credentialID,
-            expectedUserHandle: userHandle,
+            userHandle: userHandle
+        )
+        return try await signPasskeyAssertion(
+            validated.credential,
+            in: validated.row,
+            cipherKey: validated.cipherKey,
+            rpId: serviceIdentifier,
             clientDataHash: clientDataHash,
             userVerified: userVerified
         )
@@ -891,22 +960,23 @@ public actor VaultReader {
         userVerified: Bool,
         lease: SessionLease
     ) async throws -> (authenticatorData: Data, signature: Data, use: CompletedUse) {
-        let row = try await validatedSystemCipherRow(
+        let validated = try await validatedSystemPasskey(
             forRecordIdentifier: recordIdentifier,
-            kind: .passkey,
             serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        let assertion = try await passkeyAssertion(
-            from: row,
-            rpId: serviceIdentifier,
+            user: user,
             credentialID: credentialID,
-            expectedUserHandle: userHandle,
+            userHandle: userHandle
+        )
+        let assertion = try await signPasskeyAssertion(
+            validated.credential,
+            in: validated.row,
+            cipherKey: validated.cipherKey,
+            rpId: serviceIdentifier,
             clientDataHash: clientDataHash,
             userVerified: userVerified
         )
         let use = try await completedUse(
-            cipherID: row.id,
+            cipherID: validated.row.id,
             kind: .passkey,
             serviceIdentifier: serviceIdentifier,
             credentialID: credentialID,
@@ -1038,8 +1108,7 @@ public actor VaultReader {
         guard let data = try? await keychain.getSecret(account: account),
               !data.isEmpty,
               data.count <= Self.maximumMetadataBytes,
-              let value = String(data: data, encoding: .utf8),
-              !value.isEmpty else {
+              let value = String(data: data, encoding: .utf8) else {
             return nil
         }
         return value

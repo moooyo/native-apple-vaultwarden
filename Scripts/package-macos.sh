@@ -200,7 +200,6 @@ fi
 verify_code() {
     local code=$1 identifier=$2 entitlements=$3 requirement=$4 details
     details=$(/usr/bin/codesign --display -vvvv -r- "$code" 2>&1) || fail "Could not inspect $code."
-    /usr/bin/grep -Fxq "Identifier=$identifier" <<< "$details" || fail "Unexpected signing identifier for $code."
     /usr/bin/grep -Eq '^CodeDirectory .*flags=0x[[:xdigit:]]+\([^)]*runtime[,)]' <<< "$details" ||
         fail "Hardened Runtime is missing from $code."
     if [[ "$mode" == self-signed ]]; then
@@ -208,6 +207,7 @@ verify_code() {
         /usr/bin/grep -Fxq "designated => $requirement" <<< "$details" ||
             fail "The designated requirement changed for $code."
     else
+        /usr/bin/grep -Fxq "Identifier=$identifier" <<< "$details" || fail "Unexpected signing identifier for $code."
         /usr/bin/grep -Fxq 'Signature=adhoc' <<< "$details" || fail "Expected an ad hoc signature for $code."
     fi
     if [[ "$identifier" == "$app_id" ]]; then

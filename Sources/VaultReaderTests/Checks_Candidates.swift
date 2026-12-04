@@ -429,6 +429,52 @@ func checkCredentialCandidates(_ r: inout TestRunner) async {
         )
         r.expectTrue(seventeenthPasskey.authenticatorData.count >= 37,
                      "system identity: fulfills 17th published passkey")
+
+        // Multiple passkeys on the same RP must bind RP, username, credential ID, and
+        // user handle to the exact same credential entry.
+        try await store.upsertCiphers([
+            Fixtures.passkeyRow(
+                id: "same-rp-multi-passkey",
+                name: "Shared RP Passkeys",
+                credentials: [
+                    Fixtures.PasskeyRecord(
+                        credentialIDValue: "b64.\(Fixtures.base64URL(Data([0xAA, 0x01])))",
+                        rpId: "shared-rp.example",
+                        userName: "alice",
+                        userHandle: Data([0x11, 0x01]),
+                        pkcs8: CredentialKey().exportPKCS8()
+                    ),
+                    Fixtures.PasskeyRecord(
+                        credentialIDValue: "b64.\(Fixtures.base64URL(Data([0xBB, 0x02])))",
+                        rpId: "shared-rp.example",
+                        userName: "bob",
+                        userHandle: Data([0x22, 0x02]),
+                        pkcs8: CredentialKey().exportPKCS8()
+                    ),
+                ]
+            ),
+        ])
+        let mismatchedUserRecord = CredentialRecordIdentifier.encode(
+            accountID: Fixtures.accountID,
+            cipherID: "same-rp-multi-passkey",
+            kind: .passkey,
+            serviceIdentifier: "shared-rp.example",
+            user: "alice"
+        )
+        await r.expectThrowsErrorAsync(
+            VaultReaderError.notFound,
+            "system passkey: cannot pair one credential's username with another credential's ID on the same RP"
+        ) {
+            _ = try await reader.passkeyAssertion(
+                forRecordIdentifier: mismatchedUserRecord,
+                serviceIdentifier: "shared-rp.example",
+                user: "alice",
+                credentialID: Data([0xBB, 0x02]),
+                userHandle: Data([0x22, 0x02]),
+                clientDataHash: Data(repeating: 0x33, count: 32),
+                userVerified: true
+            )
+        }
     } catch {
         r.expectTrue(false, "credentialCandidates flow threw: \(error)")
     }

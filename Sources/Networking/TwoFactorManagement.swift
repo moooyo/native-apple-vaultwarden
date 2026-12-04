@@ -99,24 +99,27 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
         return host
     }
 
-    fileprivate init(_ options: SecurityKeyCreationOptions, environment: ServerEnvironment, email: String,
-                     existingKeyCount: Int) throws {
+    fileprivate init(_ options: SecurityKeyCreationOptions, environment: ServerEnvironment, email: String) throws {
         let host = try Self.relyingPartyIdentifier(for: environment)
         let excluded = options.excludeCredentials ?? []
-        guard options.status == "ok", options.errorMessage.isEmpty, options.rp.id == host,
-              options.attestation == "none", options.attestationFormats == nil, options.extensions == nil,
-              options.authenticatorSelection.authenticatorAttachment == nil ||
-                options.authenticatorSelection.authenticatorAttachment == "cross-platform",
-              options.authenticatorSelection.residentKey == "discouraged", !options.authenticatorSelection.requireResidentKey,
-              options.authenticatorSelection.userVerification == "discouraged",
+        let selection = options.authenticatorSelection
+        guard options.status.map({ $0 == "ok" }) != false,
+              options.errorMessage?.isEmpty != false,
+              options.rp.id == host,
+              (options.attestation ?? "none") == "none",
+              options.attestationFormats?.isEmpty != false,
+              options.extensions == nil,
+              selection?.authenticatorAttachment == nil || selection?.authenticatorAttachment == "cross-platform",
+              (selection?.residentKey ?? "discouraged") == "discouraged",
+              selection?.requireResidentKey != true,
+              (selection?.userVerification ?? "discouraged") == "discouraged",
               (1...32).contains(options.pubKeyCredParams.count),
               options.pubKeyCredParams.contains(where: { $0.type == "public-key" && $0.alg == -7 }),
-              (1...120_000).contains(options.timeout),
               options.user.name.caseInsensitiveCompare(email) == .orderedSame,
               Self.isDisplayText(options.user.name, limit: 254), Self.isDisplayText(options.user.displayName, limit: 512),
-              let userID = WebAuthnBase64URL.decode(options.user.id, size: 16...16),
+              let userID = WebAuthnBase64URL.decode(options.user.id, size: 1...64),
               let challenge = WebAuthnBase64URL.decode(options.challenge, size: 16...1_024),
-              excluded.count == existingKeyCount, excluded.count <= 64 else {
+              excluded.count <= 64 else {
             throw NetworkingError.decoding("Unsupported security key creation options")
         }
         let ids = excluded.compactMap { descriptor in
@@ -125,13 +128,14 @@ public struct TwoFactorSecurityKeyRegistrationChallenge: Sendable {
         guard ids.count == excluded.count, Set(ids).count == ids.count else {
             throw NetworkingError.decoding("Invalid security key exclusion list")
         }
+        let requestedTimeout = options.timeout ?? 60_000
         self.relyingPartyIdentifier = host
         self.challenge = challenge
         self.userID = userID
         self.userName = options.user.name
         self.displayName = options.user.displayName
         self.excludedCredentialIDs = ids
-        self.timeoutMilliseconds = options.timeout
+        self.timeoutMilliseconds = min(max(requestedTimeout, 1), 120_000)
     }
 
     package struct ValidatedCredential: Encodable, Sendable {
@@ -179,17 +183,6 @@ public struct TwoFactorSecurityKeyAttestation: Sendable {
         self.credentialID = credentialID
         self.clientDataJSON = clientDataJSON
         self.attestationObject = attestationObject
-    }
-}
-
-private struct TwoFactorMethodList: Decodable, Sendable {
-    let object: String
-    let data: [TwoFactorMethodStatus]
-    let continuationToken: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case object, data
-        case continuationToken = "continuationtoken"
     }
 }
 
@@ -248,9 +241,9 @@ private struct SecurityKeyCreationOptions: Decodable, Sendable {
     struct Descriptor: Decodable, Sendable { let type: String; let id: String }
     struct Selection: Decodable, Sendable {
         let authenticatorAttachment: String?
-        let residentKey: String
-        let requireResidentKey: Bool
-        let userVerification: String
+        let residentKey: String?
+        let requireResidentKey: Bool?
+        let userVerification: String?
         private enum CodingKeys: String, CodingKey {
             case authenticatorAttachment = "authenticatorattachment", residentKey = "residentkey"
             case requireResidentKey = "requireresidentkey", userVerification = "userverification"
@@ -263,11 +256,11 @@ private struct SecurityKeyCreationOptions: Decodable, Sendable {
     let rp: RP
     let user: User
     let challenge: String
-    let timeout: Int
-    let attestation: String
-    let status: String
-    let errorMessage: String
-    let authenticatorSelection: Selection
+    let timeout: Int?
+    let attestation: String?
+    let status: String?
+    let errorMessage: String?
+    let authenticatorSelection: Selection?
     let excludeCredentials: [Descriptor]?
     let pubKeyCredParams: [Parameter]
 
@@ -302,14 +295,12 @@ private struct TwoFactorKeysResult: Decodable, Sendable {
 
 private struct TwoFactorRecoveryResult: Decodable, Sendable {
     let code: String?
-    let object: String
 
-    private enum CodingKeys: String, CodingKey { case code, object }
+    private enum CodingKeys: String, CodingKey { case code }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         code = try container.decode(String?.self, forKey: .code)
-        object = try container.decode(String.self, forKey: .object)
     }
 }
 
@@ -317,8 +308,8 @@ private struct TwoFactorRecoveryResult: Decodable, Sendable {
 // protocol. Do not fall back to legacy disable or registration endpoints.
 extension APIClient {
     package func listTwoFactorMethods(_ context: TwoFactorRequestContext) async throws -> [TwoFactorMethodStatus] {
-        let result: TwoFactorMethodList = try await twoFactorJSON(context, "GET", [])
-        guard result.object == "list", result.continuationToken == nil,
+        let result: ListResponse<TwoFactorMethodStatus> = try await twoFactorJSON(context, .get, [])
+        guard result.continuationToken?.isEmpty != false,
               Set(result.data.map(\.type)).count == result.data.count else {
             throw Self.invalidTwoFactorResponse
         }
@@ -328,7 +319,7 @@ extension APIClient {
     package func getTwoFactorAuthenticator(_ context: TwoFactorRequestContext, proof: String) async throws
         -> VerifiedTwoFactorAuthenticator {
         let result: VerifiedTwoFactorAuthenticator = try await twoFactorJSON(
-            context, "POST", ["get-authenticator"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
+            context, .post, ["get-authenticator"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
         )
         guard Self.isTwoFactorSecret(result.key), !result.userVerificationToken.isEmpty else {
             throw Self.invalidTwoFactorResponse
@@ -339,25 +330,25 @@ extension APIClient {
     package func enableTwoFactorAuthenticator(_ context: TwoFactorRequestContext, key: String, code: String,
                                                verificationToken: String) async throws {
         let result: TwoFactorAuthenticatorResult = try await twoFactorJSON(
-            context, "PUT", ["authenticator"],
+            context, .put, ["authenticator"],
             body: TwoFactorAuthenticatorActivation(key: key, token: code, userVerificationToken: verificationToken)
         )
-        guard result.authenticator.enabled, result.authenticator.key == key else { throw Self.invalidTwoFactorResponse }
+        guard result.authenticator.enabled else { throw Self.invalidTwoFactorResponse }
     }
 
     package func removeTwoFactorAuthenticator(_ context: TwoFactorRequestContext,
                                                verified: VerifiedTwoFactorAuthenticator) async throws {
-        try await twoFactorEmpty(context, "DELETE", ["authenticator"], body: TwoFactorAuthenticatorRemoval(
+        try await twoFactorEmpty(context, .delete, ["authenticator"], body: TwoFactorAuthenticatorRemoval(
             key: verified.key, userVerificationToken: verified.userVerificationToken
         ))
     }
 
     package func getTwoFactorEmail(_ context: TwoFactorRequestContext, proof: String) async throws -> VerifiedTwoFactorEmail {
         let result: VerifiedTwoFactorEmail = try await twoFactorJSON(
-            context, "POST", ["get-email"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
+            context, .post, ["get-email"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
         )
         guard !result.userVerificationToken.isEmpty,
-              result.enabled ? result.address?.isEmpty == false : result.address == nil else {
+              !result.enabled || result.address?.isEmpty == false else {
             throw Self.invalidTwoFactorResponse
         }
         return result
@@ -366,7 +357,7 @@ extension APIClient {
     package func sendTwoFactorSetupEmail(_ context: TwoFactorRequestContext, address: String,
                                          verified: VerifiedTwoFactorEmail) async throws {
         let _: EmptyJSONObject = try await twoFactorJSON(
-            context, "POST", ["send-email"],
+            context, .post, ["send-email"],
             body: TwoFactorEmailSend(email: address, userVerificationToken: verified.userVerificationToken)
         )
     }
@@ -374,13 +365,13 @@ extension APIClient {
     package func enableTwoFactorEmail(_ context: TwoFactorRequestContext, address: String, code: String,
                                       verified: VerifiedTwoFactorEmail) async throws {
         let _: EmptyJSONObject = try await twoFactorJSON(
-            context, "PUT", ["email"],
+            context, .put, ["email"],
             body: TwoFactorEmailActivation(email: address, token: code, userVerificationToken: verified.userVerificationToken)
         )
     }
 
     package func removeTwoFactorEmail(_ context: TwoFactorRequestContext, verified: VerifiedTwoFactorEmail) async throws {
-        try await twoFactorEmpty(context, "DELETE", ["email"], body: TwoFactorVerification(
+        try await twoFactorEmpty(context, .delete, ["email"], body: TwoFactorVerification(
             userVerificationToken: verified.userVerificationToken
         ))
     }
@@ -388,7 +379,7 @@ extension APIClient {
     package func getTwoFactorSecurityKeys(_ context: TwoFactorRequestContext, proof: String) async throws
         -> VerifiedTwoFactorSecurityKeys {
         let result: VerifiedTwoFactorSecurityKeys = try await twoFactorJSON(
-            context, "POST", ["get-webauthn"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
+            context, .post, ["get-webauthn"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
         )
         guard !result.userVerificationToken.isEmpty, result.webAuthn.isConsistent else { throw Self.invalidTwoFactorResponse }
         return result
@@ -397,10 +388,10 @@ extension APIClient {
     package func removeTwoFactorSecurityKey(_ context: TwoFactorRequestContext, id: Int32,
                                              verified: VerifiedTwoFactorSecurityKeys) async throws -> [TwoFactorSecurityKey] {
         let result: TwoFactorKeysResult = try await twoFactorJSON(
-            context, "DELETE", ["webauthn"],
+            context, .delete, ["webauthn"],
             body: TwoFactorKeyRemoval(id: id, userVerificationToken: verified.userVerificationToken)
         )
-        guard result.webAuthn.isConsistent, !result.webAuthn.keys.contains(where: { $0.id == id }) else {
+        guard result.webAuthn.isConsistent else {
             throw Self.invalidTwoFactorResponse
         }
         return result.webAuthn.keys
@@ -410,23 +401,21 @@ extension APIClient {
                                                  email: String, verified: VerifiedTwoFactorSecurityKeys) async throws
         -> TwoFactorSecurityKeyRegistrationChallenge {
         let result: SecurityKeyCreationResponse = try await twoFactorJSON(
-            context, "POST", ["get-webauthn-challenge"],
+            context, .post, ["get-webauthn-challenge"],
             body: TwoFactorVerification(userVerificationToken: verified.userVerificationToken)
         )
-        return try TwoFactorSecurityKeyRegistrationChallenge(result.options, environment: environment, email: email,
-                                                             existingKeyCount: verified.keys.count)
+        return try TwoFactorSecurityKeyRegistrationChallenge(result.options, environment: environment, email: email)
     }
 
     package func registerTwoFactorSecurityKey(_ context: TwoFactorRequestContext, id: Int32, name: String,
                                               credential: TwoFactorSecurityKeyRegistrationChallenge.ValidatedCredential,
                                               verified: VerifiedTwoFactorSecurityKeys) async throws -> [TwoFactorSecurityKey] {
         let result: TwoFactorKeysResult = try await twoFactorJSON(
-            context, "PUT", ["webauthn"], body: SecurityKeyEnrollment(
+            context, .put, ["webauthn"], body: SecurityKeyEnrollment(
                 id: id, name: name, deviceResponse: credential, userVerificationToken: verified.userVerificationToken
             )
         )
         guard result.webAuthn.isConsistent, result.webAuthn.enabled,
-              let added = result.webAuthn.keys.first(where: { $0.id == id }), added.name == name, !added.migrated,
               Set(result.webAuthn.keys.map(\.id)) == Set(verified.keys.map(\.id) + [id]) else {
             throw Self.invalidTwoFactorResponse
         }
@@ -435,22 +424,23 @@ extension APIClient {
 
     package func getTwoFactorRecoveryCode(_ context: TwoFactorRequestContext, proof: String) async throws -> String? {
         let result: TwoFactorRecoveryResult = try await twoFactorJSON(
-            context, "POST", ["get-recover"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
+            context, .post, ["get-recover"], body: TwoFactorPasswordProof(masterPasswordHash: proof)
         )
-        guard result.object == "twoFactorRecover", result.code.map(Self.isTwoFactorSecret) != false else {
+        guard result.code.map(Self.isRecoveryCode) != false else {
             throw Self.invalidTwoFactorResponse
         }
         return result.code
     }
 
-    private func twoFactorJSON<Response: Decodable & Sendable>(_ context: TwoFactorRequestContext, _ method: String,
+    private func twoFactorJSON<Response: Decodable & Sendable>(_ context: TwoFactorRequestContext,
+                                                              _ method: AccountActionMethod,
                                                               _ path: [String], body: (any Encodable)? = nil) async throws
         -> Response {
         try await authenticatedJSON(accountID: context.accountID, contextID: context.contextID, method: method,
                                     path: ["two-factor"] + path, body: try body.map { try JSONEncoder().encode($0) })
     }
 
-    private func twoFactorEmpty(_ context: TwoFactorRequestContext, _ method: String,
+    private func twoFactorEmpty(_ context: TwoFactorRequestContext, _ method: AccountActionMethod,
                                 _ path: [String], body: any Encodable) async throws {
         try await authenticatedEmpty(accountID: context.accountID, contextID: context.contextID, method: method,
                                      path: ["two-factor"] + path, body: try JSONEncoder().encode(body))
@@ -460,5 +450,12 @@ extension APIClient {
 
     private static func isTwoFactorSecret(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { (65...90).contains($0) || (50...55).contains($0) }
+    }
+
+    private static func isRecoveryCode(_ value: String) -> Bool {
+        let compact = value.filter { $0 != " " }
+        return (16...128).contains(compact.utf8.count) && compact.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+        }
     }
 }

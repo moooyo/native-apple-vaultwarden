@@ -322,7 +322,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 credentialID: identity.credentialID,
                 userHandle: identity.userHandle,
                 clientDataHash: request.clientDataHash,
-                userVerified: true
+                userVerified: true,
+                reader: reader,
+                lease: lease
             )
         }
         guard let assertion else {

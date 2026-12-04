@@ -551,7 +551,7 @@ struct MacMainView: View {
             guard await auth.transferSession() == workspaceLease, !Task.isCancelled,
                   let latest = try? await vault.cipher(id: id), latest.id == id,
                   await auth.transferSession() == workspaceLease, !Task.isCancelled,
-                  canQuickCopy, visibleItems.contains(where: { $0.id == id }),
+                  canQuickCopy, listModel.items.contains(where: { $0.id == id }),
                   destination.matches(latest), latest.matchesMacSearch(query, in: destination),
                   let value = field.value(in: latest), writeQuickCopy(value, window) else { return }
             copyReceipt = MacQuickCopyReceipt(itemID: id, field: field)

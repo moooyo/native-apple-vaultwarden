@@ -76,11 +76,7 @@ public final class VaultListModel {
 
     /// Reload while preserving the visible search filter.
     public func reloadCurrentView() async {
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            await load()
-        } else {
-            await search()
-        }
+        await search()
     }
 
     public func clearDecryptedItems() {

@@ -68,6 +68,24 @@ func checkPasskeyRegistrationImportIsIdempotent(_ r: inout TestRunner) async {
         r.expect(await h.api.updatedRequests.count, updateCount,
                  "passkey import: replay does not issue another update")
 
+        // A distinct registration ID with the same RP + credential ID bypasses receipt
+        // deduplication and must still be caught by the lightweight login scan.
+        let createdBeforeDuplicate = await h.api.createdRequests.count
+        try await h.vault.importPasskeyRegistration(
+            registrationID: "33333333-3333-4333-8333-333333333333",
+            expectedAccountID: accountID,
+            cipherID: nil,
+            relyingPartyID: "example.test",
+            userName: "alice",
+            userDisplayName: "Alice",
+            userHandle: userHandle,
+            credentialID: credentialID,
+            privateKeyPKCS8: pkcs8,
+            creationDate: createdAt
+        )
+        r.expect(await h.api.createdRequests.count, createdBeforeDuplicate,
+                 "passkey import: distinct receipt with existing RP + credential ID does not create a duplicate")
+
         let newCredentialID = Data([9, 8, 7, 6])
         try await h.vault.importPasskeyRegistration(
             registrationID: "22222222-2222-4222-8222-222222222222",

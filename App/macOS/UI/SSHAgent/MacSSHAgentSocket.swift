@@ -452,7 +452,10 @@ final class MacSSHAgentSocket: Sendable {
             guard errno == ENOENT else { throw Failure.socketUnavailable }
             return
         }
-        guard let node = Node.current(at: path), node == Node(existing) else { throw Failure.occupied }
+        guard (existing.st_mode & S_IFMT) == S_IFSOCK, existing.st_uid == geteuid() else {
+            throw Failure.occupied
+        }
+        let node = Node(existing)
         var record = [UInt8](repeating: 0, count: 96)
         let size = record.withUnsafeMutableBytes { pread(ownership, $0.baseAddress, $0.count, 0) }
         guard size > 0, recordedOwnership(node) == Data(record.prefix(size)),

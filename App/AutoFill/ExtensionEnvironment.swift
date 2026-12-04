@@ -129,11 +129,11 @@ actor ExtensionEnvironment {
         credentialID: Data,
         userHandle: Data,
         clientDataHash: Data,
-        userVerified: Bool
+        userVerified: Bool,
+        reader: VaultReader,
+        lease: VaultReader.SessionLease
     ) async throws -> (authenticatorData: Data, signature: Data) {
         guard let passkeyHandoff else { throw VaultReaderError.noPasskey }
-        let reader = try vaultReader()
-        let lease = try await reader.currentSessionLease()
         guard let registration = try await matchingPendingPasskey(
             in: passkeyHandoff, reader: reader, lease: lease, relyingPartyIdentifier: relyingPartyIdentifier,
             credentialIDs: [credentialID], userHandle: userHandle

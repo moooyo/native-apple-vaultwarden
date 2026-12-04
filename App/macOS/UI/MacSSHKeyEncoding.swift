@@ -13,6 +13,12 @@ struct MacSSHKeyReader {
     var remaining: Int { data.endIndex - index }
     var nextByte: UInt8? { isEmpty ? nil : data[index] }
 
+    mutating func byte() throws -> UInt8 {
+        guard !isEmpty else { throw MacSSHSigningKey.Failure.invalidKey }
+        defer { index = data.index(after: index) }
+        return data[index]
+    }
+
     mutating func bytes(_ length: Int) throws -> Data {
         guard length >= 0, length <= remaining else { throw MacSSHSigningKey.Failure.invalidKey }
         defer { index += length }
@@ -41,9 +47,10 @@ struct MacSSHKeyReader {
     }
 
     mutating func derValue(tag: UInt8) throws -> Data {
-        guard try bytes(1).first == tag, let first = try bytes(1).first else {
+        guard try byte() == tag else {
             throw MacSSHSigningKey.Failure.invalidKey
         }
+        let first = try byte()
         if first < 128 { return try bytes(Int(first)) }
         let size = Int(first & 0x7f)
         guard (1...2).contains(size) else { throw MacSSHSigningKey.Failure.invalidKey }

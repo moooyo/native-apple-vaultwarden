@@ -116,7 +116,7 @@ public actor EmergencyAccessRepository {
         guard let current = await auth.session, email.caseInsensitiveCompare(current.email) != .orderedSame else {
             throw EmergencyAccessError.invalidEmail
         }
-        try await empty("POST", ["emergency-access", "invite"], context,
+        try await empty(.post, ["emergency-access", "invite"], context,
                         body: JSONEncoder().encode(EmergencyAccessInviteRequest(email: email, waitTimeDays: waitTimeDays)))
     }
 
@@ -130,7 +130,7 @@ public actor EmergencyAccessRepository {
             throw EmergencyAccessError.invalidInvitation
         }
         let context = try await context(for: lease)
-        try await empty("POST", Self.path(invitationID, "accept"), context,
+        try await empty(.post, Self.path(invitationID, "accept"), context,
                         body: JSONEncoder().encode(EmergencyAccessAcceptRequest(token: token)))
     }
 
@@ -144,7 +144,7 @@ public actor EmergencyAccessRepository {
         try Self.validateWaitTime(waitTimeDays)
         let context = try await context(for: lease)
         try await requireUnchanged(contact, context: context)
-        try await mutate("PUT", Self.path(contact.id), context, contact: contact, status: contact.status,
+        try await mutate(.put, Self.path(contact.id), context, contact: contact, status: contact.status,
                          waitTimeDays: waitTimeDays,
                          body: JSONEncoder().encode(EmergencyAccessUpdateRequest(waitTimeDays: waitTimeDays)))
     }
@@ -157,14 +157,14 @@ public actor EmergencyAccessRepository {
         let context = try await context(for: lease)
         try await requireUnchanged(contact, context: context)
         switch action {
-        case .reinvite: try await empty("POST", Self.path(contact.id, "reinvite"), context)
-        case .request: try await mutate("POST", Self.path(contact.id, "initiate"), context,
+        case .reinvite: try await empty(.post, Self.path(contact.id, "reinvite"), context)
+        case .request: try await mutate(.post, Self.path(contact.id, "initiate"), context,
                                         contact: contact, status: .recoveryInitiated)
-        case .approve: try await mutate("POST", Self.path(contact.id, "approve"), context,
+        case .approve: try await mutate(.post, Self.path(contact.id, "approve"), context,
                                         contact: contact, status: .recoveryApproved)
-        case .reject: try await mutate("POST", Self.path(contact.id, "reject"), context,
+        case .reject: try await mutate(.post, Self.path(contact.id, "reject"), context,
                                        contact: contact, status: .confirmed)
-        case .revoke: try await empty("DELETE", Self.path(contact.id), context)
+        case .revoke: try await empty(.delete, Self.path(contact.id), context)
         }
     }
 
@@ -200,7 +200,7 @@ public actor EmergencyAccessRepository {
         let wrapped = try await withAccountKey(lease) { accountKey in
             try EmergencyAccessCryptography.wrap(accountKey, spki: confirmation.publicKey)
         }
-        try await mutate("POST", Self.path(contact.id, "confirm"), context, contact: contact, status: .confirmed,
+        try await mutate(.post, Self.path(contact.id, "confirm"), context, contact: contact, status: .confirmed,
                          body: JSONEncoder().encode(EmergencyAccessConfirmRequest(wrappedKey: wrapped.stringValue)))
     }
 
@@ -259,7 +259,7 @@ public actor EmergencyAccessRepository {
         guard Self.canView(contact) else { throw EmergencyAccessError.actionUnavailable }
         let context = try await context(for: lease)
         try await requireUnchanged(contact, context: context)
-        let response: EmergencyAccessViewResponse = try await json("POST", Self.path(contact.id, "view"), context)
+        let response: EmergencyAccessViewResponse = try await json(.post, Self.path(contact.id, "view"), context)
         guard response.object == "emergencyAccessView" else { throw EmergencyAccessError.invalidResponse }
         return response
     }
@@ -374,7 +374,7 @@ public actor EmergencyAccessRepository {
     }
 
     private func contacts(_ direction: EmergencyAccessDirection, context: Context) async throws -> [EmergencyAccessContact] {
-        let response: EmergencyAccessListResponse = try await json("GET", ["emergency-access", direction.rawValue], context)
+        let response: EmergencyAccessListResponse = try await json(.get, ["emergency-access", direction.rawValue], context)
         guard response.object == "list", response.continuationToken == nil,
               response.data.allSatisfy({ $0.direction == direction }),
               Set(response.data.map(\.id)).count == response.data.count else {
@@ -385,7 +385,7 @@ public actor EmergencyAccessRepository {
 
     private func publicKey(for userID: UUID, context: Context) async throws -> Data {
         let response: EmergencyAccessPublicKeyResponse = try await json(
-            "GET", ["users", userID.uuidString.lowercased(), "public-key"], context)
+            .get, ["users", userID.uuidString.lowercased(), "public-key"], context)
         guard response.object == "userKey", response.userID == userID,
               response.publicKey.utf8.count <= 1_024, let raw = Data(base64Encoded: response.publicKey) else {
             throw EmergencyAccessError.unsupportedKey
@@ -396,13 +396,13 @@ public actor EmergencyAccessRepository {
     private func requireUnchanged(_ snapshot: EmergencyAccessContact, context: Context) async throws {
         let latest: EmergencyAccessContact?
         switch snapshot.direction {
-        case .trusted: latest = try await json("GET", Self.path(snapshot.id), context)
+        case .trusted: latest = try await json(.get, Self.path(snapshot.id), context)
         case .granted: latest = try await contacts(.granted, context: context).first { $0.id == snapshot.id }
         }
         guard latest == snapshot else { throw EmergencyAccessError.contactChanged }
     }
 
-    private func mutate(_ method: String, _ path: [String], _ context: Context, contact: EmergencyAccessContact,
+    private func mutate(_ method: APIClient.AccountActionMethod, _ path: [String], _ context: Context, contact: EmergencyAccessContact,
                         status: EmergencyAccessStatus, waitTimeDays: Int? = nil, body: Data? = nil) async throws {
         let result: EmergencyAccessMutationResponse = try await json(method, path, context, body: body)
         guard result.object == "emergencyAccess", result.id == contact.id, result.type == contact.type,
@@ -430,7 +430,7 @@ public actor EmergencyAccessRepository {
         try Task.checkCancellation()
     }
 
-    private func json<T: Decodable & Sendable>(_ method: String, _ path: [String], _ context: Context,
+    private func json<T: Decodable & Sendable>(_ method: APIClient.AccountActionMethod, _ path: [String], _ context: Context,
                                                 body: Data? = nil) async throws -> T {
         try await request(context) {
             try await api.authenticatedJSON(accountID: context.lease.accountID, contextID: context.id,
@@ -438,7 +438,7 @@ public actor EmergencyAccessRepository {
         }
     }
 
-    private func empty(_ method: String, _ path: [String], _ context: Context, body: Data? = nil) async throws {
+    private func empty(_ method: APIClient.AccountActionMethod, _ path: [String], _ context: Context, body: Data? = nil) async throws {
         try await request(context) {
             try await api.authenticatedEmpty(accountID: context.lease.accountID, contextID: context.id,
                                              method: method, path: path, body: body)

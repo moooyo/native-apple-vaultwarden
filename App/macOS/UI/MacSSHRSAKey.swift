@@ -13,7 +13,6 @@ struct MacSSHRSAKey {
             guard (128...MacSSHRSAKey.maximumModulusSize).contains(modulus.count),
                   modulus.count != 128 || (modulus.first ?? 0) >= 128,
                   modulus.last.map({ $0 & 1 == 1 }) == true,
-                  exponent.count <= MacSSHRSAKey.maximumExponentSize,
                   exponent != Data([1]), exponent.last.map({ $0 & 1 == 1 }) == true else {
                 throw MacSSHSigningKey.Failure.invalidKey
             }

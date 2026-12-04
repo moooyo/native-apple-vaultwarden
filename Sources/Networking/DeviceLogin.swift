@@ -49,7 +49,7 @@ public struct DeviceLoginRequest: Decodable, Equatable, Identifiable, Sendable, 
     public let key: EncString?
     /// Legacy responses can include a wrapped master-password hash. Such responses are not a user-key grant.
     public let masterPasswordHash: String?
-    public let origin: String
+    public let origin: String?
 
     public var isPending: Bool { requestApproved != true && responseDate == nil }
     public var description: String { "DeviceLoginRequest(redacted)" }
@@ -68,14 +68,15 @@ public struct DeviceLoginRequest: Decodable, Equatable, Identifiable, Sendable, 
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let id = try container.decode(String.self, forKey: .id)
         guard try container.decode(String.self, forKey: .object) == "auth-request",
-              id.utf8.count == 36, let uuid = UUID(uuidString: id) else { throw DeviceLoginError.invalidResponse }
+              let uuid = try? container.decode(UUID.self, forKey: .id) else {
+            throw DeviceLoginError.invalidResponse
+        }
         self.id = uuid
         publicKey = try container.decode(String.self, forKey: .publicKey)
         requestDeviceType = try container.decode(String.self, forKey: .requestDeviceType)
         requestIPAddress = try container.decode(String.self, forKey: .requestIPAddress)
-        origin = try container.decode(String.self, forKey: .origin)
+        origin = try container.decodeIfPresent(String.self, forKey: .origin)
         creationDate = try container.decode(Date.self, forKey: .creationDate)
         responseDate = try container.decodeIfPresent(Date.self, forKey: .responseDate)
         requestApproved = try container.decodeIfPresent(Bool.self, forKey: .requestApproved)
@@ -83,15 +84,14 @@ public struct DeviceLoginRequest: Decodable, Equatable, Identifiable, Sendable, 
         let wrappedKey = try container.decodeIfPresent(String.self, forKey: .key)
         guard DeviceLoginWire.publicKeyBytes(publicKey) != nil,
               DeviceLoginWire.isDisplayText(requestDeviceType, maxBytes: 64),
-              DeviceLoginWire.isDisplayText(requestIPAddress, maxBytes: 64),
-              DeviceLoginWire.isDisplayText(origin, maxBytes: 2_048),
-              masterPasswordHash.map({ DeviceLoginWire.isDisplayText($0, maxBytes: 1_024) }) ?? true else {
+              DeviceLoginWire.isDisplayText(requestIPAddress, maxBytes: 64) else {
             throw DeviceLoginError.invalidResponse
         }
         if requestApproved == true {
-            guard responseDate != nil, let wrappedKey, wrappedKey.utf8.count == 346,
-                  let parsed = try? EncString(parsing: wrappedKey), DeviceLoginWire.isWrappedKey(parsed),
-                  parsed.stringValue == wrappedKey else { throw DeviceLoginError.invalidResponse }
+            guard responseDate != nil, let wrappedKey, wrappedKey.utf8.count <= 512,
+                  let parsed = try? EncString(parsing: wrappedKey), DeviceLoginWire.isWrappedKey(parsed) else {
+                throw DeviceLoginError.invalidResponse
+            }
             key = parsed
         } else {
             guard wrappedKey == nil, masterPasswordHash == nil else { throw DeviceLoginError.invalidResponse }
@@ -116,17 +116,6 @@ private struct DeviceLoginResponseBody: Encodable {
     let deviceIdentifier: String
     let key: String
     let requestApproved: Bool
-}
-
-private struct DeviceLoginPendingList: Decodable, Sendable {
-    let object: String
-    let data: [DeviceLoginRequest]
-    let continuationToken: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case object, data
-        case continuationToken = "continuationtoken"
-    }
 }
 
 package enum DeviceLoginWire {
@@ -168,9 +157,9 @@ extension APIClient {
     public func isKnownDeviceForLogin(email: String, server: ServerEnvironment) async throws -> Bool {
         let email = try DeviceLoginWire.normalizedEmail(email)
         let identifier = try validatedDeviceLoginIdentifier()
-        return try await anonymousJSON(server: server, method: "GET", path: ["devices", "knowndevice"],
-                                       headers: ["X-Request-Email": DeviceLoginWire.base64URL(Data(email.utf8)),
-                                                 "X-Device-Identifier": identifier])
+        return try await anonymousJSON(server: server, method: .get, path: ["devices", "knowndevice"],
+                                       deviceIdentifier: identifier,
+                                       requestEmail: DeviceLoginWire.base64URL(Data(email.utf8)))
     }
 
     public func createDeviceLoginRequest(email: String, accessCode: DeviceLoginAccessCode, publicKey: String,
@@ -180,7 +169,7 @@ extension APIClient {
         guard DeviceLoginWire.publicKeyBytes(publicKey) != nil else { throw DeviceLoginError.invalidPublicKey }
         let body = try JSONEncoder().encode(DeviceLoginCreateBody(email: email, deviceIdentifier: identifier,
                                                                   publicKey: publicKey, accessCode: accessCode.wireValue))
-        let request: DeviceLoginRequest = try await anonymousJSON(server: server, method: "POST", path: ["auth-requests"], body: body)
+        let request: DeviceLoginRequest = try await anonymousJSON(server: server, method: .post, path: ["auth-requests"], body: body)
         guard request.publicKey == publicKey, request.isPending else { throw DeviceLoginError.invalidResponse }
         return request
     }
@@ -189,8 +178,8 @@ extension APIClient {
                                        server: ServerEnvironment) async throws -> DeviceLoginRequest {
         let response: DeviceLoginRequest
         do {
-            response = try await anonymousJSON(server: server, method: "GET", path: DeviceLoginWire.path(id) + ["response"],
-                                               query: [URLQueryItem(name: "code", value: accessCode.wireValue)])
+            response = try await anonymousJSON(server: server, method: .get, path: DeviceLoginWire.path(id) + ["response"],
+                                               codeQuery: accessCode.wireValue)
         } catch NetworkingError.http(let status, _) where status == 400 || status == 404 {
             throw DeviceLoginError.requestUnavailable
         }
@@ -199,18 +188,19 @@ extension APIClient {
     }
 
     public func pendingDeviceLoginRequests(accountID: String, contextID: UUID) async throws -> [DeviceLoginRequest] {
-        let response: DeviceLoginPendingList = try await authenticatedJSON(accountID: accountID, contextID: contextID,
-                                                                           method: "GET", path: ["auth-requests", "pending"])
-        guard response.object == "list", response.continuationToken == nil, response.data.count <= 128,
-              response.data.allSatisfy(\.isPending), Set(response.data.map(\.id)).count == response.data.count else {
+        let response: ListResponse<DeviceLoginRequest> = try await authenticatedJSON(
+            accountID: accountID, contextID: contextID, method: .get, path: ["auth-requests", "pending"]
+        )
+        guard response.continuationToken?.isEmpty != false,
+              Set(response.data.map(\.id)).count == response.data.count else {
             throw DeviceLoginError.invalidResponse
         }
-        return response.data
+        return response.data.filter(\.isPending)
     }
 
     public func deviceLoginRequest(id: UUID, accountID: String, contextID: UUID) async throws -> DeviceLoginRequest {
         let response: DeviceLoginRequest = try await authenticatedJSON(accountID: accountID, contextID: contextID,
-                                                                      method: "GET", path: DeviceLoginWire.path(id))
+                                                                      method: .get, path: DeviceLoginWire.path(id))
         guard response.id == id else { throw DeviceLoginError.invalidResponse }
         return response
     }
@@ -232,7 +222,7 @@ extension APIClient {
                                                                     key: wrapped?.stringValue ?? "",
                                                                     requestApproved: wrapped != nil))
         let response: DeviceLoginRequest = try await authenticatedJSON(accountID: accountID, contextID: contextID,
-                                                                      method: "PUT", path: DeviceLoginWire.path(id), body: body)
+                                                                      method: .put, path: DeviceLoginWire.path(id), body: body)
         guard response.id == id, response.responseDate != nil, (response.requestApproved == true) == (wrapped != nil),
               response.key == wrapped, response.masterPasswordHash == nil else { throw DeviceLoginError.invalidResponse }
         return response

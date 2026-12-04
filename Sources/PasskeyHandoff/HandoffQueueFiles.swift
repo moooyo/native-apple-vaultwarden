@@ -92,20 +92,32 @@ struct HandoffQueueFiles: Sendable {
 
     func writeMarker(_ marker: Data, named name: String) throws {
         try requireLiveDirectory()
-        let options: Data.WritingOptions
-        #if os(iOS)
-        options = [.atomic, .completeFileProtection]
-        #else
-        options = [.atomic]
-        #endif
-        do { try marker.write(to: url.appendingPathComponent(name), options: options) }
-        catch { throw PasskeyHandoffError.storageUnavailable }
-        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PasskeyHandoffError.storageUnavailable }
-        defer { Darwin.close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, Self.isOwnedRegularFile(info), fchmod(fd, 0o600) == 0,
-              try read(name) == marker else { throw PasskeyHandoffError.storageUnavailable }
+        var committed = false
+        defer {
+            Darwin.close(fd)
+            if !committed { _ = unlinkat(directory, name, 0) }
+        }
+        guard fchmod(fd, 0o600) == 0 else { throw PasskeyHandoffError.storageUnavailable }
+        let written = marker.withUnsafeBytes { buffer -> Int in
+            guard let base = buffer.baseAddress else { return 0 }
+            var total = 0
+            while total < buffer.count {
+                let n = Darwin.write(fd, base.advanced(by: total), buffer.count - total)
+                if n <= 0 { return -1 }
+                total += n
+            }
+            return total
+        }
+        guard written == marker.count else { throw PasskeyHandoffError.storageUnavailable }
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.appendingPathComponent(name).path
+        )
+        #endif
+        committed = true
     }
 
     func promote(_ staging: String, to ready: String) throws {

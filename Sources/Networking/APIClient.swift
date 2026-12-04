@@ -192,8 +192,13 @@ public actor APIClient {
         }
     }
 
-    private func accountLease(for accountID: String, requiresBearer: Bool = true) throws -> AccountLease {
-        try requireAccount(accountID)
+    private func accountLease(for accountID: String, contextID: UUID? = nil,
+                              requiresBearer: Bool = true) throws -> AccountLease {
+        if let contextID {
+            try requireAuthenticationContext(accountID: accountID, contextID: contextID)
+        } else {
+            try requireAccount(accountID)
+        }
         if requiresBearer { try requireUnexpiredBearer() }
         return AccountLease(accountID: accountID, generation: accountLeaseGeneration)
     }
@@ -296,7 +301,7 @@ public actor APIClient {
         let body = try JSONEncoder().encode(["email": email, "deviceIdentifier": device.identifier,
                                              "authRequestId": requestID.uuidString.lowercased(),
                                              "authRequestAccessCode": accessCode.wireValue])
-        _ = try await anonymousAccountAction(server: server, method: "POST", path: ["two-factor", "send-email-login"], body: body)
+        _ = try await anonymousAccountAction(server: server, method: .post, path: ["two-factor", "send-email-login"], body: body)
     }
 
     private func passwordGrant(email: String, verifier: String, twoFactor: TwoFactorPayload?,
@@ -365,8 +370,7 @@ public actor APIClient {
 
     public func refresh(refreshToken: String, server: ServerEnvironment, accountID: String,
                         contextID: UUID?, installAccessToken: Bool) async throws -> TokenResponse {
-        if let contextID { try requireAuthenticationContext(accountID: accountID, contextID: contextID) }
-        let lease = try accountLease(for: accountID, requiresBearer: false)
+        let lease = try accountLease(for: accountID, contextID: contextID, requiresBearer: false)
         refreshAttemptGeneration &+= 1
         let refreshAttempt = refreshAttemptGeneration
         let fields: [(String, String)] = [
@@ -458,8 +462,7 @@ public actor APIClient {
     }
 
     package func currentProtectedAccountKey(accountID: String, contextID: UUID) async throws -> EncString? {
-        try requireAuthenticationContext(accountID: accountID, contextID: contextID)
-        return try await readProfile(for: accountLease(for: accountID)).key
+        try await readProfile(for: accountLease(for: accountID, contextID: contextID)).key
     }
 
     private func cipherOwnerID(for lease: AccountLease) async throws -> String {
@@ -753,33 +756,40 @@ public actor APIClient {
 
     public nonisolated var deviceIdentifier: String { device.identifier }
 
+    package enum AccountActionMethod: String, Sendable {
+        case get = "GET"
+        case post = "POST"
+        case put = "PUT"
+        case delete = "DELETE"
+    }
+
     package func anonymousJSON<Response: Decodable & Sendable>(
-        server: ServerEnvironment, method: String, path: [String], query: [URLQueryItem] = [],
-        headers: [String: String] = [:], body: Data? = nil, as type: Response.Type = Response.self
+        server: ServerEnvironment, method: AccountActionMethod, path: [String], codeQuery: String? = nil,
+        deviceIdentifier: String? = nil, requestEmail: String? = nil,
+        body: Data? = nil, as type: Response.Type = Response.self
     ) async throws -> Response {
-        let data = try await anonymousAccountAction(server: server, method: method, path: path,
-                                                     query: query, headers: headers, body: body)
+        let data = try await anonymousAccountAction(
+            server: server, method: method, path: path, codeQuery: codeQuery,
+            deviceIdentifier: deviceIdentifier, requestEmail: requestEmail, body: body
+        )
         do { return try decoder.decode(type, from: data) }
         catch { throw NetworkingError.decoding("Invalid device login response") }
     }
 
-    private func anonymousAccountAction(server: ServerEnvironment, method: String, path: [String],
-                                        query: [URLQueryItem] = [], headers: [String: String] = [:],
-                                        body: Data? = nil) async throws -> Data {
+    private func anonymousAccountAction(server: ServerEnvironment, method: AccountActionMethod, path: [String],
+                                        codeQuery: String? = nil, deviceIdentifier: String? = nil,
+                                        requestEmail: String? = nil, body: Data? = nil) async throws -> Data {
         try Task.checkCancellation()
-        guard allowsServer(server), HTTPOrigin(server.apiBase) == HTTPOrigin(server.base),
-              ["GET", "POST"].contains(method), Self.isAccountActionPath(path),
-              headers.allSatisfy({ entry in
-                  if entry.key == "X-Device-Identifier" { return Self.isIdentifierPathComponent(entry.value) }
-                  return entry.key == "X-Request-Email" && (1...340).contains(entry.value.utf8.count) &&
-                      entry.value.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }
-              }), query.count <= 1, query.allSatisfy({ $0.name == "code" && $0.value.map(Self.isIdentifierPathComponent) == true }),
+        guard HTTPOrigin(server.apiBase) == HTTPOrigin(server.base),
               var components = URLComponents(url: path.reduce(server.apiBase, { $0.appendingPathComponent($1) }),
-                                             resolvingAgainstBaseURL: false) else { throw TransportDestinationPolicy.denied }
-        if !query.isEmpty { components.queryItems = query }
+                                             resolvingAgainstBaseURL: false) else {
+            throw TransportDestinationPolicy.denied
+        }
+        if let codeQuery { components.queryItems = [URLQueryItem(name: "code", value: codeQuery)] }
         guard let url = components.url else { throw TransportDestinationPolicy.denied }
-        var request = baseRequest(url: url, method: method)
-        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        var request = baseRequest(url: url, method: method.rawValue)
+        if let deviceIdentifier { request.setValue(deviceIdentifier, forHTTPHeaderField: "X-Device-Identifier") }
+        if let requestEmail { request.setValue(requestEmail, forHTTPHeaderField: "X-Request-Email") }
         Self.configureAccountRequest(&request, body: body)
         let (data, _) = try await perform(request, server: server, redactErrors: true)
         try Task.checkCancellation()
@@ -787,7 +797,7 @@ public actor APIClient {
     }
 
     package func authenticatedJSON<Response: Decodable & Sendable>(
-        accountID: String, contextID: UUID, method: String, path: [String], body: Data? = nil,
+        accountID: String, contextID: UUID, method: AccountActionMethod, path: [String], body: Data? = nil,
         as type: Response.Type = Response.self
     ) async throws -> Response {
         let data = try await accountAction(accountID: accountID, contextID: contextID, method: method, path: path, body: body)
@@ -795,22 +805,20 @@ public actor APIClient {
         catch { throw NetworkingError.decoding("Invalid account action response") }
     }
 
-    package func authenticatedEmpty(accountID: String, contextID: UUID, method: String,
+    package func authenticatedEmpty(accountID: String, contextID: UUID, method: AccountActionMethod,
                                     path: [String], body: Data? = nil) async throws {
         _ = try await accountAction(accountID: accountID, contextID: contextID, method: method, path: path, body: body)
     }
 
-    private func accountAction(accountID: String, contextID: UUID, method: String,
+    private func accountAction(accountID: String, contextID: UUID, method: AccountActionMethod,
                                path: [String], body: Data?) async throws -> Data {
         try Task.checkCancellation()
-        try requireAuthenticationContext(accountID: accountID, contextID: contextID)
-        let lease = try accountLease(for: accountID)
-        guard ["GET", "POST", "PUT", "DELETE"].contains(method), Self.isAccountActionPath(path),
-              HTTPOrigin(environment.apiBase) == HTTPOrigin(environment.base) else {
+        let lease = try accountLease(for: accountID, contextID: contextID)
+        guard HTTPOrigin(environment.apiBase) == HTTPOrigin(environment.base) else {
             throw TransportDestinationPolicy.denied
         }
         let url = path.reduce(environment.apiBase) { $0.appendingPathComponent($1) }
-        var request = authedRequest(url: url, method: method)
+        var request = authedRequest(url: url, method: method.rawValue)
         Self.configureAccountRequest(&request, body: body)
         let data: Data
         do { (data, _) = try await perform(request, redactErrors: true) }
@@ -821,10 +829,6 @@ public actor APIClient {
         try requireAccountLease(lease)
         try Task.checkCancellation()
         return data
-    }
-
-    private static func isAccountActionPath(_ path: [String]) -> Bool {
-        !path.isEmpty && path.allSatisfy(isIdentifierPathComponent)
     }
 
     private static func configureAccountRequest(_ request: inout URLRequest, body: Data?) {
@@ -848,8 +852,10 @@ public actor APIClient {
 
     private func performSend(_ request: URLRequest, uploading file: URL? = nil,
                              expectsEmptyBody: Bool = false) async throws -> Data {
-        _ = try requireAllowedDestination(request)
-        return try await SendHTTPTransport(session: session).perform(request, uploading: file, expectsEmptyBody: expectsEmptyBody)
+        let expectedURL = try requireAllowedDestination(request)
+        return try await SendHTTPTransport(session: session).perform(
+            request, expectedURL: expectedURL, uploading: file, expectsEmptyBody: expectsEmptyBody
+        )
     }
 
     /// Performs the request, mapping transport/HTTP failures to `NetworkingError`.

@@ -295,21 +295,16 @@ final class AppEnvironment {
         if let pendingTimeoutAction { await pendingTimeoutAction.value; return }
         guard let backgroundedAt else { return }
         let timeout = settings.autoLockTimeout
+        let due: Bool
         switch timeout {
         case .onSleep:
-            return
+            due = false
         case .immediately:
-            await applyTimeoutAction()
+            due = true
         default:
-            let elapsed = now.timeIntervalSince(backgroundedAt)
-            if elapsed >= Double(timeout.rawValue) {
-                await applyTimeoutAction()
-            }
+            due = now.timeIntervalSince(backgroundedAt) >= Double(timeout.rawValue)
         }
-    }
-
-    private func applyTimeoutAction() async {
-        if let pendingTimeoutAction { await pendingTimeoutAction.value; return }
+        guard due else { return }
         let operation = Task {
             guard await auth.hasSession() else { return }
             if defaults.bool(forKey: SettingsPreference.signsOutOnTimeout) {
@@ -323,7 +318,7 @@ final class AppEnvironment {
         pendingTimeoutAction = operation
         await operation.value
         pendingTimeoutAction = nil
-        backgroundedAt = nil
+        self.backgroundedAt = nil
     }
     #endif
 

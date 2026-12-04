@@ -35,7 +35,10 @@ public actor AuthRepository {
 
     /// The active session after a successful login (account id, email, KDF iters,
     /// protected user key). `nil` until login succeeds / after `logout`.
-    public private(set) var session: AccountSession?
+    public private(set) var session: AccountSession? {
+        didSet { if session == nil { sessionProtectedUserKey = nil } }
+    }
+    private var sessionProtectedUserKey: EncString?
     private var needsNewLogin = false
 
     public func requiresNewLogin() -> Bool { needsNewLogin }
@@ -717,6 +720,7 @@ public actor AuthRepository {
     private func publishLogin(_ pending: PendingLogin, accountID: String, protectedKey: EncString) {
         needsNewLogin = false
         sessionAuthenticationContextID = pending.attemptID
+        sessionProtectedUserKey = protectedKey
         session = AccountSession(
             accountID: accountID,
             email: pending.email,
@@ -748,12 +752,10 @@ public actor AuthRepository {
     }
 
     private func restoreCurrentSession() async throws -> String? {
-        if usesLocalSessionStore {
-            try requireRestoreLease(generation: sessionGeneration)
-        }
         if let existingSession = session {
             let generation = sessionGeneration
             if usesLocalSessionStore {
+                try requireRestoreLease(generation: generation)
                 _ = try await requireLocalSession(accountID: existingSession.accountID)
             }
             let account = try await store.account(id: existingSession.accountID)
@@ -803,7 +805,7 @@ public actor AuthRepository {
               let email = account.email, !email.isEmpty,
               let iterations = account.kdfIters, iterations > 0,
               let protectedUserKey = account.encUserKey,
-              (try? EncString(parsing: protectedUserKey)) != nil,
+              let parsedProtectedKey = try? EncString(parsing: protectedUserKey),
               let serverURL = account.serverURL,
               let server = ServerEnvironment(string: serverURL),
               // Pre-canonical releases keyed rows as `host|email`. That identifier
@@ -815,7 +817,6 @@ public actor AuthRepository {
                 throw RepositoryError.underlying(kind: .store, description: "Standalone session does not match its account")
             }
             // A stale/corrupt marker must not trap every future launch on the unlock screen.
-            try requireRestoreLease(generation: restoreGeneration)
             await keychain.deleteSecret(account: AppShared.KeychainAccount.activeAccountID)
             await keychain.deleteSecret(account: AppShared.KeychainAccount.activeSessionID)
             try requireRestoreLease(generation: restoreGeneration)
@@ -846,6 +847,7 @@ public actor AuthRepository {
         try requireRestoreLease(generation: restoreGeneration)
         advanceSessionGeneration()
         sessionAuthenticationContextID = authenticationContextID
+        sessionProtectedUserKey = parsedProtectedKey
         session = AccountSession(
             accountID: accountID,
             email: email,
@@ -913,7 +915,7 @@ public actor AuthRepository {
         let protectedKey: EncString
         var masterKey: [UInt8]
         do {
-            protectedKey = try EncString(parsing: session.protectedUserKey)
+            protectedKey = try sessionProtectedUserKey ?? EncString(parsing: session.protectedUserKey)
             masterKey = try KDF.deriveMasterKey(password: password, email: session.email, iterations: session.kdfIterations)
         } catch { throw RepositoryError.crypto(error) }
         defer { masterKey.withUnsafeMutableBytes(SecureBytes.erase) }
@@ -1066,8 +1068,8 @@ public actor AuthRepository {
                                                   checkAuthorization: (@Sendable () throws -> Void)? = nil,
                                                   beforeInstallingKeys: (@Sendable () async -> Void)? = nil) async throws -> AccountSessionLease {
         try Task.checkCancellation()
-        guard let identity = localSessionIdentity, let lease = currentSessionLease(),
-              lease.accountID == identity.accountID, localBiometricPolicyChange == nil, localBiometricPrompt == nil else {
+        guard usesLocalSessionStore, let identity = localSessionIdentity, let lease = currentSessionLease(),
+              localBiometricPolicyChange == nil, localBiometricPrompt == nil else {
             throw RepositoryError.authenticationFailed
         }
         let policyGeneration = biometricPolicyGeneration
@@ -1412,7 +1414,7 @@ public actor AuthRepository {
 
     public func localBiometricUnlockEnabled() async -> Bool {
         guard usesLocalSessionStore, localBiometrics != nil, let identity = localSessionIdentity,
-              let lease = currentSessionLease(), lease.accountID == identity.accountID else { return false }
+              let lease = currentSessionLease() else { return false }
         let policyGeneration = biometricPolicyGeneration
         guard (try? await localBiometricEnvelope(for: identity)) != nil else { return false }
         return (try? requireLocalBiometricSession(identity, lease: lease, policyGeneration: policyGeneration)) != nil
@@ -1428,7 +1430,6 @@ public actor AuthRepository {
             let userKey: SymmetricCryptoKey
             do { userKey = try await keyVault.userKeyForBiometricEnrollment() }
             catch { throw RepositoryError.locked }
-            try requireLocalBiometricSession(identity, lease: lease, policyGeneration: policyGeneration)
             do { envelope = try wrapper.wrap(userKey, binding: identity.biometricBinding) }
             catch { throw RepositoryError.authenticationFailed }
         } else {
@@ -1606,7 +1607,7 @@ public actor AuthRepository {
     private func deriveVerifiedMasterKey(for lease: AccountSessionLease, password: String) async throws -> [UInt8] {
         guard await unlockedSessionLease() == lease, let session else { throw RepositoryError.locked }
         do {
-            let protected = try EncString(parsing: session.protectedUserKey)
+            let protected = try sessionProtectedUserKey ?? EncString(parsing: session.protectedUserKey)
             var key = try KDF.deriveMasterKey(password: password, email: session.email, iterations: session.kdfIterations)
             do {
                 _ = try Self.decryptUserKey(masterKey: key, protectedKey: protected)

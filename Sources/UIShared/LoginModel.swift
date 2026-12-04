@@ -74,7 +74,8 @@ public final class LoginModel {
     }
 
     public func submit() async {
-        guard canSubmit, let server = ServerEnvironment(string: serverURL) else { return }
+        guard !isChallenged, !isBusy, validAddress, !password.isEmpty,
+              let server = ServerEnvironment(string: serverURL) else { return }
         // Consume the submitted credential before suspending; completion must not clear later input.
         let submittedPassword = password
         password = ""

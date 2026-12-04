@@ -212,8 +212,10 @@ package struct LocalBiometricEnvelope: Sendable {
         let header = Self.header(salt: salt, peerPublicKey: peerPublicKey, hardwareKey: hardwareKey)
         let context = Self.authenticatedData(header: header, hardwareKeyLength: hardwareKey.count, binding: binding)
         let key = Self.wrappingKey(secret: secret, salt: salt)
-        let sealed = try AES.GCM.seal(userKey.encKey + userKey.macKey, using: key, authenticating: context)
-        guard let combined = sealed.combined, combined.count == sealedLength else { throw KeychainError.invalidUserKey }
+        let sealed = try userKey.withCombinedBytes { bytes in
+            try AES.GCM.seal(bytes, using: key, authenticating: context)
+        }
+        guard let combined = sealed.combined else { throw KeychainError.invalidUserKey }
         return header + combined
     }
 

@@ -257,7 +257,6 @@ public actor PasskeyRegistrationHandoff {
         let wire = Data(envelope.stringValue.utf8)
         do { try await keychain.setSecret(wire, account: account, biometryGated: false) }
         catch { throw PasskeyHandoffError.keychainUnavailable }
-        guard try await getSecret(account) == wire else { throw PasskeyHandoffError.keychainUnavailable }
     }
 
     private func deleteAndConfirm(_ account: String) async throws {
