@@ -55,11 +55,12 @@ After changing your enrolled fingerprints, unlock with your master password and 
 and back on in Settings → Security to enroll again.
 
 On updates, quit and replace the app at the same path; keep its Keychain entry and container.
-Ad hoc signing identifies a specific build, so macOS may ask to authorize the database-key entry
-after a replacement. If access fails, the app offers a retry rather than opening an unencrypted
-database or resetting the vault. For updates on your own Mac, you can [opt in to a stable local
-signature](#mac-release-zip-with-optional-local-signing). Use the dedicated fixture below for
-repeated app tests.
+Builds without an Apple Developer Team Identifier (both ad hoc and local self-signed builds) are
+partitioned in the login Keychain by per-build `CDHash`, so macOS asks to authorize the
+database-key entry once after each replacement. If access fails, the app offers a retry rather than
+opening an unencrypted database or resetting the vault. For a consistent designated requirement on
+your own Mac, you can [opt in to a local self-signed identity](#mac-release-zip-with-optional-local-signing).
+Use the dedicated fixture below for repeated app tests.
 
 **Load website icons** is on by default in Mac Settings → Preferences. It asks your configured
 Vaultwarden server for icons for public-looking login domains. The request includes the domain,
@@ -107,12 +108,18 @@ load constraint, and Zetetic's SQLCipher signature. Both are for local use and n
 Gatekeeper may block a downloaded app even if the script's signature checks passed. For public
 macOS distribution, use Developer ID signing and notarization instead.
 
-Switching from ad hoc signing can prompt once to reauthorize the existing database key. First quit
-OpenVault completely; closing its window may leave it running. Keep the old app and back up the
-encrypted database directory, including any `-wal` and `-shm` files, before replacing the app at the
-same path. Do not reset the container or delete the Keychain entry. Use `--self-signed` with the
-same certificate for later updates. A stable signature can preserve authorization across updates
-but cannot unlock a locked login Keychain.
+Switching to or updating a `--self-signed` build prompts once to reauthorize the existing database
+key. First quit OpenVault completely; closing its window may leave it running. Keep the old app and
+back up the encrypted database directory, including any `-wal` and `-shm` files, before replacing
+the app at the same path. Do not reset the container or delete the Keychain entry. Reuse
+`--self-signed` with the same certificate so the designated requirement stays stable across updates.
+Because a self-signed certificate has no Apple Team Identifier, macOS `securityd` still records a
+per-build `cdhash` in the login Keychain entry's `partition_id`, so each rebuilt binary requires a
+one-time **Always Allow** approval (and cannot unlock a locked login Keychain). Seamless
+cross-update Keychain access without re-prompting requires an Apple Developer certificate with a
+Team Identifier. If the same build keeps prompting across relaunches after many past updates, reset
+the entry's `partition_id` to the current build's `CDHash` (`security set-generic-password-partition-list`)
+and remove stale app entries under Keychain Access → Access Control without altering the stored key.
 
 ## Mac desktop settings
 
