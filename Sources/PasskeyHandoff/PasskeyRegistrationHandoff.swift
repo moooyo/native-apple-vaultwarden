@@ -175,14 +175,25 @@ public actor PasskeyRegistrationHandoff {
         let staging = Self.stagingName(id)
         let ready = Self.readyName(id)
         let account = Self.sealedAccount(id)
-        guard try !files.exists(ready), try !files.exists(staging),
-              try await getSecret(account) == nil else {
+        guard try !files.exists(ready), try !files.exists(staging) else {
             throw PasskeyHandoffError.storageUnavailable
         }
         let marker = try JSONEncoder().encode(Marker(version: Self.currentVersion, id: id))
         try files.writeMarker(marker, named: staging)
         do {
-            try await setAndConfirm(envelope, account: account)
+            try await addEnvelope(envelope, account: account)
+        } catch PasskeyHandoffError.storageUnavailable {
+            // A Keychain duplicate means an earlier record already owns this identifier.
+            // Preserve that existing secret and remove only this attempt's staging marker.
+            try? files.remove(staging)
+            throw PasskeyHandoffError.storageUnavailable
+        } catch {
+            // A throwing write might still have committed. Retain the staging cleanup marker
+            // unless Keychain confirms removal.
+            if (try? await removeSecret(account)) != nil { try? files.remove(staging) }
+            throw error
+        }
+        do {
             await beforeReadyPromotion()
             try Task.checkCancellation()
             try await validate()
@@ -190,9 +201,7 @@ public actor PasskeyRegistrationHandoff {
             guard permitsCommit() else { throw PasskeyHandoffError.sessionChanged }
             try files.promote(staging, to: ready)
         } catch {
-            // A throwing write might still have committed. Leave a staging cleanup marker
-            // unless Keychain gives positive confirmation that the secret is absent.
-            if (try? await deleteAndConfirm(account)) != nil { try? files.remove(staging) }
+            if (try? await removeSecret(account)) != nil { try? files.remove(staging) }
             throw error
         }
     }
@@ -212,7 +221,7 @@ public actor PasskeyRegistrationHandoff {
                 if isStaging {
                     // A crash before the ready rename cannot have returned an attestation.
                     // In particular, never recover a rejected lease's failed rollback as ready.
-                    try await deleteAndConfirm(Self.sealedAccount(id))
+                    try await removeSecret(Self.sealedAccount(id))
                     try files.remove(name)
                 } else if let data = try await getSecret(Self.sealedAccount(id)) {
                     result.registrations.append(try Self.sealed(id: id, data: data))
@@ -227,15 +236,15 @@ public actor PasskeyRegistrationHandoff {
         return result
     }
 
-    /// Acknowledge only after durable import. Keychain deletion is best-effort in the bridge,
-    /// so the marker remains discoverable until a successful readback proves absence.
+    /// Acknowledge only after durable import. Retain the marker if Keychain deletion fails
+    /// so a later drain can finish cleaning up the envelope.
     public func acknowledge(id: String) async throws {
         guard Self.isValidID(id) else { throw PasskeyHandoffError.invalidRegistration }
         guard let files = try await HandoffQueueFiles.open(directoryURL, create: false) else { return }
         defer { files.close() }
         let name = Self.readyName(id)
         guard try readMarker(name, id: id, files: files) != nil else { return }
-        try await deleteAndConfirm(Self.sealedAccount(id))
+        try await removeSecret(Self.sealedAccount(id))
         try files.remove(name)
     }
 
@@ -253,15 +262,16 @@ public actor PasskeyRegistrationHandoff {
         catch { throw PasskeyHandoffError.keychainUnavailable }
     }
 
-    private func setAndConfirm(_ envelope: EncString, account: String) async throws {
+    private func addEnvelope(_ envelope: EncString, account: String) async throws {
         let wire = Data(envelope.stringValue.utf8)
-        do { try await keychain.setSecret(wire, account: account, biometryGated: false) }
+        do { try await keychain.addSecret(wire, account: account, biometryGated: false) }
+        catch KeychainError.duplicate { throw PasskeyHandoffError.storageUnavailable }
         catch { throw PasskeyHandoffError.keychainUnavailable }
     }
 
-    private func deleteAndConfirm(_ account: String) async throws {
-        await keychain.deleteSecret(account: account)
-        guard try await getSecret(account) == nil else { throw PasskeyHandoffError.keychainUnavailable }
+    private func removeSecret(_ account: String) async throws {
+        do { try await keychain.removeSecret(account: account) }
+        catch { throw PasskeyHandoffError.keychainUnavailable }
     }
 
     private static func sealed(id: String, data: Data) throws -> SealedPasskeyRegistration {

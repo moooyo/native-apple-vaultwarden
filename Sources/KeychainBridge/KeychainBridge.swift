@@ -54,11 +54,17 @@ public actor KeychainBridge {
             throw KeychainError.unavailable
         }
 
+        func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+            throw KeychainError.unavailable
+        }
+
         func get(account: String, accessGroup: String) async throws -> Data? {
             throw KeychainError.unavailable
         }
 
-        func delete(account: String, accessGroup: String) {}
+        func remove(account: String, accessGroup: String) throws {
+            throw KeychainError.unavailable
+        }
     }
     #endif
 
@@ -110,12 +116,17 @@ public actor KeychainBridge {
     }
 
     // MARK: - Plain shared-access-group secrets
-    // For the refresh token, the offline local-auth hash, and the DB passphrase.
+    // For the refresh token, the DB passphrase, and staged passkey handoff envelopes.
 
     /// Stores `data` for `account` in the shared access group, replacing any existing value.
     /// `biometryGated` requests biometric gating on the item itself.
     public func setSecret(_ data: Data, account: String, biometryGated: Bool) throws {
         try itemStore.set(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
+
+    /// Stores `data` for `account` only when absent, throwing `KeychainError.duplicate` on collision.
+    public func addSecret(_ data: Data, account: String, biometryGated: Bool) throws {
+        try itemStore.add(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
     }
 
     /// Returns the secret stored for `account`, or `nil` if absent.
@@ -126,5 +137,10 @@ public actor KeychainBridge {
     /// Deletes the secret stored for `account` (best effort).
     public func deleteSecret(account: String) {
         itemStore.delete(account: account, accessGroup: accessGroup)
+    }
+
+    /// Deletes the secret stored for `account`, succeeding if already absent and throwing on error.
+    public func removeSecret(account: String) throws {
+        try itemStore.remove(account: account, accessGroup: accessGroup)
     }
 }

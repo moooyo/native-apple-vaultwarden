@@ -71,11 +71,19 @@ final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {
         lock.withLock { items[id(account, accessGroup)] = data }
     }
 
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try lock.withLock {
+            let key = id(account, accessGroup)
+            guard items[key] == nil else { throw KeychainError.duplicate }
+            items[key] = data
+        }
+    }
+
     func get(account: String, accessGroup: String) async throws -> Data? {
         lock.withLock { items[id(account, accessGroup)] }
     }
 
-    func delete(account: String, accessGroup: String) {
+    func remove(account: String, accessGroup: String) throws {
         lock.withLock { items[id(account, accessGroup)] = nil }
     }
 }

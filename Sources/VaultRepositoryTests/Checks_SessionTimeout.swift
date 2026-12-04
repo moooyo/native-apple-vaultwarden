@@ -176,13 +176,23 @@ private final class TimeoutKeychainStore: KeychainItemStore, @unchecked Sendable
         lock.withLock { items[account] = data }
     }
 
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try lock.withLock {
+            guard items[account] == nil else { throw KeychainError.duplicate }
+            items[account] = data
+        }
+    }
+
     func get(account: String, accessGroup: String) async throws -> Data? {
         lock.withLock { items[account] }
     }
 
-    func delete(account: String, accessGroup: String) {
-        lock.withLock {
-            if account != AppShared.KeychainAccount.activeAccountID || !rejectAccountDeletion { items[account] = nil }
+    func remove(account: String, accessGroup: String) throws {
+        try lock.withLock {
+            if account == AppShared.KeychainAccount.activeAccountID && rejectAccountDeletion {
+                throw KeychainError.unavailable
+            }
+            items[account] = nil
         }
     }
 }

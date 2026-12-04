@@ -38,10 +38,23 @@ public protocol KeychainItemStore: Sendable {
     /// not on the SE-wrapped key.
     func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws
 
+    /// Stores `data` for `account`/`accessGroup` only when no item exists yet.
+    /// Throws `KeychainError.duplicate` without modifying an existing item.
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws
+
     /// Returns the stored value for `account`/`accessGroup`, or `nil` if absent.
     /// `async` because a biometry-gated item may prompt the user on read.
     func get(account: String, accessGroup: String) async throws -> Data?
 
     /// Deletes the value for `account`/`accessGroup` (best effort).
     func delete(account: String, accessGroup: String)
+
+    /// Deletes the value for `account`/`accessGroup`, succeeding if absent and throwing on error.
+    func remove(account: String, accessGroup: String) throws
+}
+
+public extension KeychainItemStore {
+    func delete(account: String, accessGroup: String) {
+        _ = try? remove(account: account, accessGroup: accessGroup)
+    }
 }

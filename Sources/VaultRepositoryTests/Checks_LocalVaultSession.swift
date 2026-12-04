@@ -319,6 +319,11 @@ private final class LocalVaultKeychainSpy: KeychainItemStore, @unchecked Sendabl
         throw KeychainError.unavailable
     }
 
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        lock.withLock { accessed = true }
+        throw KeychainError.unavailable
+    }
+
     func get(account: String, accessGroup: String) async throws -> Data? {
         lock.withLock {
             accessed = true
@@ -326,7 +331,7 @@ private final class LocalVaultKeychainSpy: KeychainItemStore, @unchecked Sendabl
         }
     }
 
-    func delete(account: String, accessGroup: String) {
+    func remove(account: String, accessGroup: String) throws {
         lock.withLock {
             accessed = true
             items[account] = nil

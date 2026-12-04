@@ -17,7 +17,10 @@ public struct SystemKeychainItemStore: KeychainItemStore {
         // Replace any existing value: delete first, then add (avoids SecItemUpdate edge
         // cases when the access-control attribute changes).
         delete(account: account, accessGroup: accessGroup)
+        try add(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
 
+    public func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
         var attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
@@ -74,12 +77,15 @@ public struct SystemKeychainItemStore: KeychainItemStore {
         }
     }
 
-    public func delete(account: String, accessGroup: String) {
+    public func remove(account: String, accessGroup: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: account,
             kSecAttrAccessGroup as String: accessGroup,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.unexpected(status)
+        }
     }
 }

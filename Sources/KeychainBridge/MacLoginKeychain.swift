@@ -26,6 +26,18 @@ public struct MacLoginKeychain: KeychainItemStore {
         guard status == errSecSuccess else { throw KeychainError.unexpected(status) }
     }
 
+    public func add(_ data: Data, account: String, accessGroup service: String, biometryGated: Bool) throws {
+        guard !biometryGated else { throw KeychainError.unavailable }
+        var attributes = Self.itemQuery(account: account, service: service)
+        attributes[kSecValueData as String] = data
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        switch status {
+        case errSecSuccess: return
+        case errSecDuplicateItem: throw KeychainError.duplicate
+        default: throw KeychainError.unexpected(status)
+        }
+    }
+
     public func get(account: String, accessGroup service: String) async throws -> Data? {
         var query = Self.itemQuery(account: account, service: service)
         query[kSecReturnData as String] = true
@@ -38,8 +50,11 @@ public struct MacLoginKeychain: KeychainItemStore {
         return data
     }
 
-    public func delete(account: String, accessGroup service: String) {
-        SecItemDelete(Self.itemQuery(account: account, service: service) as CFDictionary)
+    public func remove(account: String, accessGroup service: String) throws {
+        let status = SecItemDelete(Self.itemQuery(account: account, service: service) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.unexpected(status)
+        }
     }
 }
 #endif

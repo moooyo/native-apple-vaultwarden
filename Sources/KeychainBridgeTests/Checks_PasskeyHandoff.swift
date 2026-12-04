@@ -13,7 +13,7 @@ private let anotherKey = try! SymmetricCryptoKey(combined: Data(repeating: 0xB2,
 
 private final class HandoffItemStore: KeychainItemStore, @unchecked Sendable {
     enum Fault {
-        case none, writeThenThrow, retainOnDelete, throwOnRead
+        case none, writeThenThrow, failDelete, throwOnRead
     }
 
     private let lock = NSLock()
@@ -36,6 +36,14 @@ private final class HandoffItemStore: KeychainItemStore, @unchecked Sendable {
         }
     }
 
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try lock.withLock {
+            guard items[account] == nil else { throw KeychainError.duplicate }
+            items[account] = data
+            if faults[account] == .writeThenThrow { throw KeychainError.unexpected(-777) }
+        }
+    }
+
     func get(account: String, accessGroup: String) async throws -> Data? {
         try lock.withLock {
             reads[account, default: 0] += 1
@@ -44,9 +52,10 @@ private final class HandoffItemStore: KeychainItemStore, @unchecked Sendable {
         }
     }
 
-    func delete(account: String, accessGroup: String) {
-        lock.withLock {
-            if faults[account] != .retainOnDelete { items[account] = nil }
+    func remove(account: String, accessGroup: String) throws {
+        try lock.withLock {
+            if faults[account] == .failDelete { throw KeychainError.unexpected(-777) }
+            items[account] = nil
         }
     }
 }
@@ -103,6 +112,8 @@ func checkPasskeyHandoff(_ r: inout TestRunner) async {
     let value = payload()
     do {
         try await stage(value, in: fixture.queue())
+        r.expect(fixture.store.readsOf(sealedAccount()), 0,
+                 "passkey handoff: staging uses create-only Keychain add without a pre-read")
         let marker = try Data(contentsOf: fixture.marker())
         let markerFields = try JSONSerialization.jsonObject(with: marker) as? [String: Any]
         r.expect(Set(markerFields?.keys.map { $0 } ?? []), Set(["id", "version"]),
@@ -200,6 +211,19 @@ func checkPasskeyHandoffRollsBackSecret(_ r: inout TestRunner) async {
                  "passkey handoff: a collision does not overwrite the original secret")
         try await queue.acknowledge(id: fixedID)
 
+        // Bare Keychain collision (existing secret with no marker): duplicate error must
+        // preserve the preexisting secret and clean up only this attempt's staging marker.
+        try await fixture.keychain.setSecret(Data(existing.stringValue.utf8), account: sealedAccount(), biometryGated: false)
+        await r.expectThrowsErrorAsync(PasskeyHandoffError.storageUnavailable,
+                                       "passkey handoff: duplicate Keychain entry is rejected") {
+            try await stage(payload(accountID: anotherID), in: queue)
+        }
+        r.expect(try await fixture.keychain.getSecret(account: sealedAccount()), Data(existing.stringValue.utf8),
+                 "passkey handoff: duplicate Keychain collision preserves the preexisting secret")
+        r.expectTrue(!FileManager.default.fileExists(atPath: fixture.marker(ready: false).path),
+                     "passkey handoff: duplicate Keychain collision removes the staging marker")
+        try await fixture.keychain.removeSecret(account: sealedAccount())
+
         fixture.store.addFault(.writeThenThrow, for: sealedAccount())
         await r.expectThrowsErrorAsync(PasskeyHandoffError.keychainUnavailable,
                                        "passkey handoff: partial Keychain write propagates failure") {
@@ -220,7 +244,7 @@ func checkPasskeyHandoffRejectsSessionSwitch(_ r: inout TestRunner) async {
     let permission = CommitPermission()
     let queue = PasskeyRegistrationHandoff(directoryURL: fixture.directory, keychain: fixture.keychain,
                                            beforeReadyPromotion: { permission.revoke() })
-    fixture.store.addFault(.retainOnDelete, for: sealedAccount())
+    fixture.store.addFault(.failDelete, for: sealedAccount())
     await r.expectThrowsErrorAsync(PasskeyHandoffError.sessionChanged,
                                    "passkey handoff: revocation before rename rejects registration") {
         try await queue.stage(id: fixedID, envelope: sealForTest(payload().encoded()), validate: {}, permitsCommit: permission.permits)
@@ -268,24 +292,23 @@ func checkPasskeyHandoffAcknowledgementReadback(_ r: inout TestRunner) async {
     let queue = fixture.queue()
     do {
         try await stage(payload(), in: queue)
-        fixture.store.addFault(.retainOnDelete, for: sealedAccount())
+        fixture.store.addFault(.failDelete, for: sealedAccount())
         await r.expectThrowsErrorAsync(PasskeyHandoffError.keychainUnavailable,
-                                       "passkey handoff: a silent delete failure is surfaced") {
+                                       "passkey handoff: a Keychain delete failure is surfaced") {
             try await queue.acknowledge(id: fixedID)
         }
         r.expect(try await queue.pendingRegistrations().registrations.map(\.id), [fixedID],
                  "passkey handoff: failed delete keeps a retryable marker and its ciphertext")
+        let readsBeforeAck = fixture.store.readsOf(sealedAccount())
         fixture.store.addFault(.throwOnRead, for: sealedAccount())
-        await r.expectThrowsErrorAsync(PasskeyHandoffError.keychainUnavailable,
-                                       "passkey handoff: failed absence readback blocks acknowledgement") {
-            try await queue.acknowledge(id: fixedID)
-        }
-        r.expectTrue(FileManager.default.fileExists(atPath: fixture.marker().path),
-                     "passkey handoff: no readback leaves marker even when the deletion worked")
-        fixture.store.addFault(.none, for: sealedAccount())
         try await fixture.queue().acknowledge(id: fixedID)
+        r.expect(fixture.store.readsOf(sealedAccount()), readsBeforeAck,
+                 "passkey handoff: checked delete completes without Keychain readback")
         r.expectTrue(!FileManager.default.fileExists(atPath: fixture.marker().path),
-                     "passkey handoff: later confirmed absence completes cleanup")
+                     "passkey handoff: confirmed delete removes ready marker")
+        fixture.store.addFault(.none, for: sealedAccount())
+        r.expectTrue(try await fixture.keychain.getSecret(account: sealedAccount()) == nil,
+                     "passkey handoff: confirmed delete removed ciphertext")
     } catch {
         r.expectTrue(false, "passkey handoff acknowledgement fixture threw: \(error)")
     }
