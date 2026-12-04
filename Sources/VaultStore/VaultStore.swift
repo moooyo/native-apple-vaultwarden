@@ -106,15 +106,15 @@ public actor VaultStore {
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         for row in rows {
-            bindText(stmt, 1, row.id)
-            bindText(stmt, 2, row.email)
-            bindText(stmt, 3, row.serverURL)
-            bindOptionalInt(stmt, 4, row.kdfType)
-            bindOptionalInt(stmt, 5, row.kdfIters)
-            bindText(stmt, 6, row.revisionDate)
-            bindText(stmt, 7, row.securityStamp)
-            bindText(stmt, 8, row.encUserKey)
-            bindText(stmt, 9, row.encPrivateKey)
+            try bindText(stmt, 1, row.id)
+            try bindText(stmt, 2, row.email)
+            try bindText(stmt, 3, row.serverURL)
+            try bindOptionalInt(stmt, 4, row.kdfType)
+            try bindOptionalInt(stmt, 5, row.kdfIters)
+            try bindText(stmt, 6, row.revisionDate)
+            try bindText(stmt, 7, row.securityStamp)
+            try bindText(stmt, 8, row.encUserKey)
+            try bindText(stmt, 9, row.encPrivateKey)
             try step(stmt)
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
@@ -131,7 +131,7 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
+        try bindText(stmt, 1, id)
 
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_DONE { return nil }
@@ -188,10 +188,10 @@ public actor VaultStore {
                 refresh_token=excluded.refresh_token, biometric_envelope=NULL;
             """)
             defer { sqlite3_finalize(statement) }
-            try bindLocalVaultText(statement, 1, session.accountID)
-            try bindLocalVaultText(statement, 2, session.id.uuidString)
-            try bindLocalVaultText(statement, 3, session.localAuthHash)
-            try bindLocalVaultText(statement, 4, session.refreshToken)
+            try bindText(statement, 1, session.accountID)
+            try bindText(statement, 2, session.id.uuidString)
+            try bindText(statement, 3, session.localAuthHash)
+            try bindText(statement, 4, session.refreshToken)
             try step(statement)
 
             if let rememberedDevice {
@@ -200,8 +200,8 @@ public actor VaultStore {
                 ON CONFLICT(account_id) DO UPDATE SET token=excluded.token;
                 """)
                 defer { sqlite3_finalize(remember) }
-                try bindLocalVaultText(remember, 1, session.accountID)
-                try bindLocalVaultText(remember, 2, rememberedDevice)
+                try bindText(remember, 1, session.accountID)
+                try bindText(remember, 2, rememberedDevice)
                 try step(remember)
             }
         }
@@ -218,10 +218,10 @@ public actor VaultStore {
         WHERE singleton=1 AND account_id=?2 AND session_id=?3 AND refresh_token IS ?4;
         """)
         defer { sqlite3_finalize(statement) }
-        try bindLocalVaultText(statement, 1, token)
-        try bindLocalVaultText(statement, 2, accountID)
-        try bindLocalVaultText(statement, 3, sessionID.uuidString)
-        try bindLocalVaultText(statement, 4, expectedToken)
+        try bindText(statement, 1, token)
+        try bindText(statement, 2, accountID)
+        try bindText(statement, 3, sessionID.uuidString)
+        try bindText(statement, 4, expectedToken)
         try step(statement)
         return sqlite3_changes(db) == 1
     }
@@ -231,8 +231,8 @@ public actor VaultStore {
         DELETE FROM local_vault_session WHERE singleton=1 AND account_id=?1 AND session_id=?2;
         """)
         defer { sqlite3_finalize(statement) }
-        try bindLocalVaultText(statement, 1, accountID)
-        try bindLocalVaultText(statement, 2, sessionID.uuidString)
+        try bindText(statement, 1, accountID)
+        try bindText(statement, 2, sessionID.uuidString)
         try step(statement)
         return sqlite3_changes(db) == 1
     }
@@ -244,9 +244,9 @@ public actor VaultStore {
           AND typeof(biometric_envelope)='blob' AND length(biometric_envelope) BETWEEN 1 AND ?3;
         """)
         defer { sqlite3_finalize(statement) }
-        try bindLocalVaultText(statement, 1, accountID)
-        try bindLocalVaultText(statement, 2, sessionID.uuidString)
-        bindInt(statement, 3, Self.maximumLocalBiometricEnvelopeSize)
+        try bindText(statement, 1, accountID)
+        try bindText(statement, 2, sessionID.uuidString)
+        try bindInt(statement, 3, Self.maximumLocalBiometricEnvelopeSize)
         let status = sqlite3_step(statement)
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW, let bytes = sqlite3_column_blob(statement, 0) else {
@@ -273,8 +273,8 @@ public actor VaultStore {
             status = sqlite3_bind_null(statement, 1)
         }
         guard status == SQLITE_OK else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
-        try bindLocalVaultText(statement, 2, accountID)
-        try bindLocalVaultText(statement, 3, sessionID.uuidString)
+        try bindText(statement, 2, accountID)
+        try bindText(statement, 3, sessionID.uuidString)
         try step(statement)
         return sqlite3_changes(db) == 1
     }
@@ -282,7 +282,7 @@ public actor VaultStore {
     package func localVaultRememberedDevice(accountID: String) throws -> String? {
         let statement = try prepare("SELECT token FROM local_vault_remembered_device WHERE account_id=?1;")
         defer { sqlite3_finalize(statement) }
-        try bindLocalVaultText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         switch sqlite3_step(statement) {
         case SQLITE_ROW:
             guard let token = try localVaultTextColumn(statement, 0) else {
@@ -297,21 +297,8 @@ public actor VaultStore {
     package func removeLocalVaultRememberedDevice(accountID: String) throws {
         let statement = try prepare("DELETE FROM local_vault_remembered_device WHERE account_id=?1;")
         defer { sqlite3_finalize(statement) }
-        try bindLocalVaultText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         try step(statement)
-    }
-
-    private func bindLocalVaultText(_ statement: OpaquePointer, _ index: Int32, _ value: String?) throws {
-        let status: Int32
-        if let value {
-            guard let length = Int32(exactly: value.utf8.count) else {
-                throw VaultStoreError.stepFailed("Standalone session value is too large")
-            }
-            status = sqlite3_bind_text(statement, index, value, length, SQLITE_TRANSIENT)
-        } else {
-            status = sqlite3_bind_null(statement, index)
-        }
-        guard status == SQLITE_OK else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
     }
 
     private func localVaultTextColumn(_ statement: OpaquePointer, _ index: Int32) throws -> String? {
@@ -356,23 +343,23 @@ public actor VaultStore {
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         for row in rows {
-            bindText(stmt, 1, row.id)
-            bindText(stmt, 2, row.accountID)
-            bindInt(stmt, 3, Int64(row.type))
-            bindText(stmt, 4, row.folderID)
-            bindText(stmt, 5, row.organizationID)
-            bindInt(stmt, 6, row.favorite ? 1 : 0)
-            bindInt(stmt, 7, Int64(row.reprompt))
-            bindInt(stmt, 8, row.edit ? 1 : 0)
-            bindInt(stmt, 9, row.viewPassword ? 1 : 0)
-            bindText(stmt, 10, row.revisionDate)
-            bindText(stmt, 11, row.creationDate)
-            bindText(stmt, 12, row.deletedDate)
-            bindText(stmt, 13, row.encName)
-            bindText(stmt, 14, row.encNotes)
-            bindText(stmt, 15, row.encBlob)
-            bindText(stmt, 16, row.encCipherKey)
-            bindText(stmt, 17, row.archivedDate)
+            try bindText(stmt, 1, row.id)
+            try bindText(stmt, 2, row.accountID)
+            try bindInt(stmt, 3, Int64(row.type))
+            try bindText(stmt, 4, row.folderID)
+            try bindText(stmt, 5, row.organizationID)
+            try bindInt(stmt, 6, row.favorite ? 1 : 0)
+            try bindInt(stmt, 7, Int64(row.reprompt))
+            try bindInt(stmt, 8, row.edit ? 1 : 0)
+            try bindInt(stmt, 9, row.viewPassword ? 1 : 0)
+            try bindText(stmt, 10, row.revisionDate)
+            try bindText(stmt, 11, row.creationDate)
+            try bindText(stmt, 12, row.deletedDate)
+            try bindText(stmt, 13, row.encName)
+            try bindText(stmt, 14, row.encNotes)
+            try bindText(stmt, 15, row.encBlob)
+            try bindText(stmt, 16, row.encCipherKey)
+            try bindText(stmt, 17, row.archivedDate)
             try step(stmt)
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
@@ -389,7 +376,7 @@ public actor VaultStore {
         let sql = "\(cipherSelectColumns) WHERE account_id=?1 AND \(predicate) ORDER BY revision_date DESC;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
+        try bindText(stmt, 1, accountID)
         return try collectCiphers(stmt)
     }
 
@@ -417,9 +404,9 @@ public actor VaultStore {
         """ : Self.sshAgentCandidates
         let stmt = try prepare(query)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
-        bindText(stmt, 3, id)
+        try bindText(stmt, 1, accountID)
+        try bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
+        try bindText(stmt, 3, id)
         return try collectCiphers(stmt)
     }
 
@@ -428,8 +415,8 @@ public actor VaultStore {
         SELECT count(*) FROM cipher WHERE account_id=?1 AND type=?2 AND deleted_date IS NULL AND archived_date IS NULL;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
+        try bindText(stmt, 1, accountID)
+        try bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
         guard sqlite3_step(stmt) == SQLITE_ROW else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
         return Int(sqlite3_column_int64(stmt, 0))
     }
@@ -442,8 +429,8 @@ public actor VaultStore {
         ORDER BY candidate.revision_date DESC, candidate.id ASC;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
+        try bindText(stmt, 1, accountID)
+        try bindInt(stmt, 2, Int64(CipherType.sshKey.rawValue))
         var entries: [(String, String, String, String)] = []
         while true {
             let status = sqlite3_step(stmt)
@@ -466,10 +453,10 @@ public actor VaultStore {
             defer { sqlite3_finalize(stmt) }
             for entry in entries where current[entry.source.id] == entry.source {
                 try Task.checkCancellation()
-                bindText(stmt, 1, accountID)
-                bindText(stmt, 2, entry.source.id)
-                bindText(stmt, 3, entry.name)
-                bindText(stmt, 4, entry.publicKey)
+                try bindText(stmt, 1, accountID)
+                try bindText(stmt, 2, entry.source.id)
+                try bindText(stmt, 3, entry.name)
+                try bindText(stmt, 4, entry.publicKey)
                 try step(stmt)
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
@@ -501,10 +488,10 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindInt(stmt, 2, Int64(CipherType.login.rawValue))
-        bindInt(stmt, 3, Int64(boundedLimit))
-        bindInt(stmt, 4, Int64(boundedBlobBytes))
+        try bindText(stmt, 1, accountID)
+        try bindInt(stmt, 2, Int64(CipherType.login.rawValue))
+        try bindInt(stmt, 3, Int64(boundedLimit))
+        try bindInt(stmt, 4, Int64(boundedBlobBytes))
         return try collectCiphers(stmt)
     }
 
@@ -512,16 +499,16 @@ public actor VaultStore {
         let sql = "\(cipherSelectColumns) WHERE id=?1 AND account_id=?2;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         return try collectCiphers(stmt).first
     }
 
     public func deleteCipher(id: String, accountID: String) throws {
         let stmt = try prepare("DELETE FROM cipher WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         try step(stmt)
         if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
@@ -529,10 +516,10 @@ public actor VaultStore {
     public func setCipherVisibility(id: String, accountID: String, deletedDate: String?, archivedDate: String?) throws {
         let stmt = try prepare("UPDATE cipher SET deleted_date=?3, archived_date=?4 WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
-        bindText(stmt, 3, deletedDate)
-        bindText(stmt, 4, archivedDate)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
+        try bindText(stmt, 3, deletedDate)
+        try bindText(stmt, 4, archivedDate)
         try step(stmt)
         if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
@@ -540,10 +527,10 @@ public actor VaultStore {
     public func setCipherClassification(id: String, accountID: String, folderID: String?, favorite: Bool) throws {
         let stmt = try prepare("UPDATE cipher SET folder_id=?3, favorite=?4 WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
-        bindText(stmt, 3, folderID)
-        bindInt(stmt, 4, favorite ? 1 : 0)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
+        try bindText(stmt, 3, folderID)
+        try bindInt(stmt, 4, favorite ? 1 : 0)
         try step(stmt)
     }
 
@@ -559,8 +546,8 @@ public actor VaultStore {
             SELECT server_id FROM entity_id_alias
             WHERE account_id=?1 AND local_id=?2;
             """)
-            bindText(stmt, 1, accountID)
-            bindText(stmt, 2, current)
+            try bindText(stmt, 1, accountID)
+            try bindText(stmt, 2, current)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_DONE {
                 sqlite3_finalize(stmt)
@@ -626,11 +613,11 @@ public actor VaultStore {
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
             for row in rows {
-                bindText(stmt, 1, row.id)
-                bindText(stmt, 2, row.accountID)
-                bindText(stmt, 3, row.cipherID)
-                bindText(stmt, 4, row.encURI)
-                bindOptionalInt(stmt, 5, row.matchType)
+                try bindText(stmt, 1, row.id)
+                try bindText(stmt, 2, row.accountID)
+                try bindText(stmt, 3, row.cipherID)
+                try bindText(stmt, 4, row.encURI)
+                try bindOptionalInt(stmt, 5, row.matchType)
                 try step(stmt)
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
@@ -645,8 +632,8 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, cipherID)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, cipherID)
+        try bindText(stmt, 2, accountID)
         var rows: [CipherURIRow] = []
         while true {
             let rc = sqlite3_step(stmt)
@@ -678,10 +665,10 @@ public actor VaultStore {
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
             for row in rows {
-                bindText(stmt, 1, row.id)
-                bindText(stmt, 2, row.accountID)
-                bindText(stmt, 3, row.encName)
-                bindText(stmt, 4, row.revisionDate)
+                try bindText(stmt, 1, row.id)
+                try bindText(stmt, 2, row.accountID)
+                try bindText(stmt, 3, row.encName)
+                try bindText(stmt, 4, row.revisionDate)
                 try step(stmt)
                 sqlite3_reset(stmt)
                 sqlite3_clear_bindings(stmt)
@@ -693,7 +680,7 @@ public actor VaultStore {
         let sql = "SELECT id, account_id, enc_name, revision_date FROM folder WHERE account_id=?1 ORDER BY revision_date DESC;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
+        try bindText(stmt, 1, accountID)
         var rows: [FolderRow] = []
         while true {
             let rc = sqlite3_step(stmt)
@@ -728,8 +715,8 @@ public actor VaultStore {
         FROM folder WHERE id=?1 AND account_id=?2;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
         return FolderRow(
             id: textColumn(stmt, 0) ?? "",
@@ -743,14 +730,14 @@ public actor VaultStore {
         try transaction {
             let remove = try prepare("DELETE FROM folder WHERE id=?1 AND account_id=?2;")
             defer { sqlite3_finalize(remove) }
-            bindText(remove, 1, id)
-            bindText(remove, 2, accountID)
+            try bindText(remove, 1, id)
+            try bindText(remove, 2, accountID)
             try step(remove)
             if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
             let detach = try prepare("UPDATE cipher SET folder_id=NULL WHERE folder_id=?1 AND account_id=?2;")
             defer { sqlite3_finalize(detach) }
-            bindText(detach, 1, id)
-            bindText(detach, 2, accountID)
+            try bindText(detach, 1, id)
+            try bindText(detach, 2, accountID)
             try step(detach)
             let queued = try prepare("""
             UPDATE outbox SET payload_json=json_remove(payload_json, '$.folderID')
@@ -759,8 +746,8 @@ public actor VaultStore {
               AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.folderID') END=?1;
             """)
             defer { sqlite3_finalize(queued) }
-            bindText(queued, 1, id)
-            bindText(queued, 2, accountID)
+            try bindText(queued, 1, id)
+            try bindText(queued, 2, accountID)
             try step(queued)
         }
     }
@@ -774,16 +761,16 @@ public actor VaultStore {
                 WHERE account_id=?1 AND id=?2 AND deleted_date IS NULL AND archived_date IS NULL;
                 """)
             defer { sqlite3_finalize(insert) }
-            bindText(insert, 1, accountID)
-            bindText(insert, 2, resolvedID)
-            bindText(insert, 3, context)
+            try bindText(insert, 1, accountID)
+            try bindText(insert, 2, resolvedID)
+            try bindText(insert, 3, context)
             try step(insert)
             let trim = try prepare("""
                 DELETE FROM recent_use WHERE account_id=?1 AND rowid NOT IN
                     (SELECT rowid FROM recent_use WHERE account_id=?1 ORDER BY rowid DESC LIMIT 100);
                 """)
             defer { sqlite3_finalize(trim) }
-            bindText(trim, 1, accountID)
+            try bindText(trim, 1, accountID)
             try step(trim)
         }
     }
@@ -796,8 +783,8 @@ public actor VaultStore {
             GROUP BY u.cipher_id ORDER BY MAX(u.rowid) DESC LIMIT ?2;
             """)
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
-        bindInt(statement, 2, Int64(min(max(limit, 0), 100)))
+        try bindText(statement, 1, accountID)
+        try bindInt(statement, 2, Int64(min(max(limit, 0), 100)))
         var ids: [String] = []
         while true {
             switch sqlite3_step(statement) {
@@ -816,7 +803,7 @@ public actor VaultStore {
             ORDER BY u.rowid DESC LIMIT 100;
             """)
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         var uses: [RecentCredentialUse] = []
         while true {
             switch sqlite3_step(statement) {
@@ -833,7 +820,7 @@ public actor VaultStore {
     package func encryptedGenerationHistory(accountID: String) throws -> [String] {
         let statement = try prepare("SELECT payload FROM generator_history WHERE account_id=?1 ORDER BY rowid DESC;")
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         var payloads: [String] = []
         while true {
             switch sqlite3_step(statement) {
@@ -850,16 +837,16 @@ public actor VaultStore {
         try transaction {
             let insert = try prepare("INSERT OR IGNORE INTO generator_history (account_id, id, payload) VALUES (?1, ?2, ?3);")
             defer { sqlite3_finalize(insert) }
-            bindText(insert, 1, accountID)
-            bindText(insert, 2, id.uuidString)
-            bindText(insert, 3, payload)
+            try bindText(insert, 1, accountID)
+            try bindText(insert, 2, id.uuidString)
+            try bindText(insert, 3, payload)
             try step(insert)
             let trim = try prepare("""
                 DELETE FROM generator_history WHERE account_id=?1 AND rowid NOT IN
                     (SELECT rowid FROM generator_history WHERE account_id=?1 ORDER BY rowid DESC LIMIT ?2);
                 """)
             defer { sqlite3_finalize(trim) }
-            bindText(trim, 1, accountID)
+            try bindText(trim, 1, accountID)
             sqlite3_bind_int64(trim, 2, Int64(limit))
             try step(trim)
         }
@@ -868,14 +855,14 @@ public actor VaultStore {
     package func clearGenerationHistory(accountID: String) throws {
         let statement = try prepare("DELETE FROM generator_history WHERE account_id=?1;")
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         try step(statement)
     }
 
     package func sendCacheGeneration(accountID: String) throws -> Int64 {
         let statement = try prepare("SELECT generation FROM send_cache_state WHERE account_id=?1;")
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         switch sqlite3_step(statement) {
         case SQLITE_ROW: return sqlite3_column_int64(statement, 0)
         case SQLITE_DONE: return 0
@@ -889,15 +876,15 @@ public actor VaultStore {
         ON CONFLICT(account_id) DO UPDATE SET generation=generation+1, is_complete=COALESCE(?2,is_complete);
         """)
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
-        bindOptionalInt(statement, 2, complete.map { $0 ? 1 : 0 })
+        try bindText(statement, 1, accountID)
+        try bindOptionalInt(statement, 2, complete.map { $0 ? 1 : 0 })
         try step(statement)
     }
 
     private func removeCachedSends(accountID: String) throws {
         let statement = try prepare("DELETE FROM send WHERE account_id=?1;")
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         try step(statement)
     }
 
@@ -909,7 +896,7 @@ public actor VaultStore {
             ON CONFLICT(account_id) DO UPDATE SET generation=generation+1, is_complete=0;
             """)
             defer { sqlite3_finalize(revoke) }
-            bindText(revoke, 1, accountID)
+            try bindText(revoke, 1, accountID)
             try step(revoke)
         }
     }
@@ -930,9 +917,9 @@ public actor VaultStore {
             defer { sqlite3_finalize(insert) }
             for send in sends {
                 let blob = String(decoding: try encoder.encode(send), as: UTF8.self)
-                bindText(insert, 1, send.id)
-                bindText(insert, 2, accountID)
-                bindText(insert, 3, blob)
+                try bindText(insert, 1, send.id)
+                try bindText(insert, 2, accountID)
+                try bindText(insert, 3, blob)
                 try step(insert)
                 sqlite3_reset(insert)
                 sqlite3_clear_bindings(insert)
@@ -949,7 +936,7 @@ public actor VaultStore {
         WHERE state.account_id=?1 AND state.is_complete=1 AND (?2 IS NULL OR state.generation=?2);
         """)
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, accountID)
+        try bindText(statement, 1, accountID)
         if let generation { sqlite3_bind_int64(statement, 2, generation) }
         let decoder = JSONDecoder()
         var complete = false
@@ -971,8 +958,8 @@ public actor VaultStore {
         try transaction {
             let statement = try prepare("DELETE FROM send WHERE id=?1 AND account_id=?2;")
             defer { sqlite3_finalize(statement) }
-            bindText(statement, 1, id)
-            bindText(statement, 2, accountID)
+            try bindText(statement, 1, id)
+            try bindText(statement, 2, accountID)
             try step(statement)
             try advanceSendCache(accountID: accountID, complete: nil)
         }
@@ -990,9 +977,9 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, s.accountID)
-        bindText(stmt, 2, s.lastAccountRevision)
-        bindText(stmt, 3, s.lastFullSyncAt)
+        try bindText(stmt, 1, s.accountID)
+        try bindText(stmt, 2, s.lastAccountRevision)
+        try bindText(stmt, 3, s.lastFullSyncAt)
         try step(stmt)
     }
 
@@ -1000,7 +987,7 @@ public actor VaultStore {
         let sql = "SELECT account_id, last_account_revision, last_full_sync_at FROM sync_state WHERE account_id=?1;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
+        try bindText(stmt, 1, accountID)
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_DONE { return nil }
         guard rc == SQLITE_ROW else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
@@ -1026,13 +1013,13 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, op.accountID)
-        bindText(stmt, 2, op.opType)
-        bindText(stmt, 3, op.entityType)
-        bindText(stmt, 4, op.entityID)
-        bindText(stmt, 5, op.payloadJSON)
-        bindText(stmt, 6, op.lastKnownRevisionDate)
-        bindText(stmt, 7, op.issue?.rawValue)
+        try bindText(stmt, 1, op.accountID)
+        try bindText(stmt, 2, op.opType)
+        try bindText(stmt, 3, op.entityType)
+        try bindText(stmt, 4, op.entityID)
+        try bindText(stmt, 5, op.payloadJSON)
+        try bindText(stmt, 6, op.lastKnownRevisionDate)
+        try bindText(stmt, 7, op.issue?.rawValue)
         try step(stmt)
         return sqlite3_last_insert_rowid(db)
     }
@@ -1049,9 +1036,9 @@ public actor VaultStore {
         WHERE account_id=?1 AND entity_type=?2 AND entity_id=?3 LIMIT 1;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindText(stmt, 2, entityType)
-        bindText(stmt, 3, entityID)
+        try bindText(stmt, 1, accountID)
+        try bindText(stmt, 2, entityType)
+        try bindText(stmt, 3, entityID)
         switch sqlite3_step(stmt) {
         case SQLITE_ROW: return true
         case SQLITE_DONE: return false
@@ -1089,9 +1076,9 @@ public actor VaultStore {
             LIMIT 1;
             """)
             defer { sqlite3_finalize(pendingReceipt) }
-            bindText(pendingReceipt, 1, operation.accountID)
-            bindText(pendingReceipt, 2, operation.entityType)
-            bindText(pendingReceipt, 3, operation.entityID)
+            try bindText(pendingReceipt, 1, operation.accountID)
+            try bindText(pendingReceipt, 2, operation.entityType)
+            try bindText(pendingReceipt, 3, operation.entityID)
             let receiptResult = sqlite3_step(pendingReceipt)
             guard receiptResult != SQLITE_ROW else {
                 throw VaultStoreError.stepFailed(
@@ -1107,8 +1094,8 @@ public actor VaultStore {
                 DELETE FROM entity_id_alias WHERE account_id=?1 AND local_id=?2;
                 """)
                 defer { sqlite3_finalize(clearAlias) }
-                bindText(clearAlias, 1, operation.accountID)
-                bindText(clearAlias, 2, operation.entityID)
+                try bindText(clearAlias, 1, operation.accountID)
+                try bindText(clearAlias, 2, operation.entityID)
                 try step(clearAlias)
             }
             _ = try insertOutboxInCurrentTransaction(operation)
@@ -1119,8 +1106,8 @@ public actor VaultStore {
                     "DELETE FROM cipher WHERE account_id=?1 AND id=?2;"
                 )
                 defer { sqlite3_finalize(remove) }
-                bindText(remove, 1, operation.accountID)
-                bindText(remove, 2, operation.entityID)
+                try bindText(remove, 1, operation.accountID)
+                try bindText(remove, 2, operation.entityID)
                 try step(remove)
             }
             try normalizeOutboxEntityInCurrentTransaction(
@@ -1150,9 +1137,9 @@ public actor VaultStore {
             LIMIT 1;
             """)
             defer { sqlite3_finalize(linked) }
-            bindText(linked, 1, accountID)
-            bindText(linked, 2, key.entityType)
-            bindText(linked, 3, key.entityID)
+            try bindText(linked, 1, accountID)
+            try bindText(linked, 2, key.entityType)
+            try bindText(linked, 3, key.entityID)
             let linkResult = sqlite3_step(linked)
             if linkResult == SQLITE_ROW {
                 // A pre-fix, partially imported passkey cannot be losslessly merged from
@@ -1178,9 +1165,9 @@ public actor VaultStore {
         ORDER BY id ASC;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindText(stmt, 2, entityType)
-        bindText(stmt, 3, entityID)
+        try bindText(stmt, 1, accountID)
+        try bindText(stmt, 2, entityType)
+        try bindText(stmt, 3, entityID)
         return try collectOutbox(stmt)
     }
 
@@ -1217,8 +1204,8 @@ public actor VaultStore {
                         "DELETE FROM cipher WHERE account_id=?1 AND id=?2;"
                     )
                     defer { sqlite3_finalize(remove) }
-                    bindText(remove, 1, accountID)
-                    bindText(remove, 2, entityID)
+                    try bindText(remove, 1, accountID)
+                    try bindText(remove, 2, entityID)
                     try step(remove)
                 }
                 return
@@ -1269,11 +1256,11 @@ public actor VaultStore {
         WHERE id=?4 AND account_id=?5;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, opType)
-        bindText(stmt, 2, payloadJSON)
-        bindText(stmt, 3, lastKnownRevisionDate)
-        bindInt(stmt, 4, id)
-        bindText(stmt, 5, accountID)
+        try bindText(stmt, 1, opType)
+        try bindText(stmt, 2, payloadJSON)
+        try bindText(stmt, 3, lastKnownRevisionDate)
+        try bindInt(stmt, 4, id)
+        try bindText(stmt, 5, accountID)
         try step(stmt)
     }
 
@@ -1297,10 +1284,10 @@ public actor VaultStore {
         }
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
-        bindText(stmt, 2, entityType)
-        bindText(stmt, 3, entityID)
-        if let keepingID { bindInt(stmt, 4, keepingID) }
+        try bindText(stmt, 1, accountID)
+        try bindText(stmt, 2, entityType)
+        try bindText(stmt, 3, entityID)
+        if let keepingID { try bindInt(stmt, 4, keepingID) }
         try step(stmt)
     }
 
@@ -1326,7 +1313,7 @@ public actor VaultStore {
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, accountID)
+        try bindText(stmt, 1, accountID)
         return try collectOutbox(stmt)
     }
 
@@ -1365,7 +1352,7 @@ public actor VaultStore {
     package func clearOutbox(id: Int64) throws {
         let stmt = try prepare("DELETE FROM outbox WHERE id=?1;")
         defer { sqlite3_finalize(stmt) }
-        bindInt(stmt, 1, id)
+        try bindInt(stmt, 1, id)
         try step(stmt)
         if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
@@ -1373,8 +1360,8 @@ public actor VaultStore {
     public func clearOutbox(id: Int64, accountID: String) throws {
         let stmt = try prepare("DELETE FROM outbox WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
-        bindInt(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindInt(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         try step(stmt)
         if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
@@ -1382,17 +1369,17 @@ public actor VaultStore {
     package func parkOutboxForChangedAccountKey(accountID: String) throws {
         let statement = try prepare("UPDATE outbox SET issue = ?1 WHERE account_id = ?2;")
         defer { sqlite3_finalize(statement) }
-        bindText(statement, 1, OutboxRow.Issue.accountKeyChanged.rawValue)
-        bindText(statement, 2, accountID)
+        try bindText(statement, 1, OutboxRow.Issue.accountKeyChanged.rawValue)
+        try bindText(statement, 2, accountID)
         try step(statement)
     }
 
     public func setOutboxIssue(id: Int64, accountID: String, issue: OutboxRow.Issue?) throws {
         let stmt = try prepare("UPDATE outbox SET issue=?3 WHERE id=?1 AND account_id=?2;")
         defer { sqlite3_finalize(stmt) }
-        bindInt(stmt, 1, id)
-        bindText(stmt, 2, accountID)
-        bindText(stmt, 3, issue?.rawValue)
+        try bindInt(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
+        try bindText(stmt, 3, issue?.rawValue)
         try step(stmt)
         if sqlite3_changes(db) == 0 { throw VaultStoreError.notFound }
     }
@@ -1405,15 +1392,15 @@ public actor VaultStore {
           AND entity_id=?5 AND payload_json=?6 AND last_known_revision_date IS ?7 AND issue IS ?8;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindInt(stmt, 1, id)
-        bindText(stmt, 2, expected.accountID)
-        bindText(stmt, 3, expected.opType)
-        bindText(stmt, 4, expected.entityType)
-        bindText(stmt, 5, expected.entityID)
-        bindText(stmt, 6, expected.payloadJSON)
-        bindText(stmt, 7, expected.lastKnownRevisionDate)
-        bindText(stmt, 8, expected.issue?.rawValue)
-        bindText(stmt, 9, issue?.rawValue)
+        try bindInt(stmt, 1, id)
+        try bindText(stmt, 2, expected.accountID)
+        try bindText(stmt, 3, expected.opType)
+        try bindText(stmt, 4, expected.entityType)
+        try bindText(stmt, 5, expected.entityID)
+        try bindText(stmt, 6, expected.payloadJSON)
+        try bindText(stmt, 7, expected.lastKnownRevisionDate)
+        try bindText(stmt, 8, expected.issue?.rawValue)
+        try bindText(stmt, 9, issue?.rawValue)
         try step(stmt)
         return sqlite3_changes(db) == 1
     }
@@ -1470,10 +1457,10 @@ public actor VaultStore {
             WHERE outbox_id=?1 AND account_id=?2;
             """)
             defer { sqlite3_finalize(receipt) }
-            bindInt(receipt, 1, operationID)
-            bindText(receipt, 2, accountID)
-            if let newOutboxID { bindInt(receipt, 3, newOutboxID) }
-            else { sqlite3_bind_null(receipt, 3) }
+            try bindInt(receipt, 1, operationID)
+            try bindText(receipt, 2, accountID)
+            if let newOutboxID { try bindInt(receipt, 3, newOutboxID) }
+            else if sqlite3_bind_null(receipt, 3) != SQLITE_OK { throw VaultStoreError.stepFailed(lastErrorMessage()) }
             try step(receipt)
             try clearOutbox(id: operationID, accountID: accountID)
         }
@@ -1503,8 +1490,8 @@ public actor VaultStore {
             FROM outbox WHERE id=?1 AND account_id=?2;
             """)
             defer { sqlite3_finalize(queued) }
-            bindInt(queued, 1, id)
-            bindText(queued, 2, accountID)
+            try bindInt(queued, 1, id)
+            try bindText(queued, 2, accountID)
             guard sqlite3_step(queued) == SQLITE_ROW else {
                 throw VaultStoreError.notFound
             }
@@ -1527,9 +1514,9 @@ public actor VaultStore {
             LIMIT 1;
             """)
             defer { sqlite3_finalize(later) }
-            bindText(later, 1, accountID)
-            bindText(later, 2, localEntityID)
-            bindInt(later, 3, id)
+            try bindText(later, 1, accountID)
+            try bindText(later, 2, localEntityID)
+            try bindInt(later, 3, id)
             let hasLaterMutation: Bool
             switch sqlite3_step(later) {
             case SQLITE_ROW: hasLaterMutation = true
@@ -1575,24 +1562,24 @@ public actor VaultStore {
                   server_id=excluded.server_id, created_at=CURRENT_TIMESTAMP;
                 """)
                 defer { sqlite3_finalize(alias) }
-                bindText(alias, 1, accountID)
-                bindText(alias, 2, localEntityID)
-                bindText(alias, 3, serverCipher.id)
+                try bindText(alias, 1, accountID)
+                try bindText(alias, 2, localEntityID)
+                try bindText(alias, 3, serverCipher.id)
                 try step(alias)
 
                 let usages = try prepare("UPDATE OR IGNORE recent_use SET cipher_id=?1 WHERE account_id=?2 AND cipher_id=?3;")
                 defer { sqlite3_finalize(usages) }
-                bindText(usages, 1, serverCipher.id)
-                bindText(usages, 2, accountID)
-                bindText(usages, 3, localEntityID)
+                try bindText(usages, 1, serverCipher.id)
+                try bindText(usages, 2, accountID)
+                try bindText(usages, 3, localEntityID)
                 try step(usages)
 
                 let removePlaceholder = try prepare(
                     "DELETE FROM cipher WHERE id=?1 AND account_id=?2;"
                 )
                 defer { sqlite3_finalize(removePlaceholder) }
-                bindText(removePlaceholder, 1, localEntityID)
-                bindText(removePlaceholder, 2, accountID)
+                try bindText(removePlaceholder, 1, localEntityID)
+                try bindText(removePlaceholder, 2, accountID)
                 try step(removePlaceholder)
             }
             // A pre-fix queue may contain operations after a create/update. Remap them
@@ -1608,11 +1595,11 @@ public actor VaultStore {
             WHERE account_id=?3 AND entity_type='cipher' AND entity_id=?4 AND id<>?5;
             """)
             defer { sqlite3_finalize(remap) }
-            bindText(remap, 1, serverCipher.id)
-            bindText(remap, 2, serverCipher.revisionDate)
-            bindText(remap, 3, accountID)
-            bindText(remap, 4, localEntityID)
-            bindInt(remap, 5, id)
+            try bindText(remap, 1, serverCipher.id)
+            try bindText(remap, 2, serverCipher.revisionDate)
+            try bindText(remap, 3, accountID)
+            try bindText(remap, 4, localEntityID)
+            try bindInt(remap, 5, id)
             try step(remap)
 
             let completeReceipt = try prepare("""
@@ -1620,16 +1607,15 @@ public actor VaultStore {
             WHERE outbox_id=?1 AND account_id=?2;
             """)
             defer { sqlite3_finalize(completeReceipt) }
-            bindInt(completeReceipt, 1, id)
-            bindText(completeReceipt, 2, accountID)
+            try bindInt(completeReceipt, 1, id)
+            try bindText(completeReceipt, 2, accountID)
             try step(completeReceipt)
 
             let clear = try prepare("DELETE FROM outbox WHERE id=?1 AND account_id=?2;")
             defer { sqlite3_finalize(clear) }
-            bindInt(clear, 1, id)
-            bindText(clear, 2, accountID)
+            try bindInt(clear, 1, id)
+            try bindText(clear, 2, accountID)
             try step(clear)
-            guard sqlite3_changes(db) > 0 else { throw VaultStoreError.notFound }
         }
     }
 
@@ -1640,8 +1626,8 @@ public actor VaultStore {
             "SELECT completed FROM passkey_import_receipt WHERE id=?1 AND account_id=?2;"
         )
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         let rc = sqlite3_step(stmt)
         if rc == SQLITE_DONE { return false }
         guard rc == SQLITE_ROW else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
@@ -1704,12 +1690,9 @@ public actor VaultStore {
             WHERE id=?1 AND account_id=?2;
             """)
             defer { sqlite3_finalize(complete) }
-            bindText(complete, 1, receiptID)
-            bindText(complete, 2, accountID)
+            try bindText(complete, 1, receiptID)
+            try bindText(complete, 2, accountID)
             try step(complete)
-            guard sqlite3_changes(db) > 0 else {
-                throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
-            }
         }
         return shouldContinue
     }
@@ -1728,8 +1711,8 @@ public actor VaultStore {
         VALUES (?1, ?2, 0) ON CONFLICT(account_id, id) DO NOTHING;
         """)
         defer { sqlite3_finalize(insertReceipt) }
-        bindText(insertReceipt, 1, receiptID)
-        bindText(insertReceipt, 2, accountID)
+        try bindText(insertReceipt, 1, receiptID)
+        try bindText(insertReceipt, 2, accountID)
         try step(insertReceipt)
 
         let receipt = try prepare("""
@@ -1737,8 +1720,8 @@ public actor VaultStore {
         FROM passkey_import_receipt WHERE id=?1 AND account_id=?2;
         """)
         defer { sqlite3_finalize(receipt) }
-        bindText(receipt, 1, receiptID)
-        bindText(receipt, 2, accountID)
+        try bindText(receipt, 1, receiptID)
+        try bindText(receipt, 2, accountID)
         guard sqlite3_step(receipt) == SQLITE_ROW else {
             throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
         }
@@ -1751,7 +1734,7 @@ public actor VaultStore {
             FROM outbox WHERE id=?1;
             """)
             defer { sqlite3_finalize(linked) }
-            bindInt(linked, 1, outboxID)
+            try bindInt(linked, 1, outboxID)
             guard sqlite3_step(linked) == SQLITE_ROW,
                   textColumn(linked, 0) == accountID else {
                 throw VaultStoreError.stepFailed("passkey import outbox link mismatch")
@@ -1781,13 +1764,13 @@ public actor VaultStore {
                 WHERE id=?6 AND account_id=?7;
                 """)
                 defer { sqlite3_finalize(rewrite) }
-                bindText(rewrite, 1, operation.opType)
-                bindText(rewrite, 2, operation.entityType)
-                bindText(rewrite, 3, operation.entityID)
-                bindText(rewrite, 4, operation.payloadJSON)
-                bindText(rewrite, 5, operation.lastKnownRevisionDate)
-                bindInt(rewrite, 6, outboxID)
-                bindText(rewrite, 7, accountID)
+                try bindText(rewrite, 1, operation.opType)
+                try bindText(rewrite, 2, operation.entityType)
+                try bindText(rewrite, 3, operation.entityID)
+                try bindText(rewrite, 4, operation.payloadJSON)
+                try bindText(rewrite, 5, operation.lastKnownRevisionDate)
+                try bindInt(rewrite, 6, outboxID)
+                try bindText(rewrite, 7, accountID)
                 try step(rewrite)
             }
             return true
@@ -1802,9 +1785,9 @@ public actor VaultStore {
             LIMIT 1;
             """)
             defer { sqlite3_finalize(incompleteReceipt) }
-            bindText(incompleteReceipt, 1, accountID)
-            bindText(incompleteReceipt, 2, operation.entityType)
-            bindText(incompleteReceipt, 3, operation.entityID)
+            try bindText(incompleteReceipt, 1, accountID)
+            try bindText(incompleteReceipt, 2, operation.entityType)
+            try bindText(incompleteReceipt, 3, operation.entityID)
             let incompleteResult = sqlite3_step(incompleteReceipt)
             guard incompleteResult != SQLITE_ROW else {
                 throw VaultStoreError.stepFailed(
@@ -1820,9 +1803,9 @@ public actor VaultStore {
             WHERE account_id=?1 AND entity_type=?2 AND entity_id=?3 LIMIT 1;
             """)
             defer { sqlite3_finalize(existing) }
-            bindText(existing, 1, accountID)
-            bindText(existing, 2, operation.entityType)
-            bindText(existing, 3, operation.entityID)
+            try bindText(existing, 1, accountID)
+            try bindText(existing, 2, operation.entityType)
+            try bindText(existing, 3, operation.entityID)
             let existingResult = sqlite3_step(existing)
             if existingResult == SQLITE_ROW {
                 _ = try insertOutboxInCurrentTransaction(operation)
@@ -1848,13 +1831,10 @@ public actor VaultStore {
         WHERE id=?2 AND account_id=?3;
         """)
         defer { sqlite3_finalize(link) }
-        bindInt(link, 1, outboxID)
-        bindText(link, 2, receiptID)
-        bindText(link, 3, accountID)
+        try bindInt(link, 1, outboxID)
+        try bindText(link, 2, receiptID)
+        try bindText(link, 3, accountID)
         try step(link)
-        guard sqlite3_changes(db) > 0 else {
-            throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
-        }
         return true
     }
 
@@ -1865,12 +1845,9 @@ public actor VaultStore {
         ON CONFLICT(account_id, id) DO UPDATE SET completed=1;
         """)
         defer { sqlite3_finalize(stmt) }
-        bindText(stmt, 1, id)
-        bindText(stmt, 2, accountID)
+        try bindText(stmt, 1, id)
+        try bindText(stmt, 2, accountID)
         try step(stmt)
-        guard sqlite3_changes(db) > 0 else {
-            throw VaultStoreError.stepFailed("passkey import receipt account mismatch")
-        }
     }
 
     // MARK: - Low-level helpers
@@ -1901,24 +1878,32 @@ public actor VaultStore {
         }
     }
 
-    private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String?) {
+    private func bindText(_ stmt: OpaquePointer, _ index: Int32, _ value: String?) throws {
+        let status: Int32
         if let value {
-            sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
+            guard let length = Int32(exactly: value.utf8.count) else {
+                throw VaultStoreError.stepFailed("Bound SQLite text value is too large")
+            }
+            status = sqlite3_bind_text(stmt, index, value, length, SQLITE_TRANSIENT)
         } else {
-            sqlite3_bind_null(stmt, index)
+            status = sqlite3_bind_null(stmt, index)
+        }
+        guard status == SQLITE_OK else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
+    }
+
+    private func bindInt(_ stmt: OpaquePointer, _ index: Int32, _ value: Int64) throws {
+        guard sqlite3_bind_int64(stmt, index, value) == SQLITE_OK else {
+            throw VaultStoreError.stepFailed(lastErrorMessage())
         }
     }
 
-    private func bindInt(_ stmt: OpaquePointer, _ index: Int32, _ value: Int64) {
-        sqlite3_bind_int64(stmt, index, value)
-    }
-
-    private func bindOptionalInt(_ stmt: OpaquePointer, _ index: Int32, _ value: Int?) {
-        if let value {
+    private func bindOptionalInt(_ stmt: OpaquePointer, _ index: Int32, _ value: Int?) throws {
+        let status: Int32 = if let value {
             sqlite3_bind_int64(stmt, index, Int64(value))
         } else {
             sqlite3_bind_null(stmt, index)
         }
+        guard status == SQLITE_OK else { throw VaultStoreError.stepFailed(lastErrorMessage()) }
     }
 
     private func textColumn(_ stmt: OpaquePointer, _ index: Int32) -> String? {
