@@ -1,0 +1,66 @@
+# XcodeGen specification for the macOS offscreen visual & behavioral regression harness.
+#
+# Generate:
+#   xcodegen generate --spec Tests/Interface/macOS/project.yml --project Tests/Interface/macOS
+name: MacReview
+
+options:
+  bundleIdPrefix: dev.moooyo.openvault.macreview
+  developmentLanguage: en
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+packages:
+  OpenVault:
+    path: ../../..
+
+settings:
+  base:
+    SWIFT_VERSION: "6.2"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ENABLE_DEBUG_DYLIB: NO
+    PACKAGE_SKIP_AUTO_EMBEDDING_DYNAMIC_BINARY_FRAMEWORKS: YES
+
+targets:
+  OpenVault-MacReview:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources
+      - path: ../Shared/InterfaceFixtureCore.swift
+      - path: ../../../App/macOS/App/MacClipboard.swift
+      - path: ../../../App/Resources
+    dependencies:
+      - {package: OpenVault, product: VaultSharedUI}
+      - {package: OpenVault, product: VaultViewModels}
+      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultTransfer}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.macreview
+        PRODUCT_NAME: OpenVault-MacReview
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+
+schemes:
+  OpenVault-MacReview:
+    build:
+      targets:
+        OpenVault-MacReview: all
+    run:
+      config: Release

@@ -1,0 +1,89 @@
+# XcodeGen specification for the deterministic iOS/iPadOS UI automation and
+# screenshot regression suite.
+#
+# Generate:
+#   xcodegen generate --spec Tests/Interface/iOS/project.yml --project Tests/Interface/iOS
+name: InterfaceChecks
+
+options:
+  bundleIdPrefix: dev.moooyo.openvault.interface
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+packages:
+  OpenVault:
+    path: ../../..
+
+settings:
+  base:
+    SWIFT_VERSION: "6.2"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+
+targets:
+  OpenVault-iOS-Fixture:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: Host
+        excludes: [Info.plist]
+      - path: ../Shared/InterfaceFixtureCore.swift
+      - path: ../../../App/AutoFill/AutoFillPickerView.swift
+      - path: ../../../App/Resources
+    dependencies:
+      - {package: OpenVault, product: VaultSharedUI}
+      - {package: OpenVault, product: VaultViewModels}
+      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultTransfer}
+      - {package: OpenVault, product: VaultReader}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.fixture
+        PRODUCT_NAME: OpenVaultFixture
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Host/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_IDENTITY: ""
+
+  OpenVaultUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: OpenVault-iOS-Fixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.uitests
+        PRODUCT_NAME: OpenVaultUITests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: OpenVault-iOS-Fixture
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_IDENTITY: ""
+
+schemes:
+  InterfaceChecks:
+    build:
+      targets:
+        OpenVault-iOS-Fixture: all
+        OpenVaultUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - OpenVaultUITests

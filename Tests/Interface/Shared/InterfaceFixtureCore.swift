@@ -1,0 +1,966 @@
+import Foundation
+import VaultCoreAPI
+import VaultGenerators
+import VaultProtocol
+import VaultTransfer
+
+/// Deterministic, offline `VaultCoreServicing` fixture shared by the iOS/iPadOS XCUITest
+/// host (`OpenVault-iOS-Fixture`) and the macOS offscreen review harness (`OpenVault-MacReview`).
+public actor InterfaceFixtureCore: VaultCoreServicing {
+    public enum InitialMode: String, Sendable {
+        case signedOut
+        case locked
+        case unlocked
+    }
+
+    public static let primaryAccountID = "fixture-account-1"
+    public static let secondaryAccountID = "fixture-account-2"
+    public static let demoPassword = "correct-horse-battery-staple"
+    public static let serverURL = "https://vault.example.test"
+
+    private static let fixedReferenceDate = Date(timeIntervalSince1970: 1_765_200_000)
+
+    private struct StoredCipher: Sendable {
+        var accountID: String
+        var cipher: PlaintextCipher
+    }
+
+    private var continuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
+    private var accountList: [AccountInfo]
+    private var currentActiveAccountID: String?
+    private var ciphers: [String: StoredCipher]
+    private var folders: [FolderSummary]
+    private var sends: [PlaintextSend]
+    private var outbox: [OutboxRow]
+    private var history: [GeneratorHistoryItem]
+    private var sshStatus: SSHAgentStatus
+
+    public init(mode: InitialMode = .unlocked) {
+        let baseDate = Self.fixedReferenceDate
+        let primary = AccountInfo(
+            id: Self.primaryAccountID,
+            email: "alex@example.test",
+            serverURL: Self.serverURL,
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4,
+            isActive: true,
+            isUnlocked: mode == .unlocked,
+            biometricEnabled: true,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: baseDate.addingTimeInterval(-120)
+        )
+        let secondary = AccountInfo(
+            id: Self.secondaryAccountID,
+            email: "ops@example.test",
+            serverURL: "https://work.example.test",
+            kdfType: .pbkdf2,
+            kdfIterations: 300_000,
+            kdfMemory: nil,
+            kdfParallelism: nil,
+            isActive: false,
+            isUnlocked: false,
+            biometricEnabled: false,
+            isKdfBelowRecommendation: true,
+            lastSyncedAt: baseDate.addingTimeInterval(-3600)
+        )
+
+        if mode == .signedOut {
+            self.accountList = []
+            self.currentActiveAccountID = nil
+        } else {
+            self.accountList = [primary, secondary]
+            self.currentActiveAccountID = primary.id
+        }
+
+        self.folders = [
+            FolderSummary(id: "folder-work", accountID: Self.primaryAccountID, name: "Work", itemCount: 3, revisionDate: baseDate),
+            FolderSummary(id: "folder-personal", accountID: Self.primaryAccountID, name: "Personal", itemCount: 2, revisionDate: baseDate),
+            FolderSummary(id: "folder-finance", accountID: Self.primaryAccountID, name: "Finance", itemCount: 1, revisionDate: baseDate),
+        ]
+
+        let initialCiphers: [PlaintextCipher] = [
+            PlaintextCipher(
+                id: "cipher-github",
+                type: .login,
+                name: "GitHub",
+                notes: "Primary engineering account with hardware passkey and TOTP backup.",
+                folderID: "folder-work",
+                favorite: true,
+                usesPerItemKey: true,
+                login: PlaintextLogin(
+                    username: "alex@example.test",
+                    password: "G7!kP9#mQ2$vR5^wX8",
+                    totp: "JBSWY3DPEHPK3PXP",
+                    uris: [PlaintextUri(uri: "https://github.com", match: .domain)],
+                    passkeys: [
+                        PlaintextPasskey(
+                            credentialID: "b64.Zml4dHVyZS1naXRodWItcGFzc2tleQ",
+                            keyType: "public-key",
+                            keyAlgorithm: "ECDSA",
+                            keyCurve: "P-256",
+                            keyValue: "fixture-pkcs8",
+                            rpID: "github.com",
+                            rpName: "GitHub",
+                            userHandle: "YWxleA",
+                            userName: "alex@example.test",
+                            userDisplayName: "Alex Rivera",
+                            counter: "0",
+                            discoverable: "true",
+                            creationDate: baseDate.addingTimeInterval(-86_400 * 10)
+                        )
+                    ]
+                ),
+                revisionDate: baseDate.addingTimeInterval(-600),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 30)
+            ),
+            PlaintextCipher(
+                id: "cipher-cloud",
+                type: .login,
+                name: "Cloud Console",
+                notes: "Production infrastructure portal.",
+                folderID: "folder-work",
+                favorite: true,
+                usesPerItemKey: false,
+                login: PlaintextLogin(
+                    username: "admin@cloud.example.test",
+                    password: "weakpassword123",
+                    totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                    uris: [PlaintextUri(uri: "https://console.cloud.example.test", match: .host)]
+                ),
+                revisionDate: baseDate.addingTimeInterval(-1800),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 20)
+            ),
+            PlaintextCipher(
+                id: "cipher-card",
+                type: .card,
+                name: "Corporate Platinum",
+                notes: "Travel and cloud billing card.",
+                folderID: "folder-finance",
+                favorite: false,
+                usesPerItemKey: true,
+                card: PlaintextCard(
+                    cardholderName: "Alex Rivera",
+                    brand: "Visa",
+                    number: "4242424242424242",
+                    expMonth: "09",
+                    expYear: "2029",
+                    code: "842"
+                ),
+                revisionDate: baseDate.addingTimeInterval(-3600),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 60)
+            ),
+            PlaintextCipher(
+                id: "cipher-identity",
+                type: .identity,
+                name: "Alex Rivera",
+                folderID: "folder-personal",
+                usesPerItemKey: true,
+                identity: PlaintextIdentity(
+                    firstName: "Alex",
+                    lastName: "Rivera",
+                    address1: "100 Market Street",
+                    city: "San Francisco",
+                    state: "CA",
+                    postalCode: "94105",
+                    country: "US",
+                    company: "OpenVault Labs",
+                    email: "alex@example.test",
+                    phone: "+1-415-555-0199"
+                ),
+                revisionDate: baseDate.addingTimeInterval(-7200),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 90)
+            ),
+            PlaintextCipher(
+                id: "cipher-note",
+                type: .secureNote,
+                name: "Server Recovery Codes",
+                notes: "ALPHA-7291\nBRAVO-8842\nCHARLIE-1904",
+                folderID: "folder-personal",
+                usesPerItemKey: true,
+                secureNote: PlaintextSecureNote(type: .generic),
+                revisionDate: baseDate.addingTimeInterval(-10_800),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 15)
+            ),
+            PlaintextCipher(
+                id: "cipher-ssh",
+                type: .sshKey,
+                name: "Production Bastion Ed25519",
+                folderID: "folder-work",
+                favorite: true,
+                usesPerItemKey: true,
+                sshKey: PlaintextSshKey(
+                    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-key\n-----END OPENSSH PRIVATE KEY-----",
+                    publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixturePublicKeyMaterial alex@example.test",
+                    keyFingerprint: "SHA256:4f8a9c12e7b3d5f0a1c2e3f4a5b6c7d8e9f0a1b2c3d"
+                ),
+                revisionDate: baseDate.addingTimeInterval(-14_400),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 7)
+            ),
+            PlaintextCipher(
+                id: "cipher-archived",
+                type: .login,
+                name: "Legacy Staging Portal",
+                usesPerItemKey: true,
+                login: PlaintextLogin(
+                    username: "legacy@example.test",
+                    password: "OldPassword!99",
+                    uris: [PlaintextUri(uri: "https://staging.example.test", match: .domain)]
+                ),
+                revisionDate: baseDate.addingTimeInterval(-86_400 * 5),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 120),
+                archivedDate: baseDate.addingTimeInterval(-86_400 * 2)
+            ),
+            PlaintextCipher(
+                id: "cipher-trashed",
+                type: .secureNote,
+                name: "Old Wi-Fi Passphrase",
+                notes: "Deprecated office guest network.",
+                usesPerItemKey: true,
+                secureNote: PlaintextSecureNote(type: .generic),
+                revisionDate: baseDate.addingTimeInterval(-86_400 * 3),
+                creationDate: baseDate.addingTimeInterval(-86_400 * 200),
+                deletedDate: baseDate.addingTimeInterval(-86_400)
+            ),
+        ]
+        self.ciphers = Dictionary(
+            uniqueKeysWithValues: initialCiphers.compactMap { cipher in
+                guard let id = cipher.id else { return nil }
+                return (id, StoredCipher(accountID: Self.primaryAccountID, cipher: cipher))
+            }
+        )
+
+        self.sends = [
+            PlaintextSend(
+                id: "send-text-1",
+                accessID: "aBcDeFgHiJkLmN",
+                type: .text,
+                name: "Q4 Release Notes Token",
+                notes: "Share with release engineering",
+                text: "deploy-token-9941-fixture",
+                textHidden: true,
+                hasPassword: true,
+                maxAccessCount: 3,
+                accessCount: 1,
+                disabled: false,
+                hideEmail: true,
+                revisionDate: baseDate,
+                expirationDate: baseDate.addingTimeInterval(86_400 * 2),
+                deletionDate: baseDate.addingTimeInterval(86_400 * 7),
+                shareURL: "\(Self.serverURL)/#/send/aBcDeFgHiJkLmN/MDEyMzQ1Njc4OWFiY2RlZg"
+            ),
+            PlaintextSend(
+                id: "send-file-1",
+                accessID: "zYxWvUtSrQpOnM",
+                type: .file,
+                name: "VPN Profile Bundle",
+                fileName: "corp-vpn.ovpn",
+                fileSizeName: "18 KB",
+                hasPassword: false,
+                maxAccessCount: 1,
+                accessCount: 0,
+                disabled: false,
+                hideEmail: false,
+                revisionDate: baseDate,
+                expirationDate: baseDate.addingTimeInterval(86_400),
+                deletionDate: baseDate.addingTimeInterval(86_400 * 3),
+                shareURL: "\(Self.serverURL)/#/send/zYxWvUtSrQpOnM/ZmVkY2JhOTg3NjU0MzIxMA"
+            ),
+        ]
+
+        self.outbox = [
+            OutboxRow(
+                id: 1,
+                accountID: Self.primaryAccountID,
+                opType: .update,
+                entityType: .cipher,
+                entityID: "cipher-cloud",
+                payloadJSON: "{}",
+                lastKnownRevisionDate: "2026-12-09T00:00:00Z",
+                issue: .updateConflict
+            )
+        ]
+
+        self.history = [
+            GeneratorHistoryItem(
+                id: UUID(uuidString: "11111111-1111-1111-1111-111111111111")!,
+                value: "canyon-velvet-lantern-49",
+                createdAt: baseDate.addingTimeInterval(-300)
+            ),
+            GeneratorHistoryItem(
+                id: UUID(uuidString: "22222222-2222-2222-2222-222222222222")!,
+                value: "R9@mK2!qZ7#pL4$v",
+                createdAt: baseDate.addingTimeInterval(-900)
+            ),
+        ]
+
+        self.sshStatus = SSHAgentStatus(
+            isEnabled: true,
+            isRunning: true,
+            socketPath: "/Users/alex/.openvault/ssh",
+            useBitwardenCompatPath: false,
+            indexedKeyCount: 1
+        )
+    }
+
+    // MARK: - Events & Accounts
+
+    public func events() async -> AsyncStream<VaultSessionEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id) }
+            }
+        }
+    }
+
+    private func removeContinuation(_ id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    private func emit(_ event: VaultSessionEvent) {
+        for c in continuations.values {
+            c.yield(event)
+        }
+    }
+
+    public func accounts() async throws -> [AccountInfo] {
+        accountList
+    }
+
+    public func activeAccount() async throws -> AccountInfo? {
+        guard let id = currentActiveAccountID else { return nil }
+        return accountList.first { $0.id == id }
+    }
+
+    public func switchActiveAccount(accountID: String) async throws -> AccountInfo {
+        guard let idx = accountList.firstIndex(where: { $0.id == accountID }) else {
+            throw VaultCoreError.accountNotFound
+        }
+        currentActiveAccountID = accountID
+        for i in accountList.indices {
+            let a = accountList[i]
+            accountList[i] = AccountInfo(
+                id: a.id,
+                email: a.email,
+                serverURL: a.serverURL,
+                kdfType: a.kdfType,
+                kdfIterations: a.kdfIterations,
+                kdfMemory: a.kdfMemory,
+                kdfParallelism: a.kdfParallelism,
+                isActive: a.id == accountID,
+                isUnlocked: a.isUnlocked,
+                biometricEnabled: a.biometricEnabled,
+                isKdfBelowRecommendation: a.isKdfBelowRecommendation,
+                lastSyncedAt: a.lastSyncedAt
+            )
+        }
+        emit(.activeAccountChanged(accountID: accountID))
+        return accountList[idx]
+    }
+
+    // MARK: - Auth & Unlock
+
+    public func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
+        guard !request.email.isEmpty, !request.password.isEmpty else {
+            throw VaultCoreError.invalidCredentials
+        }
+        if request.password == "wrong" {
+            throw VaultCoreError.invalidCredentials
+        }
+        let account = AccountInfo(
+            id: Self.primaryAccountID,
+            email: request.email,
+            serverURL: request.serverURL.isEmpty ? Self.serverURL : request.serverURL,
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4,
+            isActive: true,
+            isUnlocked: true,
+            biometricEnabled: true,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: Date()
+        )
+        accountList = [account]
+        currentActiveAccountID = account.id
+        emit(.signedIn(account))
+        emit(.unlocked(accountID: account.id))
+        return .authenticated(account)
+    }
+
+    public func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {}
+
+    public func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
+        guard password != "wrong" else {
+            throw VaultCoreError.invalidCredentials
+        }
+        return try unlockAccount(accountID: accountID)
+    }
+
+    public func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo {
+        try unlockAccount(accountID: accountID)
+    }
+
+    private func unlockAccount(accountID: String) throws -> AccountInfo {
+        guard let idx = accountList.firstIndex(where: { $0.id == accountID }) else {
+            throw VaultCoreError.accountNotFound
+        }
+        let a = accountList[idx]
+        let updated = AccountInfo(
+            id: a.id,
+            email: a.email,
+            serverURL: a.serverURL,
+            kdfType: a.kdfType,
+            kdfIterations: a.kdfIterations,
+            kdfMemory: a.kdfMemory,
+            kdfParallelism: a.kdfParallelism,
+            isActive: a.isActive,
+            isUnlocked: true,
+            biometricEnabled: a.biometricEnabled,
+            isKdfBelowRecommendation: a.isKdfBelowRecommendation,
+            lastSyncedAt: a.lastSyncedAt
+        )
+        accountList[idx] = updated
+        emit(.unlocked(accountID: accountID))
+        return updated
+    }
+
+    public func enableBiometricUnlock(accountID: String) async throws {
+        setBiometric(accountID: accountID, enabled: true)
+    }
+
+    public func disableBiometricUnlock(accountID: String) async throws {
+        setBiometric(accountID: accountID, enabled: false)
+    }
+
+    private func setBiometric(accountID: String, enabled: Bool) {
+        guard let idx = accountList.firstIndex(where: { $0.id == accountID }) else { return }
+        let a = accountList[idx]
+        accountList[idx] = AccountInfo(
+            id: a.id,
+            email: a.email,
+            serverURL: a.serverURL,
+            kdfType: a.kdfType,
+            kdfIterations: a.kdfIterations,
+            kdfMemory: a.kdfMemory,
+            kdfParallelism: a.kdfParallelism,
+            isActive: a.isActive,
+            isUnlocked: a.isUnlocked,
+            biometricEnabled: enabled,
+            isKdfBelowRecommendation: a.isKdfBelowRecommendation,
+            lastSyncedAt: a.lastSyncedAt
+        )
+    }
+
+    public func lock(accountID: String) async {
+        if let idx = accountList.firstIndex(where: { $0.id == accountID }) {
+            let a = accountList[idx]
+            accountList[idx] = AccountInfo(
+                id: a.id,
+                email: a.email,
+                serverURL: a.serverURL,
+                kdfType: a.kdfType,
+                kdfIterations: a.kdfIterations,
+                kdfMemory: a.kdfMemory,
+                kdfParallelism: a.kdfParallelism,
+                isActive: a.isActive,
+                isUnlocked: false,
+                biometricEnabled: a.biometricEnabled,
+                isKdfBelowRecommendation: a.isKdfBelowRecommendation,
+                lastSyncedAt: a.lastSyncedAt
+            )
+        }
+        emit(.locked(accountID: accountID))
+    }
+
+    public func lockAll() async {
+        for a in accountList {
+            await lock(accountID: a.id)
+        }
+    }
+
+    public func signOut(accountID: String) async throws {
+        accountList.removeAll { $0.id == accountID }
+        if currentActiveAccountID == accountID {
+            currentActiveAccountID = accountList.first?.id
+        }
+        emit(.signedOut(accountID: accountID))
+    }
+
+    // MARK: - Vault Snapshot & Search
+
+    public func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
+        let filtered = ciphers.values
+            .filter { $0.accountID == accountID && matchesScope($0.cipher, scope: scope) }
+            .map(summary(from:))
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let pendingCount = outbox.filter { $0.accountID == accountID && $0.issue == nil }.count
+        let issueCount = outbox.filter { $0.accountID == accountID && $0.issue != nil }.count
+        return VaultSnapshot(
+            accountID: accountID,
+            summaries: filtered,
+            folders: folders,
+            organizations: [],
+            collections: [],
+            pendingOutboxCount: pendingCount,
+            outboxIssuesCount: issueCount
+        )
+    }
+
+    public func searchSummaries(
+        accountID: String,
+        query: String,
+        scope: VaultScope,
+        typeFilter: CipherType?,
+        folderID: String?
+    ) async throws -> [CipherSummary] {
+        let snap = try await vaultSnapshot(accountID: accountID, scope: scope)
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return snap.summaries.filter { item in
+            if let typeFilter, item.type != typeFilter { return false }
+            if let folderID, item.folderID != folderID { return false }
+            if needle.isEmpty { return true }
+            return item.name.lowercased().contains(needle)
+                || (item.subtitle?.lowercased().contains(needle) ?? false)
+                || item.domains.contains { $0.lowercased().contains(needle) }
+        }
+    }
+
+    // MARK: - JIT Detail & Mutations
+
+    public func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher {
+        guard let entry = ciphers[cipherID], entry.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        return entry.cipher
+    }
+
+    public func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String {
+        let cipher = try await cipherDetail(accountID: accountID, cipherID: cipherID)
+        switch field {
+        case .password:
+            return cipher.login?.password ?? ""
+        case .totp:
+            return cipher.login?.totp ?? ""
+        case .notes:
+            return cipher.notes ?? ""
+        case .cardNumber:
+            return cipher.card?.number ?? ""
+        case .cardCode:
+            return cipher.card?.code ?? ""
+        case .sshPrivateKey:
+            return cipher.sshKey?.privateKey ?? ""
+        case .customField(let name):
+            return cipher.fields.first(where: { $0.name == name })?.value ?? ""
+        }
+    }
+
+    public func totpCode(accountID: String, cipherID: String, at date: Date) async throws -> TOTPCodeSnapshot {
+        let cipher = try await cipherDetail(accountID: accountID, cipherID: cipherID)
+        guard let seed = cipher.login?.totp, let config = try? TOTP.parse(seed) else {
+            throw VaultCoreError.invalidInput("No TOTP configured.")
+        }
+        return TOTPCodeSnapshot(
+            cipherID: cipherID,
+            code: TOTP.code(for: config, at: date),
+            secondsRemaining: TOTP.secondsRemaining(for: config, at: date),
+            period: config.period
+        )
+    }
+
+    public func activeTOTPCodes(accountID: String, at date: Date) async throws -> [TOTPCodeSnapshot] {
+        var results: [TOTPCodeSnapshot] = []
+        for (cipherID, entry) in ciphers where entry.accountID == accountID && matchesScope(entry.cipher, scope: .active) {
+            if let seed = entry.cipher.login?.totp, let config = try? TOTP.parse(seed) {
+                results.append(TOTPCodeSnapshot(
+                    cipherID: cipherID,
+                    code: TOTP.code(for: config, at: date),
+                    secondsRemaining: TOTP.secondsRemaining(for: config, at: date),
+                    period: config.period
+                ))
+            }
+        }
+        return results
+    }
+
+    public func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary {
+        let id: String
+        if let draftID = draft.id, !draftID.isEmpty {
+            id = draftID
+        } else {
+            id = "cipher-\(UUID().uuidString.prefix(8))"
+        }
+        var stored = draft
+        stored.id = id
+        stored.revisionDate = Date()
+        let entry = StoredCipher(accountID: accountID, cipher: stored)
+        ciphers[id] = entry
+        emit(.vaultChanged(accountID: accountID))
+        return summary(from: entry)
+    }
+
+    public func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary {
+        guard let id = cipher.id, !id.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+        }
+        var updated = cipher
+        updated.revisionDate = Date()
+        let entry = StoredCipher(accountID: accountID, cipher: updated)
+        ciphers[id] = entry
+        emit(.vaultChanged(accountID: accountID))
+        return summary(from: entry)
+    }
+
+    public func trashCipher(accountID: String, cipherID: String) async throws {
+        guard var entry = ciphers[cipherID] else { return }
+        entry.cipher.deletedDate = Date()
+        ciphers[cipherID] = entry
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func restoreCipher(accountID: String, cipherID: String) async throws {
+        guard var entry = ciphers[cipherID] else { return }
+        entry.cipher.deletedDate = nil
+        ciphers[cipherID] = entry
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func archiveCipher(accountID: String, cipherID: String) async throws {
+        guard var entry = ciphers[cipherID] else { return }
+        entry.cipher.archivedDate = Date()
+        ciphers[cipherID] = entry
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func unarchiveCipher(accountID: String, cipherID: String) async throws {
+        guard var entry = ciphers[cipherID] else { return }
+        entry.cipher.archivedDate = nil
+        ciphers[cipherID] = entry
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
+        ciphers.removeValue(forKey: cipherID)
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func emptyTrash(accountID: String) async throws -> Int {
+        let trashedIDs = ciphers.compactMap { id, entry -> String? in
+            (entry.accountID == accountID && entry.cipher.deletedDate != nil) ? id : nil
+        }
+        for id in trashedIDs {
+            ciphers.removeValue(forKey: id)
+        }
+        emit(.vaultChanged(accountID: accountID))
+        return trashedIDs.count
+    }
+
+    public func recordUse(accountID: String, cipherID: String, context: String) async throws {}
+
+    // MARK: - Folders
+
+    public func createFolder(accountID: String, name: String) async throws -> FolderSummary {
+        let folder = FolderSummary(
+            id: "folder-\(UUID().uuidString.prefix(8))",
+            accountID: accountID,
+            name: name,
+            revisionDate: Date()
+        )
+        folders.append(folder)
+        emit(.vaultChanged(accountID: accountID))
+        return folder
+    }
+
+    public func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
+        let existingCount = folders.first(where: { $0.id == folderID })?.itemCount ?? 0
+        let updated = FolderSummary(
+            id: folderID,
+            accountID: accountID,
+            name: name,
+            itemCount: existingCount,
+            revisionDate: Date()
+        )
+        if let idx = folders.firstIndex(where: { $0.id == folderID }) {
+            folders[idx] = updated
+        }
+        emit(.vaultChanged(accountID: accountID))
+        return updated
+    }
+
+    public func deleteFolder(accountID: String, folderID: String) async throws {
+        folders.removeAll { $0.id == folderID }
+        for (id, var entry) in ciphers where entry.cipher.folderID == folderID {
+            entry.cipher.folderID = nil
+            ciphers[id] = entry
+        }
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    // MARK: - Sync & Outbox
+
+    public func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
+        let outcome = SyncOutcome(
+            skippedUnchanged: !forceFullSync && outbox.isEmpty,
+            syncedCiphers: ciphers.count,
+            syncedFolders: folders.count
+        )
+        emit(.syncCompleted(accountID: accountID, outcome: outcome))
+        return outcome
+    }
+
+    public func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
+        outbox.filter { $0.accountID == accountID }
+    }
+
+    public func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
+        outbox.removeAll { $0.id == outboxID && $0.accountID == accountID }
+        emit(.vaultChanged(accountID: accountID))
+    }
+
+    public func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
+
+    // MARK: - Sends
+
+    public func listSends(accountID: String) async throws -> [PlaintextSend] { sends }
+
+    public func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+        let accessID = "newAccessId12345"
+        let send = PlaintextSend(
+            id: "send-\(UUID().uuidString.prefix(8))",
+            accessID: accessID,
+            type: draft.type,
+            name: draft.name,
+            notes: draft.notes,
+            text: draft.text,
+            textHidden: draft.textHidden,
+            fileName: draft.fileName ?? fileURL?.lastPathComponent,
+            fileSizeName: fileURL != nil ? "4 KB" : nil,
+            hasPassword: !(draft.password ?? "").isEmpty,
+            maxAccessCount: draft.maxAccessCount,
+            accessCount: 0,
+            disabled: draft.disabled,
+            hideEmail: draft.hideEmail,
+            revisionDate: Date(),
+            expirationDate: draft.expirationDate,
+            deletionDate: draft.deletionDate,
+            shareURL: "\(Self.serverURL)/#/send/\(accessID)/MDEyMzQ1Njc4OWFiY2RlZg"
+        )
+        sends.insert(send, at: 0)
+        return send
+    }
+
+    public func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+        guard let idx = sends.firstIndex(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found.")
+        }
+        let existing = sends[idx]
+        let updated = PlaintextSend(
+            id: existing.id,
+            accessID: existing.accessID,
+            type: existing.type,
+            name: draft.name,
+            notes: draft.notes,
+            text: draft.text,
+            textHidden: draft.textHidden,
+            fileName: existing.fileName,
+            fileSizeName: existing.fileSizeName,
+            hasPassword: existing.hasPassword || !(draft.password ?? "").isEmpty,
+            maxAccessCount: draft.maxAccessCount,
+            accessCount: existing.accessCount,
+            disabled: draft.disabled,
+            hideEmail: draft.hideEmail,
+            revisionDate: Date(),
+            expirationDate: draft.expirationDate,
+            deletionDate: draft.deletionDate,
+            shareURL: existing.shareURL
+        )
+        sends[idx] = updated
+        return updated
+    }
+
+    public func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+        guard let idx = sends.firstIndex(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found.")
+        }
+        let existing = sends[idx]
+        let updated = PlaintextSend(
+            id: existing.id,
+            accessID: existing.accessID,
+            type: existing.type,
+            name: existing.name,
+            notes: existing.notes,
+            text: existing.text,
+            textHidden: existing.textHidden,
+            fileName: existing.fileName,
+            fileSizeName: existing.fileSizeName,
+            hasPassword: false,
+            maxAccessCount: existing.maxAccessCount,
+            accessCount: existing.accessCount,
+            disabled: existing.disabled,
+            hideEmail: existing.hideEmail,
+            revisionDate: Date(),
+            expirationDate: existing.expirationDate,
+            deletionDate: existing.deletionDate,
+            shareURL: existing.shareURL
+        )
+        sends[idx] = updated
+        return updated
+    }
+
+    public func deleteSend(accountID: String, sendID: String) async throws {
+        sends.removeAll { $0.id == sendID }
+    }
+
+    // MARK: - Transfer, Audit, Generator, SSH
+
+    public func importVault(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportResult {
+        try TransferEngine.importData(
+            data,
+            format: format,
+            password: password,
+            destinationFolderID: destinationFolderID
+        )
+    }
+
+    public func exportVault(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> TransferExportPayload {
+        guard masterPassword != "wrong" else {
+            throw VaultCoreError.invalidCredentials
+        }
+        let plainFolders = folders.map { PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate) }
+        return try TransferEngine.exportVault(
+            ciphers: ciphers.values.filter { $0.accountID == accountID }.map(\.cipher),
+            folders: plainFolders,
+            format: format,
+            password: exportPassword
+        )
+    }
+
+    public func healthReport(accountID: String) async throws -> VaultHealthReport {
+        VaultHealthReport(
+            accountID: accountID,
+            scannedLoginCount: 2,
+            weakFindings: [
+                WeakPasswordFinding(
+                    cipherID: "cipher-cloud",
+                    cipherName: "Cloud Console",
+                    username: "admin@cloud.example.test",
+                    score: 1,
+                    reasons: [.commonPattern, .lowEntropy]
+                )
+            ],
+            reusedGroups: [],
+            insecureURLFindings: [],
+            legacyUserKeyedCount: 1,
+            generatedAt: Self.fixedReferenceDate
+        )
+    }
+
+    public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
+        CipherKeyUpgradeSummary(upgradedCount: 1, skippedCount: 0, stoppedEarly: false)
+    }
+
+    public func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] { history }
+
+    public func recordGeneratedSecret(accountID: String, value: String) async throws {
+        history.insert(GeneratorHistoryItem(id: UUID(), value: value, createdAt: Date()), at: 0)
+    }
+
+    public func clearGeneratorHistory(accountID: String) async throws {
+        history.removeAll()
+    }
+
+    public func sshAgentStatus() async -> SSHAgentStatus { sshStatus }
+
+    public func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus {
+        sshStatus = SSHAgentStatus(
+            isEnabled: enabled,
+            isRunning: enabled,
+            socketPath: useBitwardenCompatPath ? "/Users/alex/.bitwarden-ssh-agent.sock" : "/Users/alex/.openvault/ssh",
+            useBitwardenCompatPath: useBitwardenCompatPath,
+            indexedKeyCount: 1
+        )
+        return sshStatus
+    }
+
+    public func suspendForBackground() async throws {}
+    public func resumeFromBackground(passphrase: Data) async throws {}
+
+    // MARK: - Helpers
+
+    private func matchesScope(_ cipher: PlaintextCipher, scope: VaultScope) -> Bool {
+        switch scope {
+        case .active:
+            return cipher.deletedDate == nil && cipher.archivedDate == nil
+        case .archived:
+            return cipher.deletedDate == nil && cipher.archivedDate != nil
+        case .trashed:
+            return cipher.deletedDate != nil
+        case .all:
+            return true
+        }
+    }
+
+    private func summary(from entry: StoredCipher) -> CipherSummary {
+        let cipher = entry.cipher
+        let cipherID = cipher.id ?? ""
+        let subtitle: String?
+        let domains: [String]
+        switch cipher.type {
+        case .login:
+            subtitle = cipher.login?.username
+            domains = (cipher.login?.uris ?? []).compactMap { URL(string: $0.uri)?.host }
+        case .card:
+            let last4 = cipher.card?.number.map { String($0.suffix(4)) }
+            subtitle = [cipher.card?.brand, last4.map { "•••• \($0)" }].compactMap { $0 }.joined(separator: " ")
+            domains = []
+        case .identity:
+            subtitle = cipher.identity?.email ?? [cipher.identity?.firstName, cipher.identity?.lastName].compactMap { $0 }.joined(separator: " ")
+            domains = []
+        case .secureNote:
+            subtitle = "Secure Note"
+            domains = []
+        case .sshKey:
+            subtitle = cipher.sshKey?.keyFingerprint
+            domains = []
+        }
+
+        let itemOutbox = outbox.first { $0.entityID == cipherID }
+        return CipherSummary(
+            id: cipherID,
+            accountID: entry.accountID,
+            type: cipher.type,
+            name: cipher.name,
+            subtitle: subtitle,
+            folderID: cipher.folderID,
+            organizationID: cipher.organizationID,
+            collectionIDs: cipher.collectionIDs,
+            favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            hasTOTP: !(cipher.login?.totp ?? "").isEmpty,
+            hasPasskey: !(cipher.login?.passkeys ?? []).isEmpty,
+            hasAttachments: !cipher.attachments.isEmpty,
+            domains: domains,
+            iconDomain: domains.first,
+            revisionDate: cipher.revisionDate ?? Self.fixedReferenceDate,
+            creationDate: cipher.creationDate,
+            deletedDate: cipher.deletedDate,
+            archivedDate: cipher.archivedDate,
+            hasPendingChanges: itemOutbox != nil,
+            pendingIssue: itemOutbox?.issue
+        )
+    }
+}

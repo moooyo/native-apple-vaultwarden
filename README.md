@@ -59,6 +59,16 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -configuration Release
 ./Scripts/test-integration.sh
 ```
 
+### Dual-Platform UI Automation & Screenshot Regression
+
+```sh
+# Run macOS offscreen Light/Dark captures + behavioral checks and iPhone/iPad XCUITests
+./Scripts/test-ui-regression.sh
+
+# Preserve exported PNG boards for visual review
+./Scripts/test-ui-regression.sh --output-dir build/ui-review
+```
+
 ## License
 
 [MIT](LICENSE). The bundled EFF passphrase wordlist has [separate attribution](Sources/VaultGenerators/Resources/README.md).
