@@ -1,0 +1,1242 @@
+import CryptoKit
+import Foundation
+import os
+import SSHAgentCore
+import VaultAudit
+import VaultCore
+import VaultCrypto
+import VaultKeyring
+import VaultNetwork
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+import VaultSync
+import VaultTransfer
+
+// MARK: - In-Memory Keychain & Biometric Test Doubles
+
+final class InMemoryKeychainItemStore: KeychainItemStore, Sendable {
+    private struct Key: Hashable {
+        let account: String
+        let accessGroup: String
+    }
+
+    private let storage = OSAllocatedUnfairLock<[Key: Data]>(initialState: [:])
+
+    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        _ = biometryGated
+        storage.withLock { $0[Key(account: account, accessGroup: accessGroup)] = data }
+    }
+
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        _ = biometryGated
+        try storage.withLock { state in
+            let key = Key(account: account, accessGroup: accessGroup)
+            if state[key] != nil {
+                throw SecurityBridgeError.duplicate
+            }
+            state[key] = data
+        }
+    }
+
+    func get(account: String, accessGroup: String) async throws -> Data? {
+        storage.withLock { $0[Key(account: account, accessGroup: accessGroup)] }
+    }
+
+    func remove(account: String, accessGroup: String) throws {
+        _ = storage.withLock { $0.removeValue(forKey: Key(account: account, accessGroup: accessGroup)) }
+    }
+}
+
+final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, Sendable {
+    private struct KeyID: Hashable {
+        let tag: String
+        let accessGroup: String
+    }
+
+    private let keys = OSAllocatedUnfairLock<[KeyID: SymmetricKey]>(initialState: [:])
+
+    func createBiometricKey(tag: String, accessGroup: String) throws {
+        keys.withLock { state in
+            let id = KeyID(tag: tag, accessGroup: accessGroup)
+            if state[id] == nil {
+                state[id] = SymmetricKey(size: .bits256)
+            }
+        }
+    }
+
+    func hasKey(tag: String, accessGroup: String) -> Bool {
+        keys.withLock { $0[KeyID(tag: tag, accessGroup: accessGroup)] != nil }
+    }
+
+    func deleteKey(tag: String, accessGroup: String) {
+        _ = keys.withLock { $0.removeValue(forKey: KeyID(tag: tag, accessGroup: accessGroup)) }
+    }
+
+    func wrap(_ plaintext: Data, tag: String, accessGroup: String) throws -> Data {
+        guard let key = keys.withLock({ $0[KeyID(tag: tag, accessGroup: accessGroup)] }) else {
+            throw SecurityBridgeError.notFound
+        }
+        let sealed = try AES.GCM.seal(plaintext, using: key)
+        return sealed.combined!
+    }
+
+    func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
+        _ = reason
+        guard let key = keys.withLock({ $0[KeyID(tag: tag, accessGroup: accessGroup)] }) else {
+            throw SecurityBridgeError.notFound
+        }
+        let box = try AES.GCM.SealedBox(combined: ciphertext)
+        return try AES.GCM.open(box, using: key)
+    }
+}
+
+#if os(macOS)
+final class InMemoryTouchIDWrapper: MacTouchIDKeyWrapping, Sendable {
+    private let key = SymmetricKey(size: .bits256)
+    private let recordedExternalizedContexts = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+    var receivedExternalizedContexts: [Data] {
+        recordedExternalizedContexts.withLock { $0 }
+    }
+
+    func wrap(_ userKey: SymmetricCryptoKey, binding: Data) throws -> Data {
+        let raw = userKey.withCombinedBytes { Data($0) }
+        let sealed = try AES.GCM.seal(raw, using: key, authenticating: binding)
+        return sealed.combined!
+    }
+
+    func unwrap(
+        _ envelope: Data,
+        binding: Data,
+        reason: String,
+        fallbackTitle: String
+    ) async throws -> SymmetricCryptoKey {
+        _ = reason
+        _ = fallbackTitle
+        return try open(envelope: envelope, binding: binding)
+    }
+
+    func unwrap(
+        _ envelope: Data,
+        binding: Data,
+        reason: String,
+        fallbackTitle: String,
+        request: MacTouchIDRequest
+    ) async throws -> SymmetricCryptoKey {
+        _ = reason
+        _ = fallbackTitle
+        _ = request
+        return try open(envelope: envelope, binding: binding)
+    }
+
+    func unwrap(
+        _ envelope: Data,
+        binding: Data,
+        externalizedContext: Data
+    ) async throws -> SymmetricCryptoKey {
+        recordedExternalizedContexts.withLock { $0.append(externalizedContext) }
+        guard !externalizedContext.isEmpty else {
+            throw SecurityBridgeError.authenticationFailed
+        }
+        return try open(envelope: envelope, binding: binding)
+    }
+
+    private func open(envelope: Data, binding: Data) throws -> SymmetricCryptoKey {
+        let box = try AES.GCM.SealedBox(combined: envelope)
+        let raw = try AES.GCM.open(box, using: key, authenticating: binding)
+        return try SymmetricCryptoKey(combined: raw)
+    }
+}
+#endif
+
+// MARK: - Host-Scoped Stub URLProtocol & Mock Bitwarden Server
+
+final class VaultCoreStubURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let handlers = OSAllocatedUnfairLock<[String: @Sendable (URLRequest, Data?) -> Result<(Int, Data), Error>]>(
+        initialState: [:]
+    )
+
+    static func register(
+        host: String,
+        handler: @escaping @Sendable (URLRequest, Data?) -> Result<(Int, Data), Error>
+    ) {
+        handlers.withLock { $0[host.lowercased()] = handler }
+    }
+
+    static func unregister(host: String) {
+        _ = handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        return handlers.withLock { $0[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let host = url.host?.lowercased(),
+              let handler = Self.handlers.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+
+        let bodyData = Self.extractBody(from: request)
+        switch handler(request, bodyData) {
+        case .success(let (statusCode, data)):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case .failure(let error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+
+    private static func extractBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 {
+                result.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return result
+    }
+}
+
+/// Thread-safe, host-isolated mock Bitwarden/Vaultwarden server supporting PBKDF2 & Argon2id accounts,
+/// 2FA challenges, token refresh, sync, cipher/folder CRUD, Sends, offline simulation, and 409 conflicts.
+final class MockBitwardenServer: Sendable {
+    struct AccountFixture: Sendable {
+        let accountID: String
+        let email: String
+        let password: String
+        let kdfParameters: KdfParameters
+        let expectedServerHash: String
+        let protectedUserKey: EncString
+        let userKey: SymmetricCryptoKey
+        var requireTwoFactorCode: String?
+        var accessToken: String
+        var refreshToken: String
+        var revisionDate: Date
+        var ciphers: [CipherResponse]
+        var folders: [FolderResponse]
+        var sends: [SendResponse]
+    }
+
+    private struct State: Sendable {
+        var isOffline: Bool = false
+        var accountsByEmail: [String: AccountFixture] = [:]
+        var accountEmailByToken: [String: String] = [:]
+        var accountEmailByRefreshToken: [String: String] = [:]
+        var conflictCipherIDs: Set<String> = []
+        var uploadedSendFiles: [String: Data] = [:]
+        var refreshCount: Int = 0
+        var sentTwoFactorEmails: [String] = []
+    }
+
+    let host: String
+    var baseURLString: String { "https://\(host)" }
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    init(host: String = "vault-\(UUID().uuidString.lowercased()).test") {
+        self.host = host
+        VaultCoreStubURLProtocol.register(host: host) { [weak self] request, body in
+            guard let self else {
+                return .failure(URLError(.cannotConnectToHost))
+            }
+            return self.handle(request: request, body: body)
+        }
+    }
+
+    deinit {
+        VaultCoreStubURLProtocol.unregister(host: host)
+    }
+
+    func setOffline(_ offline: Bool) {
+        state.withLock { $0.isOffline = offline }
+    }
+
+    func setConflict(cipherID: String, enabled: Bool) {
+        state.withLock {
+            if enabled {
+                $0.conflictCipherIDs.insert(cipherID)
+            } else {
+                $0.conflictCipherIDs.remove(cipherID)
+            }
+        }
+    }
+
+    func uploadedFileBytes(forSendID sendID: String) -> Data? {
+        state.withLock { $0.uploadedSendFiles[sendID] }
+    }
+
+    var refreshCount: Int {
+        state.withLock { $0.refreshCount }
+    }
+
+    @discardableResult
+    func addAccount(
+        id: String = UUID().uuidString.lowercased(),
+        email: String,
+        password: String,
+        kdfParameters: KdfParameters = .pbkdf2(iterations: 5_000),
+        requireTwoFactorCode: String? = nil
+    ) throws -> AccountFixture {
+        let normalizedEmail = email.lowercased()
+        let masterKey = try KDF.deriveMasterKey(
+            password: password,
+            email: normalizedEmail,
+            parameters: kdfParameters
+        )
+        let serverHash = try KDF.masterPasswordHash(
+            masterKey: masterKey,
+            password: password,
+            purpose: .serverAuthorization
+        )
+        let stretched = KeyStretch.stretchMasterKey(masterKey)
+        defer { stretched.erase() }
+
+        let userKey = try SymmetricCryptoKey.random()
+        let rawUserKey = userKey.withCombinedBytes { Data($0) }
+        let protectedUserKey = try SymmetricCrypto.encrypt(rawUserKey, using: stretched)
+
+        let accessToken = "access-\(id)-\(UUID().uuidString.prefix(8))"
+        let refreshToken = "refresh-\(id)-\(UUID().uuidString.prefix(8))"
+
+        let fixture = AccountFixture(
+            accountID: id,
+            email: normalizedEmail,
+            password: password,
+            kdfParameters: kdfParameters,
+            expectedServerHash: serverHash,
+            protectedUserKey: protectedUserKey,
+            userKey: userKey,
+            requireTwoFactorCode: requireTwoFactorCode,
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            revisionDate: Date(),
+            ciphers: [],
+            folders: [],
+            sends: []
+        )
+
+        state.withLock {
+            $0.accountsByEmail[normalizedEmail] = fixture
+            $0.accountEmailByToken[accessToken] = normalizedEmail
+            $0.accountEmailByRefreshToken[refreshToken] = normalizedEmail
+        }
+        return fixture
+    }
+
+    func addCipher(
+        email: String,
+        cipher: CipherResponse
+    ) {
+        let key = email.lowercased()
+        state.withLock {
+            guard var account = $0.accountsByEmail[key] else { return }
+            account.ciphers.removeAll { $0.id == cipher.id }
+            account.ciphers.append(cipher)
+            account.revisionDate = Date()
+            $0.accountsByEmail[key] = account
+        }
+    }
+
+    func ciphers(forEmail email: String) -> [CipherResponse] {
+        state.withLock { $0.accountsByEmail[email.lowercased()]?.ciphers ?? [] }
+    }
+
+    func updateServerCipherName(
+        email: String,
+        cipherID: String,
+        newName: String
+    ) throws {
+        let key = email.lowercased()
+        try state.withLock {
+            guard var account = $0.accountsByEmail[key],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == cipherID }) else {
+                return
+            }
+            let existing = account.ciphers[idx]
+            let effectiveKey: SymmetricCryptoKey
+            if let existingEncKey = existing.key {
+                let rawKey = try SymmetricCrypto.decrypt(existingEncKey, using: account.userKey)
+                effectiveKey = try SymmetricCryptoKey(combined: rawKey)
+            } else {
+                effectiveKey = account.userKey
+            }
+            let encName = try SymmetricCrypto.encrypt(newName, using: effectiveKey)
+            let updated = CipherResponse(
+                id: existing.id,
+                organizationId: existing.organizationId,
+                folderId: existing.folderId,
+                type: existing.type,
+                name: encName,
+                notes: existing.notes,
+                favorite: existing.favorite,
+                reprompt: existing.reprompt,
+                edit: existing.edit,
+                viewPassword: existing.viewPassword,
+                login: existing.login,
+                card: existing.card,
+                identity: existing.identity,
+                secureNote: existing.secureNote,
+                sshKey: existing.sshKey,
+                fields: existing.fields,
+                attachments: existing.attachments,
+                collectionIds: existing.collectionIds,
+                passwordHistory: existing.passwordHistory,
+                key: existing.key,
+                revisionDate: Date().addingTimeInterval(60),
+                creationDate: existing.creationDate,
+                deletedDate: existing.deletedDate,
+                archivedDate: existing.archivedDate
+            )
+            account.ciphers[idx] = updated
+            account.revisionDate = Date().addingTimeInterval(60)
+            $0.accountsByEmail[key] = account
+        }
+    }
+
+    func makeCipherResponse(
+        email: String,
+        id: String = UUID().uuidString.lowercased(),
+        name: String,
+        username: String? = nil,
+        password: String? = nil,
+        totp: String? = nil,
+        notes: String? = nil,
+        uris: [String] = [],
+        usePerItemKey: Bool = true,
+        favorite: Bool = false,
+        deletedDate: Date? = nil
+    ) throws -> CipherResponse {
+        let userKey = state.withLock { $0.accountsByEmail[email.lowercased()]!.userKey }
+        let encKey: EncString?
+        let effectiveKey: SymmetricCryptoKey
+        if usePerItemKey {
+            let itemKey = try SymmetricCryptoKey.random()
+            let rawItem = itemKey.withCombinedBytes { Data($0) }
+            encKey = try SymmetricCrypto.encrypt(rawItem, using: userKey)
+            effectiveKey = itemKey
+        } else {
+            encKey = nil
+            effectiveKey = userKey
+        }
+
+        let encName = try SymmetricCrypto.encrypt(name, using: effectiveKey)
+        let encNotes = try notes.map { try SymmetricCrypto.encrypt($0, using: effectiveKey) }
+        let encUris: [LoginUriModel]? = try uris.isEmpty ? nil : uris.map { uri in
+            LoginUriModel(
+                uri: try SymmetricCrypto.encrypt(uri, using: effectiveKey),
+                match: .domain,
+                uriChecksum: nil
+            )
+        }
+        let login = LoginModel(
+            username: try username.map { try SymmetricCrypto.encrypt($0, using: effectiveKey) },
+            password: try password.map { try SymmetricCrypto.encrypt($0, using: effectiveKey) },
+            totp: try totp.map { try SymmetricCrypto.encrypt($0, using: effectiveKey) },
+            uris: encUris
+        )
+
+        return CipherResponse(
+            id: id,
+            type: .login,
+            name: encName,
+            notes: encNotes,
+            favorite: favorite,
+            reprompt: 0,
+            edit: true,
+            viewPassword: true,
+            login: login,
+            key: encKey,
+            revisionDate: Date(),
+            creationDate: Date(),
+            deletedDate: deletedDate
+        )
+    }
+
+    // MARK: - HTTP Routing
+
+    private func handle(request: URLRequest, body: Data?) -> Result<(Int, Data), Error> {
+        let isOffline = state.withLock { $0.isOffline }
+        if isOffline {
+            return .failure(URLError(.notConnectedToInternet))
+        }
+
+        guard let url = request.url else {
+            return .success((400, Data()))
+        }
+        let path = url.path
+        let method = request.httpMethod ?? "GET"
+
+        do {
+            // Unauthenticated endpoints
+            if path == "/identity/accounts/prelogin", method == "POST" {
+                return try handlePrelogin(body: body)
+            }
+            if path == "/identity/connect/token", method == "POST" {
+                return try handleToken(body: body)
+            }
+            if path == "/api/two-factor/send-email-login", method == "POST" {
+                return try handleSendTwoFactorEmail(body: body)
+            }
+
+            // Authenticated endpoints
+            guard let authHeader = request.value(forHTTPHeaderField: "Authorization"),
+                  authHeader.hasPrefix("Bearer ") else {
+                return .success((401, jsonData(["message": "Unauthorized"])))
+            }
+            let bearer = String(authHeader.dropFirst("Bearer ".count))
+            guard let email = state.withLock({ $0.accountEmailByToken[bearer] }) else {
+                return .success((401, jsonData(["message": "Invalid bearer token"])))
+            }
+
+            if path == "/api/accounts/profile", method == "GET" {
+                return try handleProfile(email: email)
+            }
+            if path == "/api/accounts/revision-date", method == "GET" {
+                return try handleRevisionDate(email: email)
+            }
+            if path == "/api/sync", method == "GET" {
+                return try handleSync(email: email)
+            }
+            if path == "/api/ciphers", method == "POST" {
+                return try handleCreateCipher(email: email, body: body)
+            }
+            if path.hasPrefix("/api/ciphers/"), method == "PUT" {
+                let suffix = String(path.dropFirst("/api/ciphers/".count))
+                if suffix.hasSuffix("/delete") {
+                    let id = String(suffix.dropLast("/delete".count))
+                    return handleSoftDeleteCipher(email: email, id: id)
+                }
+                if suffix.hasSuffix("/restore") {
+                    let id = String(suffix.dropLast("/restore".count))
+                    return try handleRestoreCipher(email: email, id: id)
+                }
+                if suffix.hasSuffix("/archive") {
+                    let id = String(suffix.dropLast("/archive".count))
+                    return try handleArchiveCipher(email: email, id: id, archive: true)
+                }
+                if suffix.hasSuffix("/unarchive") {
+                    let id = String(suffix.dropLast("/unarchive".count))
+                    return try handleArchiveCipher(email: email, id: id, archive: false)
+                }
+                return try handleUpdateCipher(email: email, id: suffix, body: body)
+            }
+            if path.hasPrefix("/api/ciphers/"), method == "DELETE" {
+                let id = String(path.dropFirst("/api/ciphers/".count))
+                return handleDeleteCipher(email: email, id: id)
+            }
+            if path == "/api/folders", method == "POST" {
+                return try handleCreateFolder(email: email, body: body)
+            }
+            if path.hasPrefix("/api/folders/"), method == "PUT" {
+                let id = String(path.dropFirst("/api/folders/".count))
+                return try handleUpdateFolder(email: email, id: id, body: body)
+            }
+            if path.hasPrefix("/api/folders/"), method == "DELETE" {
+                let id = String(path.dropFirst("/api/folders/".count))
+                return handleDeleteFolder(email: email, id: id)
+            }
+            if path == "/api/sends", method == "GET" {
+                return try handleListSends(email: email)
+            }
+            if path == "/api/sends", method == "POST" {
+                return try handleCreateTextSend(email: email, body: body)
+            }
+            if path == "/api/sends/file/v2", method == "POST" {
+                return try handleCreateFileSend(email: email, body: body)
+            }
+            if path.hasPrefix("/api/sends/"), path.contains("/file/"), method == "POST" {
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 5 {
+                    let sendID = parts[2]
+                    state.withLock { $0.uploadedSendFiles[sendID] = body ?? Data() }
+                    return .success((200, Data()))
+                }
+            }
+            if path.hasPrefix("/api/sends/"), method == "PUT" {
+                let suffix = String(path.dropFirst("/api/sends/".count))
+                if suffix.hasSuffix("/remove-password") {
+                    let id = String(suffix.dropLast("/remove-password".count))
+                    return try handleRemoveSendPassword(email: email, id: id)
+                }
+                return try handleUpdateSend(email: email, id: suffix, body: body)
+            }
+            if path.hasPrefix("/api/sends/"), method == "DELETE" {
+                let id = String(path.dropFirst("/api/sends/".count))
+                return handleDeleteSend(email: email, id: id)
+            }
+
+            return .success((404, jsonData(["message": "Not found: \(method) \(path)"])))
+        } catch {
+            return .success((500, jsonData(["message": "\(error)"])))
+        }
+    }
+
+    private func handlePrelogin(body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(PreloginRequest.self, from: body ?? Data())
+        let email = req.email.lowercased()
+        let response: PreloginResponse = state.withLock { s in
+            guard let account = s.accountsByEmail[email] else {
+                return PreloginResponse(kdf: 0, kdfIterations: 600_000)
+            }
+            switch account.kdfParameters {
+            case .pbkdf2(let iterations):
+                return PreloginResponse(kdf: 0, kdfIterations: iterations)
+            case .argon2id(let iterations, let memory, let parallelism):
+                return PreloginResponse(
+                    kdf: 1,
+                    kdfIterations: iterations,
+                    kdfMemory: memory,
+                    kdfParallelism: parallelism
+                )
+            }
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(response)))
+    }
+
+    private func handleToken(body: Data?) throws -> Result<(Int, Data), Error> {
+        let form = parseForm(body ?? Data())
+        let grantType = form["grant_type"] ?? ""
+
+        if grantType == "refresh_token" {
+            guard let refresh = form["refresh_token"] else {
+                return .success((400, jsonData(["error": "invalid_grant"])))
+            }
+            return try state.withLock { s in
+                guard let email = s.accountEmailByRefreshToken[refresh],
+                      var account = s.accountsByEmail[email] else {
+                    return .success((400, jsonData(["error": "invalid_grant"])))
+                }
+                s.refreshCount += 1
+                let newAccess = "access-\(account.accountID)-r\(s.refreshCount)"
+                account.accessToken = newAccess
+                s.accountsByEmail[email] = account
+                s.accountEmailByToken[newAccess] = email
+                let resp = TokenResponse(
+                    accessToken: newAccess,
+                    expiresIn: 3600,
+                    refreshToken: account.refreshToken,
+                    tokenType: "Bearer"
+                )
+                return .success((200, try BitwardenJSON.encoder().encode(resp)))
+            }
+        }
+
+        let email = (form["username"] ?? "").lowercased()
+        let passwordHash = form["password"] ?? ""
+        let twoFactorToken = form["twoFactorToken"]
+
+        return try state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  account.expectedServerHash == passwordHash else {
+                return .success((400, jsonData(["error": "invalid_grant", "error_description": "invalid username or password"])))
+            }
+
+            if let requiredCode = account.requireTwoFactorCode,
+               twoFactorToken != requiredCode {
+                let challenge: [String: Any] = [
+                    "TwoFactorProviders": [0, 1],
+                    "TwoFactorProviders2": ["1": ["Email": account.email]],
+                ]
+                let data = try JSONSerialization.data(withJSONObject: challenge)
+                return .success((400, data))
+            }
+
+            let kdfType: Int
+            let iterations: Int
+            let memory: Int?
+            let parallelism: Int?
+            switch account.kdfParameters {
+            case .pbkdf2(let it):
+                kdfType = 0
+                iterations = it
+                memory = nil
+                parallelism = nil
+            case .argon2id(let it, let mem, let par):
+                kdfType = 1
+                iterations = it
+                memory = mem
+                parallelism = par
+            }
+
+            let resp = TokenResponse(
+                accessToken: account.accessToken,
+                expiresIn: 3600,
+                refreshToken: account.refreshToken,
+                twoFactorToken: form["twoFactorRemember"] == "1" ? "remembered-device-token" : nil,
+                tokenType: "Bearer",
+                key: account.protectedUserKey,
+                privateKey: nil,
+                kdf: kdfType,
+                kdfIterations: iterations,
+                kdfMemory: memory,
+                kdfParallelism: parallelism
+            )
+            return .success((200, try BitwardenJSON.encoder().encode(resp)))
+        }
+    }
+
+    private func handleSendTwoFactorEmail(body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(TwoFactorEmailLoginRequest.self, from: body ?? Data())
+        state.withLock { $0.sentTwoFactorEmails.append(req.email.lowercased()) }
+        return .success((200, Data()))
+    }
+
+    private func handleProfile(email: String) throws -> Result<(Int, Data), Error> {
+        let profile = state.withLock { s -> ProfileResponse in
+            let account = s.accountsByEmail[email]!
+            return ProfileResponse(
+                id: account.accountID,
+                email: account.email,
+                name: account.email,
+                key: account.protectedUserKey,
+                privateKey: nil,
+                organizations: [],
+                securityStamp: "stamp-\(account.accountID)"
+            )
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(profile)))
+    }
+
+    private func handleRevisionDate(email: String) throws -> Result<(Int, Data), Error> {
+        let rev = state.withLock { $0.accountsByEmail[email]!.revisionDate }
+        let ms = Int64((rev.timeIntervalSince1970 * 1000.0).rounded())
+        return .success((200, Data("\(ms)".utf8)))
+    }
+
+    private func handleSync(email: String) throws -> Result<(Int, Data), Error> {
+        let data: Data = try state.withLock { s in
+            let account = s.accountsByEmail[email]!
+            let profile = ProfileResponse(
+                id: account.accountID,
+                email: account.email,
+                name: account.email,
+                key: account.protectedUserKey,
+                privateKey: nil,
+                organizations: [],
+                securityStamp: "stamp-\(account.accountID)"
+            )
+            struct SyncEnvelope: Encodable {
+                let profile: ProfileResponse
+                let ciphers: [CipherResponse]
+                let folders: [FolderResponse]
+                let collections: [CollectionResponse]
+                let sends: [SendResponse]
+            }
+            let envelope = SyncEnvelope(
+                profile: profile,
+                ciphers: account.ciphers,
+                folders: account.folders,
+                collections: [],
+                sends: account.sends
+            )
+            return try BitwardenJSON.encoder().encode(envelope)
+        }
+        return .success((200, data))
+    }
+
+    private func handleCreateCipher(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(CipherRequest.self, from: body ?? Data())
+        let created = CipherResponse(
+            id: "srv-\(UUID().uuidString.lowercased())",
+            organizationId: req.organizationId,
+            folderId: req.folderId,
+            type: req.type,
+            name: req.name,
+            notes: req.notes,
+            favorite: req.favorite,
+            reprompt: req.reprompt,
+            edit: true,
+            viewPassword: true,
+            login: req.login,
+            card: req.card,
+            identity: req.identity,
+            secureNote: req.secureNote,
+            sshKey: req.sshKey,
+            fields: req.fields,
+            attachments: nil,
+            collectionIds: nil,
+            passwordHistory: req.passwordHistory,
+            key: req.key,
+            revisionDate: Date(),
+            creationDate: Date()
+        )
+        state.withLock {
+            $0.accountsByEmail[email]?.ciphers.append(created)
+            $0.accountsByEmail[email]?.revisionDate = Date()
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(created)))
+    }
+
+    private func handleUpdateCipher(email: String, id: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let isConflict = state.withLock { $0.conflictCipherIDs.contains(id) }
+        if isConflict {
+            return .success((409, jsonData(["message": "Revision date conflict"])))
+        }
+        let req = try BitwardenJSON.decoder().decode(CipherRequest.self, from: body ?? Data())
+        let updated: CipherResponse? = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            let existing = account.ciphers[idx]
+            let next = CipherResponse(
+                id: id,
+                organizationId: req.organizationId,
+                folderId: req.folderId,
+                type: req.type,
+                name: req.name,
+                notes: req.notes,
+                favorite: req.favorite,
+                reprompt: req.reprompt,
+                edit: existing.edit ?? true,
+                viewPassword: existing.viewPassword ?? true,
+                login: req.login,
+                card: req.card,
+                identity: req.identity,
+                secureNote: req.secureNote,
+                sshKey: req.sshKey,
+                fields: req.fields,
+                attachments: existing.attachments,
+                collectionIds: existing.collectionIds,
+                passwordHistory: req.passwordHistory,
+                key: req.key,
+                revisionDate: Date(),
+                creationDate: existing.creationDate,
+                deletedDate: existing.deletedDate,
+                archivedDate: existing.archivedDate
+            )
+            account.ciphers[idx] = next
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return next
+        }
+        guard let updated else {
+            return .success((404, jsonData(["message": "Cipher not found"])))
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleSoftDeleteCipher(email: String, id: String) -> Result<(Int, Data), Error> {
+        let found: Bool = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == id }) else {
+                return false
+            }
+            let c = account.ciphers[idx]
+            account.ciphers[idx] = CipherResponse(
+                id: c.id, organizationId: c.organizationId, folderId: c.folderId, type: c.type,
+                name: c.name, notes: c.notes, favorite: c.favorite, reprompt: c.reprompt,
+                edit: c.edit, viewPassword: c.viewPassword, login: c.login, card: c.card,
+                identity: c.identity, secureNote: c.secureNote, sshKey: c.sshKey,
+                fields: c.fields, attachments: c.attachments, collectionIds: c.collectionIds,
+                passwordHistory: c.passwordHistory, key: c.key,
+                revisionDate: Date(), creationDate: c.creationDate,
+                deletedDate: Date(), archivedDate: c.archivedDate
+            )
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return true
+        }
+        return .success((found ? 200 : 404, Data()))
+    }
+
+    private func handleRestoreCipher(email: String, id: String) throws -> Result<(Int, Data), Error> {
+        let updated: CipherResponse? = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            let c = account.ciphers[idx]
+            let next = CipherResponse(
+                id: c.id, organizationId: c.organizationId, folderId: c.folderId, type: c.type,
+                name: c.name, notes: c.notes, favorite: c.favorite, reprompt: c.reprompt,
+                edit: c.edit, viewPassword: c.viewPassword, login: c.login, card: c.card,
+                identity: c.identity, secureNote: c.secureNote, sshKey: c.sshKey,
+                fields: c.fields, attachments: c.attachments, collectionIds: c.collectionIds,
+                passwordHistory: c.passwordHistory, key: c.key,
+                revisionDate: Date(), creationDate: c.creationDate,
+                deletedDate: nil, archivedDate: c.archivedDate
+            )
+            account.ciphers[idx] = next
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return next
+        }
+        guard let updated else { return .success((404, Data())) }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleArchiveCipher(email: String, id: String, archive: Bool) throws -> Result<(Int, Data), Error> {
+        let updated: CipherResponse? = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            let c = account.ciphers[idx]
+            let next = CipherResponse(
+                id: c.id, organizationId: c.organizationId, folderId: c.folderId, type: c.type,
+                name: c.name, notes: c.notes, favorite: c.favorite, reprompt: c.reprompt,
+                edit: c.edit, viewPassword: c.viewPassword, login: c.login, card: c.card,
+                identity: c.identity, secureNote: c.secureNote, sshKey: c.sshKey,
+                fields: c.fields, attachments: c.attachments, collectionIds: c.collectionIds,
+                passwordHistory: c.passwordHistory, key: c.key,
+                revisionDate: Date(), creationDate: c.creationDate,
+                deletedDate: c.deletedDate, archivedDate: archive ? Date() : nil
+            )
+            account.ciphers[idx] = next
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return next
+        }
+        guard let updated else { return .success((404, Data())) }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleDeleteCipher(email: String, id: String) -> Result<(Int, Data), Error> {
+        state.withLock {
+            $0.accountsByEmail[email]?.ciphers.removeAll { $0.id == id }
+            $0.accountsByEmail[email]?.revisionDate = Date()
+        }
+        return .success((200, Data()))
+    }
+
+    private func handleCreateFolder(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(FolderRequest.self, from: body ?? Data())
+        let folder = FolderResponse(
+            id: "fld-\(UUID().uuidString.lowercased())",
+            name: req.name,
+            revisionDate: Date()
+        )
+        state.withLock {
+            $0.accountsByEmail[email]?.folders.append(folder)
+            $0.accountsByEmail[email]?.revisionDate = Date()
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(folder)))
+    }
+
+    private func handleUpdateFolder(email: String, id: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(FolderRequest.self, from: body ?? Data())
+        let updated = FolderResponse(id: id, name: req.name, revisionDate: Date())
+        state.withLock { s in
+            guard var account = s.accountsByEmail[email] else { return }
+            account.folders.removeAll { $0.id == id }
+            account.folders.append(updated)
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleDeleteFolder(email: String, id: String) -> Result<(Int, Data), Error> {
+        state.withLock {
+            $0.accountsByEmail[email]?.folders.removeAll { $0.id == id }
+            $0.accountsByEmail[email]?.revisionDate = Date()
+        }
+        return .success((200, Data()))
+    }
+
+    private func handleListSends(email: String) throws -> Result<(Int, Data), Error> {
+        struct SendListEnvelope: Encodable {
+            let data: [SendResponse]
+        }
+        let sends = state.withLock { $0.accountsByEmail[email]?.sends ?? [] }
+        return .success((200, try BitwardenJSON.encoder().encode(SendListEnvelope(data: sends))))
+    }
+
+    private func handleCreateTextSend(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(SendRequest.self, from: body ?? Data())
+        let send = SendResponse(
+            id: "snd-\(UUID().uuidString.lowercased())",
+            accessId: "acc-\(UUID().uuidString.prefix(8))",
+            type: req.type,
+            key: req.key,
+            name: req.name,
+            notes: req.notes,
+            text: req.text,
+            file: nil,
+            password: req.password,
+            maxAccessCount: req.maxAccessCount,
+            accessCount: 0,
+            disabled: req.disabled,
+            hideEmail: req.hideEmail,
+            revisionDate: Date(),
+            expirationDate: req.expirationDate,
+            deletionDate: req.deletionDate
+        )
+        state.withLock { $0.accountsByEmail[email]?.sends.append(send) }
+        return .success((200, try BitwardenJSON.encoder().encode(send)))
+    }
+
+    private func handleCreateFileSend(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(SendRequest.self, from: body ?? Data())
+        let fileID = "file-\(UUID().uuidString.prefix(8))"
+        let send = SendResponse(
+            id: "snd-\(UUID().uuidString.lowercased())",
+            accessId: "acc-\(UUID().uuidString.prefix(8))",
+            type: .file,
+            key: req.key,
+            name: req.name,
+            notes: req.notes,
+            text: nil,
+            file: req.file.map { SendFileModel(id: fileID, fileName: $0.fileName, size: req.fileLength.map(String.init)) },
+            password: req.password,
+            maxAccessCount: req.maxAccessCount,
+            accessCount: 0,
+            disabled: req.disabled,
+            hideEmail: req.hideEmail,
+            revisionDate: Date(),
+            expirationDate: req.expirationDate,
+            deletionDate: req.deletionDate
+        )
+        state.withLock { $0.accountsByEmail[email]?.sends.append(send) }
+        struct UploadEnvelope: Encodable {
+            let fileUploadType: Int
+            let url: URL?
+            let sendResponse: SendResponse
+        }
+        let resp = UploadEnvelope(fileUploadType: FileUploadType.direct.rawValue, url: nil, sendResponse: send)
+        return .success((200, try BitwardenJSON.encoder().encode(resp)))
+    }
+
+    private func handleUpdateSend(email: String, id: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(SendRequest.self, from: body ?? Data())
+        let updated: SendResponse? = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.sends.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            let old = account.sends[idx]
+            let next = SendResponse(
+                id: old.id,
+                accessId: old.accessId,
+                type: old.type,
+                key: req.key,
+                name: req.name,
+                notes: req.notes,
+                text: req.text,
+                file: old.file,
+                password: req.password ?? old.password,
+                maxAccessCount: req.maxAccessCount,
+                accessCount: old.accessCount,
+                disabled: req.disabled,
+                hideEmail: req.hideEmail,
+                revisionDate: Date(),
+                expirationDate: req.expirationDate,
+                deletionDate: req.deletionDate
+            )
+            account.sends[idx] = next
+            s.accountsByEmail[email] = account
+            return next
+        }
+        guard let updated else { return .success((404, Data())) }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleRemoveSendPassword(email: String, id: String) throws -> Result<(Int, Data), Error> {
+        let updated: SendResponse? = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.sends.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            let old = account.sends[idx]
+            let next = SendResponse(
+                id: old.id,
+                accessId: old.accessId,
+                type: old.type,
+                key: old.key,
+                name: old.name,
+                notes: old.notes,
+                text: old.text,
+                file: old.file,
+                password: nil,
+                maxAccessCount: old.maxAccessCount,
+                accessCount: old.accessCount,
+                disabled: old.disabled,
+                hideEmail: old.hideEmail,
+                revisionDate: Date(),
+                expirationDate: old.expirationDate,
+                deletionDate: old.deletionDate
+            )
+            account.sends[idx] = next
+            s.accountsByEmail[email] = account
+            return next
+        }
+        guard let updated else { return .success((404, Data())) }
+        return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleDeleteSend(email: String, id: String) -> Result<(Int, Data), Error> {
+        state.withLock { $0.accountsByEmail[email]?.sends.removeAll { $0.id == id } }
+        return .success((200, Data()))
+    }
+
+    private func parseForm(_ data: Data) -> [String: String] {
+        guard let string = String(data: data, encoding: .utf8) else { return [:] }
+        var map: [String: String] = [:]
+        for pair in string.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+            let val = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+            map[key] = val
+        }
+        return map
+    }
+
+    private func jsonData(_ dict: [String: String]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
+    }
+}
+
+// MARK: - Test Harness Builder
+
+struct VaultCoreTestHarness {
+    let tempDirectory: URL
+    let sshSocketDirectory: URL
+    let databaseURL: URL
+    let databasePassphrase: Data
+    let database: VaultDatabase
+    let keyring: VaultKeyring
+    let keychain: KeychainBridge
+    let autoFillLease: LockFreeAutoFillLease
+    let passkeyHandoff: PasskeyRegistrationHandoff
+    #if os(macOS)
+    let touchIDWrapper: InMemoryTouchIDWrapper
+    #endif
+    let server: MockBitwardenServer
+    let container: VaultContainer
+
+    init(
+        runtimeProfile: CoreRuntimeProfile = .signed,
+        server: MockBitwardenServer = MockBitwardenServer()
+    ) throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-core-test-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let dbURL = tempDir.appendingPathComponent("vault.sqlite")
+        let passphrase = Data("test-sqlcipher-passphrase-32bytes!".utf8)
+        let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+
+        let itemStore = InMemoryKeychainItemStore()
+        let seStore = InMemorySecureEnclaveKeyStore()
+        let keychainBridge = KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: "test.group",
+                service: "test.openvault"
+            ),
+            itemStore: itemStore,
+            secureEnclave: seStore
+        )
+
+        let lease = LockFreeAutoFillLease(
+            keychain: keychainBridge,
+            bootSessionID: { "test-boot-session-1" }
+        )
+
+        let handoffDir = tempDir.appendingPathComponent("passkey-handoff")
+        let handoff = PasskeyRegistrationHandoff(
+            directoryURL: handoffDir,
+            keychain: keychainBridge
+        )
+
+        let keyring = VaultKeyring()
+        // Keep Unix domain socket path well below macOS 104-byte sockaddr_un.sun_path limit.
+        let shortID = UUID().uuidString.lowercased().prefix(8)
+        let sshDir = URL(fileURLWithPath: "/tmp/ov-ssh-\(shortID)")
+        try FileManager.default.createDirectory(
+            at: sshDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+        )
+        let socketPath = sshDir.appendingPathComponent("a.sock").path
+
+        let config = VaultContainerConfiguration(
+            runtimeProfile: runtimeProfile,
+            sshAgentSocketPath: socketPath
+        )
+
+        let apiFactory: VaultAPIClientFactory = { env, auth in
+            let sessionConfig = URLSessionConfiguration.ephemeral
+            sessionConfig.protocolClasses = [VaultCoreStubURLProtocol.self]
+            let transport = HTTPTransport(
+                pinnedSPKISHA256: env.pinnedSPKISHA256,
+                baseConfiguration: sessionConfig
+            )
+            return BitwardenAPIClient(
+                environment: env,
+                transport: transport,
+                authMiddleware: auth
+            )
+        }
+
+        #if os(macOS)
+        let wrapper = InMemoryTouchIDWrapper()
+        self.touchIDWrapper = wrapper
+        let container = VaultContainer(
+            database: db,
+            keyring: keyring,
+            keychain: keychainBridge,
+            autoFillLease: lease,
+            passkeyHandoff: handoff,
+            localBiometricWrapper: wrapper,
+            configuration: config,
+            apiClientFactory: apiFactory
+        )
+        #else
+        let container = VaultContainer(
+            database: db,
+            keyring: keyring,
+            keychain: keychainBridge,
+            autoFillLease: lease,
+            passkeyHandoff: handoff,
+            configuration: config,
+            apiClientFactory: apiFactory
+        )
+        #endif
+
+        self.tempDirectory = tempDir
+        self.sshSocketDirectory = sshDir
+        self.databaseURL = dbURL
+        self.databasePassphrase = passphrase
+        self.database = db
+        self.keyring = keyring
+        self.keychain = keychainBridge
+        self.autoFillLease = lease
+        self.passkeyHandoff = handoff
+        self.server = server
+        self.container = container
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: tempDirectory)
+        try? FileManager.default.removeItem(at: sshSocketDirectory)
+    }
+}

@@ -1,1325 +1,2073 @@
 import Foundation
-import CryptoCore
-import VaultModels
-import VaultStore
-import KeyVault
-import KeychainBridge
-import Fido2
-import Generators
-import AppShared
+import VaultCrypto
+import VaultFido2
+import VaultGenerators
+import VaultKeyring
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
 
-/// The AutoFill extension's least-privilege read facade.
+/// Least-privilege, read-only AutoFill facade designed for the strict iOS/macOS
+/// AutoFill credential provider extension memory budget (<120 MB).
 ///
-/// `VaultReader` is the ONLY vault API the extension links against. It deliberately offers
-/// NO networking, NO sync, and NO bulk secret decryption: it can unlock via biometrics, scan a
-/// bounded set of non-secret display metadata for the manual picker, then decrypt just the ONE
-/// selected cipher's credential fields — enough to vend a password/OTP or build a passkey
-/// assertion. Keeping the surface this small bounds the extension's link graph and plaintext
-/// lifetime (the ~120MB extension memory red line).
-///
-/// An `actor` so all access is serialized; every decryption goes through the injected
-/// `KeyVault`, so raw key bytes never reach this layer.
+/// Architectural guarantees:
+/// - Opens and queries `VaultDatabase` strictly read-only (never takes SQLite write locks).
+/// - Validates `LockFreeAutoFillLease` on unlock (before and after biometrics) and before every
+///   credential operation without any background timer or App Group `flock`.
+/// - Performs O(1) blind-indexed discovery across arbitrarily large vaults (zero 200-item cap).
+/// - Decrypts only display metadata during listing and search; passwords, TOTP seeds, and FIDO2
+///   private keys are decrypted strictly just-in-time for a single chosen credential.
+/// - Merges un-drained `PasskeyRegistrationHandoff` entries into discovery, search, direct
+///   assertion, and complete `excludeCredentials` checks.
 public actor VaultReader {
-    private static let maximumRowsScanned = 200
-    private static let maximumCandidateCount = 50
-    private static let maximumFieldsPerCipher = 16
-    private static let maximumRequestedServices = 32
-    private static let maximumMetadataBytes = 4_096
-    private static let maximumEncryptedBlobBytes = 131_072
+    private static let searchBatchSize = 200
+    private static let maximumSearchLimit = 500
+    private static let recentLookupLimit = 100
 
-    private let store: VaultStore
-    private let keyVault: KeyVault
+    private let database: VaultDatabase
+    private let keyring: VaultKeyring
     private let keychain: KeychainBridge
-    private let activePermit: AutoFillAccessGate?
-    private var permitCheck: Task<Void, Never>?
-    private struct SessionBinding: Sendable, Equatable {
-        let accountID: String
-        let sessionID: String
-    }
-    private var unlockedBinding: SessionBinding?
+    private let lease: LockFreeAutoFillLease
+    private let passkeyHandoff: PasskeyRegistrationHandoff
 
-    public struct SessionLease: Sendable, Equatable {
-        public let accountID: String
-        public let sessionID: String
+    private var unlockedLease: AutoFillLeaseRecord?
 
-        fileprivate init(accountID: String, sessionID: String) {
-            self.accountID = accountID
-            self.sessionID = sessionID
-        }
-    }
-
-    public init(store: VaultStore, keyVault: KeyVault, keychain: KeychainBridge, activePermit: AutoFillAccessGate? = nil) {
-        self.store = store
-        self.keyVault = keyVault
+    /// Creates a `VaultReader` over an existing (ideally `.readOnly`) `VaultDatabase`.
+    public init(
+        database: VaultDatabase,
+        keyring: VaultKeyring = VaultKeyring(),
+        keychain: KeychainBridge,
+        lease: LockFreeAutoFillLease,
+        passkeyHandoff: PasskeyRegistrationHandoff
+    ) {
+        self.database = database
+        self.keyring = keyring
         self.keychain = keychain
-        self.activePermit = activePermit
+        self.lease = lease
+        self.passkeyHandoff = passkeyHandoff
     }
 
-    deinit { permitCheck?.cancel() }
-
-    // MARK: - Unlock
-
-    /// Unlock the vault for this process using biometrics: recover the SE-ECIES-wrapped
-    /// UserKey via the Keychain (Face ID / Touch ID / Optic ID) and hand it to the
-    /// `KeyVault`. No KDF is re-run — the wrapped key is unwrapped directly.
-    ///
-    /// - Throws: the underlying `KeychainError` if biometric unlock is unavailable,
-    ///   was never enabled, or the prompt is canceled.
-    public func unlockWithBiometrics(reason: String) async throws {
-        // The wrapped biometric key is process-global, while the encrypted database can
-        // contain several accounts. Refuse to unwrap an old account's key after the app
-        // switches accounts. This check intentionally happens before the biometric prompt.
-        guard let activeAccountID = await accountMarker(
-                  named: AppShared.KeychainAccount.activeAccountID
-              ),
-              let activeSessionID = await accountMarker(
-                  named: AppShared.KeychainAccount.activeSessionID
-              ),
-              let biometricAccountID = await accountMarker(
-                  named: AppShared.KeychainAccount.biometricAccountID
-              ),
-              activeAccountID == biometricAccountID,
-              activePermit?.permits(sessionID: activeSessionID) ?? true else {
-            await discardUnlockedKey()
-            throw KeychainError.unavailable
+    /// Opens the SQLCipher database at `databaseURL` strictly in `.readOnly` mode and
+    /// initializes a `VaultReader` around it.
+    public init(
+        databaseURL: URL,
+        passphrase: Data,
+        keyring: VaultKeyring = VaultKeyring(),
+        keychain: KeychainBridge,
+        lease: LockFreeAutoFillLease,
+        passkeyHandoff: PasskeyRegistrationHandoff
+    ) throws {
+        let db: VaultDatabase
+        do {
+            db = try VaultDatabase(databaseURL: databaseURL, passphrase: passphrase, mode: .readOnly)
+        } catch {
+            throw Self.mapStorageError(error)
         }
-
-        let userKey = try await keychain.unlockWithBiometrics(reason: reason)
-
-        // Close the cross-process race where the main app switches accounts while the
-        // system biometric sheet is visible. Never install the recovered key unless both
-        // bindings are still exactly the values checked above.
-        guard await accountMarker(named: AppShared.KeychainAccount.activeAccountID)
-                  == activeAccountID,
-              await accountMarker(named: AppShared.KeychainAccount.activeSessionID)
-                  == activeSessionID,
-              await accountMarker(named: AppShared.KeychainAccount.biometricAccountID)
-                  == biometricAccountID,
-              activePermit?.permits(sessionID: activeSessionID) ?? true else {
-            await discardUnlockedKey()
-            throw KeychainError.unavailable
-        }
-        await keyVault.unlock(userKey: userKey)
-        let binding = SessionBinding(accountID: activeAccountID, sessionID: activeSessionID)
-        unlockedBinding = binding
-        try await requireCurrentBinding(accountID: activeAccountID)
-        permitCheck?.cancel()
-        if activePermit != nil {
-            permitCheck = Task { [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                    guard let self, await self.checkPermit(for: binding) else { return }
-                }
-            }
-        }
-    }
-
-    private func checkPermit(for binding: SessionBinding) async -> Bool {
-        guard unlockedBinding == binding else { return false }
-        guard activePermit?.permits(sessionID: binding.sessionID) ?? true else {
-            await discardUnlockedKey()
-            return false
-        }
-        return true
-    }
-
-    private func discardUnlockedKey() async {
-        unlockedBinding = nil
-        permitCheck?.cancel()
-        permitCheck = nil
-        await keyVault.lock()
-    }
-
-    /// Lease used by passkey registration, whose write-back happens after biometric unlock
-    /// but does not otherwise read a cipher. It must enforce the same account/session nonce
-    /// as assertion and password fulfillment.
-    public func currentSessionLease() async throws -> SessionLease {
-        guard let binding = unlockedBinding else { throw VaultReaderError.locked }
-        try await requireCurrentBinding(accountID: binding.accountID)
-        return SessionLease(
-            accountID: binding.accountID,
-            sessionID: binding.sessionID
+        self.init(
+            database: db,
+            keyring: keyring,
+            keychain: keychain,
+            lease: lease,
+            passkeyHandoff: passkeyHandoff
         )
     }
 
-    public func validateSessionLease(_ lease: SessionLease) async throws {
-        guard unlockedBinding == SessionBinding(
-            accountID: lease.accountID,
-            sessionID: lease.sessionID
-        ) else {
-            throw VaultReaderError.notFound
+    /// Account identifier of the currently unlocked session, if any.
+    public var activeAccountID: String? {
+        unlockedLease?.accountID
+    }
+
+    /// Returns `true` when an account session is unlocked in both `VaultReader` and `VaultKeyring`.
+    public var isUnlocked: Bool {
+        get async {
+            guard let activeLease = unlockedLease else { return false }
+            return await keyring.isUnlocked(accountID: activeLease.accountID)
         }
-        try await requireCurrentBinding(accountID: lease.accountID)
     }
 
-    public func sealPasskeyHandoff(_ bytes: Data, for lease: SessionLease) async throws -> EncString {
-        try await validateSessionLease(lease)
-        let envelope = try await keyVault.sealPasskeyHandoff(bytes)
-        try await validateSessionLease(lease)
-        return envelope
-    }
+    // MARK: - Unlock & Lock-Free Lease Validation
 
-    public func openPasskeyHandoff(_ envelope: EncString, for lease: SessionLease) async throws -> Data {
-        try await validateSessionLease(lease)
-        let bytes = try await keyVault.openPasskeyHandoff(envelope)
-        try await validateSessionLease(lease)
-        return bytes
-    }
+    /// Validates the active cross-process AutoFill lease, unwraps the account's `UserKey` via
+    /// biometrics, re-validates the lease to close cross-process account-switch/lock races,
+    /// unlocks `VaultKeyring`, and installs any enabled organization keys from the read-only DB.
+    ///
+    /// - Parameter reason: Localized biometric prompt reason shown to the user.
+    /// - Returns: The unlocked account identifier.
+    @discardableResult
+    public func unlockWithBiometrics(reason: String) async throws -> String {
+        let initialLease = try await validateLeaseOrFail(expectedAccountID: nil, expectedSessionID: nil)
 
-    public struct CompletedUse: Sendable {
-        fileprivate let lease: SessionLease
-        fileprivate let cipherID: String
-        fileprivate let context: String
-    }
-
-    public func completedUse(for candidate: CredentialCandidate, lease: SessionLease) async throws -> CompletedUse {
-        try await validateSessionLease(lease)
-        return CompletedUse(lease: lease, cipherID: candidate.recordID, context: candidate.usageContext)
-    }
-
-    private func completedUse(
-        cipherID: String,
-        kind: CredentialCandidate.Kind,
-        serviceIdentifier: String,
-        credentialID: Data? = nil,
-        lease: SessionLease
-    ) async throws -> CompletedUse {
-        let context = CredentialCandidate.usageContext(for: kind, service: serviceIdentifier, credentialID: credentialID)
-        try await validateSessionLease(lease)
-        return CompletedUse(lease: lease, cipherID: cipherID, context: context)
-    }
-
-    public func rememberCompletedFill(_ use: CompletedUse) async throws {
-        try await validateSessionLease(use.lease)
-        try await store.recordUse(of: use.cipherID, accountID: use.lease.accountID, context: use.context)
-    }
-
-    private struct ValidatedLogin {
-        let row: CipherRow
-        let login: ReaderBlob.Login
-        let cipherKey: SymmetricCryptoKey?
-        /// Already-decrypted username when `login.username` is absent (`""`) or decrypted cleanly.
-        /// Remains `nil` if a present username failed candidate decryption so strict fill rejects it.
-        let decryptedUsername: String?
-    }
-
-    /// Decode a system identity only when its opaque account tag matches the account that
-    /// currently owns the unlocked key. Legacy raw UUID identifiers deliberately fail closed.
-    private func validatedSystemCipherRow(
-        forRecordIdentifier recordIdentifier: String,
-        kind: CredentialRecordIdentifier.Kind,
-        serviceIdentifier: String,
-        user: String
-    ) async throws -> ValidatedLogin {
-        let accountID = try await activeAccountID()
-        guard let cipherID = CredentialRecordIdentifier.decode(
-            recordIdentifier,
-            expectedAccountID: accountID,
-            expectedKind: kind,
-            expectedServiceIdentifier: serviceIdentifier,
-            expectedUser: user
-        ) else {
-            throw VaultReaderError.notFound
-        }
-        let resolvedID = try await store.resolveCipherID(cipherID, accountID: accountID)
-        guard let row = try await store.cipher(id: resolvedID, accountID: accountID),
-              row.deletedDate == nil, row.archivedDate == nil,
-              let login = ReaderBlob.parse(row.encBlob)?.login else {
-            throw VaultReaderError.notFound
-        }
-        let cipherKey = try await resolveCipherKey(row)
-        let decryptedUsername: String? = if let userWire = login.username {
-            try await candidateDecrypt(userWire, cipherKey: cipherKey)
-        } else {
-            ""
-        }
-        let loginUser = decryptedUsername ?? ""
-        let serviceIsCurrent: Bool
-        switch kind {
-        case .password:
-            let matchesService = try await containsExactService(
-                serviceIdentifier,
-                uris: login.uris,
-                cipherKey: cipherKey,
-                registeredIdentity: true
+        let userKey: SymmetricCryptoKey
+        do {
+            userKey = try await keychain.unlockWithBiometrics(
+                reason: reason,
+                accountID: initialLease.accountID
             )
-            serviceIsCurrent = login.password != nil && loginUser == user
-                && matchesService
-        case .oneTimeCode:
-            let matchesService = try await containsExactService(
-                serviceIdentifier,
-                uris: login.uris,
-                cipherKey: cipherKey,
-                registeredIdentity: true
+        } catch let bridgeError as SecurityBridgeError {
+            throw Self.mapBiometricError(bridgeError)
+        } catch {
+            throw VaultReaderError.biometricUnavailable
+        }
+        defer { userKey.erase() }
+
+        // Re-validate lease after the interactive biometric prompt to fence against
+        // cross-process lock, sign-out, expiry, or account switch during user interaction.
+        let confirmedLease = try await validateLeaseOrFail(
+            expectedAccountID: initialLease.accountID,
+            expectedSessionID: initialLease.sessionID
+        )
+
+        let accountRow: AccountRow?
+        let organizationRows: [OrganizationRow]
+        do {
+            accountRow = try await database.account(id: confirmedLease.accountID)
+            organizationRows = try await database.organizations(accountID: confirmedLease.accountID)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        await keyring.lockAll()
+        unlockedLease = nil
+
+        do {
+            _ = try await keyring.unlock(
+                accountID: confirmedLease.accountID,
+                userKey: userKey
             )
-            serviceIsCurrent = login.totp != nil && loginUser == user
-                && matchesService
-        case .passkey:
-            let expectedRP = Self.normalizedRPID(serviceIdentifier)
-            var matches = false
-            for credential in login.fido2Credentials ?? [] {
-                if let rpID = try await candidateDecrypt(
-                    credential.rpId,
-                    cipherKey: cipherKey
-                ), Self.normalizedRPID(rpID) == expectedRP {
-                    let passkeyUser = try await candidateDecrypt(
-                        credential.userName,
-                        cipherKey: cipherKey
-                    ) ?? loginUser
-                    guard passkeyUser == user else { continue }
-                    matches = true
-                    break
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        await installOrganizationKeysBestEffort(
+            accountID: confirmedLease.accountID,
+            accountRow: accountRow,
+            organizationRows: organizationRows
+        )
+
+        unlockedLease = confirmedLease
+        return confirmedLease.accountID
+    }
+
+    /// Immediately wipes all in-memory key material in `VaultKeyring` and clears active session state.
+    public func lock() async {
+        unlockedLease = nil
+        await keyring.lockAll()
+    }
+
+    // MARK: - O(1) Blind-Indexed Discovery & Manual Picker Search
+
+    /// Discovers AutoFill credential candidates for `domain` using O(1) blind-indexed SQLCipher
+    /// lookups (no 200-item cap) and merges un-drained passkeys from `PasskeyRegistrationHandoff`.
+    ///
+    /// Only display metadata is decrypted; passwords, TOTP seeds, and FIDO2 private keys are
+    /// never decrypted during listing.
+    public func candidates(
+        forDomain domain: String,
+        kind: CredentialCandidateKind? = nil
+    ) async throws -> [CredentialCandidate] {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+
+        let recentRanks = await recentCipherRanks(accountID: accountID)
+        let wantPassword = (kind == nil || kind == .password)
+        let wantOTP = (kind == nil || kind == .oneTimeCode)
+        let wantPasskey = (kind == nil || kind == .passkey)
+
+        var ranked: [RankedCandidate] = []
+
+        // 1. O(1) blind-indexed password and one-time code discovery.
+        if (wantPassword || wantOTP), let normalized = BlindIndex.normalizeDomain(domain) {
+            let domainTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .domain,
+                values: [normalized.host]
+            )
+            let etldTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .etldPlusOne,
+                values: [normalized.registrableDomain]
+            )
+
+            let exactRows: [CipherRow]
+            let registrableRows: [CipherRow]
+            do {
+                exactRows = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .domain,
+                    tokenHashes: domainTokens,
+                    scopeFilter: .active
+                )
+                registrableRows = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .etldPlusOne,
+                    tokenHashes: etldTokens,
+                    scopeFilter: .active
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+
+            var seenRowIDs = Set<String>()
+            var matchedRows: [CipherRow] = []
+            matchedRows.reserveCapacity(exactRows.count + registrableRows.count)
+            for row in exactRows where row.type == CipherType.login.rawValue {
+                if seenRowIDs.insert(row.id).inserted {
+                    matchedRows.append(row)
                 }
             }
-            serviceIsCurrent = expectedRP != nil && matches
+            for row in registrableRows where row.type == CipherType.login.rawValue {
+                if seenRowIDs.insert(row.id).inserted {
+                    matchedRows.append(row)
+                }
+            }
+
+            for row in matchedRows {
+                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                    continue
+                }
+                guard let uriMatch = Self.bestMatchingURI(
+                    in: metadata.uris,
+                    queryRaw: domain,
+                    queryNormalized: normalized
+                ) else {
+                    continue
+                }
+
+                let recentRank = recentRanks[row.id]
+                let isRecent = recentRank != nil
+                let fallbackUser = Self.effectiveUser(username: metadata.username, title: metadata.title)
+
+                if wantPassword && metadata.hasPassword {
+                    let recordID = CredentialRecordIdentifier.encode(
+                        accountID: accountID,
+                        cipherID: row.id,
+                        kind: .password,
+                        serviceIdentifier: uriMatch.host,
+                        user: fallbackUser
+                    )
+                    ranked.append(
+                        RankedCandidate(
+                            candidate: CredentialCandidate(
+                                id: recordID,
+                                cipherID: row.id,
+                                accountID: accountID,
+                                kind: .password,
+                                title: metadata.title,
+                                username: metadata.username,
+                                domain: uriMatch.host,
+                                rpID: nil,
+                                credentialID: nil,
+                                hasTOTP: metadata.hasTOTP,
+                                isPendingHandoff: false,
+                                recentlyUsed: isRecent
+                            ),
+                            isExactMatch: uriMatch.isExactHost,
+                            recentRank: recentRank
+                        )
+                    )
+                }
+
+                if wantOTP && metadata.hasTOTP {
+                    let recordID = CredentialRecordIdentifier.encode(
+                        accountID: accountID,
+                        cipherID: row.id,
+                        kind: .oneTimeCode,
+                        serviceIdentifier: uriMatch.host,
+                        user: fallbackUser
+                    )
+                    ranked.append(
+                        RankedCandidate(
+                            candidate: CredentialCandidate(
+                                id: recordID,
+                                cipherID: row.id,
+                                accountID: accountID,
+                                kind: .oneTimeCode,
+                                title: metadata.title,
+                                username: metadata.username,
+                                domain: uriMatch.host,
+                                rpID: nil,
+                                credentialID: nil,
+                                hasTOTP: true,
+                                isPendingHandoff: false,
+                                recentlyUsed: isRecent
+                            ),
+                            isExactMatch: uriMatch.isExactHost,
+                            recentRank: recentRank
+                        )
+                    )
+                }
+            }
         }
-        guard serviceIsCurrent else { throw VaultReaderError.notFound }
-        try await requireCurrentBinding(accountID: accountID)
-        return ValidatedLogin(row: row, login: login, cipherKey: cipherKey, decryptedUsername: decryptedUsername)
+
+        // 2. O(1) blind-indexed passkey discovery + un-drained handoff merge.
+        if wantPasskey, let normalizedRPID = BlindIndex.normalizeRPID(domain) {
+            var queriedRPIDs = [normalizedRPID]
+            if let normalizedDomain = BlindIndex.normalizeDomain(normalizedRPID),
+               normalizedDomain.registrableDomain != normalizedRPID,
+               normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain),
+               let parentRPID = BlindIndex.normalizeRPID(normalizedDomain.registrableDomain) {
+                queriedRPIDs.append(parentRPID)
+            }
+            let queriedRPIDSet = Set(queriedRPIDs)
+
+            let rpTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .rpID,
+                values: queriedRPIDs
+            )
+
+            let passkeyRows: [CipherRow]
+            do {
+                passkeyRows = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .rpID,
+                    tokenHashes: rpTokens,
+                    scopeFilter: .active
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+
+            var seenCredentialIDs = Set<Data>()
+
+            for row in passkeyRows where row.type == CipherType.login.rawValue {
+                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                    continue
+                }
+                let recentRank = recentRanks[row.id]
+                let isRecent = recentRank != nil
+
+                for passkey in metadata.passkeys {
+                    guard passkey.isDiscoverable,
+                          queriedRPIDSet.contains(passkey.rpID) else {
+                        continue
+                    }
+                    guard seenCredentialIDs.insert(passkey.credentialID).inserted else {
+                        continue
+                    }
+                    let passkeyUser = Self.effectivePasskeyUser(
+                        passkeyUserName: passkey.userName,
+                        passkeyDisplayName: passkey.userDisplayName,
+                        loginUsername: metadata.username,
+                        title: metadata.title
+                    )
+                    let recordID = CredentialRecordIdentifier.encode(
+                        accountID: accountID,
+                        cipherID: row.id,
+                        kind: .passkey,
+                        serviceIdentifier: passkey.rpID,
+                        user: passkeyUser
+                    )
+                    let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? metadata.title
+                    ranked.append(
+                        RankedCandidate(
+                            candidate: CredentialCandidate(
+                                id: recordID,
+                                cipherID: row.id,
+                                accountID: accountID,
+                                kind: .passkey,
+                                title: displayTitle,
+                                username: passkeyUser,
+                                domain: passkey.rpID,
+                                rpID: passkey.rpID,
+                                credentialID: passkey.credentialID,
+                                hasTOTP: metadata.hasTOTP,
+                                isPendingHandoff: false,
+                                recentlyUsed: isRecent
+                            ),
+                            isExactMatch: passkey.rpID == normalizedRPID,
+                            recentRank: recentRank
+                        )
+                    )
+                }
+            }
+
+            // Merge un-drained passkeys staged by the AutoFill extension so newly registered
+            // passkeys appear immediately in the manual picker before main-app drain.
+            let pendingRegistrations = try await loadPendingPasskeys(accountID: accountID)
+            for staged in pendingRegistrations {
+                guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                      queriedRPIDSet.contains(stagedRPID) else {
+                    continue
+                }
+                guard seenCredentialIDs.insert(staged.credentialID).inserted else {
+                    continue
+                }
+                let candidate = makePendingPasskeyCandidate(
+                    staged: staged,
+                    normalizedRPID: stagedRPID,
+                    accountID: accountID,
+                    recentRanks: recentRanks
+                )
+                ranked.append(
+                    RankedCandidate(
+                        candidate: candidate,
+                        isExactMatch: stagedRPID == normalizedRPID,
+                        recentRank: candidate.recentlyUsed ? recentRanks[candidate.cipherID] : nil
+                    )
+                )
+            }
+        }
+
+        return Self.sortRankedCandidates(ranked)
     }
 
-    private func validatedSystemPasskey(
-        forRecordIdentifier recordIdentifier: String,
+    /// Bounded display-metadata search for the AutoFill manual credential picker.
+    ///
+    /// Never decrypts passwords, TOTP seeds, or FIDO2 private keys, and merges un-drained
+    /// `PasskeyRegistrationHandoff` entries so newly registered passkeys are immediately pickable.
+    public func searchCandidates(
+        query: String,
+        limit: Int = 50
+    ) async throws -> [CredentialCandidate] {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+        let boundedLimit = min(max(limit, 0), Self.maximumSearchLimit)
+        guard boundedLimit > 0 else { return [] }
+
+        let recentRanks = await recentCipherRanks(accountID: accountID)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loweredQuery = trimmedQuery.lowercased()
+
+        var ranked: [RankedCandidate] = []
+        var seenDBPasskeyCredIDs = Set<Data>()
+
+        if trimmedQuery.isEmpty {
+            let recentRows: [CipherRow]
+            do {
+                recentRows = try await database.recentLoginCiphers(
+                    accountID: accountID,
+                    limit: boundedLimit
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+
+            for row in recentRows {
+                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                    continue
+                }
+                appendSearchCandidates(
+                    from: metadata,
+                    row: row,
+                    accountID: accountID,
+                    recentRanks: recentRanks,
+                    isExactMatch: false,
+                    seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                    into: &ranked
+                )
+            }
+
+            let pending = try await loadPendingPasskeys(accountID: accountID)
+            for staged in pending {
+                guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                      seenDBPasskeyCredIDs.insert(staged.credentialID).inserted else {
+                    continue
+                }
+                let candidate = makePendingPasskeyCandidate(
+                    staged: staged,
+                    normalizedRPID: stagedRPID,
+                    accountID: accountID,
+                    recentRanks: recentRanks
+                )
+                ranked.append(
+                    RankedCandidate(
+                        candidate: candidate,
+                        isExactMatch: false,
+                        recentRank: recentRanks[candidate.cipherID]
+                    )
+                )
+            }
+
+            return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
+        }
+
+        // Prioritize O(1) blind-indexed matches when the query looks like a domain or RP ID.
+        var evaluatedRowIDs = Set<String>()
+        var prioritizedRows: [CipherRow] = []
+
+        if let normalized = BlindIndex.normalizeDomain(trimmedQuery) {
+            let domainTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .domain,
+                values: [normalized.host]
+            )
+            let etldTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .etldPlusOne,
+                values: [normalized.registrableDomain]
+            )
+            let rpTokens: [Data]
+            if let rpID = BlindIndex.normalizeRPID(trimmedQuery) {
+                rpTokens = try await computeBlindTokens(
+                    accountID: accountID,
+                    scope: .rpID,
+                    values: [rpID]
+                )
+            } else {
+                rpTokens = []
+            }
+
+            do {
+                let domainHits = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .domain,
+                    tokenHashes: domainTokens,
+                    scopeFilter: .active
+                )
+                let etldHits = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .etldPlusOne,
+                    tokenHashes: etldTokens,
+                    scopeFilter: .active
+                )
+                let rpHits = rpTokens.isEmpty ? [] : try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .rpID,
+                    tokenHashes: rpTokens,
+                    scopeFilter: .active
+                )
+                for row in domainHits + etldHits + rpHits where row.type == CipherType.login.rawValue {
+                    if evaluatedRowIDs.insert(row.id).inserted {
+                        prioritizedRows.append(row)
+                    }
+                }
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+        }
+
+        for row in prioritizedRows {
+            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                continue
+            }
+            if Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) {
+                appendSearchCandidates(
+                    from: metadata,
+                    row: row,
+                    accountID: accountID,
+                    recentRanks: recentRanks,
+                    isExactMatch: true,
+                    seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                    into: &ranked
+                )
+            }
+        }
+
+        // Scan remaining active login ciphers in bounded chunks so title/username searches
+        // work across large vaults without exceeding extension memory bounds.
+        let allActiveRows: [CipherRow]
+        do {
+            allActiveRows = try await database.ciphers(accountID: accountID, scope: .active)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        let remainingLogins = allActiveRows.filter {
+            $0.type == CipherType.login.rawValue && !evaluatedRowIDs.contains($0.id)
+        }
+
+        var offset = 0
+        while offset < remainingLogins.count {
+            let end = min(offset + Self.searchBatchSize, remainingLogins.count)
+            for row in remainingLogins[offset..<end] {
+                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                    continue
+                }
+                guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
+                    continue
+                }
+                let exact = metadata.title.lowercased() == loweredQuery
+                    || metadata.domains.contains(loweredQuery)
+                appendSearchCandidates(
+                    from: metadata,
+                    row: row,
+                    accountID: accountID,
+                    recentRanks: recentRanks,
+                    isExactMatch: exact,
+                    seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                    into: &ranked
+                )
+            }
+            offset = end
+        }
+
+        // Merge matching pending handoff passkeys.
+        let pending = try await loadPendingPasskeys(accountID: accountID)
+        for staged in pending {
+            guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                  seenDBPasskeyCredIDs.insert(staged.credentialID).inserted else {
+                continue
+            }
+            let matchesPending = stagedRPID.lowercased().contains(loweredQuery)
+                || (staged.rpName?.lowercased().contains(loweredQuery) ?? false)
+                || staged.userName.lowercased().contains(loweredQuery)
+                || (staged.userDisplayName?.lowercased().contains(loweredQuery) ?? false)
+            guard matchesPending else { continue }
+
+            let candidate = makePendingPasskeyCandidate(
+                staged: staged,
+                normalizedRPID: stagedRPID,
+                accountID: accountID,
+                recentRanks: recentRanks
+            )
+            ranked.append(
+                RankedCandidate(
+                    candidate: candidate,
+                    isExactMatch: stagedRPID.lowercased() == loweredQuery,
+                    recentRank: recentRanks[candidate.cipherID]
+                )
+            )
+        }
+
+        return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
+    }
+
+    // MARK: - Single-Item JIT Fill
+
+    /// Verifies an opaque v4 `recordIdentifier`, confirms the live cipher row still matches
+    /// `(serviceIdentifier, user)`, and just-in-time decrypts username, password, and optional TOTP.
+    public func fillPassword(
+        recordIdentifier: String,
         serviceIdentifier: String,
         user: String,
-        credentialID: Data,
-        userHandle: Data
-    ) async throws -> (row: CipherRow, cipherKey: SymmetricCryptoKey?, credential: ReaderBlob.Fido2) {
-        let accountID = try await activeAccountID()
-        guard let cipherID = CredentialRecordIdentifier.decode(
+        includeTOTP: Bool = false,
+        at date: Date = Date()
+    ) async throws -> FilledPasswordCredential {
+        let session = try await requireActiveSession()
+        guard let rawCipherID = CredentialRecordIdentifier.decode(
             recordIdentifier,
-            expectedAccountID: accountID,
-            expectedKind: .passkey,
+            expectedAccountID: session.accountID,
+            expectedKind: .password,
             expectedServiceIdentifier: serviceIdentifier,
             expectedUser: user
         ) else {
+            throw VaultReaderError.invalidRecordIdentifier
+        }
+
+        let (row, detail) = try await loadActiveLoginDetail(
+            cipherID: rawCipherID,
+            accountID: session.accountID
+        )
+        guard let login = detail.login else {
             throw VaultReaderError.notFound
         }
-        let resolvedID = try await store.resolveCipherID(cipherID, accountID: accountID)
-        guard let row = try await store.cipher(id: resolvedID, accountID: accountID),
-              row.deletedDate == nil, row.archivedDate == nil,
-              let login = ReaderBlob.parse(row.encBlob)?.login,
-              let expectedRP = Self.normalizedRPID(serviceIdentifier) else {
+
+        guard Self.liveLoginMatchesRecord(
+            detail: detail,
+            login: login,
+            serviceIdentifier: serviceIdentifier,
+            user: user
+        ) else {
+            throw VaultReaderError.invalidRecordIdentifier
+        }
+
+        return try makeFilledPassword(
+            cipherID: row.id,
+            login: login,
+            includeTOTP: includeTOTP,
+            at: date
+        )
+    }
+
+    /// Just-in-time decrypts username, password, and optional TOTP for a login selected in the
+    /// manual credential picker.
+    public func fillPassword(
+        cipherID: String,
+        includeTOTP: Bool = false,
+        at date: Date = Date()
+    ) async throws -> FilledPasswordCredential {
+        let session = try await requireActiveSession()
+        let (row, detail) = try await loadActiveLoginDetail(
+            cipherID: cipherID,
+            accountID: session.accountID
+        )
+        guard let login = detail.login else {
             throw VaultReaderError.notFound
         }
-        let cipherKey = try await resolveCipherKey(row)
-        let loginUser = try await candidateDecrypt(login.username, cipherKey: cipherKey) ?? ""
-        for credential in login.fido2Credentials ?? [] {
-            guard let rpID = try await candidateDecrypt(credential.rpId, cipherKey: cipherKey),
-                  Self.normalizedRPID(rpID) == expectedRP,
-                  let encodedID = try await candidateDecrypt(credential.credentialId, cipherKey: cipherKey),
-                  Self.decodeCredentialID(encodedID) == credentialID else {
+        return try makeFilledPassword(
+            cipherID: row.id,
+            login: login,
+            includeTOTP: includeTOTP,
+            at: date
+        )
+    }
+
+    /// Verifies an opaque v4 `recordIdentifier`, confirms the live cipher row still matches
+    /// `(serviceIdentifier, user)`, and just-in-time computes a fresh RFC 6238 / Steam Guard TOTP.
+    public func fillOneTimeCode(
+        recordIdentifier: String,
+        serviceIdentifier: String,
+        user: String,
+        at date: Date = Date()
+    ) async throws -> FilledOneTimeCodeCredential {
+        let session = try await requireActiveSession()
+        guard let rawCipherID = CredentialRecordIdentifier.decode(
+            recordIdentifier,
+            expectedAccountID: session.accountID,
+            expectedKind: .oneTimeCode,
+            expectedServiceIdentifier: serviceIdentifier,
+            expectedUser: user
+        ) else {
+            throw VaultReaderError.invalidRecordIdentifier
+        }
+
+        let (row, detail) = try await loadActiveLoginDetail(
+            cipherID: rawCipherID,
+            accountID: session.accountID
+        )
+        guard let login = detail.login else {
+            throw VaultReaderError.notFound
+        }
+
+        guard Self.liveLoginMatchesRecord(
+            detail: detail,
+            login: login,
+            serviceIdentifier: serviceIdentifier,
+            user: user
+        ) else {
+            throw VaultReaderError.invalidRecordIdentifier
+        }
+
+        return try makeFilledOneTimeCode(cipherID: row.id, login: login, at: date)
+    }
+
+    /// Just-in-time computes a fresh TOTP code for a login selected in the manual picker.
+    public func fillOneTimeCode(
+        cipherID: String,
+        at date: Date = Date()
+    ) async throws -> FilledOneTimeCodeCredential {
+        let session = try await requireActiveSession()
+        let (row, detail) = try await loadActiveLoginDetail(
+            cipherID: cipherID,
+            accountID: session.accountID
+        )
+        guard let login = detail.login else {
+            throw VaultReaderError.notFound
+        }
+        return try makeFilledOneTimeCode(cipherID: row.id, login: login, at: date)
+    }
+
+    // MARK: - WebAuthn Passkey Assertion & Registration
+
+    /// Signs a WebAuthn assertion for `(rpID, credentialID, recordIdentifier)`, checking
+    /// blind-indexed SQLCipher rows first and seamlessly falling back to un-drained
+    /// `PasskeyRegistrationHandoff` entries.
+    public func assertPasskey(
+        recordIdentifier: String?,
+        rpID: String,
+        credentialID: Data?,
+        clientDataHash: Data,
+        userVerified: Bool = true
+    ) async throws -> FilledPasskeyAssertion {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+
+        guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
+              clientDataHash.count == 32 else {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        if let recordIdentifier, !Self.hasValidRecordIdentifierEnvelope(recordIdentifier) {
+            throw VaultReaderError.invalidRecordIdentifier
+        }
+
+        var sawCandidateRejectedByRecordID = false
+
+        // 1. Lookup via blind-indexed SQLCipher rows (.credentialID first when provided, else .rpID).
+        let dbRows = try await fetchPasskeyCandidateRows(
+            accountID: accountID,
+            normalizedRPID: normalizedRPID,
+            credentialID: credentialID
+        )
+
+        for row in dbRows where row.type == CipherType.login.rawValue {
+            guard let recordInput = Self.makeCipherRecordInput(from: row) else { continue }
+            let detail: PlaintextCipher
+            do {
+                detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
+            } catch VaultKeyringError.locked {
+                throw VaultReaderError.locked
+            } catch {
                 continue
             }
-            let passkeyUser = try await candidateDecrypt(credential.userName, cipherKey: cipherKey) ?? loginUser
-            guard passkeyUser == user else { throw VaultReaderError.notFound }
-            guard let encodedHandle = try await candidateDecrypt(credential.userHandle, cipherKey: cipherKey),
-                  Self.decodeBase64URL(encodedHandle) == userHandle else {
-                throw VaultReaderError.noPasskey
+            guard let login = detail.login else { continue }
+
+            for passkey in login.passkeys {
+                guard let rawPasskeyRPID = passkey.rpID,
+                      let passkeyRPID = BlindIndex.normalizeRPID(rawPasskeyRPID),
+                      passkeyRPID == normalizedRPID else {
+                    continue
+                }
+                guard let rawCredID = passkey.credentialID,
+                      let passkeyCredID = Self.decodeCredentialIDBytes(rawCredID),
+                      !passkeyCredID.isEmpty else {
+                    continue
+                }
+                if let expectedCredID = credentialID, passkeyCredID != expectedCredID {
+                    continue
+                }
+
+                if let recordIdentifier {
+                    let candidateUsers = Self.candidatePasskeyUsers(
+                        passkeyUserName: passkey.userName,
+                        passkeyDisplayName: passkey.userDisplayName,
+                        loginUsername: login.username,
+                        title: detail.name
+                    )
+                    let matchesRecord = Self.verifyPasskeyRecordIdentifier(
+                        recordIdentifier,
+                        accountID: accountID,
+                        expectedCipherID: row.id,
+                        normalizedRPID: normalizedRPID,
+                        candidateUsers: candidateUsers
+                    )
+                    if !matchesRecord {
+                        sawCandidateRejectedByRecordID = true
+                        continue
+                    }
+                }
+
+                guard let rawUserHandle = passkey.userHandle,
+                      let userHandle = Self.decodeBinaryField(rawUserHandle),
+                      let rawKeyValue = passkey.keyValue,
+                      let keyDER = Self.decodeBinaryField(rawKeyValue) else {
+                    throw VaultReaderError.invalidCredentialMaterial
+                }
+
+                let storedSignCount = Self.parseSignCount(passkey.counter)
+                return try Self.signPasskeyAssertion(
+                    rpID: normalizedRPID,
+                    credentialID: passkeyCredID,
+                    userHandle: userHandle,
+                    pkcs8PrivateKeyDER: keyDER,
+                    storedSignCount: storedSignCount,
+                    clientDataHash: clientDataHash,
+                    userVerified: userVerified
+                )
             }
-            try await requireCurrentBinding(accountID: accountID)
-            return (row, cipherKey, credential)
+        }
+
+        // 2. Fallback to un-drained staged passkey registrations.
+        let pendingRegistrations = try await loadPendingPasskeys(accountID: accountID)
+        for staged in pendingRegistrations.reversed() {
+            guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                  stagedRPID == normalizedRPID else {
+                continue
+            }
+            if let expectedCredID = credentialID, staged.credentialID != expectedCredID {
+                continue
+            }
+
+            if let recordIdentifier {
+                let candidateCipherIDs = [staged.cipherID, staged.id].compactMap { $0 }
+                let candidateUsers = Self.candidatePasskeyUsers(
+                    passkeyUserName: staged.userName,
+                    passkeyDisplayName: staged.userDisplayName,
+                    loginUsername: nil,
+                    title: staged.rpName ?? stagedRPID
+                )
+                let matchesRecord = candidateCipherIDs.contains { candidateID in
+                    Self.verifyPasskeyRecordIdentifier(
+                        recordIdentifier,
+                        accountID: accountID,
+                        expectedCipherID: candidateID,
+                        normalizedRPID: normalizedRPID,
+                        candidateUsers: candidateUsers
+                    )
+                }
+                if !matchesRecord {
+                    sawCandidateRejectedByRecordID = true
+                    continue
+                }
+            }
+
+            guard let keyDER = staged.pkcs8PrivateKeyDER else {
+                throw VaultReaderError.invalidCredentialMaterial
+            }
+
+            return try Self.signPasskeyAssertion(
+                rpID: normalizedRPID,
+                credentialID: staged.credentialID,
+                userHandle: staged.userHandle,
+                pkcs8PrivateKeyDER: keyDER,
+                storedSignCount: 0,
+                clientDataHash: clientDataHash,
+                userVerified: userVerified
+            )
+        }
+
+        if sawCandidateRejectedByRecordID || recordIdentifier != nil {
+            throw VaultReaderError.invalidRecordIdentifier
         }
         throw VaultReaderError.notFound
     }
 
-    public func cipherID(
-        forRecordIdentifier recordIdentifier: String,
-        kind: CredentialRecordIdentifier.Kind,
+    /// Registers a new synced WebAuthn passkey, enforcing a complete `excludeCredentials` check
+    /// across ALL active vault items (via O(1) `.credentialID` blind index) AND pending handoff
+    /// entries, and durably staging the encrypted credential BEFORE returning `attestationObject`.
+    public func registerPasskey(
+        rpID: String,
+        rpName: String,
+        userName: String,
+        userHandle: Data,
+        userDisplayName: String,
+        clientDataHash: Data,
+        supportedAlgorithms: [COSEAlgorithm] = [.es256],
+        excludedCredentialIDs: [Data] = []
+    ) async throws -> RegisteredPasskeyOutput {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+
+        guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
+              clientDataHash.count == 32,
+              !userName.isEmpty,
+              !userHandle.isEmpty else {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        guard let selectedAlgorithm = Self.negotiateAlgorithm(from: supportedAlgorithms) else {
+            throw VaultReaderError.unsupportedAlgorithm
+        }
+
+        // Complete excludeCredentials check across the entire SQLCipher DB and pending handoff queue.
+        let excludedSet = Set(excludedCredentialIDs.filter { !$0.isEmpty })
+        if !excludedSet.isEmpty {
+            try await enforceExcludeCredentials(
+                excludedSet,
+                normalizedRPID: normalizedRPID,
+                accountID: accountID
+            )
+        }
+
+        let credentialID: Data
+        do {
+            credentialID = try SecureRandom.bytes(32)
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let regRequest = RegistrationRequest(
+            rpId: normalizedRPID,
+            clientDataHash: clientDataHash,
+            credentialId: credentialID,
+            algorithm: selectedAlgorithm,
+            userVerified: true,
+            backupEligible: true,
+            backupState: true,
+            signCount: 0
+        )
+
+        let regResult: RegistrationResult
+        do {
+            regResult = try Fido2Authenticator.register(regRequest)
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let stagedUUID = UUID()
+        let stagedID = stagedUUID.uuidString.lowercased()
+        let staged = StagedPasskeyRegistration(
+            id: stagedID,
+            accountID: accountID,
+            cipherID: nil,
+            rpId: normalizedRPID,
+            rpName: rpName.isEmpty ? nil : rpName,
+            userName: userName,
+            userHandle: userHandle,
+            userDisplayName: userDisplayName.isEmpty ? nil : userDisplayName,
+            credentialID: regResult.credentialId,
+            algorithm: selectedAlgorithm.rawValue,
+            pkcs8PrivateKeyBase64URL: Base64URL.encode(regResult.credentialKey.pkcs8Representation),
+            creationDate: Date()
+        )
+
+        // Stage durably BEFORE returning attestationObject to the Relying Party.
+        do {
+            try await passkeyHandoff.stage(
+                staged,
+                keyring: keyring,
+                lease: lease,
+                expectedSessionID: session.sessionID
+            )
+        } catch SecurityBridgeError.authenticationFailed {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        } catch VaultKeyringError.locked {
+            await lock()
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.storageError(String(describing: error))
+        }
+
+        return RegisteredPasskeyOutput(
+            credentialID: regResult.credentialId,
+            attestationObject: regResult.attestationObject,
+            stagedEntryID: stagedUUID
+        )
+    }
+
+    // MARK: - Internal Session & Lease Helpers
+
+    private func validateLeaseOrFail(
+        expectedAccountID: String?,
+        expectedSessionID: UUID?
+    ) async throws -> AutoFillLeaseRecord {
+        let validation: LockFreeAutoFillLease.ValidationResult
+        do {
+            validation = try await lease.validate(
+                expectedAccountID: expectedAccountID,
+                expectedSessionID: expectedSessionID
+            )
+        } catch {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        }
+
+        guard case .valid(let record) = validation else {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        }
+        return record
+    }
+
+    private func requireActiveSession() async throws -> AutoFillLeaseRecord {
+        guard let activeLease = unlockedLease else {
+            throw VaultReaderError.locked
+        }
+        guard await keyring.isUnlocked(accountID: activeLease.accountID) else {
+            unlockedLease = nil
+            throw VaultReaderError.locked
+        }
+        return try await validateLeaseOrFail(
+            expectedAccountID: activeLease.accountID,
+            expectedSessionID: activeLease.sessionID
+        )
+    }
+
+    private func installOrganizationKeysBestEffort(
+        accountID: String,
+        accountRow: AccountRow?,
+        organizationRows: [OrganizationRow]
+    ) async {
+        let protectedPrivateKey: EncString? = accountRow?.encPrivateKey.flatMap {
+            try? EncString(parsing: $0)
+        }
+        var protectedOrgKeys: [String: EncString] = [:]
+        for org in organizationRows where org.enabled {
+            if let rawKey = org.encOrgKey, let enc = try? EncString(parsing: rawKey) {
+                protectedOrgKeys[org.id] = enc
+            }
+        }
+
+        guard protectedPrivateKey != nil || !protectedOrgKeys.isEmpty else {
+            return
+        }
+
+        do {
+            try await keyring.installOrganizationKeys(
+                accountID: accountID,
+                protectedPrivateKey: protectedPrivateKey,
+                protectedOrgKeys: protectedOrgKeys,
+                replaceExisting: true
+            )
+        } catch {
+            // Fall back to installing private key first and then each organization key individually
+            // so a single malformed organization key never blocks valid organizations.
+            if let protectedPrivateKey {
+                try? await keyring.installOrganizationKeys(
+                    accountID: accountID,
+                    protectedPrivateKey: protectedPrivateKey,
+                    protectedOrgKeys: [:],
+                    replaceExisting: true
+                )
+            }
+            for (orgID, encKey) in protectedOrgKeys {
+                try? await keyring.installOrganizationKeys(
+                    accountID: accountID,
+                    protectedPrivateKey: nil,
+                    protectedOrgKeys: [orgID: encKey],
+                    replaceExisting: false
+                )
+            }
+        }
+    }
+
+    // MARK: - Display-Metadata-Only Extraction (Listing / Search)
+
+    private struct DecryptedURIMetadata {
+        let rawURI: String
+        let normalized: NormalizedDomain?
+        let match: UriMatchType?
+    }
+
+    private struct PasskeyDisplayMetadata {
+        let credentialID: Data
+        let rpID: String
+        let rpName: String?
+        let userName: String?
+        let userDisplayName: String?
+        let isDiscoverable: Bool
+    }
+
+    private struct LoginDisplayMetadata {
+        let title: String
+        let username: String?
+        let uris: [DecryptedURIMetadata]
+        let domains: [String]
+        let hasPassword: Bool
+        let hasTOTP: Bool
+        let passkeys: [PasskeyDisplayMetadata]
+    }
+
+    private struct URIMatchResult {
+        let host: String
+        let isExactHost: Bool
+    }
+
+    private struct RankedCandidate {
+        let candidate: CredentialCandidate
+        let isExactMatch: Bool
+        let recentRank: Int?
+    }
+
+    /// Decrypts ONLY display metadata (`name`, `username`, `uris`, and non-secret passkey
+    /// descriptors) for a login cipher row. Strictly NEVER decrypts `password`, `totp`, `notes`,
+    /// or FIDO2 `keyValue` private keys.
+    private func extractLoginDisplayMetadata(
+        row: CipherRow,
+        accountID: String
+    ) async -> LoginDisplayMetadata? {
+        guard row.type == CipherType.login.rawValue,
+              let rawName = row.encName,
+              let encName = try? EncString(parsing: rawName) else {
+            return nil
+        }
+
+        let cipherKey: SymmetricCryptoKey?
+        if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
+            guard let encKey = try? EncString(parsing: rawCipherKey),
+                  let unwrapped = try? await keyring.unwrapCipherKey(
+                    encKey,
+                    accountID: accountID,
+                    organizationID: row.organizationID
+                  ) else {
+                return nil
+            }
+            cipherKey = unwrapped
+        } else {
+            cipherKey = nil
+        }
+        defer { cipherKey?.erase() }
+
+        guard let title = try? await keyring.decryptString(
+            encName,
+            accountID: accountID,
+            organizationID: row.organizationID,
+            cipherKey: cipherKey
+        ) else {
+            return nil
+        }
+
+        let payload: CipherPayload?
+        if let blob = row.encBlob, !blob.isEmpty {
+            payload = try? CipherPayload.decode(from: blob)
+        } else {
+            payload = nil
+        }
+
+        guard let login = payload?.login else {
+            return LoginDisplayMetadata(
+                title: title,
+                username: nil,
+                uris: [],
+                domains: [],
+                hasPassword: false,
+                hasTOTP: false,
+                passkeys: []
+            )
+        }
+
+        let username: String?
+        if let encUsername = login.username,
+           let decrypted = try? await keyring.decryptString(
+                encUsername,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+           ),
+           !decrypted.isEmpty {
+            username = decrypted
+        } else {
+            username = nil
+        }
+
+        // Presence checks only: never decrypt password or TOTP seed during listing.
+        let hasPassword = login.password != nil
+        let hasTOTP = login.totp != nil
+
+        var uris: [DecryptedURIMetadata] = []
+        var domains: [String] = []
+        var seenDomains = Set<String>()
+        if let rawURIs = login.uris {
+            uris.reserveCapacity(rawURIs.count)
+            for uriModel in rawURIs {
+                guard let encURI = uriModel.uri,
+                      let rawURI = try? await keyring.decryptString(
+                        encURI,
+                        accountID: accountID,
+                        organizationID: row.organizationID,
+                        cipherKey: cipherKey
+                      ) else {
+                    continue
+                }
+                let normalized = BlindIndex.normalizeDomain(rawURI)
+                uris.append(
+                    DecryptedURIMetadata(
+                        rawURI: rawURI,
+                        normalized: normalized,
+                        match: uriModel.match
+                    )
+                )
+                if uriModel.match != .never,
+                   let host = normalized?.host,
+                   seenDomains.insert(host).inserted {
+                    domains.append(host)
+                }
+            }
+        }
+
+        var passkeys: [PasskeyDisplayMetadata] = []
+        if let rawPasskeys = login.fido2Credentials {
+            passkeys.reserveCapacity(rawPasskeys.count)
+            for pk in rawPasskeys {
+                // Strictly never decrypt pk.keyValue (private key) during listing.
+                guard let encRPID = pk.rpId,
+                      let rawRPID = try? await keyring.decryptString(
+                        encRPID,
+                        accountID: accountID,
+                        organizationID: row.organizationID,
+                        cipherKey: cipherKey
+                      ),
+                      let normalizedRPID = BlindIndex.normalizeRPID(rawRPID),
+                      let encCredID = pk.credentialId,
+                      let rawCredID = try? await keyring.decryptString(
+                        encCredID,
+                        accountID: accountID,
+                        organizationID: row.organizationID,
+                        cipherKey: cipherKey
+                      ),
+                      let credID = Self.decodeCredentialIDBytes(rawCredID),
+                      !credID.isEmpty else {
+                    continue
+                }
+
+                let rpName = await decryptOptionalString(
+                    pk.rpName,
+                    accountID: accountID,
+                    organizationID: row.organizationID,
+                    cipherKey: cipherKey
+                )
+                let pkUserName = await decryptOptionalString(
+                    pk.userName,
+                    accountID: accountID,
+                    organizationID: row.organizationID,
+                    cipherKey: cipherKey
+                )
+                let pkDisplayName = await decryptOptionalString(
+                    pk.userDisplayName,
+                    accountID: accountID,
+                    organizationID: row.organizationID,
+                    cipherKey: cipherKey
+                )
+                let discoverableRaw = await decryptOptionalString(
+                    pk.discoverable,
+                    accountID: accountID,
+                    organizationID: row.organizationID,
+                    cipherKey: cipherKey
+                )
+                let isDiscoverable = discoverableRaw?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased() != "false"
+
+                passkeys.append(
+                    PasskeyDisplayMetadata(
+                        credentialID: credID,
+                        rpID: normalizedRPID,
+                        rpName: rpName,
+                        userName: pkUserName,
+                        userDisplayName: pkDisplayName,
+                        isDiscoverable: isDiscoverable
+                    )
+                )
+            }
+        }
+
+        return LoginDisplayMetadata(
+            title: title,
+            username: username,
+            uris: uris,
+            domains: domains,
+            hasPassword: hasPassword,
+            hasTOTP: hasTOTP,
+            passkeys: passkeys
+        )
+    }
+
+    private func appendSearchCandidates(
+        from metadata: LoginDisplayMetadata,
+        row: CipherRow,
+        accountID: String,
+        recentRanks: [String: Int],
+        isExactMatch: Bool,
+        seenPasskeyCredIDs: inout Set<Data>,
+        into ranked: inout [RankedCandidate]
+    ) {
+        let recentRank = recentRanks[row.id]
+        let isRecent = recentRank != nil
+        let primaryDomain = metadata.domains.first
+        let fallbackUser = Self.effectiveUser(username: metadata.username, title: metadata.title)
+
+        if metadata.hasPassword {
+            let candidateID: String
+            if let primaryDomain {
+                candidateID = CredentialRecordIdentifier.encode(
+                    accountID: accountID,
+                    cipherID: row.id,
+                    kind: .password,
+                    serviceIdentifier: primaryDomain,
+                    user: fallbackUser
+                )
+            } else {
+                candidateID = "\(row.id):\(CredentialCandidateKind.password.rawValue)"
+            }
+            ranked.append(
+                RankedCandidate(
+                    candidate: CredentialCandidate(
+                        id: candidateID,
+                        cipherID: row.id,
+                        accountID: accountID,
+                        kind: .password,
+                        title: metadata.title,
+                        username: metadata.username,
+                        domain: primaryDomain,
+                        rpID: nil,
+                        credentialID: nil,
+                        hasTOTP: metadata.hasTOTP,
+                        isPendingHandoff: false,
+                        recentlyUsed: isRecent
+                    ),
+                    isExactMatch: isExactMatch,
+                    recentRank: recentRank
+                )
+            )
+        }
+
+        for passkey in metadata.passkeys where passkey.isDiscoverable {
+            guard seenPasskeyCredIDs.insert(passkey.credentialID).inserted else { continue }
+            let passkeyUser = Self.effectivePasskeyUser(
+                passkeyUserName: passkey.userName,
+                passkeyDisplayName: passkey.userDisplayName,
+                loginUsername: metadata.username,
+                title: metadata.title
+            )
+            let recordID = CredentialRecordIdentifier.encode(
+                accountID: accountID,
+                cipherID: row.id,
+                kind: .passkey,
+                serviceIdentifier: passkey.rpID,
+                user: passkeyUser
+            )
+            let displayTitle = passkey.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? metadata.title
+            ranked.append(
+                RankedCandidate(
+                    candidate: CredentialCandidate(
+                        id: recordID,
+                        cipherID: row.id,
+                        accountID: accountID,
+                        kind: .passkey,
+                        title: displayTitle,
+                        username: passkeyUser,
+                        domain: passkey.rpID,
+                        rpID: passkey.rpID,
+                        credentialID: passkey.credentialID,
+                        hasTOTP: metadata.hasTOTP,
+                        isPendingHandoff: false,
+                        recentlyUsed: isRecent
+                    ),
+                    isExactMatch: isExactMatch,
+                    recentRank: recentRank
+                )
+            )
+        }
+    }
+
+    // MARK: - Single-Item Load & Validation Helpers
+
+    private func loadActiveLoginDetail(
+        cipherID: String,
+        accountID: String
+    ) async throws -> (CipherRow, PlaintextCipher) {
+        let resolvedID: String
+        let row: CipherRow?
+        do {
+            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
+            row = try await database.cipher(id: resolvedID, accountID: accountID)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        guard let row,
+              row.deletedDate == nil,
+              row.archivedDate == nil,
+              row.type == CipherType.login.rawValue else {
+            throw VaultReaderError.notFound
+        }
+
+        guard let recordInput = Self.makeCipherRecordInput(from: row) else {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let detail: PlaintextCipher
+        do {
+            detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        return (row, detail)
+    }
+
+    private func makeFilledPassword(
+        cipherID: String,
+        login: PlaintextLogin,
+        includeTOTP: Bool,
+        at date: Date
+    ) throws -> FilledPasswordCredential {
+        guard let password = login.password, !password.isEmpty else {
+            throw VaultReaderError.notFound
+        }
+
+        var oneTimeCode: String?
+        if includeTOTP,
+           let rawTOTP = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTOTP.isEmpty {
+            oneTimeCode = try? TOTP.code(for: rawTOTP, at: date)
+        }
+
+        return FilledPasswordCredential(
+            cipherID: cipherID,
+            username: login.username ?? "",
+            password: password,
+            oneTimeCode: oneTimeCode
+        )
+    }
+
+    private func makeFilledOneTimeCode(
+        cipherID: String,
+        login: PlaintextLogin,
+        at date: Date
+    ) throws -> FilledOneTimeCodeCredential {
+        guard let rawTOTP = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTOTP.isEmpty else {
+            throw VaultReaderError.notFound
+        }
+        let configuration: TOTPConfiguration
+        do {
+            configuration = try TOTP.parse(rawTOTP)
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+        let code = TOTP.code(for: configuration, at: date)
+        let remaining = TOTP.secondsRemaining(for: configuration, at: date)
+        return FilledOneTimeCodeCredential(
+            cipherID: cipherID,
+            code: code,
+            secondsRemaining: remaining
+        )
+    }
+
+    // MARK: - Passkey Lookup & ExcludeCredentials Helpers
+
+    private func fetchPasskeyCandidateRows(
+        accountID: String,
+        normalizedRPID: String,
+        credentialID: Data?
+    ) async throws -> [CipherRow] {
+        var rows: [CipherRow] = []
+        var seenIDs = Set<String>()
+
+        if let credentialID, !credentialID.isEmpty {
+            let credTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .credentialID,
+                values: Self.credentialIDBlindIndexRepresentations(credentialID)
+            )
+            let credMatches: [CipherRow]
+            do {
+                credMatches = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .credentialID,
+                    tokenHashes: credTokens,
+                    scopeFilter: .active
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+            for row in credMatches where seenIDs.insert(row.id).inserted {
+                rows.append(row)
+            }
+        }
+
+        // Also check .rpID blind index when credentialID is omitted (discoverable flow)
+        // or if the credential was indexed by RP ID.
+        if rows.isEmpty || credentialID == nil {
+            let rpTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .rpID,
+                values: [normalizedRPID]
+            )
+            let rpMatches: [CipherRow]
+            do {
+                rpMatches = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .rpID,
+                    tokenHashes: rpTokens,
+                    scopeFilter: .active
+                )
+            } catch {
+                throw Self.mapStorageError(error)
+            }
+            for row in rpMatches where seenIDs.insert(row.id).inserted {
+                rows.append(row)
+            }
+        }
+
+        return rows
+    }
+
+    private func enforceExcludeCredentials(
+        _ excludedSet: Set<Data>,
+        normalizedRPID: String,
+        accountID: String
+    ) async throws {
+        // 1. Complete O(1) .credentialID blind-index check across ALL active vault items.
+        var candidateValues: [String] = []
+        candidateValues.reserveCapacity(excludedSet.count * 2)
+        for credID in excludedSet {
+            candidateValues.append(contentsOf: Self.credentialIDBlindIndexRepresentations(credID))
+        }
+
+        let tokens = try await computeBlindTokens(
+            accountID: accountID,
+            scope: .credentialID,
+            values: candidateValues
+        )
+
+        let matchedRows: [CipherRow]
+        do {
+            matchedRows = try await database.ciphersMatchingBlindTokens(
+                accountID: accountID,
+                scope: .credentialID,
+                tokenHashes: tokens,
+                scopeFilter: .active
+            )
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        for row in matchedRows where row.type == CipherType.login.rawValue {
+            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                continue
+            }
+            for passkey in metadata.passkeys {
+                if passkey.rpID == normalizedRPID && excludedSet.contains(passkey.credentialID) {
+                    throw VaultReaderError.excludedCredentialExists
+                }
+            }
+        }
+
+        // 2. Check all un-drained pending passkeys in PasskeyRegistrationHandoff.
+        let pending = try await loadPendingPasskeys(accountID: accountID)
+        for staged in pending {
+            guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                  stagedRPID == normalizedRPID else {
+                continue
+            }
+            if excludedSet.contains(staged.credentialID) {
+                throw VaultReaderError.excludedCredentialExists
+            }
+        }
+    }
+
+    private func loadPendingPasskeys(accountID: String) async throws -> [StagedPasskeyRegistration] {
+        do {
+            let snapshot = try await passkeyHandoff.pendingRegistrations(
+                accountID: accountID,
+                keyring: keyring
+            )
+            return snapshot.registrations
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.storageError(String(describing: error))
+        }
+    }
+
+    private func makePendingPasskeyCandidate(
+        staged: StagedPasskeyRegistration,
+        normalizedRPID: String,
+        accountID: String,
+        recentRanks: [String: Int]
+    ) -> CredentialCandidate {
+        let backingID = staged.cipherID ?? staged.id
+        let recordID = CredentialRecordIdentifier.encode(
+            accountID: accountID,
+            cipherID: backingID,
+            kind: .passkey,
+            serviceIdentifier: normalizedRPID,
+            user: staged.userName
+        )
+        let title = staged.rpName.flatMap { $0.isEmpty ? nil : $0 } ?? normalizedRPID
+        return CredentialCandidate(
+            id: recordID,
+            cipherID: backingID,
+            accountID: accountID,
+            kind: .passkey,
+            title: title,
+            username: staged.userName,
+            domain: normalizedRPID,
+            rpID: normalizedRPID,
+            credentialID: staged.credentialID,
+            hasTOTP: false,
+            isPendingHandoff: true,
+            recentlyUsed: recentRanks[backingID] != nil
+        )
+    }
+
+    private func computeBlindTokens(
+        accountID: String,
+        scope: BlindIndexScope,
+        values: [String]
+    ) async throws -> [Data] {
+        do {
+            return try await keyring.blindTokens(
+                accountID: accountID,
+                scope: scope,
+                values: values
+            )
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+    }
+
+    private func recentCipherRanks(accountID: String) async -> [String: Int] {
+        guard let ids = try? await database.recentItemIDs(
+            accountID: accountID,
+            limit: Self.recentLookupLimit
+        ) else {
+            return [:]
+        }
+        var ranks: [String: Int] = [:]
+        ranks.reserveCapacity(ids.count)
+        for (index, id) in ids.enumerated() {
+            ranks[id] = index
+        }
+        return ranks
+    }
+
+    // MARK: - Pure Static Helpers
+
+    private static func negotiateAlgorithm(from supportedAlgorithms: [COSEAlgorithm]) -> COSEAlgorithm? {
+        for alg in supportedAlgorithms {
+            switch alg {
+            case .es256, .edDSA, .rs256:
+                return alg
+            }
+        }
+        return nil
+    }
+
+    private static func signPasskeyAssertion(
+        rpID: String,
+        credentialID: Data,
+        userHandle: Data,
+        pkcs8PrivateKeyDER: Data,
+        storedSignCount: UInt32,
+        clientDataHash: Data,
+        userVerified: Bool
+    ) throws -> FilledPasskeyAssertion {
+        let key: CredentialKey
+        do {
+            key = try CredentialKey(pkcs8Representation: pkcs8PrivateKeyDER)
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let request = AssertionRequest(
+            rpId: rpID,
+            clientDataHash: clientDataHash,
+            credentialKey: key,
+            storedSignCount: storedSignCount,
+            userVerified: userVerified,
+            backupEligible: true,
+            backupState: true
+        )
+
+        let result: AssertionResult
+        do {
+            result = try Fido2Authenticator.assert(request)
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        return FilledPasskeyAssertion(
+            credentialID: credentialID,
+            userHandle: userHandle,
+            authenticatorData: result.authenticatorData,
+            signature: result.signature,
+            nextSignCount: result.signCount
+        )
+    }
+
+    private static func bestMatchingURI(
+        in uris: [DecryptedURIMetadata],
+        queryRaw: String,
+        queryNormalized: NormalizedDomain
+    ) -> URIMatchResult? {
+        var registrableMatch: URIMatchResult?
+
+        for entry in uris {
+            let matchType = entry.match ?? .domain
+            switch matchType {
+            case .never:
+                continue
+
+            case .domain:
+                guard let norm = entry.normalized else { continue }
+                if norm.host == queryNormalized.host {
+                    return URIMatchResult(host: norm.host, isExactHost: true)
+                }
+                if norm.registrableDomain == queryNormalized.registrableDomain, registrableMatch == nil {
+                    registrableMatch = URIMatchResult(host: norm.host, isExactHost: false)
+                }
+
+            case .host:
+                guard let norm = entry.normalized, norm.host == queryNormalized.host else { continue }
+                return URIMatchResult(host: norm.host, isExactHost: true)
+
+            case .startsWith:
+                if queryRaw.contains("://") {
+                    if queryRaw.hasPrefix(entry.rawURI), let norm = entry.normalized {
+                        return URIMatchResult(host: norm.host, isExactHost: norm.host == queryNormalized.host)
+                    }
+                } else if let norm = entry.normalized, norm.host == queryNormalized.host {
+                    return URIMatchResult(host: norm.host, isExactHost: true)
+                }
+
+            case .exact:
+                if queryRaw.contains("://") {
+                    if queryRaw == entry.rawURI, let norm = entry.normalized {
+                        return URIMatchResult(host: norm.host, isExactHost: norm.host == queryNormalized.host)
+                    }
+                } else if let norm = entry.normalized, norm.host == queryNormalized.host {
+                    return URIMatchResult(host: norm.host, isExactHost: true)
+                }
+
+            case .regex:
+                guard let regex = try? NSRegularExpression(pattern: entry.rawURI) else { continue }
+                let target = queryRaw.contains("://") ? queryRaw : queryNormalized.host
+                let range = NSRange(target.startIndex..<target.endIndex, in: target)
+                if regex.firstMatch(in: target, range: range) != nil {
+                    let host = entry.normalized?.host ?? queryNormalized.host
+                    return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
+                }
+            }
+        }
+
+        return registrableMatch
+    }
+
+    private static func liveLoginMatchesRecord(
+        detail: PlaintextCipher,
+        login: PlaintextLogin,
         serviceIdentifier: String,
         user: String
-    ) async throws -> String {
-        try await validatedSystemCipherRow(
-            forRecordIdentifier: recordIdentifier,
-            kind: kind,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        ).row.id
+    ) -> Bool {
+        let liveUsername = login.username ?? ""
+        let trimmedUsername = liveUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackUser = trimmedUsername.isEmpty ? detail.name : trimmedUsername
+        guard user == liveUsername || user == trimmedUsername || user == fallbackUser else {
+            return false
+        }
+
+        guard let serviceNormalized = BlindIndex.normalizeDomain(serviceIdentifier) else {
+            return false
+        }
+
+        let uriMetadata = login.uris.map { entry in
+            DecryptedURIMetadata(
+                rawURI: entry.uri,
+                normalized: BlindIndex.normalizeDomain(entry.uri),
+                match: entry.match
+            )
+        }
+        return bestMatchingURI(
+            in: uriMetadata,
+            queryRaw: serviceIdentifier,
+            queryNormalized: serviceNormalized
+        ) != nil
     }
 
-    /// Atomically validate the current system identity metadata against one row snapshot,
-    /// then decrypt the password from that same snapshot.
-    public func passwordCredential(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        includingOneTimeCode: Bool = false
-    ) async throws -> (user: String, password: String, oneTimeCode: String?) {
-        let validated = try await validatedSystemCipherRow(
-            forRecordIdentifier: recordIdentifier,
-            kind: .password,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        return try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
-    }
-
-    public func passwordCredential(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        includingOneTimeCode: Bool = false,
-        lease: SessionLease
-    ) async throws -> (user: String, password: String, oneTimeCode: String?, use: CompletedUse) {
-        let validated = try await validatedSystemCipherRow(
-            forRecordIdentifier: recordIdentifier,
-            kind: .password,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        let fill = try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
-        let use = try await completedUse(cipherID: validated.row.id, kind: .password, serviceIdentifier: serviceIdentifier, lease: lease)
-        return (fill.user, fill.password, fill.oneTimeCode, use)
-    }
-
-    public func oneTimeCode(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        at date: Date = Date()
-    ) async throws -> String {
-        let validated = try await validatedSystemCipherRow(
-            forRecordIdentifier: recordIdentifier,
-            kind: .oneTimeCode,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        return try await oneTimeCode(from: validated, at: date)
-    }
-
-    public func oneTimeCode(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        at date: Date = Date(),
-        lease: SessionLease
-    ) async throws -> (code: String, use: CompletedUse) {
-        let validated = try await validatedSystemCipherRow(
-            forRecordIdentifier: recordIdentifier,
-            kind: .oneTimeCode,
-            serviceIdentifier: serviceIdentifier,
-            user: user
-        )
-        let code = try await oneTimeCode(from: validated, at: date)
-        let use = try await completedUse(cipherID: validated.row.id, kind: .oneTimeCode, serviceIdentifier: serviceIdentifier, lease: lease)
-        return (code, use)
-    }
-
-    private func candidateURI(_ uri: ReaderBlob.Uri, cipherKey: SymmetricCryptoKey?) async throws -> String? {
-        guard let value = try await candidateDecrypt(uri.uri, cipherKey: cipherKey) else { return nil }
-        if let checksum = uri.uriChecksum,
-           try await candidateDecrypt(checksum, cipherKey: cipherKey) != LoginURIChecksum.encoded(value) { return nil }
-        return value
-    }
-
-    private func containsExactService(
-        _ expected: String,
-        uris: [ReaderBlob.Uri]?,
-        cipherKey: SymmetricCryptoKey?,
-        registeredIdentity: Bool = false
-    ) async throws -> Bool {
-        let expected = expected.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !expected.isEmpty else { return false }
-        let entries = registeredIdentity
-            ? (uris ?? [])[...]
-            : (uris ?? []).prefix(Self.maximumFieldsPerCipher)
-        for uri in entries where uri.match != 5 {
-            guard let value = try await candidateURI(uri, cipherKey: cipherKey) else { continue }
-            if registeredIdentity {
-                if AutoFillWebsiteIdentity.value(for: value, match: uri.match)?.lowercased() == expected { return true }
-            } else if value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expected {
+    private static func metadataMatchesSearch(
+        _ metadata: LoginDisplayMetadata,
+        loweredQuery: String
+    ) -> Bool {
+        if metadata.title.lowercased().contains(loweredQuery) {
+            return true
+        }
+        if let username = metadata.username, username.lowercased().contains(loweredQuery) {
+            return true
+        }
+        if metadata.domains.contains(where: { $0.lowercased().contains(loweredQuery) }) {
+            return true
+        }
+        for pk in metadata.passkeys where pk.isDiscoverable {
+            if pk.rpID.lowercased().contains(loweredQuery)
+                || (pk.rpName?.lowercased().contains(loweredQuery) ?? false)
+                || (pk.userName?.lowercased().contains(loweredQuery) ?? false)
+                || (pk.userDisplayName?.lowercased().contains(loweredQuery) ?? false) {
                 return true
             }
         }
         return false
     }
 
-    // MARK: - Manual picker candidates
-
-    /// Returns a bounded set of non-secret credential metadata for the extension's
-    /// manual picker.
-    ///
-    /// The query is always scoped to the account named by the shared Keychain's
-    /// `activeAccountID` marker. At most 200 recent live login rows are read from SQL,
-    /// at most 16 URIs/passkeys are inspected per row, and `limit` is clamped to 50.
-    /// Password/TOTP results whose URI matches `serviceIdentifiers` are ordered first;
-    /// other entries remain available as bounded manual-picker fallbacks. When
-    /// `relyingPartyIdentifier` is supplied, passkeys are strictly filtered to that RP.
-    ///
-    /// This decrypts only display metadata (name, username, URI/RP, credential id, and
-    /// user handle). Passwords, TOTP seeds, and passkey private keys remain encrypted.
-    public func credentialCandidates(
-        kind: CredentialCandidate.Kind,
-        serviceIdentifiers: [String] = [],
-        relyingPartyIdentifier: String? = nil,
-        allowedCredentialIDs: Set<Data> = [],
-        searchText: String = "",
-        limit: Int = 24
-    ) async throws -> [CredentialCandidate] {
-        let resultLimit = min(max(limit, 0), Self.maximumCandidateCount)
-        guard resultLimit > 0 else { return [] }
-        guard await keyVault.isUnlocked else { throw VaultReaderError.locked }
-
-        let accountID = try await activeAccountID()
-        let requestedServices = Self.serviceMatchKeys(for: serviceIdentifiers)
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requiredRP: String?
-        if let relyingPartyIdentifier {
-            guard let normalized = Self.normalizedRPID(relyingPartyIdentifier) else {
-                return []
+    private static func sortRankedCandidates(_ ranked: [RankedCandidate]) -> [CredentialCandidate] {
+        ranked.sorted { lhs, rhs in
+            if lhs.isExactMatch != rhs.isExactMatch {
+                return lhs.isExactMatch && !rhs.isExactMatch
             }
-            requiredRP = normalized
-        } else {
-            requiredRP = nil
-        }
-
-        let rows = try await store.recentLoginCiphers(
-            accountID: accountID,
-            limit: Self.maximumRowsScanned,
-            maximumBlobBytes: Self.maximumEncryptedBlobBytes
-        )
-        var preferred: [CredentialCandidate] = []
-        var fallback: [CredentialCandidate] = []
-        var seen = Set<CredentialCandidate.ID>()
-
-        func retain(_ candidate: CredentialCandidate, isPreferred: Bool) {
-            guard candidate.matchesSearch(query), seen.insert(candidate.id).inserted else { return }
-            if isPreferred {
-                guard preferred.count < resultLimit else { return }
-                preferred.append(candidate)
-            } else {
-                guard fallback.count < resultLimit else { return }
-                fallback.append(candidate)
-            }
-        }
-
-        for row in rows {
-            try Task.checkCancellation()
-            guard let login = ReaderBlob.parse(row.encBlob)?.login else { continue }
-            let cipherKey: SymmetricCryptoKey?
-            do {
-                cipherKey = try await resolveCipherKey(row)
-            } catch VaultReaderError.locked {
-                throw VaultReaderError.locked
-            } catch {
-                continue
-            }
-
-            guard let name = try await candidateDecrypt(row.encName, cipherKey: cipherKey) else {
-                continue
-            }
-
-            switch kind {
-            case .password:
-                guard login.password != nil else { continue }
-                // Password-only entries without a username are valid Bitwarden logins;
-                // show them with an empty user label instead of making them undiscoverable.
-                let user = try await candidateDecrypt(
-                    login.username,
-                    cipherKey: cipherKey
-                ) ?? ""
-                let service = try await preferredService(
-                    from: login.uris,
-                    requestedServices: requestedServices,
-                    cipherKey: cipherKey
-                )
-                retain(
-                    CredentialCandidate(
-                        kind: .password,
-                        name: name,
-                        user: user,
-                        recordID: row.id,
-                        serviceIdentifier: service.value
-                    ),
-                    isPreferred: requestedServices.isEmpty || service.matchesRequest
-                )
-
-            case .oneTimeCode:
-                guard login.totp != nil else { continue }
-                let user = try await candidateDecrypt(login.username, cipherKey: cipherKey) ?? ""
-                let service = try await preferredService(
-                    from: login.uris,
-                    requestedServices: requestedServices,
-                    cipherKey: cipherKey
-                )
-                retain(
-                    CredentialCandidate(
-                        kind: .oneTimeCode,
-                        name: name,
-                        user: user,
-                        recordID: row.id,
-                        serviceIdentifier: service.value
-                    ),
-                    isPreferred: requestedServices.isEmpty || service.matchesRequest
-                )
-
-            case .passkey:
-                let fallbackUser = try await candidateDecrypt(
-                    login.username,
-                    cipherKey: cipherKey
-                ) ?? ""
-                for credential in (login.fido2Credentials ?? []).prefix(
-                    Self.maximumFieldsPerCipher
-                ) {
-                    // A picker entry without the private-key field could never fulfill an
-                    // assertion, but the field itself is deliberately not decrypted here.
-                    guard credential.keyValue != nil,
-                          let rpID = try await candidateDecrypt(
-                              credential.rpId,
-                              cipherKey: cipherKey
-                          ),
-                          let normalizedRP = Self.normalizedRPID(rpID),
-                          requiredRP == nil || normalizedRP == requiredRP,
-                          let encodedCredentialID = try await candidateDecrypt(
-                              credential.credentialId,
-                              cipherKey: cipherKey
-                          ),
-                          let credentialID = Self.decodeCredentialID(encodedCredentialID),
-                          allowedCredentialIDs.isEmpty || allowedCredentialIDs.contains(credentialID),
-                          let encodedUserHandle = try await candidateDecrypt(
-                              credential.userHandle,
-                              cipherKey: cipherKey
-                          ),
-                          let userHandle = Self.decodeBase64URL(encodedUserHandle) else {
-                        continue
-                    }
-                    let user = try await candidateDecrypt(
-                        credential.userName,
-                        cipherKey: cipherKey
-                    ) ?? fallbackUser
-                    let matchesRequest = requestedServices.isEmpty
-                        || !Self.serviceMatchKeys(for: rpID).isDisjoint(
-                            with: requestedServices
-                        )
-                    retain(
-                        CredentialCandidate(
-                            kind: .passkey,
-                            name: name,
-                            user: user,
-                            recordID: row.id,
-                            serviceIdentifier: rpID,
-                            credentialID: credentialID,
-                            userHandle: userHandle
-                        ),
-                        isPreferred: requiredRP != nil || matchesRequest
-                    )
-                }
-            }
-
-            // Once the preferred bucket fills the result, later fallback rows cannot
-            // affect ordering. Stop decrypting metadata even if the SQL scan had room.
-            if preferred.count >= resultLimit { break }
-        }
-
-        var result = preferred
-        if result.count < resultLimit {
-            result.append(contentsOf: fallback.prefix(resultLimit - result.count))
-        }
-        if !result.isEmpty, let recent = try? await store.recentCredentialUses(accountID: accountID) {
-            for index in result.indices {
-                let candidate = result[index]
-                result[index].recentUseRank = recent.firstIndex {
-                    $0.cipherID == candidate.recordID && $0.context == candidate.usageContext
-                }
-            }
-        }
-        try await requireCurrentBinding(accountID: accountID)
-        return result
-    }
-
-    private func validatedManualCandidateRow(
-        _ candidate: CredentialCandidate
-    ) async throws -> ValidatedLogin {
-        let row = try await fetchRow(candidate.recordID)
-        guard let login = ReaderBlob.parse(row.encBlob)?.login else {
-            throw VaultReaderError.notFound
-        }
-        let cipherKey = try await resolveCipherKey(row)
-        let decryptedUsername: String? = if let userWire = login.username {
-            try await candidateDecrypt(userWire, cipherKey: cipherKey)
-        } else {
-            ""
-        }
-        let loginUser = decryptedUsername ?? ""
-
-        guard loginUser == candidate.user,
-              (candidate.kind != .password || login.password != nil),
-              (candidate.kind != .oneTimeCode || login.totp != nil),
-              try await manualServiceStillMatches(
-                  candidate.serviceIdentifier,
-                  uris: login.uris,
-                  cipherKey: cipherKey
-              ) else {
-            throw VaultReaderError.notFound
-        }
-        try await requireCurrentBinding(accountID: row.accountID)
-        return ValidatedLogin(row: row, login: login, cipherKey: cipherKey, decryptedUsername: decryptedUsername)
-    }
-
-    private func validatedManualPasskeyCandidate(
-        _ candidate: CredentialCandidate,
-        credentialID: Data,
-        expectedHandle: Data
-    ) async throws -> (row: CipherRow, cipherKey: SymmetricCryptoKey?, credential: ReaderBlob.Fido2) {
-        let row = try await fetchRow(candidate.recordID)
-        guard let login = ReaderBlob.parse(row.encBlob)?.login else {
-            throw VaultReaderError.notFound
-        }
-        let cipherKey = try await resolveCipherKey(row)
-        let loginUser = try await candidateDecrypt(login.username, cipherKey: cipherKey) ?? ""
-        guard let chosen = await matchingCredential(
-                  login.fido2Credentials ?? [],
-                  rpId: candidate.serviceIdentifier,
-                  credentialID: credentialID,
-                  cipherKey: cipherKey
-              ),
-              let encodedHandle = try await candidateDecrypt(
-                  chosen.userHandle,
-                  cipherKey: cipherKey
-              ), Self.decodeBase64URL(encodedHandle) == expectedHandle else {
-            throw VaultReaderError.notFound
-        }
-        let currentUser = try await candidateDecrypt(
-            chosen.userName,
-            cipherKey: cipherKey
-        ) ?? loginUser
-        guard currentUser == candidate.user else { throw VaultReaderError.notFound }
-        try await requireCurrentBinding(accountID: row.accountID)
-        return (row, cipherKey, chosen)
-    }
-
-    private func manualServiceStillMatches(
-        _ service: String,
-        uris: [ReaderBlob.Uri]?,
-        cipherKey: SymmetricCryptoKey?
-    ) async throws -> Bool {
-        if !service.isEmpty {
-            return try await containsExactService(
-                service,
-                uris: uris,
-                cipherKey: cipherKey
-            )
-        }
-        for uri in (uris ?? []).prefix(Self.maximumFieldsPerCipher) where uri.match != 5 {
-            if let value = try await candidateURI(uri, cipherKey: cipherKey),
-               !value.isEmpty {
+            switch (lhs.recentRank, rhs.recentRank) {
+            case let (l?, r?) where l != r:
+                return l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
                 return false
+            default:
+                break
+            }
+            if lhs.candidate.isPendingHandoff != rhs.candidate.isPendingHandoff {
+                return lhs.candidate.isPendingHandoff && !rhs.candidate.isPendingHandoff
+            }
+            let titleOrder = lhs.candidate.title.localizedCaseInsensitiveCompare(rhs.candidate.title)
+            if titleOrder != .orderedSame {
+                return titleOrder == .orderedAscending
+            }
+            let lhsUser = lhs.candidate.username ?? ""
+            let rhsUser = rhs.candidate.username ?? ""
+            if lhsUser != rhsUser {
+                return lhsUser < rhsUser
+            }
+            if lhs.candidate.kind.rawValue != rhs.candidate.kind.rawValue {
+                return lhs.candidate.kind.rawValue < rhs.candidate.kind.rawValue
+            }
+            return lhs.candidate.id < rhs.candidate.id
+        }.map(\.candidate)
+    }
+
+    private static func effectiveUser(username: String?, title: String) -> String {
+        if let trimmed = username?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            return trimmed
+        }
+        return title
+    }
+
+    private static func effectivePasskeyUser(
+        passkeyUserName: String?,
+        passkeyDisplayName: String?,
+        loginUsername: String?,
+        title: String
+    ) -> String {
+        for candidate in [passkeyUserName, passkeyDisplayName, loginUsername] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
             }
         }
-        return true
+        return title
     }
 
-    public func passwordCredential(
-        for candidate: CredentialCandidate,
-        includingOneTimeCode: Bool = false
-    ) async throws -> (user: String, password: String, oneTimeCode: String?) {
-        guard candidate.kind == .password else { throw VaultReaderError.notFound }
-        let validated = try await validatedManualCandidateRow(candidate)
-        return try await passwordFill(from: validated, includingOneTimeCode: includingOneTimeCode)
-    }
-
-    public func oneTimeCode(
-        for candidate: CredentialCandidate,
-        at date: Date = Date()
-    ) async throws -> String {
-        guard candidate.kind == .oneTimeCode else { throw VaultReaderError.notFound }
-        let validated = try await validatedManualCandidateRow(candidate)
-        return try await oneTimeCode(from: validated, at: date)
-    }
-
-    // MARK: - Password credential
-
-    private func passwordFill(
-        from validated: ValidatedLogin, includingOneTimeCode: Bool
-    ) async throws -> (user: String, password: String, oneTimeCode: String?) {
-        guard let passWire = validated.login.password else {
-            throw VaultReaderError.noPasswordField
-        }
-        let user: String
-        if let decrypted = validated.decryptedUsername {
-            user = decrypted
-        } else if let userWire = validated.login.username {
-            user = try await decryptWire(userWire, cipherKey: validated.cipherKey)
-        } else {
-            user = ""
-        }
-        let password = try await decryptWire(passWire, cipherKey: validated.cipherKey)
-        let code = includingOneTimeCode ? (try? await oneTimeCode(from: validated, at: Date())) : nil
-        try await requireCurrentBinding(accountID: validated.row.accountID)
-        return (user, password, code)
-    }
-
-    /// Decrypt and return the username + password for the single login cipher `recordID`.
-    ///
-    /// Fetches exactly one row, resolves the optional per-cipher key from `enc_cipher_key`,
-    /// and decrypts only that item's login username/password.
-    ///
-    /// - Throws: `.locked` if the vault is locked, `.notFound` if no such cipher,
-    ///   `.noPasswordField` if it is not a login with a username+password, `.malformed`
-    ///   if the stored blob/EncStrings can't be parsed.
-    public func passwordCredential(for recordID: String) async throws -> (user: String, password: String) {
-        guard await keyVault.isUnlocked else { throw VaultReaderError.locked }
-        let row = try await fetchRow(recordID)
-        return try await passwordCredential(from: row)
-    }
-
-    private func passwordCredential(
-        from row: CipherRow
-    ) async throws -> (user: String, password: String) {
-        guard let login = ReaderBlob.parse(row.encBlob)?.login else {
-            throw VaultReaderError.noPasswordField
-        }
-        guard let passWire = login.password else {
-            throw VaultReaderError.noPasswordField
-        }
-
-        let cipherKey = try await resolveCipherKey(row)
-        let user: String
-        if let userWire = login.username {
-            user = try await decryptWire(userWire, cipherKey: cipherKey)
-        } else {
-            user = ""
-        }
-        let password = try await decryptWire(passWire, cipherKey: cipherKey)
-        try await requireCurrentBinding(accountID: row.accountID)
-        return (user, password)
-    }
-
-    // MARK: - One-time-code credential
-
-    /// Decrypt the selected login's Bitwarden TOTP value and generate its code at `date`.
-    /// The explicit date parameter is a clock seam for deterministic tests; production
-    /// callers use the default current time.
-    public func oneTimeCode(for recordID: String, at date: Date = Date()) async throws -> String {
-        guard await keyVault.isUnlocked else { throw VaultReaderError.locked }
-        let row = try await fetchRow(recordID)
-        return try await oneTimeCode(from: row, at: date)
-    }
-
-    private func oneTimeCode(from row: CipherRow, at date: Date) async throws -> String {
-        guard let login = ReaderBlob.parse(row.encBlob)?.login else {
-            throw VaultReaderError.noOneTimeCode
-        }
-        let cipherKey = try await resolveCipherKey(row)
-        return try await oneTimeCode(from: ValidatedLogin(row: row, login: login, cipherKey: cipherKey, decryptedUsername: nil), at: date)
-    }
-
-    private func oneTimeCode(from validated: ValidatedLogin, at date: Date) async throws -> String {
-        guard let totpWire = validated.login.totp else {
-            throw VaultReaderError.noOneTimeCode
-        }
-        let storedValue = try await decryptWire(totpWire, cipherKey: validated.cipherKey)
-        let code: String
-        do {
-            let configuration = try TOTP.configuration(from: storedValue)
-            code = TOTP.code(for: configuration, at: date)
-        } catch {
-            throw VaultReaderError.malformed
-        }
-        try await requireCurrentBinding(accountID: validated.row.accountID)
-        return code
-    }
-
-    // MARK: - Passkey assertion
-
-    /// Build a WebAuthn assertion for the FIDO2 credential on cipher `recordID`.
-    ///
-    /// Finds the credential whose decrypted RP id and credential id both match the request,
-    /// decodes its base64url-encoded PKCS#8 `keyValue`, and signs
-    /// `(authenticatorData || clientDataHash)` via `Fido2Authenticator.assert`.
-    ///
-    /// The returned `signCount` is the stored counter (or 0). Persisting an incremented
-    /// counter is a write path owned by the app/sync layer, not this read-only facade.
-    ///
-    /// - Throws: `.locked`, `.notFound`, `.noPasskey` (no credential / no decryptable
-    ///   key), `.malformed` (bad PKCS#8 / counter).
-    public func passkeyAssertion(recordID: String,
-                                 rpId: String,
-                                 credentialID: Data,
-                                 clientDataHash: Data,
-                                 userVerified: Bool) async throws
-        -> (authenticatorData: Data, signature: Data) {
-        guard await keyVault.isUnlocked else { throw VaultReaderError.locked }
-        let row = try await fetchRow(recordID)
-        return try await passkeyAssertion(
-            from: row,
-            rpId: rpId,
-            credentialID: credentialID,
-            clientDataHash: clientDataHash,
-            userVerified: userVerified
-        )
-    }
-
-    private func passkeyAssertion(
-        from row: CipherRow,
-        rpId: String,
-        credentialID: Data,
-        clientDataHash: Data,
-        userVerified: Bool
-    ) async throws -> (authenticatorData: Data, signature: Data) {
-        guard let credentials = ReaderBlob.parse(row.encBlob)?.login?.fido2Credentials,
-              !credentials.isEmpty else {
-            throw VaultReaderError.noPasskey
-        }
-        let cipherKey = try await resolveCipherKey(row)
-
-        guard let chosen = await matchingCredential(
-            credentials,
-            rpId: rpId,
-            credentialID: credentialID,
-            cipherKey: cipherKey
-        ) else {
-            throw VaultReaderError.noPasskey
-        }
-
-        return try await signPasskeyAssertion(
-            chosen,
-            in: row,
-            cipherKey: cipherKey,
-            rpId: rpId,
-            clientDataHash: clientDataHash,
-            userVerified: userVerified
-        )
-    }
-
-    private func signPasskeyAssertion(
-        _ chosen: ReaderBlob.Fido2,
-        in row: CipherRow,
-        cipherKey: SymmetricCryptoKey?,
-        rpId: String,
-        clientDataHash: Data,
-        userVerified: Bool
-    ) async throws -> (authenticatorData: Data, signature: Data) {
-        guard let keyWire = chosen.keyValue else { throw VaultReaderError.noPasskey }
-        let decryptedKeyValue: Data
-        do {
-            decryptedKeyValue = try await decryptWireData(keyWire, cipherKey: cipherKey)
-        } catch VaultReaderError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.malformed
-        }
-
-        guard let encoded = String(data: decryptedKeyValue, encoding: .utf8),
-              let pkcs8 = Self.decodeBase64URL(encoded),
-              let credentialKey = try? CredentialKey(pkcs8: pkcs8) else {
-            throw VaultReaderError.malformed
-        }
-
-        let signCount = await decodeSignCount(chosen.counter, cipherKey: cipherKey)
-
-        let result: (authenticatorData: Data, signature: Data)
-        do {
-            result = try Fido2Authenticator.assert(
-                rpId: rpId,
-                clientDataHash: clientDataHash,
-                signCount: signCount,
-                userVerified: userVerified,
-                key: credentialKey
-            )
-        } catch {
-            throw VaultReaderError.malformed
-        }
-        try await requireCurrentBinding(accountID: row.accountID)
-        return result
-    }
-
-    public func passkeyAssertion(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        credentialID: Data,
-        userHandle: Data,
-        clientDataHash: Data,
-        userVerified: Bool
-    ) async throws -> (authenticatorData: Data, signature: Data) {
-        let validated = try await validatedSystemPasskey(
-            forRecordIdentifier: recordIdentifier,
-            serviceIdentifier: serviceIdentifier,
-            user: user,
-            credentialID: credentialID,
-            userHandle: userHandle
-        )
-        return try await signPasskeyAssertion(
-            validated.credential,
-            in: validated.row,
-            cipherKey: validated.cipherKey,
-            rpId: serviceIdentifier,
-            clientDataHash: clientDataHash,
-            userVerified: userVerified
-        )
-    }
-
-    public func passkeyAssertion(
-        forRecordIdentifier recordIdentifier: String,
-        serviceIdentifier: String,
-        user: String,
-        credentialID: Data,
-        userHandle: Data,
-        clientDataHash: Data,
-        userVerified: Bool,
-        lease: SessionLease
-    ) async throws -> (authenticatorData: Data, signature: Data, use: CompletedUse) {
-        let validated = try await validatedSystemPasskey(
-            forRecordIdentifier: recordIdentifier,
-            serviceIdentifier: serviceIdentifier,
-            user: user,
-            credentialID: credentialID,
-            userHandle: userHandle
-        )
-        let assertion = try await signPasskeyAssertion(
-            validated.credential,
-            in: validated.row,
-            cipherKey: validated.cipherKey,
-            rpId: serviceIdentifier,
-            clientDataHash: clientDataHash,
-            userVerified: userVerified
-        )
-        let use = try await completedUse(
-            cipherID: validated.row.id,
-            kind: .passkey,
-            serviceIdentifier: serviceIdentifier,
-            credentialID: credentialID,
-            lease: lease
-        )
-        return (assertion.authenticatorData, assertion.signature, use)
-    }
-
-    public func passkeyAssertion(
-        for candidate: CredentialCandidate,
-        relyingPartyIdentifier: String,
-        clientDataHash: Data,
-        userVerified: Bool
-    ) async throws -> (authenticatorData: Data, signature: Data) {
-        guard candidate.kind == .passkey,
-              let credentialID = candidate.credentialID,
-              let expectedHandle = candidate.userHandle,
-              let expectedRP = Self.normalizedRPID(relyingPartyIdentifier),
-              Self.normalizedRPID(candidate.serviceIdentifier) == expectedRP else {
-            throw VaultReaderError.noPasskey
-        }
-        let validated = try await validatedManualPasskeyCandidate(
-            candidate,
-            credentialID: credentialID,
-            expectedHandle: expectedHandle
-        )
-        return try await signPasskeyAssertion(
-            validated.credential,
-            in: validated.row,
-            cipherKey: validated.cipherKey,
-            rpId: relyingPartyIdentifier,
-            clientDataHash: clientDataHash,
-            userVerified: userVerified
-        )
-    }
-
-    // MARK: - Decrypt one cipher
-
-    /// Decrypt the single cipher `id` into a `DecryptedCipher` value (name + login fields).
-    /// Only this one cipher is touched. Non-login ciphers decrypt with an empty
-    /// login-field set (just `name`).
-    ///
-    /// - Throws: `.locked`, `.notFound`, `.malformed` (un-parseable name EncString).
-    public func decryptOneCipher(id: String) async throws -> DecryptedCipher {
-        guard await keyVault.isUnlocked else { throw VaultReaderError.locked }
-        let row = try await fetchRow(id)
-        let cipherKey = try await resolveCipherKey(row)
-
-        // `name` is the one field expected on every cipher; a parse/decrypt failure here is
-        // a corrupt row.
-        guard let nameWire = row.encName else { throw VaultReaderError.malformed }
-        let name = try await decryptWire(nameWire, cipherKey: cipherKey)
-
-        let login = ReaderBlob.parse(row.encBlob)?.login
-        let username = await optionalDecrypt(login?.username, cipherKey: cipherKey)
-        let password = await optionalDecrypt(login?.password, cipherKey: cipherKey)
-        let totp = await optionalDecrypt(login?.totp, cipherKey: cipherKey)
-
-        var uris: [String] = []
-        for uri in login?.uris ?? [] {
-            if let u = await optionalDecrypt(uri.uri, cipherKey: cipherKey) { uris.append(u) }
-        }
-
-        let result = DecryptedCipher(
-            id: row.id,
-            type: row.type,
-            name: name,
-            username: username,
-            password: password,
-            totp: totp,
-            uris: uris
-        )
-        try await requireCurrentBinding(accountID: row.accountID)
-        return result
-    }
-
-    // MARK: - Private helpers
-
-    /// Fetch a row from the store, mapping missing and foreign-account rows to the same
-    /// `.notFound` result. This prevents a stale system identity from crossing accounts
-    /// after the user switches profiles in the main app.
-    private func fetchRow(_ id: String) async throws -> CipherRow {
-        let accountID = try await activeAccountID()
-        let resolvedID = try await store.resolveCipherID(id, accountID: accountID)
-        guard let row = try await store.cipher(id: resolvedID, accountID: accountID),
-              row.deletedDate == nil, row.archivedDate == nil else {
-            throw VaultReaderError.notFound
-        }
-        try await requireCurrentBinding(accountID: accountID)
-        return row
-    }
-
-    /// Read the active-account marker without ever accepting malformed/oversized data.
-    /// Keychain failures are deliberately indistinguishable from a missing marker so all
-    /// read paths fail closed.
-    private func activeAccountID() async throws -> String {
-        guard let accountID = await accountMarker(
-                  named: AppShared.KeychainAccount.activeAccountID
-              ) else {
-            throw VaultReaderError.notFound
-        }
-        try await requireCurrentBinding(accountID: accountID)
-        return accountID
-    }
-
-    /// Validate the account + random session incarnation that authorized the in-memory key.
-    /// `unlockedBinding == nil` is retained only for injected pre-unlocked test readers;
-    /// production extension keys are installed exclusively by `unlockWithBiometrics` above.
-    private func requireCurrentBinding(accountID: String) async throws {
-        guard await keyVault.isUnlocked,
-              let currentAccount = await accountMarker(
-                  named: AppShared.KeychainAccount.activeAccountID
-              ),
-              let biometricAccount = await accountMarker(
-                  named: AppShared.KeychainAccount.biometricAccountID
-              ),
-              let currentSession = await accountMarker(
-                  named: AppShared.KeychainAccount.activeSessionID
-              ),
-              currentAccount == accountID,
-              biometricAccount == accountID,
-              (unlockedBinding == nil && activePermit == nil) || unlockedBinding == SessionBinding(
-                  accountID: accountID,
-                  sessionID: currentSession
-              ),
-              activePermit?.permits(sessionID: currentSession) ?? true else {
-            await discardUnlockedKey()
-            throw VaultReaderError.notFound
-        }
-    }
-
-    private func accountMarker(named account: String) async -> String? {
-        guard let data = try? await keychain.getSecret(account: account),
-              !data.isEmpty,
-              data.count <= Self.maximumMetadataBytes,
-              let value = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return value
-    }
-
-    /// Best-effort metadata decryption for picker rows. Corrupt optional metadata skips
-    /// that candidate, while a concurrent vault lock is still surfaced to the caller.
-    private func candidateDecrypt(
-        _ wire: String?,
-        cipherKey: SymmetricCryptoKey?
-    ) async throws -> String? {
-        guard let wire else { return nil }
-        do {
-            let value = try await decryptWire(wire, cipherKey: cipherKey)
-            guard value.utf8.count <= Self.maximumMetadataBytes else { return nil }
-            return value
-        } catch VaultReaderError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            return nil
-        }
-    }
-
-    /// Choose one display service per login. A matching URI wins; otherwise the first
-    /// decryptable URI becomes the manual-picker fallback.
-    private func preferredService(
-        from uris: [ReaderBlob.Uri]?,
-        requestedServices: Set<String>,
-        cipherKey: SymmetricCryptoKey?
-    ) async throws -> (value: String, matchesRequest: Bool) {
-        var first = ""
-        for uri in (uris ?? []).prefix(Self.maximumFieldsPerCipher) where uri.match != 5 {
-            guard let value = try await candidateURI(uri, cipherKey: cipherKey),
-                  !value.isEmpty else {
-                continue
+    private static func candidatePasskeyUsers(
+        passkeyUserName: String?,
+        passkeyDisplayName: String?,
+        loginUsername: String?,
+        title: String
+    ) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in [passkeyUserName, passkeyDisplayName, loginUsername, title] {
+            guard let raw else { continue }
+            if !raw.isEmpty, seen.insert(raw).inserted {
+                result.append(raw)
             }
-            if first.isEmpty { first = value }
-            if !requestedServices.isEmpty,
-               !Self.serviceMatchKeys(for: value).isDisjoint(with: requestedServices) {
-                return (value, true)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
             }
         }
-        return (first, false)
-    }
-
-    /// Build conservative comparison keys. Exact raw values match, and URL/domain forms
-    /// also match on an exact normalized host (never on a suffix).
-    private static func serviceMatchKeys(for values: [String]) -> Set<String> {
-        var result = Set<String>()
-        for value in values.prefix(maximumRequestedServices) {
-            let bounded = String(value.prefix(maximumMetadataBytes))
-            result.formUnion(serviceMatchKeys(for: bounded))
-        }
         return result
     }
 
-    private static func serviceMatchKeys(for value: String) -> Set<String> {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        let lowercased = trimmed.lowercased()
-        var result: Set<String> = ["raw:\(lowercased)"]
-        let parsed: URL?
-        if lowercased.contains("://") {
-            parsed = URL(string: lowercased)
-        } else {
-            parsed = URL(string: "https://\(lowercased)")
+    private static func verifyPasskeyRecordIdentifier(
+        _ recordIdentifier: String,
+        accountID: String,
+        expectedCipherID: String,
+        normalizedRPID: String,
+        candidateUsers: [String]
+    ) -> Bool {
+        for user in candidateUsers {
+            if let decodedID = CredentialRecordIdentifier.decode(
+                recordIdentifier,
+                expectedAccountID: accountID,
+                expectedKind: .passkey,
+                expectedServiceIdentifier: normalizedRPID,
+                expectedUser: user
+            ), decodedID == expectedCipherID {
+                return true
+            }
         }
-        if var host = parsed?.host?.lowercased(), !host.isEmpty {
-            while host.hasSuffix(".") { host.removeLast() }
-            if !host.isEmpty { result.insert("host:\(host)") }
-        }
-        return result
+        return false
     }
 
-    /// WebAuthn RP ids compare as exact, case-insensitive DNS names. A URL-shaped caller
-    /// input is accepted by extracting its host, but paths/ports are never part of an RP.
-    private static func normalizedRPID(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func hasValidRecordIdentifierEnvelope(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 3 && parts[0] == "v4" && !parts[1].isEmpty && !parts[2].isEmpty
+    }
+
+    private static func credentialIDBlindIndexRepresentations(_ credentialID: Data) -> [String] {
+        var representations: [String] = [
+            Base64URL.encode(credentialID),
+            credentialID.base64EncodedString(),
+        ]
+        if credentialID.count == 16 {
+            let uuidString = credentialID.withUnsafeBytes { raw -> String in
+                let b = raw.bindMemory(to: UInt8.self)
+                let uuid = UUID(uuid: (
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+                ))
+                return uuid.uuidString
+            }
+            representations.append(uuidString.lowercased())
+            representations.append(uuidString.uppercased())
+        }
+        return representations
+    }
+
+    private static func decodeCredentialIDBytes(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        var normalized: String
-        if trimmed.contains("://") {
-            guard let host = URL(string: trimmed)?.host else { return nil }
-            normalized = host.lowercased()
-        } else {
-            normalized = trimmed.lowercased()
+        if trimmed.count == 36, trimmed.contains("-"), let uuid = UUID(uuidString: trimmed) {
+            return withUnsafeBytes(of: uuid.uuid) { Data($0) }
         }
-        while normalized.hasSuffix(".") { normalized.removeLast() }
-        guard !normalized.isEmpty,
-              normalized.utf8.count <= maximumMetadataBytes,
-              !normalized.contains("/"),
-              !normalized.contains(":"),
-              normalized.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
-            return nil
+        return decodeBinaryField(trimmed)
+    }
+
+    private static func decodeBinaryField(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let decoded = Base64URL.decode(trimmed) {
+            return decoded
         }
-        return normalized
-    }
-
-    /// Resolve the optional per-cipher key from `enc_cipher_key`. A present-but-unparseable
-    /// or undecryptable cipher key is a corrupt row (`.malformed`); the locked invariant
-    /// propagates as `.locked`.
-    private func resolveCipherKey(_ row: CipherRow) async throws -> SymmetricCryptoKey? {
-        guard let wire = row.encCipherKey else { return nil }
-        let protected: EncString
-        do { protected = try EncString(parsing: wire) }
-        catch { throw VaultReaderError.malformed }
-        do {
-            return try await keyVault.cipherKey(fromProtected: protected)
-        } catch KeyVaultError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.malformed
-        }
-    }
-
-    /// Decrypt a wire EncString string to UTF-8 text. A locked vault → `.locked`; a
-    /// parse/decrypt/encoding failure → `.malformed`.
-    private func decryptWire(_ wire: String, cipherKey: SymmetricCryptoKey?) async throws -> String {
-        let data = try await decryptWireData(wire, cipherKey: cipherKey)
-        guard let s = String(data: data, encoding: .utf8) else { throw VaultReaderError.malformed }
-        return s
-    }
-
-    /// Decrypt a wire EncString string to raw bytes (e.g. a PKCS#8 key).
-    private func decryptWireData(_ wire: String, cipherKey: SymmetricCryptoKey?) async throws -> Data {
-        let enc: EncString
-        do { enc = try EncString(parsing: wire) }
-        catch { throw VaultReaderError.malformed }
-        do {
-            return try await keyVault.decrypt(enc, cipherKey: cipherKey)
-        } catch KeyVaultError.locked {
-            throw VaultReaderError.locked
-        } catch {
-            throw VaultReaderError.malformed
-        }
-    }
-
-    /// Best-effort decrypt: returns `nil` for a missing field or any failure (used for the
-    /// optional fields of `decryptOneCipher`, which must not abort on a single bad field).
-    private func optionalDecrypt(_ wire: String?, cipherKey: SymmetricCryptoKey?) async -> String? {
-        guard let wire else { return nil }
-        return try? await decryptWire(wire, cipherKey: cipherKey)
-    }
-
-    /// Find the credential whose decrypted RP id and decoded credential id both exactly
-    /// match the assertion request. Never fall back to another credential on the same RP.
-    private func matchingCredential(_ credentials: [ReaderBlob.Fido2],
-                                    rpId: String,
-                                    credentialID: Data,
-                                    cipherKey: SymmetricCryptoKey?) async -> ReaderBlob.Fido2? {
-        guard let expectedRP = Self.normalizedRPID(rpId) else { return nil }
-        for credential in credentials {
-            if let rpWire = credential.rpId,
-               let decryptedRP = try? await decryptWire(rpWire, cipherKey: cipherKey),
-               Self.normalizedRPID(decryptedRP) == expectedRP,
-               let credentialIDWire = credential.credentialId,
-               let encodedCredentialID = try? await decryptWire(
-                   credentialIDWire,
-                   cipherKey: cipherKey
-               ),
-               Self.decodeCredentialID(encodedCredentialID) == credentialID {
-                return credential
-            }
+        if let decoded = Data(base64Encoded: trimmed) {
+            return decoded
         }
         return nil
     }
 
-    /// Decode Bitwarden's FIDO2 credential-id plaintext representation. UUID credentials
-    /// are their 16 RFC-4122 bytes; arbitrary ids use `b64.<unpadded base64url>`.
-    private static func decodeCredentialID(_ value: String) -> Data? {
-        if value.utf8.count == 36, let uuid = UUID(uuidString: value) {
-            let bytes = uuid.uuid
-            return Data([
-                bytes.0, bytes.1, bytes.2, bytes.3,
-                bytes.4, bytes.5, bytes.6, bytes.7,
-                bytes.8, bytes.9, bytes.10, bytes.11,
-                bytes.12, bytes.13, bytes.14, bytes.15,
-            ])
+    private static func parseSignCount(_ raw: String?) -> UInt32 {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let value = UInt32(trimmed) else {
+            return 0
         }
-        guard value.hasPrefix("b64.") else { return nil }
-        return decodeBase64URL(String(value.dropFirst(4)))
-    }
-
-    /// Decode an unpadded base64url string without accepting the padded/base64 alphabet.
-    private static func decodeBase64URL(_ value: String) -> Data? {
-        guard !value.isEmpty else { return nil }
-        for byte in value.utf8 {
-            let isAlphaNumeric = (byte >= 65 && byte <= 90)
-                || (byte >= 97 && byte <= 122)
-                || (byte >= 48 && byte <= 57)
-            guard isAlphaNumeric || byte == 45 || byte == 95 else { return nil }
-        }
-        let remainder = value.utf8.count % 4
-        guard remainder != 1 else { return nil }
-        var base64 = value.replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        if remainder != 0 {
-            base64.append(String(repeating: "=", count: 4 - remainder))
-        }
-        return Data(base64Encoded: base64)
-    }
-
-    /// Decrypt the FIDO2 counter (a decimal string) into a `UInt32`. Missing/unparseable
-    /// counters default to 0 (a fresh credential).
-    private func decodeSignCount(_ wire: String?, cipherKey: SymmetricCryptoKey?) async -> UInt32 {
-        guard let wire,
-              let text = try? await decryptWire(wire, cipherKey: cipherKey),
-              let value = UInt32(text.trimmingCharacters(in: .whitespaces)) else { return 0 }
         return value
+    }
+
+    private static func makeCipherRecordInput(from row: CipherRow) -> CipherRecordInput? {
+        guard let type = CipherType(rawValue: row.type),
+              let rawName = row.encName,
+              let encName = try? EncString(parsing: rawName) else {
+            return nil
+        }
+        let encNotes = row.encNotes.flatMap { try? EncString(parsing: $0) }
+        let encCipherKey: EncString?
+        if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
+            guard let parsed = try? EncString(parsing: rawCipherKey) else {
+                return nil
+            }
+            encCipherKey = parsed
+        } else {
+            encCipherKey = nil
+        }
+
+        return CipherRecordInput(
+            id: row.id,
+            accountID: row.accountID,
+            type: type,
+            folderID: row.folderID,
+            organizationID: row.organizationID,
+            favorite: row.favorite,
+            reprompt: row.reprompt,
+            edit: row.edit,
+            viewPassword: row.viewPassword,
+            revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0),
+            creationDate: BitwardenJSON.parseISO8601Date(row.creationDate),
+            deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date),
+            encName: encName,
+            encNotes: encNotes,
+            encBlob: row.encBlob,
+            encCipherKey: encCipherKey
+        )
+    }
+
+    private static func mapBiometricError(_ error: SecurityBridgeError) -> VaultReaderError {
+        switch error {
+        case .invalidUserKey:
+            return .invalidCredentialMaterial
+        case .unavailable, .notFound, .userCanceled, .authenticationFailed, .passwordFallback:
+            return .biometricUnavailable
+        default:
+            return .storageError(error.localizedDescription)
+        }
+    }
+
+    private func decryptOptionalString(
+        _ encString: EncString?,
+        accountID: String,
+        organizationID: String?,
+        cipherKey: SymmetricCryptoKey?
+    ) async -> String? {
+        guard let encString else { return nil }
+        return try? await keyring.decryptString(
+            encString,
+            accountID: accountID,
+            organizationID: organizationID,
+            cipherKey: cipherKey
+        )
+    }
+
+    private static func mapStorageError(_ error: any Error) -> VaultReaderError {
+        if let readerError = error as? VaultReaderError {
+            return readerError
+        }
+        return .storageError(String(describing: error))
     }
 }

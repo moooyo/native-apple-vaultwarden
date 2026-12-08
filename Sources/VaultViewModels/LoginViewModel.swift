@@ -1,0 +1,270 @@
+import Foundation
+import Observation
+import VaultCoreAPI
+import VaultProtocol
+
+/// Two-factor authentication challenge metadata surfaced during sign-in.
+public struct TwoFactorChallenge: Equatable, Sendable {
+    public let providers: [TwoFactorProvider]
+    public let details: [String: String]
+
+    public var emailHint: String? {
+        details["Email"] ?? details["email"]
+    }
+
+    public init(providers: [TwoFactorProvider], details: [String: String] = [:]) {
+        self.providers = providers
+        self.details = details
+    }
+}
+
+/// Single-page sign-in ViewModel supporting self-hosted servers, optional split
+/// identity/API endpoints, recent servers, and two-factor authentication flows.
+@MainActor
+@Observable
+public final class LoginViewModel {
+    private static let recentServersKey = "openvault.login.recentServers"
+    private static let maxRecentServers = 8
+
+    public var serverURL: String
+    public var identityURL: String = ""
+    public var apiURL: String = ""
+    public var email: String = ""
+    public var password: String = ""
+    public private(set) var recentServers: [String]
+    public private(set) var twoFactorChallenge: TwoFactorChallenge?
+    public var twoFactorProvider: TwoFactorProvider?
+    public var twoFactorCode: String = ""
+    public var rememberTwoFactor: Bool = false
+    public private(set) var isSubmitting: Bool = false
+    public private(set) var isRequestingEmailCode: Bool = false
+    public var errorMessage: String?
+    public private(set) var emailCodeSentMessage: String?
+    public private(set) var authenticatedAccount: AccountInfo?
+
+    /// True when the form has the minimum non-empty fields needed to attempt sign-in.
+    public var canSubmit: Bool {
+        guard !isSubmitting else { return false }
+        let hasServer = !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasEmail = !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard hasServer, hasEmail else { return false }
+
+        if twoFactorChallenge != nil {
+            let hasPassword = !password.isEmpty || pendingTwoFactorPassword != nil
+            let hasProvider = twoFactorProvider != nil
+            let hasCode = !twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return hasPassword && hasProvider && hasCode
+        }
+        return !password.isEmpty
+    }
+
+    private let core: any VaultCoreServicing
+    private let defaults: UserDefaults?
+    /// Ephemeral password retained privately only while completing an active 2FA challenge
+    /// so the observable `password` text field remains cleared immediately on submit.
+    private var pendingTwoFactorPassword: String?
+
+    public init(
+        core: any VaultCoreServicing,
+        defaults: UserDefaults? = OpenVaultConstants.Preference.defaults,
+        initialServerURL: String = OpenVaultConstants.defaultServerURL
+    ) {
+        self.core = core
+        self.defaults = defaults
+        let stored = defaults?.stringArray(forKey: Self.recentServersKey) ?? []
+        self.recentServers = stored
+        self.serverURL = initialServerURL.isEmpty ? (stored.first ?? "") : initialServerURL
+    }
+
+    /// Submits credentials (or the active two-factor response) to `core.signIn(_:)`.
+    ///
+    /// Clears `password = ""` immediately before any async suspension point.
+    @discardableResult
+    public func submit() async -> LoginOutcome? {
+        guard !isSubmitting else { return nil }
+
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isTwoFactorStep = twoFactorChallenge != nil
+
+        let capturedPassword: String
+        if !password.isEmpty {
+            capturedPassword = password
+        } else if isTwoFactorStep, let retained = pendingTwoFactorPassword {
+            capturedPassword = retained
+        } else {
+            capturedPassword = ""
+        }
+
+        // Clear observable password immediately before any suspension point.
+        password = ""
+        errorMessage = nil
+        emailCodeSentMessage = nil
+
+        guard !trimmedServer.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Server URL is required.").localizedDescription
+            return nil
+        }
+        guard !trimmedEmail.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Email address is required.").localizedDescription
+            return nil
+        }
+        guard !capturedPassword.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
+            return nil
+        }
+
+        let trimmedCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isTwoFactorStep {
+            guard twoFactorProvider != nil else {
+                errorMessage = VaultCoreError.invalidInput("Select a two-factor provider.").localizedDescription
+                return nil
+            }
+            guard !trimmedCode.isEmpty else {
+                errorMessage = VaultCoreError.invalidInput("Verification code is required.").localizedDescription
+                return nil
+            }
+        }
+
+        let request = LoginRequest(
+            serverURL: trimmedServer,
+            identityURL: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
+            apiURL: trimmedAPI.isEmpty ? nil : trimmedAPI,
+            email: trimmedEmail,
+            password: capturedPassword,
+            twoFactorProvider: isTwoFactorStep ? twoFactorProvider : nil,
+            twoFactorToken: isTwoFactorStep ? trimmedCode : nil,
+            rememberTwoFactor: rememberTwoFactor
+        )
+
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        do {
+            let outcome = try await core.signIn(request)
+            switch outcome {
+            case .authenticated(let account):
+                recordRecentServer(trimmedServer)
+                pendingTwoFactorPassword = nil
+                twoFactorChallenge = nil
+                twoFactorProvider = nil
+                twoFactorCode = ""
+                authenticatedAccount = account
+                errorMessage = nil
+                return outcome
+
+            case .twoFactorRequired(let providers, let details):
+                pendingTwoFactorPassword = capturedPassword
+                let challenge = TwoFactorChallenge(providers: providers, details: details)
+                twoFactorChallenge = challenge
+                if let current = twoFactorProvider, providers.contains(current) {
+                    twoFactorProvider = current
+                } else {
+                    twoFactorProvider = Self.preferredProvider(from: providers)
+                }
+                twoFactorCode = ""
+                errorMessage = nil
+                return outcome
+            }
+        } catch {
+            if !isTwoFactorStep {
+                pendingTwoFactorPassword = nil
+            }
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Requests a two-factor verification email code from the server.
+    public func requestEmailCode() async {
+        guard !isRequestingEmailCode else { return }
+
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePassword = !password.isEmpty ? password : (pendingTwoFactorPassword ?? "")
+
+        // Never leave password in observable state across suspension.
+        password = ""
+        errorMessage = nil
+        emailCodeSentMessage = nil
+
+        guard !trimmedServer.isEmpty, !trimmedEmail.isEmpty, !effectivePassword.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Server URL, email, and master password are required.").localizedDescription
+            return
+        }
+
+        isRequestingEmailCode = true
+        defer { isRequestingEmailCode = false }
+
+        do {
+            try await core.sendTwoFactorEmailCode(
+                serverURL: trimmedServer,
+                email: trimmedEmail,
+                password: effectivePassword
+            )
+            emailCodeSentMessage = "Verification code sent to your email."
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Exits the two-factor step and wipes any ephemeral password state.
+    public func cancelTwoFactor() {
+        pendingTwoFactorPassword = nil
+        twoFactorChallenge = nil
+        twoFactorProvider = nil
+        twoFactorCode = ""
+        emailCodeSentMessage = nil
+        errorMessage = nil
+    }
+
+    /// Selects a server URL from `recentServers`.
+    public func selectRecentServer(_ url: String) {
+        serverURL = url
+    }
+
+    /// Removes a server URL from `recentServers`.
+    public func removeRecentServer(_ url: String) {
+        recentServers.removeAll { $0 == url }
+        persistRecentServers()
+    }
+
+    /// Resets transient form credentials and error state.
+    public func reset() {
+        password = ""
+        pendingTwoFactorPassword = nil
+        twoFactorChallenge = nil
+        twoFactorProvider = nil
+        twoFactorCode = ""
+        rememberTwoFactor = false
+        errorMessage = nil
+        emailCodeSentMessage = nil
+        authenticatedAccount = nil
+    }
+
+    // MARK: - Helpers
+
+    private func recordRecentServer(_ url: String) {
+        var updated = recentServers.filter { $0.caseInsensitiveCompare(url) != .orderedSame }
+        updated.insert(url, at: 0)
+        if updated.count > Self.maxRecentServers {
+            updated = Array(updated.prefix(Self.maxRecentServers))
+        }
+        recentServers = updated
+        persistRecentServers()
+    }
+
+    private func persistRecentServers() {
+        defaults?.set(recentServers, forKey: Self.recentServersKey)
+    }
+
+    private static func preferredProvider(from providers: [TwoFactorProvider]) -> TwoFactorProvider? {
+        let priority: [TwoFactorProvider] = [.authenticator, .email, .webAuthn, .yubikey, .duo, .organizationDuo]
+        for candidate in priority where providers.contains(candidate) {
+            return candidate
+        }
+        return providers.first
+    }
+}

@@ -1,91 +1,64 @@
 # OpenVault
 
-OpenVault is a native Swift client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden).
-It implements the Bitwarden client protocol without embedding the Bitwarden SDK. The Xcode project
-and Swift package are named `Tessera`. This project is independent of Bitwarden, Inc.
+OpenVault is a native Swift 6.2 client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) and Bitwarden-compatible servers across macOS, iOS, and iPadOS. It implements the Bitwarden client protocol directly without embedding the Bitwarden SDK and is independent of Bitwarden, Inc.
 
-[Build and install OpenVault](App/README.md#mac-without-a-developer-account) on macOS 26 or later.
-No Apple Developer account is needed for local use; [Mac release ZIPs](App/README.md#mac-release-zip-with-optional-local-signing)
-can optionally reuse a stable local signing identity. The Mac app supports master-password or
-optional Touch ID unlock and manual copy, not Apple system AutoFill.
-The [iPhone and iPad targets](App/README.md#ios-and-ipados-with-autofill) remain in the repository
-and require an Apple Developer team for device builds with AutoFill.
+## Highlights
 
-OpenVault supports personal vaults, verification codes, generators, folders, archive and trash,
-and offline edits to logins, secure notes, cards, identities and SSH keys. Vaultwarden Send supports
-encrypted text and direct file uploads. Import and export are available from Settings on iPhone and
-iPad, and from the File menu on Mac; export requires the active account's master password.
-Use an HTTPS Vaultwarden deployment and a **PBKDF2** account. Account creation, password
-changes, and account-key rotation remain in the Web Vault. OpenVault adds local password
-health reports, device approval for known installations, and read-only personal emergency
-access. Account takeover still requires the Web Vault. See the [account feature requirements](App/README.md#server-and-account-feature-requirements)
-before relying on a new sign-in method. Argon2id accounts, organization vaults, and vault item
-attachments are not supported.
+- **Full Protocol Support**: PBKDF2-HMAC-SHA256 and RFC 9106 Argon2id accounts, multi-account sessions, organizations and collections (RSA-2048 OAEP key hierarchy), per-item cipher keys, file attachments, Bitwarden Send (text and streaming encrypted file uploads), SignalR WebSocket push with lightweight `/api/accounts/revision-date` polling, and WebAuthn Level 3 passkeys (`BE`/`BS` backup flags, ES256/EdDSA/RS256).
+- **Summary-First, Just-In-Time Decryption**: Vault lists and search operate exclusively on lightweight `CipherSummary` metadata; passwords, notes, TOTP seeds, and private keys are decrypted strictly on demand.
+- **Process-Isolated macOS Core (`OpenVaultCore.xpc`)**: On macOS, key material (`~Copyable` zeroing buffers in `VaultKeyring`), SQLCipher storage, sync, and `SSHAgentCore` (with `LOCAL_PEERTOKEN` `audit_token_t` peer authentication) run inside an embedded XPC service. Locking tears down the XPC instance so macOS reclaims its memory pages directly.
+- **Blind-Indexed O(1) AutoFill**: Synced credentials and passkeys are indexed with HKDF-scoped truncated HMAC-SHA256 blind tokens so the read-only AutoFill extension discovers credentials and checks `excludeCredentials` in O(1) across arbitrarily large vaults while staying well under the 120 MB extension memory budget.
+- **Dual Export Profiles**: The architecture is always built complete; signing differences are isolated to the outer composition root via `--profile local` (no Apple Developer account required) and `--profile signed` (Apple Developer Team ID unlocking Data Protection Keychain and macOS/iOS system AutoFill & Passkeys).
 
-The [Apple UI handoff](Design/openvault-ui-handoff/HANDOFF.md) includes the original boards and
-the product corrections. The [implementation walkthrough](Design/openvault-ui-handoff/REVIEW.md)
-maps them to the native views, records the simulator and Mac visual review, and separates that
-evidence from checks requiring a signed device or disposable server account.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module graph and security invariants.
 
-## Architecture
+## Build & Test
 
-The code is grouped into five responsibility bands with deliberately narrow SwiftPM target
-dependencies. Security-sensitive code lives in L0/L1. The **iOS AutoFill extension directly depends
-only on a minimal subset** (`VaultReader + KeychainBridge + VaultModels + Fido2 + DesignSystem +
-AppShared + PasskeyHandoff`); their transitive read/crypto stack includes `CryptoCore`, `KeyVault`,
-`VaultStore`, and lightweight `Generators`. It never links networking, sync, the repository, or
-the main UI, which keeps it suitable for the system's roughly 120 MB extension memory budget.
-
-```
-L4  App         App-iOS · App-macOS · AutoFillExtension
-L3  UI          UI-iOS · UI-mac  ←shared←  UIShared(@Observable) · DesignSystem
-L2  Services    Networking · SyncEngine · Generators · VaultRepository · AppShared
-L1  Security    KeyVault · KeychainBridge · VaultStore · VaultReader · Fido2 · PasskeyHandoff
-L0  Spine       CryptoCore · VaultModels
-```
-
-While unlocked, the read and write actors hold separate, explicitly erasable copies of the account
-key. Locking wipes those buffers and revokes previously issued access leases; it cannot guarantee
-that every temporary OS or Swift runtime copy has been wiped. AutoFill requires a live unlock in
-the main app as well as its own biometric check. Lock revokes credential access and requests that
-the system withdraw suggestions; a stale system suggestion does not authorize filling.
-
-The offline cache uses [SQLCipher](https://github.com/sqlcipher/SQLCipher.swift) with a random
-database key stored in the Keychain. Decrypted search fields are processed in memory, not persisted.
-New personal items use separate random keys wrapped by the account key. A manual upgrade in
-Security settings can migrate eligible older items. Sync uses revision polling and an account-scoped outbox,
-not push notifications. Settings show pending uploads separately from changes that need a
-decision. For a conflicting edit, use the current server version or keep the local edit as an
-independent item without overwriting the original. Recovering an unconfirmed deletion cancels
-the queued deletion without deleting anything on the server.
-
-The protocol does not provide an idempotency key for item creation. If a create response is lost,
-OpenVault never automatically repeats that request. A later complete listing can confirm a unique
-match for the encrypted data and item metadata. If it cannot, check the server before choosing
-to keep and upload another copy; that explicit choice can create a duplicate.
-
-SSH key items require a private key, public key, and fingerprint. Import rejects an incomplete
-SSH key before writing any items or folders. Existing incomplete items can be inspected, repaired,
-or removed; exporting them to JSON preserves what is readable but does not repair them.
-
-## Build & test
-
-The [app guide](App/README.md) covers Xcode setup, simulator UI tests, and checks that require
-a signed device. To build the libraries and run individual test runners from the repository root:
+### Run the Full Swift Testing Suite
 
 ```sh
-swift build
-swift run CryptoCoreTests
-swift run VaultRepositoryTests
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+swift test
 ```
 
-The `<Module>Tests` executables are declared in [Package.swift](Package.swift); use `swift run`,
-not `swift test`. To measure the first local search over 5,000 separately keyed synthetic logins,
-run `swift build`, then `OPENVAULT_CHECK_LARGE_SEARCH=1 /usr/bin/time -l .build/debug/VaultRepositoryTests`
-on macOS. The runner times the first query; process memory includes fixture setup and the SQLCipher cache.
-For real-server compatibility checks, see the [crypto fixture guide](Sources/CryptoCoreTests/Fixtures/README.md)
-and [sync fixture guide](Sources/VaultModelsTests/Fixtures/README.md). Use a throwaway vault, never personal credentials.
+### Generate Xcode Project & Build
+
+**Local profile (no Apple Developer account required):**
+
+```sh
+xcodegen generate --spec Config/profile.local.yml --project .
+xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -configuration Release \
+  -destination 'platform=macOS' -derivedDataPath build/mac build
+```
+
+**Signed profile (Apple Developer Team ID — enables Data Protection Keychain and system AutoFill on macOS & iOS):**
+
+```sh
+OPENVAULT_DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
+  xcodegen generate --spec Config/profile.signed.yml --project .
+xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -configuration Release \
+  -destination 'platform=macOS' -derivedDataPath build/mac build
+```
+
+### Export Verified macOS Release Archives
+
+```sh
+# Local unsigned / ad-hoc archive (runs swift test gate automatically)
+./Scripts/export-macos.sh --profile local
+
+# Local self-signed archive reusing your local signing keychain
+./Scripts/export-macos.sh --profile local --self-signed
+
+# Signed Developer ID archive with optional notarization
+./Scripts/export-macos.sh --profile signed --team <YOUR_TEAM_ID> --notarize-profile <PROFILE>
+```
+
+### Local Vaultwarden Integration Tests
+
+```sh
+./Scripts/test-integration.sh
+```
 
 ## License
 
-[MIT](LICENSE). The bundled EFF passphrase wordlist has [separate attribution](Sources/UIShared/Resources/README.md).
+[MIT](LICENSE). The bundled EFF passphrase wordlist has [separate attribution](Sources/VaultGenerators/Resources/README.md).

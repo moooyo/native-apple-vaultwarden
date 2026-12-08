@@ -1,0 +1,357 @@
+import Foundation
+import os
+import Security
+import Testing
+@testable import VaultNetwork
+
+@Suite("ServerEnvironment and HTTPTransport")
+struct ServerEnvironmentAndTransportTests {
+
+    // MARK: - ServerEnvironment Tests
+
+    @Test("Single-origin Vaultwarden routing")
+    func singleOriginRouting() throws {
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/")!)
+        #expect(env.baseURL.absoluteString == "https://vault.example.com")
+        #expect(try env.apiURL(pathComponents: ["sync"]).absoluteString == "https://vault.example.com/api/sync")
+        #expect(
+            try env.apiURL(
+                pathComponents: ["sync"],
+                queryItems: [URLQueryItem(name: "excludeDomains", value: "true")]
+            ).absoluteString == "https://vault.example.com/api/sync?excludeDomains=true"
+        )
+        #expect(
+            try env.identityURL(pathComponents: ["connect", "token"]).absoluteString
+                == "https://vault.example.com/identity/connect/token"
+        )
+        #expect(
+            try env.notificationsWebSocketURL().absoluteString
+                == "wss://vault.example.com/notifications/hub"
+        )
+        #expect(
+            try env.notificationsWebSocketURL(accessToken: "tok123").absoluteString
+                == "wss://vault.example.com/notifications/hub?access_token=tok123"
+        )
+        #expect(
+            try env.iconURL(domain: "github.com").absoluteString
+                == "https://vault.example.com/icons/github.com/icon.png"
+        )
+    }
+
+    @Test("Split-origin Bitwarden routing")
+    func splitOriginRouting() throws {
+        let env = try ServerEnvironment(
+            baseURL: URL(string: "https://vault.bitwarden.com")!,
+            identityURL: URL(string: "https://identity.bitwarden.com")!,
+            apiURL: URL(string: "https://api.bitwarden.com")!,
+            notificationsURL: URL(string: "https://notifications.bitwarden.com")!,
+            iconsURL: URL(string: "https://icons.bitwarden.net")!
+        )
+
+        #expect(try env.apiURL(pathComponents: ["sync"]).absoluteString == "https://api.bitwarden.com/sync")
+        #expect(
+            try env.identityURL(pathComponents: ["connect", "token"]).absoluteString
+                == "https://identity.bitwarden.com/connect/token"
+        )
+        #expect(
+            try env.notificationsWebSocketURL().absoluteString
+                == "wss://notifications.bitwarden.com/hub"
+        )
+        #expect(
+            try env.iconURL(domain: "apple.com").absoluteString
+                == "https://icons.bitwarden.net/apple.com/icon.png"
+        )
+    }
+
+    @Test("HTTPS enforcement and explicit loopback HTTP override")
+    func schemeEnforcement() throws {
+        #expect(throws: NetworkingError.insecureScheme) {
+            _ = try ServerEnvironment(baseURL: URL(string: "http://vault.example.com")!)
+        }
+        #expect(throws: NetworkingError.insecureScheme) {
+            _ = try ServerEnvironment(baseURL: URL(string: "http://127.0.0.1:8080")!)
+        }
+        #expect(throws: NetworkingError.insecureScheme) {
+            _ = try ServerEnvironment(
+                baseURL: URL(string: "http://vault.example.com:8080")!,
+                allowLoopbackHTTPPort: 8080
+            )
+        }
+        #expect(throws: NetworkingError.insecureScheme) {
+            _ = try ServerEnvironment(
+                baseURL: URL(string: "http://127.0.0.1:9090")!,
+                allowLoopbackHTTPPort: 8080
+            )
+        }
+
+        let loopbackEnv = try ServerEnvironment(
+            baseURL: URL(string: "http://127.0.0.1:8080")!,
+            allowLoopbackHTTPPort: 8080
+        )
+        #expect(try loopbackEnv.notificationsWebSocketURL().absoluteString == "ws://127.0.0.1:8080/notifications/hub")
+    }
+
+    @Test("Rejects userinfo, query, and fragment on base URLs")
+    func rejectsDisallowedBaseURLComponents() {
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try ServerEnvironment(baseURL: URL(string: "https://user:pass@vault.example.com")!)
+        }
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com?foo=bar")!)
+        }
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com#section")!)
+        }
+    }
+
+    @Test("Path traversal and illegal character rejection on dynamic path components")
+    func pathTraversalRejection() throws {
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com")!)
+        let maliciousIDs = [
+            "",
+            ".",
+            "..",
+            "../admin",
+            "a/b",
+            "a\\b",
+            "id%2f..%2fadmin",
+            "id with space",
+            "id\nheader",
+            "id\r\n",
+            "id\u{00}null",
+            "id?extra=1",
+            "id#frag",
+            "foo..bar",
+        ]
+
+        for badID in maliciousIDs {
+            #expect(throws: NetworkingError.invalidPathComponent(badID)) {
+                _ = try env.apiURL(pathComponents: ["ciphers", badID])
+            }
+            #expect(throws: NetworkingError.invalidPathComponent(badID)) {
+                _ = try env.iconURL(domain: badID)
+            }
+        }
+    }
+
+    // MARK: - HTTPTransport Tests
+
+    @Test("Ephemeral URLSession configuration and zero-cookie enforcement")
+    func ephemeralConfigAndZeroCookies() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let receivedCookieHeaders = OSAllocatedUnfairLock<[String?]>(initialState: [])
+        StubURLProtocol.register(host: host) { request, _ in
+            receivedCookieHeaders.withLock { $0.append(request.value(forHTTPHeaderField: "Cookie")) }
+            return .response(
+                statusCode: 200,
+                headers: ["Set-Cookie": "session=secret-cookie; Path=/; HttpOnly; Secure"],
+                body: Data("ok".utf8)
+            )
+        }
+
+        // Deliberately pass a .default configuration to confirm HTTPTransport still enforces ephemeral invariants.
+        let baseConfig = URLSessionConfiguration.default
+        baseConfig.protocolClasses = [StubURLProtocol.self]
+        baseConfig.httpShouldSetCookies = true
+        baseConfig.httpCookieAcceptPolicy = .always
+
+        let transport = HTTPTransport(baseConfiguration: baseConfig)
+        let activeConfig = transport.sessionConfiguration
+        #expect(activeConfig.httpShouldSetCookies == false)
+        #expect(activeConfig.httpCookieAcceptPolicy == .never)
+        #expect(activeConfig.urlCache == nil)
+        #expect(activeConfig.urlCredentialStorage == nil)
+
+        let url = URL(string: "https://\(host)/api/alive")!
+        let _ = try await transport.perform(URLRequest(url: url))
+        let _ = try await transport.perform(URLRequest(url: url))
+
+        let cookies = receivedCookieHeaders.withLock { $0 }
+        #expect(cookies.count == 2)
+        #expect(cookies.allSatisfy { $0 == nil })
+    }
+
+    @Test("Blocks HTTP redirects and mismatched response URLs")
+    func blocksRedirectsAndURLMismatch() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let transport = HTTPTransport(baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
+        let requestURL = URL(string: "https://\(host)/api/sync")!
+
+        // 1. Live HTTP 302 redirect callback
+        StubURLProtocol.register(host: host) { _, _ in
+            .redirect(statusCode: 302, location: URL(string: "https://evil.example.com/steal")!)
+        }
+        await #expect(throws: NetworkingError.redirectBlocked) {
+            _ = try await transport.perform(URLRequest(url: requestURL))
+        }
+
+        // 2. Bare 307 response without redirect callback
+        StubURLProtocol.register(host: host) { _, _ in
+            .response(statusCode: 307, headers: ["Location": "https://evil.example.com/steal"])
+        }
+        await #expect(throws: NetworkingError.redirectBlocked) {
+            _ = try await transport.perform(URLRequest(url: requestURL))
+        }
+
+        // 3. Unexpected response URL mismatch
+        StubURLProtocol.register(host: host) { _, _ in
+            .mismatchedURL(statusCode: 200, responseURL: URL(string: "https://other.example.com/api/sync")!)
+        }
+        await #expect(throws: NetworkingError.redirectBlocked) {
+            _ = try await transport.perform(URLRequest(url: requestURL))
+        }
+    }
+
+    @Test("isCipherCreate strictly separates pre-connect errors from cipherCreateUnconfirmed")
+    func cipherCreateErrorClassification() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let transport = HTTPTransport(baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
+        let url = URL(string: "https://\(host)/api/ciphers")!
+
+        // Pre-connect offline -> .offline (safe to retry)
+        for offlineCode in [URLError.Code.notConnectedToInternet, .dataNotAllowed] {
+            StubURLProtocol.register(host: host) { _, _ in
+                .error(URLError(offlineCode))
+            }
+            await #expect(throws: NetworkingError.offline) {
+                _ = try await transport.perform(URLRequest(url: url), isCipherCreate: true)
+            }
+        }
+
+        // Pre-connect DNS / TCP / TLS -> .transport (NOT .cipherCreateUnconfirmed)
+        for preConnectCode in [
+            URLError.Code.cannotFindHost,
+            .dnsLookupFailed,
+            .cannotConnectToHost,
+            .secureConnectionFailed,
+            .serverCertificateUntrusted,
+        ] {
+            StubURLProtocol.register(host: host) { _, _ in
+                .error(URLError(preConnectCode))
+            }
+            do {
+                _ = try await transport.perform(URLRequest(url: url), isCipherCreate: true)
+                Issue.record("Expected error for \(preConnectCode)")
+            } catch let error as NetworkingError {
+                guard case .transport(let code, _) = error else {
+                    Issue.record("Expected .transport for \(preConnectCode), got \(error)")
+                    continue
+                }
+                #expect(code == preConnectCode.rawValue)
+            }
+        }
+
+        // Post-connect / ambiguous errors -> .cipherCreateUnconfirmed when isCipherCreate == true
+        for ambiguousCode in [
+            URLError.Code.timedOut,
+            .networkConnectionLost,
+            .badServerResponse,
+            .cannotParseResponse,
+            .zeroByteResource,
+        ] {
+            StubURLProtocol.register(host: host) { _, _ in
+                .error(URLError(ambiguousCode))
+            }
+            await #expect(throws: NetworkingError.cipherCreateUnconfirmed) {
+                _ = try await transport.perform(URLRequest(url: url), isCipherCreate: true)
+            }
+
+            // Same errors when isCipherCreate == false -> standard .transport
+            do {
+                _ = try await transport.perform(URLRequest(url: url), isCipherCreate: false)
+                Issue.record("Expected transport error for \(ambiguousCode)")
+            } catch let error as NetworkingError {
+                guard case .transport(let code, _) = error else {
+                    Issue.record("Expected .transport when isCipherCreate is false, got \(error)")
+                    continue
+                }
+                #expect(code == ambiguousCode.rawValue)
+            }
+        }
+    }
+
+    @Test("DirectHTTPDelegate computes deterministic SPKI DER for EC P-256 and RSA 2048 keys")
+    func spkiDERGeneration() throws {
+        // Generate ephemeral EC P-256 key pair
+        let ecAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits: 256,
+        ]
+        var error: Unmanaged<CFError>?
+        let ecPrivate = try #require(SecKeyCreateRandomKey(ecAttrs as CFDictionary, &error))
+        let ecPublic = try #require(SecKeyCopyPublicKey(ecPrivate))
+        let ecSPKI = try #require(DirectHTTPDelegate.spkiDER(for: ecPublic))
+        // 26-byte P-256 SPKI prefix + 65-byte uncompressed EC point = 91 bytes
+        #expect(ecSPKI.count == 91)
+        #expect(ecSPKI[0] == 0x30)
+
+        // Generate ephemeral RSA 2048 key pair
+        let rsaAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 2048,
+        ]
+        let rsaPrivate = try #require(SecKeyCreateRandomKey(rsaAttrs as CFDictionary, &error))
+        let rsaPublic = try #require(SecKeyCopyPublicKey(rsaPrivate))
+        let rsaSPKI = try #require(DirectHTTPDelegate.spkiDER(for: rsaPublic))
+        #expect(rsaSPKI.count > 260)
+        #expect(rsaSPKI[0] == 0x30)
+    }
+
+    @Test("DirectHTTPDelegate cancels non-server-trust challenges and blocks response caching")
+    func directDelegateCancelsNonServerTrustAndCaching() async {
+        let delegate = DirectHTTPDelegate()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyTask = session.dataTask(with: URL(string: "https://vault.example.com/api/alive")!)
+
+        // Non-server-trust auth challenge -> must cancel
+        let protectionSpace = URLProtectionSpace(
+            host: "vault.example.com",
+            port: 443,
+            protocol: "https",
+            realm: "Restricted",
+            authenticationMethod: NSURLAuthenticationMethodHTTPBasic
+        )
+        let challenge = URLAuthenticationChallenge(
+            protectionSpace: protectionSpace,
+            proposedCredential: nil,
+            previousFailureCount: 0,
+            failureResponse: nil,
+            error: nil,
+            sender: DummyAuthChallengeSender()
+        )
+        let disposition = await withCheckedContinuation { continuation in
+            delegate.urlSession(session, task: dummyTask, didReceive: challenge) { disposition, _ in
+                continuation.resume(returning: disposition)
+            }
+        }
+        #expect(disposition == .cancelAuthenticationChallenge)
+
+        // Response caching -> must return nil
+        let response = HTTPURLResponse(
+            url: URL(string: "https://vault.example.com/api/alive")!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )!
+        let proposed = CachedURLResponse(response: response, data: Data("ok".utf8))
+        let cached = await withCheckedContinuation { continuation in
+            delegate.urlSession(session, dataTask: dummyTask, willCacheResponse: proposed) { result in
+                continuation.resume(returning: result)
+            }
+        }
+        #expect(cached == nil)
+    }
+}
+
+private final class DummyAuthChallengeSender: NSObject, URLAuthenticationChallengeSender {
+    func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+    func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+    func cancel(_ challenge: URLAuthenticationChallenge) {}
+}

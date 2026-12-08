@@ -1,0 +1,174 @@
+import Foundation
+import Observation
+import VaultCoreAPI
+import VaultProtocol
+import VaultGenerators
+
+/// Generator workspace mode.
+public enum GeneratorMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case password
+    case passphrase
+    case username
+}
+
+/// Username generation strategy presented in `GeneratorViewModel`.
+public enum UsernameStrategy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case plusAddressedEmail
+    case catchAllEmail
+    case randomWord
+}
+
+/// Password, passphrase, and username generator ViewModel backed by `VaultGenerators`
+/// with an injectable `RandomSource` for deterministic testing and encrypted core history.
+@MainActor
+@Observable
+public final class GeneratorViewModel {
+    public var mode: GeneratorMode = .password
+    public var passwordOptions: PasswordOptions = PasswordOptions()
+    public var passphraseOptions: PassphraseOptions = PassphraseOptions()
+
+    public var usernameStrategy: UsernameStrategy = .randomWord
+    public var usernameBaseEmail: String = ""
+    public var usernameRandomLength: Int = 8
+    public var usernameCatchAllDomain: String = ""
+    public var usernameCapitalize: Bool = false
+    public var usernameIncludeNumber: Bool = true
+    public var usernameDigitCount: Int = 4
+
+    public private(set) var generatedValue: String = ""
+    public private(set) var entropyBits: Double = 0
+    public private(set) var strengthLevel: PasswordStrengthLevel = .veryWeak
+    public private(set) var history: [GeneratorHistoryItem] = []
+    public private(set) var isLoadingHistory: Bool = false
+    public var errorMessage: String?
+
+    private let core: (any VaultCoreServicing)?
+    private let random: any RandomSource
+
+    public init(
+        core: (any VaultCoreServicing)? = nil,
+        random: any RandomSource = SystemRandomSource()
+    ) {
+        self.core = core
+        self.random = random
+    }
+
+    /// Generates a new value for the active `mode` and updates live `entropyBits` and `strengthLevel`.
+    @discardableResult
+    public func generate() -> String {
+        errorMessage = nil
+
+        do {
+            switch mode {
+            case .password:
+                let value = try PasswordGenerator.generate(options: passwordOptions, random: random)
+                generatedValue = value
+                let bits = PasswordGenerator.entropyBits(for: value)
+                entropyBits = bits
+                strengthLevel = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                return value
+
+            case .passphrase:
+                let value = try PassphraseGenerator.generate(options: passphraseOptions, random: random)
+                generatedValue = value
+                let bits = (try? PassphraseGenerator.entropyBits(for: passphraseOptions))
+                    ?? PasswordGenerator.entropyBits(for: value)
+                entropyBits = bits
+                strengthLevel = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                return value
+
+            case .username:
+                let usernameMode = buildUsernameMode()
+                let value = try UsernameGenerator.generate(usernameMode, random: random)
+                generatedValue = value
+                entropyBits = 0
+                strengthLevel = .veryWeak
+                return value
+            }
+        } catch {
+            errorMessage = String(describing: error)
+            return ""
+        }
+    }
+
+    /// Loads encrypted generator history for `accountID`.
+    public func loadHistory(accountID: String) async {
+        guard let core else { return }
+        isLoadingHistory = true
+        errorMessage = nil
+        do {
+            history = try await core.generatorHistory(accountID: accountID)
+            isLoadingHistory = false
+        } catch {
+            isLoadingHistory = false
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Persists the current `generatedValue` (when non-empty) into encrypted generator history.
+    public func recordCurrentSecret(accountID: String) async {
+        guard !generatedValue.isEmpty else { return }
+        await recordSecret(generatedValue, accountID: accountID)
+    }
+
+    /// Persists `value` into encrypted generator history and refreshes `history`.
+    public func recordSecret(_ value: String, accountID: String) async {
+        guard let core, !value.isEmpty else { return }
+        errorMessage = nil
+        do {
+            try await core.recordGeneratedSecret(accountID: accountID, value: value)
+            history = try await core.generatorHistory(accountID: accountID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Clears all persisted generator history entries for `accountID`.
+    public func clearHistory(accountID: String) async {
+        guard let core else {
+            history = []
+            return
+        }
+        errorMessage = nil
+        do {
+            try await core.clearGeneratorHistory(accountID: accountID)
+            history = []
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Clears transient generated output and cached history (e.g. on vault lock).
+    public func clear() {
+        generatedValue = ""
+        entropyBits = 0
+        strengthLevel = .veryWeak
+        history = []
+        isLoadingHistory = false
+        errorMessage = nil
+    }
+
+    // MARK: - Private Helpers
+
+    private func buildUsernameMode() -> UsernameMode {
+        switch usernameStrategy {
+        case .plusAddressedEmail:
+            return .plusAddressedEmail(
+                baseEmail: usernameBaseEmail,
+                randomLength: usernameRandomLength
+            )
+        case .catchAllEmail:
+            return .catchAllEmail(
+                domain: usernameCatchAllDomain,
+                capitalize: usernameCapitalize,
+                includeNumber: usernameIncludeNumber
+            )
+        case .randomWord:
+            return .randomWord(
+                capitalize: usernameCapitalize,
+                includeNumber: usernameIncludeNumber,
+                digitCount: usernameDigitCount
+            )
+        }
+    }
+}

@@ -1,23 +1,51 @@
 import Foundation
 
-/// Errors surfaced by `VaultReader`, the AutoFill extension's least-privilege facade.
-///
-/// These map cleanly onto what the extension can show or how it must fail: a `.locked`
-/// vault means the extension should drive the biometric-unlock UI; `.notFound` means the
-/// selected record is gone; `.noPasswordField` / `.noPasskey` mean the chosen record
-/// can't satisfy the request kind; `.noOneTimeCode` means no TOTP value is present;
-/// `.malformed` means a stored blob/credential could not be parsed (corrupt cache).
+/// Errors thrown by the least-privilege AutoFill `VaultReader` facade.
 public enum VaultReaderError: Error, Equatable, Sendable {
-    /// The vault is locked — no decryption is possible until unlock succeeds.
+    /// The reader has not been unlocked or has been locked.
     case locked
-    /// No cipher exists for the requested record id.
+    /// The cross-process AutoFill session lease is missing, expired, reboot-invalidated,
+    /// switched to another account/session, or explicitly revoked.
+    case leaseRevoked
+    /// Biometric authentication is unavailable, not configured, canceled, or failed.
+    case biometricUnavailable
+    /// The requested credential or passkey could not be found in the active vault.
     case notFound
-    /// The cipher is not a login / has no username+password to vend.
-    case noPasswordField
-    /// The cipher is not a login or has no TOTP value to vend.
-    case noOneTimeCode
-    /// The cipher has no usable FIDO2 / passkey credential.
-    case noPasskey
-    /// A stored blob, EncString, or credential key could not be parsed.
-    case malformed
+    /// The opaque v4 `ASCredentialIdentity.recordIdentifier` failed verification or no longer
+    /// matches the live cipher row.
+    case invalidRecordIdentifier
+    /// None of the relying party's requested COSE algorithms are supported.
+    case unsupportedAlgorithm
+    /// A credential listed in WebAuthn `excludeCredentials` already exists in the vault
+    /// or pending passkey handoff queue.
+    case excludedCredentialExists
+    /// Stored or supplied cryptographic credential material is malformed or unusable.
+    case invalidCredentialMaterial
+    /// Underlying read-only SQLCipher storage or handoff persistence failed.
+    case storageError(String)
+}
+
+extension VaultReaderError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .locked:
+            return "The vault is locked."
+        case .leaseRevoked:
+            return "The AutoFill session lease has been revoked or expired."
+        case .biometricUnavailable:
+            return "Biometric authentication is unavailable or failed."
+        case .notFound:
+            return "The requested credential was not found."
+        case .invalidRecordIdentifier:
+            return "The credential record identifier is invalid or no longer matches the vault item."
+        case .unsupportedAlgorithm:
+            return "No requested WebAuthn signing algorithm is supported."
+        case .excludedCredentialExists:
+            return "An excluded passkey credential already exists for this relying party."
+        case .invalidCredentialMaterial:
+            return "The credential cryptographic material is invalid."
+        case .storageError(let message):
+            return "Vault storage error: \(message)"
+        }
+    }
 }

@@ -1,0 +1,396 @@
+import Foundation
+import Testing
+import VaultCoreAPI
+import VaultProtocol
+import VaultViewModels
+
+@Suite("VaultListViewModel Tests")
+@MainActor
+struct VaultListViewModelTests {
+    @Test("Summary-first loading, filtering, sorting, and clear() on lock")
+    func summaryFirstLoadFilterSortAndClear() async {
+        let mock = MockVaultCoreService()
+        let s1 = MockFixtures.summary(
+            id: "c1",
+            type: .login,
+            name: "Zebra Login",
+            folderID: "f1",
+            favorite: true,
+            revisionDate: Date(timeIntervalSince1970: 100)
+        )
+        let s2 = MockFixtures.summary(
+            id: "c2",
+            type: .card,
+            name: "Alpha Card",
+            folderID: "f2",
+            favorite: false,
+            revisionDate: Date(timeIntervalSince1970: 300)
+        )
+        let s3 = MockFixtures.summary(
+            id: "c3",
+            type: .secureNote,
+            name: "Beta Note",
+            folderID: "f1",
+            favorite: true,
+            revisionDate: Date(timeIntervalSince1970: 200)
+        )
+
+        let snapshot = VaultSnapshot(
+            accountID: "acct-1",
+            summaries: [s1, s2, s3],
+            folders: [
+                FolderSummary(id: "f1", accountID: "acct-1", name: "Work", itemCount: 2),
+                FolderSummary(id: "f2", accountID: "acct-1", name: "Finance", itemCount: 1),
+            ],
+            organizations: [OrganizationSummary(id: "org-1", accountID: "acct-1", name: "Acme")],
+            collections: [CollectionSummary(id: "col-1", accountID: "acct-1", organizationID: "org-1", name: "Eng")],
+            pendingOutboxCount: 2,
+            outboxIssuesCount: 1
+        )
+        await mock.setSnapshot(snapshot, for: .active)
+
+        let vm = VaultListViewModel(core: mock)
+        await vm.load(accountID: "acct-1")
+
+        #expect(vm.folders.count == 2)
+        #expect(vm.organizations.count == 1)
+        #expect(vm.collections.count == 1)
+        #expect(vm.pendingOutboxCount == 2)
+        #expect(vm.outboxIssuesCount == 1)
+        // Default sort: .name ascending
+        #expect(vm.summaries.map(\.id) == ["c2", "c3", "c1"])
+
+        // Sort by modifiedDate descending
+        vm.sortOrder = .modifiedDate
+        #expect(vm.summaries.map(\.id) == ["c2", "c3", "c1"])
+
+        // Sort by type ascending (login=1, secureNote=2, card=3)
+        vm.sortOrder = .type
+        #expect(vm.summaries.map(\.id) == ["c1", "c3", "c2"])
+
+        // Filter by favoritesOnly
+        vm.favoritesOnly = true
+        #expect(vm.summaries.map(\.id) == ["c1", "c3"])
+
+        // Filter by folderFilter
+        vm.favoritesOnly = false
+        vm.folderFilter = "f1"
+        #expect(vm.summaries.map(\.id) == ["c1", "c3"])
+
+        // Filter by typeFilter
+        vm.typeFilter = .login
+        #expect(vm.summaries.map(\.id) == ["c1"])
+
+        // Clear immediately empties all cached state
+        vm.selectedCipherID = "c1"
+        vm.clear()
+        #expect(vm.summaries.isEmpty)
+        #expect(vm.folders.isEmpty)
+        #expect(vm.organizations.isEmpty)
+        #expect(vm.collections.isEmpty)
+        #expect(vm.selectedCipherID == nil)
+    }
+
+    @Test("Monotonic requestID fencing discards stale async search responses")
+    func staleSearchResponseDiscarded() async {
+        let mock = MockVaultCoreService()
+        let firstGate = AsyncGate()
+
+        let staleSummary = MockFixtures.summary(id: "stale", name: "Stale Result")
+        let freshSummary = MockFixtures.summary(id: "fresh", name: "Fresh Result")
+
+        await mock.setSearchHandler { _, query, _, _, _ in
+            if query == "slow" {
+                await firstGate.enterAndWaitForRelease()
+                return [staleSummary]
+            }
+            return [freshSummary]
+        }
+
+        let vm = VaultListViewModel(core: mock)
+        vm.searchQuery = "slow"
+        let slowTask = Task { await vm.search(accountID: "acct-1") }
+        await firstGate.waitUntilStarted()
+
+        // Newer search runs and completes first.
+        vm.searchQuery = "fast"
+        await vm.search(accountID: "acct-1")
+        #expect(vm.summaries.map(\.id) == ["fresh"])
+
+        // Release stale search — it MUST be discarded.
+        await firstGate.release()
+        await slowTask.value
+        #expect(vm.summaries.map(\.id) == ["fresh"])
+    }
+
+    @Test("Delegates search to core.searchSummaries and supports trash/archive undo banner")
+    func unifiedSearchAndUndoBanner() async throws {
+        let mock = MockVaultCoreService()
+        let item = MockFixtures.summary(id: "c-github", name: "GitHub")
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: [item],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            ),
+            for: .active
+        )
+        await mock.setSearchResults([item])
+
+        let vm = VaultListViewModel(core: mock)
+        vm.scope = .active
+        vm.typeFilter = .login
+        vm.folderFilter = "f-dev"
+        vm.searchQuery = "github"
+        await vm.search(accountID: "acct-1")
+
+        let calls = await mock.searchCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].query == "github")
+        #expect(calls[0].scope == .active)
+        #expect(calls[0].typeFilter == .login)
+        #expect(calls[0].folderID == "f-dev")
+        #expect(vm.summaries.map(\.id) == ["c-github"])
+
+        // Trash sets undo banner, performUndo calls restoreCipher
+        vm.searchQuery = ""
+        vm.typeFilter = nil
+        vm.folderFilter = nil
+        try await vm.trashCipher(accountID: "acct-1", cipherID: "c-github")
+        #expect(await mock.trashedCipherIDs == ["c-github"])
+        #expect(vm.undoBanner?.kind == .trashed(cipherID: "c-github", cipherName: "GitHub"))
+
+        try await vm.performUndo(accountID: "acct-1")
+        #expect(await mock.restoredCipherIDs == ["c-github"])
+        #expect(vm.undoBanner == nil)
+
+        // Archive sets undo banner, performUndo calls unarchiveCipher
+        try await vm.archiveCipher(accountID: "acct-1", cipherID: "c-github")
+        #expect(await mock.archivedCipherIDs == ["c-github"])
+        #expect(vm.undoBanner?.kind == .archived(cipherID: "c-github", cipherName: "GitHub"))
+
+        try await vm.performUndo(accountID: "acct-1")
+        #expect(await mock.unarchivedCipherIDs == ["c-github"])
+        #expect(vm.undoBanner == nil)
+    }
+
+    @Test("Folder CRUD updates list and clears deleted folderFilter")
+    func folderMutations() async throws {
+        let mock = MockVaultCoreService()
+        let vm = VaultListViewModel(core: mock)
+
+        let created = try await vm.createFolder(accountID: "acct-1", name: "Engineering")
+        #expect(vm.folders.contains(where: { $0.id == created.id && $0.name == "Engineering" }))
+
+        let renamed = try await vm.renameFolder(accountID: "acct-1", folderID: created.id, name: "Platform")
+        #expect(renamed.name == "Platform")
+        #expect(vm.folders.contains(where: { $0.id == created.id && $0.name == "Platform" }))
+
+        vm.folderFilter = created.id
+        try await vm.deleteFolder(accountID: "acct-1", folderID: created.id)
+        #expect(vm.folderFilter == nil)
+        #expect(vm.folders.isEmpty)
+    }
+
+    @Test("clear() invalidates an in-flight load so locked state is never repopulated")
+    func clearFencesInFlightLoad() async {
+        let mock = MockVaultCoreService()
+        let gate = AsyncGate()
+        let summary = MockFixtures.summary(id: "late-item", name: "Late Item")
+
+        await mock.setSnapshotHandler { accountID, _ in
+            await gate.enterAndWaitForRelease()
+            return VaultSnapshot(
+                accountID: accountID,
+                summaries: [summary],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
+        }
+
+        let vm = VaultListViewModel(core: mock)
+        let loadTask = Task { await vm.load(accountID: "acct-1") }
+        await gate.waitUntilStarted()
+
+        vm.clear()
+        await gate.release()
+        await loadTask.value
+
+        #expect(vm.summaries.isEmpty)
+        #expect(vm.isLoading == false)
+    }
+}
+
+@Suite("ItemDetailViewModel Tests")
+@MainActor
+struct ItemDetailViewModelTests {
+    @Test("JIT detail load, revealSecret, toggleReveal, hideAllSecrets, and TOTP refresh")
+    func jitDetailRevealAndHideSecrets() async throws {
+        let mock = MockVaultCoreService()
+        let cipher1 = PlaintextCipher(
+            id: "c1",
+            type: .login,
+            name: "GitHub",
+            login: PlaintextLogin(username: "octocat", password: "masked-or-present", totp: "JBSWY3DPEHPK3PXP")
+        )
+        let cipher2 = PlaintextCipher(
+            id: "c2",
+            type: .secureNote,
+            name: "Recovery Codes",
+            notes: "secret-note",
+            secureNote: PlaintextSecureNote()
+        )
+        await mock.setCipherDetail(cipher1, id: "c1")
+        await mock.setCipherDetail(cipher2, id: "c2")
+        await mock.setSecret("jit-password-value", cipherID: "c1", field: .password)
+        await mock.setTOTP(TOTPCodeSnapshot(cipherID: "c1", code: "123456", secondsRemaining: 19, period: 30))
+
+        let vm = ItemDetailViewModel(core: mock)
+        let loaded = await vm.load(accountID: "acct-1", cipherID: "c1", at: Date(timeIntervalSince1970: 1000))
+        #expect(loaded?.name == "GitHub")
+        #expect(vm.currentTOTP?.code == "123456")
+        #expect(vm.revealedFields.isEmpty)
+
+        // JIT reveal fetches secret and tracks revealed state
+        let secret = try await vm.revealSecret(.password)
+        #expect(secret == "jit-password-value")
+        #expect(vm.isRevealed(.password))
+        #expect(vm.revealedValues[.password] == "jit-password-value")
+
+        // Toggle reveal off hides and purges value
+        vm.toggleReveal(.password)
+        #expect(!vm.isRevealed(.password))
+        #expect(vm.revealedValues[.password] == nil)
+
+        // Reveal again then hideAllSecrets (e.g. backgrounding)
+        _ = try await vm.revealSecret(.password)
+        vm.toggleReveal(.notes)
+        #expect(vm.revealedFields.count == 2)
+        vm.hideAllSecrets()
+        #expect(vm.revealedFields.isEmpty)
+        #expect(vm.revealedValues.isEmpty)
+
+        // Refresh TOTP at a new date
+        await mock.setTOTP(TOTPCodeSnapshot(cipherID: "c1", code: "654321", secondsRemaining: 30, period: 30))
+        await vm.refreshTOTP(at: Date(timeIntervalSince1970: 1030))
+        #expect(vm.currentTOTP?.code == "654321")
+
+        // Switching items hides all secrets automatically
+        _ = try await vm.revealSecret(.password)
+        #expect(vm.isRevealed(.password))
+        let second = await vm.load(accountID: "acct-1", cipherID: "c2")
+        #expect(second?.id == "c2")
+        #expect(vm.revealedFields.isEmpty)
+        #expect(vm.revealedValues.isEmpty)
+        #expect(vm.currentTOTP == nil)
+    }
+}
+
+@Suite("ItemEditViewModel Tests")
+@MainActor
+struct ItemEditViewModelTests {
+    @Test("Validates non-empty name and login TOTP seed uniformly")
+    func loginValidation() async throws {
+        let mock = MockVaultCoreService()
+        let vm = ItemEditViewModel(core: mock, type: .login)
+
+        // Empty name fails validation
+        vm.name = "   "
+        #expect(vm.validationError == .emptyName)
+        #expect(!vm.isValid)
+
+        // Invalid TOTP seed fails validation
+        vm.name = "Example Login"
+        vm.loginTOTP = "NOT-VALID-BASE32!!!"
+        if case .invalidTOTPSeed = vm.validationError {
+            // Expected
+        } else {
+            Issue.record("Expected .invalidTOTPSeed, got \(String(describing: vm.validationError))")
+        }
+
+        // Valid Base32 TOTP seed passes validation and creates cipher
+        vm.loginTOTP = "JBSWY3DPEHPK3PXP"
+        vm.loginUsername = "user@example.com"
+        vm.loginPassword = "pw"
+        vm.addURI(uri: "https://example.com", match: .host)
+        vm.addCustomField(type: .hidden)
+        vm.fields[0].name = "PIN"
+        vm.fields[0].value = "9999"
+        #expect(vm.isValid)
+
+        let summary = try await vm.save(accountID: "acct-1")
+        #expect(summary.name == "Example Login")
+        #expect(summary.hasTOTP == true)
+        let created = await mock.createdCiphers
+        #expect(created.count == 1)
+        #expect(created[0].login?.uris.first?.uri == "https://example.com")
+        #expect(created[0].fields.first?.name == "PIN")
+    }
+
+    @Test("Unchanged legacy TOTP is allowed when editing other fields, but modifying to invalid is rejected")
+    func unchangedLegacyTOTPAllowed() async throws {
+        let mock = MockVaultCoreService()
+        let existing = PlaintextCipher(
+            id: "legacy-1",
+            type: .login,
+            name: "Legacy Login",
+            login: PlaintextLogin(
+                username: "alice",
+                password: "pw",
+                totp: "LEGACY-UNPARSEABLE-SEED!!!",
+                passkeys: [PlaintextPasskey(credentialID: "cred-1", rpID: "example.com")]
+            )
+        )
+        let vm = ItemEditViewModel(core: mock, existing: existing)
+
+        // Editing name without touching TOTP succeeds and preserves passkeys
+        vm.name = "Legacy Login Renamed"
+        #expect(vm.isValid)
+        let summary = try await vm.save(accountID: "acct-1")
+        #expect(summary.name == "Legacy Login Renamed")
+
+        let updated = await mock.updatedCiphers
+        #expect(updated.count == 1)
+        #expect(updated[0].login?.passkeys.count == 1)
+        #expect(updated[0].login?.passkeys.first?.credentialID == "cred-1")
+
+        // Changing TOTP to another invalid seed is rejected
+        vm.loginTOTP = "DIFFERENT-INVALID!!!"
+        if case .invalidTOTPSeed = vm.validationError {
+            // Expected
+        } else {
+            Issue.record("Expected .invalidTOTPSeed when modifying TOTP to an invalid value")
+        }
+    }
+
+    @Test("SSH key validation requires privateKey, publicKey, and keyFingerprint")
+    func sshKeyValidation() async throws {
+        let mock = MockVaultCoreService()
+        let vm = ItemEditViewModel(core: mock, type: .sshKey)
+        vm.name = "Prod Deploy Key"
+
+        vm.sshPrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+        vm.sshPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..."
+        // Missing fingerprint
+        #expect(vm.validationError == .incompleteSSHKey)
+
+        await #expect(throws: ItemEditViewModel.ValidationError.incompleteSSHKey) {
+            try await vm.save(accountID: "acct-1")
+        }
+
+        // Adding fingerprint completes SSH key
+        vm.sshKeyFingerprint = "SHA256:abcdef123456"
+        #expect(vm.isValid)
+
+        let saved = try await vm.save(accountID: "acct-1")
+        #expect(saved.type == .sshKey)
+        #expect(saved.name == "Prod Deploy Key")
+    }
+}

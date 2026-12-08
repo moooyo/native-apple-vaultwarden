@@ -1,0 +1,136 @@
+# Base XcodeGen specification shared by Config/profile.local.yml and Config/profile.signed.yml.
+name: OpenVault
+
+options:
+  bundleIdPrefix: dev.moooyo.openvault
+  developmentLanguage: en
+  deploymentTarget:
+    iOS: "27.0"
+    macOS: "26.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+packages:
+  OpenVault:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.2"
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_STRICT_CONCURRENCY: complete
+
+targetTemplates:
+  MacCoreServiceBase:
+    type: xpc-service
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ../App/macOS/CoreService
+        excludes: [Info-CoreService.plist]
+    dependencies:
+      - {package: OpenVault, product: VaultCore}
+      - {package: OpenVault, product: VaultCrypto}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultKeyring}
+      - {package: OpenVault, product: VaultStorage}
+      - {package: OpenVault, product: VaultSecurityBridge}
+      - {package: OpenVault, product: VaultNetwork}
+      - {package: OpenVault, product: VaultSync}
+      - {package: OpenVault, product: VaultTransfer}
+      - {package: OpenVault, product: VaultAudit}
+      - {package: OpenVault, product: SSHAgentCore}
+      - {package: OpenVault, product: VaultFido2}
+      - {package: OpenVault, product: VaultGenerators}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.core
+        PRODUCT_NAME: OpenVaultCore
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/macOS/CoreService/Info-CoreService.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_DEBUG_DYLIB: NO
+        SKIP_INSTALL: YES
+
+  MacAppBase:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ../App/macOS/App
+      - path: ../App/Resources
+    dependencies:
+      - {package: OpenVault, product: VaultSharedUI}
+      - {package: OpenVault, product: VaultViewModels}
+      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultTransfer}
+      - target: OpenVaultCore
+        embed: true
+        codeSign: true
+        removeHeaders: false
+    settings:
+      base:
+        PRODUCT_NAME: OpenVault
+        ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_DEBUG_DYLIB: NO
+
+  IOSAppBase:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: ../App/iOS/App
+        excludes: [Info-iOS.plist]
+      - path: ../App/Resources
+    dependencies:
+      - {package: OpenVault, product: VaultSharedUI}
+      - {package: OpenVault, product: VaultViewModels}
+      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultCore}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultTransfer}
+      - {package: OpenVault, product: VaultAudit}
+      - {package: OpenVault, product: VaultSecurityBridge}
+      - {package: OpenVault, product: VaultStorage}
+      - {package: OpenVault, product: VaultKeyring}
+      - {package: OpenVault, product: VaultSync}
+      - {package: OpenVault, product: VaultNetwork}
+      - {package: OpenVault, product: VaultFido2}
+      - {package: OpenVault, product: VaultCrypto}
+      - target: OpenVaultAutoFill-iOS
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault
+        PRODUCT_NAME: OpenVault
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/iOS/App/Info-iOS.plist
+        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-iOS.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
+        TARGETED_DEVICE_FAMILY: "1,2"
+
+  # AutoFill extension links ONLY L0/L1 + VaultDesignSystem (120 MB red line).
+  AutoFillExtensionBase:
+    type: app-extension
+    sources:
+      - path: ../App/AutoFill
+        excludes: [Info-AutoFill-iOS.plist, Info-AutoFill-macOS.plist]
+    dependencies:
+      - {package: OpenVault, product: VaultReader}
+      - {package: OpenVault, product: VaultSecurityBridge}
+      - {package: OpenVault, product: VaultStorage}
+      - {package: OpenVault, product: VaultKeyring}
+      - {package: OpenVault, product: VaultFido2}
+      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultCrypto}
+      - {package: OpenVault, product: VaultDesignSystem}

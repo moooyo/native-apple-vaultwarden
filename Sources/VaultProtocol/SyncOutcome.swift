@@ -1,0 +1,55 @@
+import Foundation
+
+/// Summary of a completed `SyncEngine` synchronization cycle.
+public struct SyncOutcome: Sendable, Equatable {
+    /// `true` when `GET /api/accounts/revision-date` matched the cached `lastRevisionDate`
+    /// and the local outbox was empty, avoiding a full `GET /api/sync` pull.
+    public let skippedUnchanged: Bool
+    /// Number of valid server ciphers upserted or reconciled during the sync.
+    public let syncedCiphers: Int
+    /// Number of local ciphers deleted by omission during a clean full sync.
+    public let deletedCiphers: Int
+    /// Number of valid server folders synced.
+    public let syncedFolders: Int
+    /// Number of organization memberships synced.
+    public let syncedOrganizations: Int
+    /// Number of organization collections synced.
+    public let syncedCollections: Int
+    /// Number of `.unconfirmedCreate` outbox rows matched and reconciled atomically.
+    public let reconciledCreates: Int
+    /// Number of queued outbox operations successfully flushed to the server.
+    public let flushedOutboxOperations: Int
+    /// Redacted diagnostic messages for soft-failed / dropped wire records.
+    public let droppedMessages: [String]
+    /// `true` when `profile.key` differed from the stored `account.encUserKey`;
+    /// outbox rows were parked as `.accountKeyChanged` and local data was not overwritten.
+    public let accountKeyChanged: Bool
+    /// Canonical ISO-8601 revision timestamp recorded in `sync_state.lastRevisionDate`, if known.
+    public let revisionDate: String?
+
+    public init(
+        skippedUnchanged: Bool = false,
+        syncedCiphers: Int = 0,
+        deletedCiphers: Int = 0,
+        syncedFolders: Int = 0,
+        syncedOrganizations: Int = 0,
+        syncedCollections: Int = 0,
+        reconciledCreates: Int = 0,
+        flushedOutboxOperations: Int = 0,
+        droppedMessages: [String] = [],
+        accountKeyChanged: Bool = false,
+        revisionDate: String? = nil
+    ) {
+        self.skippedUnchanged = skippedUnchanged
+        self.syncedCiphers = syncedCiphers
+        self.deletedCiphers = deletedCiphers
+        self.syncedFolders = syncedFolders
+        self.syncedOrganizations = syncedOrganizations
+        self.syncedCollections = syncedCollections
+        self.reconciledCreates = reconciledCreates
+        self.flushedOutboxOperations = flushedOutboxOperations
+        self.droppedMessages = droppedMessages
+        self.accountKeyChanged = accountKeyChanged
+        self.revisionDate = revisionDate
+    }
+}

@@ -1,0 +1,76 @@
+# Local profile (no Apple Developer account required).
+# Generate: xcodegen generate --spec Config/profile.local.yml --project .
+include:
+  - path: project.base.yml
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+
+targets:
+  OpenVaultCore:
+    templates: [MacCoreServiceBase]
+    dependencies:
+      - framework: SQLCipher.framework
+        implicit: true
+        link: false
+        embed: true
+        codeSign: false
+        removeHeaders: false
+    settings:
+      base:
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultCore-xpc-local.entitlements
+        PACKAGE_SKIP_AUTO_EMBEDDING_DYNAMIC_BINARY_FRAMEWORKS: YES
+        LIBRARY_LOAD_CONSTRAINT: Config/Entitlements/Libraries.coderequirement
+      configs:
+        Release:
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+  OpenVault:
+    templates: [MacAppBase]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.local
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-macOS-local.entitlements
+        PACKAGE_SKIP_AUTO_EMBEDDING_DYNAMIC_BINARY_FRAMEWORKS: YES
+      configs:
+        Release:
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+  OpenVaultAutoFill-iOS:
+    templates: [AutoFillExtensionBase]
+    platform: iOS
+    deploymentTarget: "27.0"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.autofill
+        PRODUCT_NAME: OpenVaultAutoFill
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/AutoFill/Info-AutoFill-iOS.plist
+        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultAutoFill-iOS.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_IDENTITY: ""
+
+  OpenVault-iOS:
+    templates: [IOSAppBase]
+    settings:
+      base:
+        CODE_SIGN_IDENTITY: ""
+
+schemes:
+  OpenVault:
+    build:
+      targets:
+        OpenVault: all
+    run:
+      config: Debug
+  OpenVault-iOS:
+    build:
+      targets:
+        OpenVault-iOS: all
+        OpenVaultAutoFill-iOS: all
+    run:
+      config: Debug

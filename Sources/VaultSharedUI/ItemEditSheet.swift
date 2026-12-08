@@ -1,0 +1,668 @@
+import SwiftUI
+import VaultCoreAPI
+import VaultDesignSystem
+import VaultGenerators
+import VaultProtocol
+import VaultViewModels
+
+/// Unified cross-platform cipher editor supporting all 5 Bitwarden cipher types,
+/// login URIs, TOTP seed validation, SSH key completeness validation, custom fields,
+/// folder assignment, favorite, and master-password reprompt.
+public struct ItemEditSheet: View {
+    private let viewModel: ItemEditViewModel
+    private let accountID: String
+    private let folders: [FolderSummary]
+    private let onSaved: (CipherSummary) -> Void
+    private let onCancel: () -> Void
+
+    @State private var showLoginPassword = false
+    @State private var showCardCode = false
+
+    public init(
+        viewModel: ItemEditViewModel,
+        accountID: String,
+        folders: [FolderSummary],
+        onSaved: @escaping (CipherSummary) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.accountID = accountID
+        self.folders = folders
+        self.onSaved = onSaved
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        @Bindable var viewModel = viewModel
+
+        NavigationStack {
+            Form {
+                if let error = viewModel.errorMessage {
+                    Section {
+                        ErrorBannerView(message: error)
+                    }
+                }
+
+                generalSection(viewModel: viewModel)
+
+                switch viewModel.type {
+                case .login:
+                    loginSection(viewModel: viewModel)
+                    loginURIsSection(viewModel: viewModel)
+                case .secureNote:
+                    EmptyView()
+                case .card:
+                    cardSection(viewModel: viewModel)
+                case .identity:
+                    identitySection(viewModel: viewModel)
+                case .sshKey:
+                    sshKeySection(viewModel: viewModel)
+                }
+
+                notesSection(viewModel: viewModel)
+                customFieldsSection(viewModel: viewModel)
+            }
+            .formStyle(.grouped)
+            .navigationTitle(
+                viewModel.isEditing
+                    ? Text("Edit Item", bundle: .module)
+                    : Text("New Item", bundle: .module)
+            )
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        onCancel()
+                    } label: {
+                        Text("Cancel", bundle: .module)
+                    }
+                    .disabled(viewModel.isSaving)
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        saveItem()
+                    } label: {
+                        if viewModel.isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save", bundle: .module)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .disabled(!viewModel.isValid || viewModel.isSaving)
+                }
+            }
+        }
+    }
+
+    // MARK: - General
+
+    @ViewBuilder
+    private func generalSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            if !viewModel.isEditing {
+                Picker(selection: $viewModel.type) {
+                    ForEach(CipherType.allCases, id: \.self) { cipherType in
+                        Label {
+                            cipherType.labelText
+                        } icon: {
+                            Image(systemName: cipherType.symbolName)
+                        }
+                        .tag(cipherType)
+                    }
+                } label: {
+                    Text("Type", bundle: .module)
+                }
+            } else {
+                LabeledContent {
+                    viewModel.type.labelText
+                } label: {
+                    Text("Type", bundle: .module)
+                }
+            }
+
+            TextField(
+                text: $viewModel.name,
+                prompt: Text("Item name", bundle: .module)
+            ) {
+                Text("Name", bundle: .module)
+            }
+
+            Picker(selection: $viewModel.folderID) {
+                Text("No Folder", bundle: .module)
+                    .tag(Optional<String>.none)
+                ForEach(folders) { folder in
+                    Text(folder.name)
+                        .tag(Optional(folder.id))
+                }
+            } label: {
+                Text("Folder", bundle: .module)
+            }
+
+            Toggle(isOn: $viewModel.favorite) {
+                Text("Favorite", bundle: .module)
+            }
+
+            Toggle(isOn: $viewModel.reprompt) {
+                Text("Master Password Reprompt", bundle: .module)
+            }
+        } header: {
+            Text("Details", bundle: .module)
+        } footer: {
+            if viewModel.validationError == .emptyName {
+                Text("Item name is required.", bundle: .module)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+            }
+        }
+    }
+
+    // MARK: - Login
+
+    @ViewBuilder
+    private func loginSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            TextField(
+                text: $viewModel.loginUsername,
+                prompt: Text("Username or email", bundle: .module)
+            ) {
+                Text("Username", bundle: .module)
+            }
+            .textContentType(.username)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                Group {
+                    if showLoginPassword {
+                        TextField(
+                            text: $viewModel.loginPassword,
+                            prompt: Text("Password", bundle: .module)
+                        ) {
+                            Text("Password", bundle: .module)
+                        }
+                    } else {
+                        SecureField(
+                            text: $viewModel.loginPassword,
+                            prompt: Text("Password", bundle: .module)
+                        ) {
+                            Text("Password", bundle: .module)
+                        }
+                    }
+                }
+                .font(VaultTokens.Typography.monospacedSecret)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+
+                Button {
+                    showLoginPassword.toggle()
+                } label: {
+                    Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    showLoginPassword
+                        ? Text("Hide password", bundle: .module)
+                        : Text("Show password", bundle: .module)
+                )
+
+                Button {
+                    if let generated = try? PasswordGenerator.generate() {
+                        viewModel.loginPassword = generated
+                    }
+                } label: {
+                    Image(systemName: "wand.and.stars")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Generate password", bundle: .module))
+            }
+
+            TextField(
+                text: $viewModel.loginTOTP,
+                prompt: Text("otpauth:// or Base32 secret", bundle: .module)
+            ) {
+                Text("Authenticator Key (TOTP)", bundle: .module)
+            }
+            .font(VaultTokens.Typography.monospacedSecret)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+        } header: {
+            Text("Login Credentials", bundle: .module)
+        } footer: {
+            if case .invalidTOTPSeed(let detail) = viewModel.validationError {
+                Text("Invalid authenticator key: \(detail)", bundle: .module)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func loginURIsSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            ForEach($viewModel.loginURIs) { $entry in
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    HStack {
+                        TextField(
+                            text: $entry.uri,
+                            prompt: Text("https://example.com", bundle: .module)
+                        ) {
+                            Text("Website URI", bundle: .module)
+                        }
+                        .textContentType(.URL)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        #endif
+
+                        Button(role: .destructive) {
+                            viewModel.removeURI(id: entry.id)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Remove website", bundle: .module))
+                    }
+
+                    Picker(selection: $entry.match) {
+                        Text("Default Match", bundle: .module)
+                            .tag(Optional<UriMatchType>.none)
+                        ForEach(UriMatchType.allCases, id: \.self) { matchType in
+                            matchType.labelText
+                                .tag(Optional(matchType))
+                        }
+                    } label: {
+                        Text("Match Detection", bundle: .module)
+                    }
+                    .font(VaultTokens.Typography.caption)
+                }
+            }
+
+            Button {
+                viewModel.addURI()
+            } label: {
+                Label {
+                    Text("Add Website", bundle: .module)
+                } icon: {
+                    Image(systemName: "plus.circle")
+                }
+            }
+        } header: {
+            Text("Websites", bundle: .module)
+        }
+    }
+
+    // MARK: - Card
+
+    @ViewBuilder
+    private func cardSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            TextField(
+                text: $viewModel.cardholderName,
+                prompt: Text("Cardholder name", bundle: .module)
+            ) {
+                Text("Cardholder Name", bundle: .module)
+            }
+
+            TextField(
+                text: $viewModel.cardBrand,
+                prompt: Text("Visa, Mastercard, Amex…", bundle: .module)
+            ) {
+                Text("Brand", bundle: .module)
+            }
+
+            TextField(
+                text: $viewModel.cardNumber,
+                prompt: Text("Card number", bundle: .module)
+            ) {
+                Text("Card Number", bundle: .module)
+            }
+            .font(VaultTokens.Typography.monospacedSecret)
+            #if os(iOS)
+            .keyboardType(.numberPad)
+            #endif
+
+            TextField(
+                text: $viewModel.cardExpMonth,
+                prompt: Text("MM", bundle: .module)
+            ) {
+                Text("Expiration Month", bundle: .module)
+            }
+            #if os(iOS)
+            .keyboardType(.numberPad)
+            #endif
+
+            TextField(
+                text: $viewModel.cardExpYear,
+                prompt: Text("YYYY", bundle: .module)
+            ) {
+                Text("Expiration Year", bundle: .module)
+            }
+            #if os(iOS)
+            .keyboardType(.numberPad)
+            #endif
+
+            HStack {
+                Group {
+                    if showCardCode {
+                        TextField(
+                            text: $viewModel.cardCode,
+                            prompt: Text("CVV", bundle: .module)
+                        ) {
+                            Text("Security Code", bundle: .module)
+                        }
+                    } else {
+                        SecureField(
+                            text: $viewModel.cardCode,
+                            prompt: Text("CVV", bundle: .module)
+                        ) {
+                            Text("Security Code", bundle: .module)
+                        }
+                    }
+                }
+                .font(VaultTokens.Typography.monospacedSecret)
+
+                Button {
+                    showCardCode.toggle()
+                } label: {
+                    Image(systemName: showCardCode ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    showCardCode
+                        ? Text("Hide secret", bundle: .module)
+                        : Text("Reveal secret", bundle: .module)
+                )
+            }
+        } header: {
+            Text("Card Details", bundle: .module)
+        }
+    }
+
+    // MARK: - Identity
+
+    @ViewBuilder
+    private func identitySection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            TextField(text: $viewModel.identityTitle, prompt: Text("Mr / Ms / Dr", bundle: .module)) {
+                Text("Title", bundle: .module)
+            }
+            TextField(text: $viewModel.identityFirstName, prompt: Text("First name", bundle: .module)) {
+                Text("First Name", bundle: .module)
+            }
+            TextField(text: $viewModel.identityMiddleName, prompt: Text("Middle name", bundle: .module)) {
+                Text("Middle Name", bundle: .module)
+            }
+            TextField(text: $viewModel.identityLastName, prompt: Text("Last name", bundle: .module)) {
+                Text("Last Name", bundle: .module)
+            }
+            TextField(text: $viewModel.identityUsername, prompt: Text("Username", bundle: .module)) {
+                Text("Username", bundle: .module)
+            }
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            TextField(text: $viewModel.identityCompany, prompt: Text("Company", bundle: .module)) {
+                Text("Company", bundle: .module)
+            }
+        } header: {
+            Text("Personal Info", bundle: .module)
+        }
+
+        Section {
+            TextField(text: $viewModel.identityEmail, prompt: Text("Email", bundle: .module)) {
+                Text("Email", bundle: .module)
+            }
+            .textContentType(.emailAddress)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.emailAddress)
+            #endif
+            TextField(text: $viewModel.identityPhone, prompt: Text("Phone", bundle: .module)) {
+                Text("Phone", bundle: .module)
+            }
+            #if os(iOS)
+            .keyboardType(.phonePad)
+            #endif
+            SecureField(text: $viewModel.identitySSN, prompt: Text("Social Security Number", bundle: .module)) {
+                Text("Social Security Number", bundle: .module)
+            }
+            TextField(text: $viewModel.identityPassportNumber, prompt: Text("Passport number", bundle: .module)) {
+                Text("Passport Number", bundle: .module)
+            }
+            TextField(text: $viewModel.identityLicenseNumber, prompt: Text("License number", bundle: .module)) {
+                Text("License Number", bundle: .module)
+            }
+        } header: {
+            Text("Contact & Identification", bundle: .module)
+        }
+
+        Section {
+            TextField(text: $viewModel.identityAddress1, prompt: Text("Address line 1", bundle: .module)) {
+                Text("Address 1", bundle: .module)
+            }
+            TextField(text: $viewModel.identityAddress2, prompt: Text("Address line 2", bundle: .module)) {
+                Text("Address 2", bundle: .module)
+            }
+            TextField(text: $viewModel.identityAddress3, prompt: Text("Address line 3", bundle: .module)) {
+                Text("Address 3", bundle: .module)
+            }
+            TextField(text: $viewModel.identityCity, prompt: Text("City", bundle: .module)) {
+                Text("City", bundle: .module)
+            }
+            TextField(text: $viewModel.identityState, prompt: Text("State / Province", bundle: .module)) {
+                Text("State / Province", bundle: .module)
+            }
+            TextField(text: $viewModel.identityPostalCode, prompt: Text("Postal code", bundle: .module)) {
+                Text("Postal Code", bundle: .module)
+            }
+            TextField(text: $viewModel.identityCountry, prompt: Text("Country", bundle: .module)) {
+                Text("Country", bundle: .module)
+            }
+        } header: {
+            Text("Address", bundle: .module)
+        }
+    }
+
+    // MARK: - SSH Key
+
+    @ViewBuilder
+    private func sshKeySection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                Text("Private Key", bundle: .module)
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $viewModel.sshPrivateKey)
+                    .font(VaultTokens.Typography.monospacedSecret)
+                    .frame(minHeight: 96)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+            }
+
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                Text("Public Key", bundle: .module)
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $viewModel.sshPublicKey)
+                    .font(VaultTokens.Typography.monospacedSecret)
+                    .frame(minHeight: 64)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+            }
+
+            TextField(
+                text: $viewModel.sshKeyFingerprint,
+                prompt: Text("SHA256:…", bundle: .module)
+            ) {
+                Text("Key Fingerprint", bundle: .module)
+            }
+            .font(VaultTokens.Typography.monospacedSecret)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+        } header: {
+            Text("SSH Key", bundle: .module)
+        } footer: {
+            if viewModel.validationError == .incompleteSSHKey {
+                Text(
+                    "SSH keys require a private key, public key, and key fingerprint.",
+                    bundle: .module
+                )
+                .foregroundStyle(VaultTokens.Colors.weak)
+            }
+        }
+    }
+
+    // MARK: - Notes
+
+    @ViewBuilder
+    private func notesSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            TextEditor(text: $viewModel.notes)
+                .frame(minHeight: 96)
+        } header: {
+            Text("Notes", bundle: .module)
+        }
+    }
+
+    // MARK: - Custom Fields
+
+    @ViewBuilder
+    private func customFieldsSection(viewModel: ItemEditViewModel) -> some View {
+        @Bindable var viewModel = viewModel
+
+        Section {
+            ForEach($viewModel.fields) { $field in
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    HStack {
+                        TextField(
+                            text: $field.name,
+                            prompt: Text("Field name", bundle: .module)
+                        ) {
+                            Text("Field Name", bundle: .module)
+                        }
+
+                        Picker(selection: $field.type) {
+                            ForEach([FieldType.text, .hidden, .boolean], id: \.self) { kind in
+                                kind.labelText.tag(kind)
+                            }
+                        } label: {
+                            Text("Field Type", bundle: .module)
+                        }
+                        .labelsHidden()
+
+                        Button(role: .destructive) {
+                            viewModel.removeCustomField(id: field.id)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Remove custom field", bundle: .module))
+                    }
+
+                    switch field.type {
+                    case .boolean:
+                        Toggle(
+                            isOn: Binding(
+                                get: { field.value.lowercased() == "true" },
+                                set: { field.value = $0 ? "true" : "false" }
+                            )
+                        ) {
+                            Text("Value", bundle: .module)
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .hidden:
+                        SecureField(
+                            text: $field.value,
+                            prompt: Text("Hidden value", bundle: .module)
+                        ) {
+                            Text("Value", bundle: .module)
+                        }
+                        .font(VaultTokens.Typography.monospacedSecret)
+                    case .text, .linked:
+                        TextField(
+                            text: $field.value,
+                            prompt: Text("Field value", bundle: .module)
+                        ) {
+                            Text("Value", bundle: .module)
+                        }
+                    }
+                }
+            }
+
+            Menu {
+                Button {
+                    viewModel.addCustomField(type: .text)
+                } label: {
+                    Text("Text", bundle: .module)
+                }
+                Button {
+                    viewModel.addCustomField(type: .hidden)
+                } label: {
+                    Text("Hidden", bundle: .module)
+                }
+                Button {
+                    viewModel.addCustomField(type: .boolean)
+                } label: {
+                    Text("Boolean", bundle: .module)
+                }
+            } label: {
+                Label {
+                    Text("Add Custom Field", bundle: .module)
+                } icon: {
+                    Image(systemName: "plus.circle")
+                }
+            }
+        } header: {
+            Text("Custom Fields", bundle: .module)
+        }
+    }
+
+    // MARK: - Actions
+
+    private func saveItem() {
+        guard viewModel.isValid, !viewModel.isSaving else { return }
+        Task {
+            if let summary = try? await viewModel.save(accountID: accountID) {
+                onSaved(summary)
+            }
+        }
+    }
+}

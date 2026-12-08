@@ -1,0 +1,331 @@
+import SwiftUI
+import VaultCoreAPI
+import VaultProtocol
+import VaultDesignSystem
+import VaultViewModels
+
+/// Offline password health diagnostics screen displaying weak passwords, reused password
+/// clusters, insecure HTTP URLs, legacy user-keyed item counts, and manual per-item key upgrades.
+public struct AuditScreen: View {
+    private let viewModel: AuditViewModel
+    private let accountID: String
+
+    public init(
+        viewModel: AuditViewModel,
+        accountID: String
+    ) {
+        self.viewModel = viewModel
+        self.accountID = accountID
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
+                if let error = viewModel.errorMessage {
+                    ErrorBannerView(message: error) {
+                        Task { await viewModel.runAudit(accountID: accountID) }
+                    }
+                }
+
+                if viewModel.isAnalyzing && viewModel.report == nil {
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        ProgressView()
+                        Text("Analyzing vault security offline…", bundle: .module)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, VaultTokens.Spacing.xxl)
+                } else if let report = viewModel.report {
+                    summaryCard(report: report)
+
+                    if report.legacyUserKeyedCount > 0 || viewModel.lastUpgradeSummary != nil {
+                        keyUpgradeCard(report: report)
+                    }
+
+                    if !report.weakFindings.isEmpty {
+                        weakPasswordsSection(findings: report.weakFindings)
+                    }
+
+                    if !report.reusedGroups.isEmpty {
+                        reusedPasswordsSection(groups: report.reusedGroups)
+                    }
+
+                    if !report.insecureURLFindings.isEmpty {
+                        insecureURLsSection(findings: report.insecureURLFindings)
+                    }
+
+                    if report.weakFindings.isEmpty
+                        && report.reusedGroups.isEmpty
+                        && report.insecureURLFindings.isEmpty {
+                        ConcentricRectangleCard {
+                            HStack(spacing: VaultTokens.Spacing.md) {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(VaultTokens.Colors.strong)
+                                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                                    Text("No Password Health Issues Found", bundle: .module)
+                                        .font(VaultTokens.Typography.headline)
+                                    Text(
+                                        "All scanned logins passed offline strength, reuse, and HTTPS checks.",
+                                        bundle: .module
+                                    )
+                                    .font(VaultTokens.Typography.footnote)
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: 600, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(VaultTokens.Spacing.lg)
+        }
+        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        .navigationTitle(Text("Password Health", bundle: .module))
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await viewModel.runAudit(accountID: accountID) }
+                } label: {
+                    Label {
+                        Text("Re-run Audit", bundle: .module)
+                    } icon: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .disabled(viewModel.isAnalyzing)
+            }
+        }
+        .task(id: accountID) {
+            if viewModel.report == nil {
+                await viewModel.runAudit(accountID: accountID)
+            }
+        }
+    }
+
+    // MARK: - Summary Card
+
+    private func summaryCard(report: VaultHealthReport) -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack(spacing: VaultTokens.Spacing.md) {
+                    Image(systemName: report.overallSeverity.symbolName)
+                        .font(.title)
+                        .foregroundStyle(report.overallSeverity.color)
+
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                        report.overallSeverity.labelText
+                            .font(VaultTokens.Typography.sectionTitle)
+                        Text("Scanned \(report.scannedLoginCount) logins offline", bundle: .module)
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Text(report.generatedAt, format: .dateTime.hour().minute())
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                LazyVGrid(
+                    columns: [GridItem(.flexible()), GridItem(.flexible())],
+                    spacing: VaultTokens.Spacing.sm
+                ) {
+                    metricTile(
+                        title: Text("Weak Passwords", bundle: .module),
+                        count: report.weakFindings.count,
+                        tint: report.weakFindings.isEmpty ? VaultTokens.Colors.strong : VaultTokens.Colors.weak
+                    )
+                    metricTile(
+                        title: Text("Reused Groups", bundle: .module),
+                        count: report.reusedGroups.count,
+                        tint: report.reusedGroups.isEmpty ? VaultTokens.Colors.strong : VaultTokens.Colors.weak
+                    )
+                    metricTile(
+                        title: Text("Insecure HTTP", bundle: .module),
+                        count: report.insecureURLFindings.count,
+                        tint: report.insecureURLFindings.isEmpty ? VaultTokens.Colors.strong : VaultTokens.Colors.fair
+                    )
+                    metricTile(
+                        title: Text("Legacy Item Keys", bundle: .module),
+                        count: report.legacyUserKeyedCount,
+                        tint: report.legacyUserKeyedCount == 0 ? VaultTokens.Colors.strong : VaultTokens.Colors.good
+                    )
+                }
+            }
+        }
+    }
+
+    private func metricTile(title: Text, count: Int, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+            Text("\(count)")
+                .font(VaultTokens.Typography.title)
+                .foregroundStyle(tint)
+                .monospacedDigit()
+            title
+                .font(VaultTokens.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(VaultTokens.Spacing.sm)
+        .background(
+            VaultTokens.Colors.subtleFill,
+            in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
+        )
+    }
+
+    // MARK: - Key Upgrade Card
+
+    private func keyUpgradeCard(report: VaultHealthReport) -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack {
+                    Image(systemName: "key.radiowaves.forward.fill")
+                        .foregroundStyle(Color.accentColor)
+                    Text("Per-Item Key Protection", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                    Spacer()
+                }
+
+                if report.legacyUserKeyedCount > 0 {
+                    Text(
+                        "\(report.legacyUserKeyedCount) personal items still use the legacy user key. Upgrading assigns each item its own encryption key.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(.secondary)
+
+                    ProminentActionButton(
+                        "Upgrade Legacy Item Keys",
+                        bundle: .module,
+                        systemImage: "arrow.up.circle.fill",
+                        isLoading: viewModel.isUpgradingKeys
+                    ) {
+                        Task {
+                            _ = try? await viewModel.upgradeLegacyCipherKeys(accountID: accountID)
+                        }
+                    }
+                }
+
+                if let summary = viewModel.lastUpgradeSummary {
+                    Text(
+                        "Upgraded: \(summary.upgradedCount) · Skipped: \(summary.skippedCount)",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                }
+            }
+        }
+    }
+
+    // MARK: - Finding Sections
+
+    private func weakPasswordsSection(findings: [WeakPasswordFinding]) -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                Text("Weak Passwords", bundle: .module)
+                    .font(VaultTokens.Typography.headline)
+
+                ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
+                    if index > 0 {
+                        Divider()
+                    }
+                    let style = PasswordStrengthStyle(score: finding.score)
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(finding.cipherName)
+                                    .font(VaultTokens.Typography.body.weight(.medium))
+                                if let username = finding.username, !username.isEmpty {
+                                    Text(username)
+                                        .font(VaultTokens.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            StatusPillBadge(text: style.labelText, tint: style.color)
+                        }
+
+                        if !finding.reasons.isEmpty {
+                            HStack(spacing: VaultTokens.Spacing.xs) {
+                                ForEach(finding.reasons, id: \.self) { reason in
+                                    reason.labelText
+                                        .font(VaultTokens.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func reusedPasswordsSection(groups: [ReusedPasswordGroup]) -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                Text("Reused Passwords", bundle: .module)
+                    .font(VaultTokens.Typography.headline)
+
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    if index > 0 {
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        HStack {
+                            Text("Shared across \(group.count) items", bundle: .module)
+                                .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                                .foregroundStyle(VaultTokens.Colors.weak)
+                            Spacer()
+                        }
+
+                        Text(group.cipherNames.joined(separator: ", "))
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func insecureURLsSection(findings: [UnprotectedLoginFinding]) -> some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                Text("Insecure HTTP Websites", bundle: .module)
+                    .font(VaultTokens.Typography.headline)
+
+                ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
+                    if index > 0 {
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                        HStack {
+                            Text(finding.cipherName)
+                                .font(VaultTokens.Typography.body.weight(.medium))
+                            Spacer()
+                            if finding.missingTOTP {
+                                StatusPillBadge(
+                                    text: Text("No 2FA", bundle: .module),
+                                    tint: VaultTokens.Colors.fair
+                                )
+                            }
+                        }
+
+                        ForEach(finding.insecureHTTPURLs, id: \.self) { url in
+                            Text(url)
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(VaultTokens.Colors.fair)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

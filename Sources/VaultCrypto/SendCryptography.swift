@@ -1,0 +1,279 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+public enum SendCryptography {
+    private static let chunkSize = 64 * 1024
+    private static let fileHeaderSize = 1 + kCCBlockSizeAES128 + 32 // type (1) + IV (16) + MAC (32)
+
+    /// Derives a 64-byte Bitwarden Send content key via HKDF-SHA256 from a 16-byte Send secret.
+    public static func contentKey(secret: Data) throws -> SymmetricCryptoKey {
+        guard secret.count == 16 else { throw CryptoError.invalidKeyLength }
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: secret),
+            salt: Data("bitwarden-send".utf8),
+            info: Data("send".utf8),
+            outputByteCount: 64
+        )
+        var box = SecretBox(count: 64)
+        derived.withUnsafeBytes { source in
+            box.withUnsafeMutableBytes { destination in
+                destination.copyMemory(from: source)
+            }
+        }
+        return try SymmetricCryptoKey(combined: box)
+    }
+
+    /// Computes Bitwarden's Send password verifier:
+    /// `base64(PBKDF2-HMAC-SHA256(password, salt = secret, iterations = 100_000, length = 32))`.
+    public static func passwordVerifier(_ password: String, secret: Data) throws -> String {
+        guard secret.count == 16 else { throw CryptoError.invalidKeyLength }
+        var passwordBytes = Array(password.utf8)
+        defer { passwordBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        var verifier = SecretBox(count: 32)
+        try passwordBytes.withUnsafeBytes { pwBuf in
+            try secret.withUnsafeBytes { saltBuf in
+                try PBKDF2.deriveSHA256(
+                    password: pwBuf,
+                    salt: saltBuf,
+                    iterations: 100_000,
+                    into: &verifier
+                )
+            }
+        }
+        return verifier.withUnsafeBytes { Data($0).base64EncodedString() }
+    }
+
+    /// Streams `input` into `output` using Bitwarden's binary type-2 format:
+    /// `[0x02] || IV (16) || HMAC-SHA256(IV || ciphertext) (32) || AES-256-CBC-PKCS7(plaintext)`.
+    /// Uses key byte closures directly without copying key material to `Data`.
+    public static func writeEncryptedFile(
+        from input: FileHandle,
+        to output: FileHandle,
+        using key: SymmetricCryptoKey,
+        maximumBytes: Int
+    ) throws -> Int {
+        guard maximumBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
+
+        let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
+        var cryptor: CCCryptorRef?
+        let createStatus: CCCryptorStatus = key.withEncryptionBytes { encBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreate(
+                    CCOperation(kCCEncrypt),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionPKCS7Padding),
+                    encBytes.baseAddress, encBytes.count,
+                    ivBytes.baseAddress,
+                    &cryptor
+                )
+            }
+        }
+        guard createStatus == kCCSuccess, let cryptor else {
+            throw CryptoError.encryptionFailed
+        }
+        defer { CCCryptorRelease(cryptor) }
+
+        var authenticator = key.withAuthenticationBytes { macBytes in
+            HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+        }
+        authenticator.update(data: iv)
+
+        let startOffset = try output.offset()
+        var header = Data(capacity: fileHeaderSize)
+        header.append(UInt8(EncryptionType.aesCbc256_HmacSha256_B64.rawValue))
+        header.append(iv)
+        header.append(Data(count: 32))
+        try output.write(contentsOf: header)
+
+        var totalRead = 0
+        var outBuffer = Data(count: chunkSize + kCCBlockSizeAES128)
+
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
+                break
+            }
+            totalRead += chunk.count
+            guard totalRead <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+
+            let requiredCapacity = chunk.count + kCCBlockSizeAES128
+            if outBuffer.count < requiredCapacity {
+                outBuffer.count = requiredCapacity
+            }
+
+            var written = 0
+            let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { target in
+                chunk.withUnsafeBytes { source in
+                    CCCryptorUpdate(
+                        cryptor,
+                        source.baseAddress, source.count,
+                        target.baseAddress, requiredCapacity,
+                        &written
+                    )
+                }
+            }
+            guard status == kCCSuccess else { throw CryptoError.encryptionFailed }
+            if written > 0 {
+                let slice = outBuffer.prefix(written)
+                authenticator.update(data: slice)
+                try output.write(contentsOf: slice)
+            }
+        }
+
+        var finalBlock = Data(count: kCCBlockSizeAES128)
+        var finalWritten = 0
+        let finalStatus: CCCryptorStatus = finalBlock.withUnsafeMutableBytes { target in
+            CCCryptorFinal(cryptor, target.baseAddress, target.count, &finalWritten)
+        }
+        guard finalStatus == kCCSuccess else { throw CryptoError.encryptionFailed }
+        if finalWritten > 0 {
+            let slice = finalBlock.prefix(finalWritten)
+            authenticator.update(data: slice)
+            try output.write(contentsOf: slice)
+        }
+
+        let endOffset = try output.offset()
+        try output.seek(toOffset: startOffset + 1 + UInt64(kCCBlockSizeAES128))
+        try output.write(contentsOf: Data(authenticator.finalize()))
+        try output.seek(toOffset: endOffset)
+
+        return Int(endOffset - startOffset)
+    }
+
+    /// Streams and decrypts a Bitwarden binary type-2 file from `input` to `output`.
+    /// Verifies the HMAC-SHA256 tag over the full stream BEFORE decrypting or writing any plaintext.
+    /// Uses key byte closures directly without copying key material to `Data`.
+    public static func readDecryptedFile(
+        from input: FileHandle,
+        to output: FileHandle,
+        using key: SymmetricCryptoKey,
+        maximumBytes: Int
+    ) throws -> Int {
+        guard maximumBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
+
+        let startOffset = try input.offset()
+        guard let header = try input.read(upToCount: fileHeaderSize),
+              header.count == fileHeaderSize else {
+            throw CryptoError.invalidEncString
+        }
+
+        let typeByte = header[header.startIndex]
+        guard typeByte == UInt8(EncryptionType.aesCbc256_HmacSha256_B64.rawValue) else {
+            throw CryptoError.unsupportedEncStringType(Int(typeByte))
+        }
+
+        let ivStart = header.index(header.startIndex, offsetBy: 1)
+        let macStart = header.index(ivStart, offsetBy: kCCBlockSizeAES128)
+        let iv = Data(header[ivStart..<macStart])
+        let expectedMAC = Data(header[macStart..<header.endIndex])
+
+        // Pass 1: Verify HMAC-SHA256 across the entire ciphertext before emitting any plaintext.
+        var authenticator = key.withAuthenticationBytes { macBytes in
+            HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+        }
+        authenticator.update(data: iv)
+
+        let maxCiphertextBytes = maximumBytes + kCCBlockSizeAES128
+        var ciphertextLength = 0
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
+                break
+            }
+            ciphertextLength += chunk.count
+            guard ciphertextLength <= maxCiphertextBytes else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            authenticator.update(data: chunk)
+        }
+
+        guard ciphertextLength > 0, ciphertextLength.isMultiple(of: kCCBlockSizeAES128) else {
+            throw CryptoError.decryptionFailed
+        }
+
+        let computedMAC = authenticator.finalize()
+        let macValid: Bool = computedMAC.withUnsafeBytes { computedPtr in
+            expectedMAC.withUnsafeBytes { expectedPtr in
+                SecureBytes.constantTimeEqual(computedPtr, expectedPtr)
+            }
+        }
+        guard macValid else {
+            throw CryptoError.macMismatch
+        }
+
+        // Pass 2: Seek back to ciphertext start and stream AES-256-CBC decryption.
+        try input.seek(toOffset: startOffset + UInt64(fileHeaderSize))
+
+        var cryptor: CCCryptorRef?
+        let createStatus: CCCryptorStatus = key.withEncryptionBytes { encBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreate(
+                    CCOperation(kCCDecrypt),
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionPKCS7Padding),
+                    encBytes.baseAddress, encBytes.count,
+                    ivBytes.baseAddress,
+                    &cryptor
+                )
+            }
+        }
+        guard createStatus == kCCSuccess, let cryptor else {
+            throw CryptoError.decryptionFailed
+        }
+        defer { CCCryptorRelease(cryptor) }
+
+        var remaining = ciphertextLength
+        var totalWritten = 0
+        var outBuffer = Data(count: chunkSize + kCCBlockSizeAES128)
+        defer { outBuffer.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let toRead = min(chunkSize, remaining)
+            guard let chunk = try input.read(upToCount: toRead), !chunk.isEmpty else {
+                throw CryptoError.decryptionFailed
+            }
+            remaining -= chunk.count
+
+            let requiredCapacity = chunk.count + kCCBlockSizeAES128
+            if outBuffer.count < requiredCapacity {
+                outBuffer.count = requiredCapacity
+            }
+
+            var written = 0
+            let status: CCCryptorStatus = outBuffer.withUnsafeMutableBytes { target in
+                chunk.withUnsafeBytes { source in
+                    CCCryptorUpdate(
+                        cryptor,
+                        source.baseAddress, source.count,
+                        target.baseAddress, requiredCapacity,
+                        &written
+                    )
+                }
+            }
+            guard status == kCCSuccess else { throw CryptoError.decryptionFailed }
+            if written > 0 {
+                totalWritten += written
+                guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+                try output.write(contentsOf: outBuffer.prefix(written))
+            }
+        }
+
+        var finalBlock = Data(count: kCCBlockSizeAES128)
+        defer { finalBlock.withUnsafeMutableBytes(SecureBytes.erase) }
+        var finalWritten = 0
+        let finalStatus: CCCryptorStatus = finalBlock.withUnsafeMutableBytes { target in
+            CCCryptorFinal(cryptor, target.baseAddress, target.count, &finalWritten)
+        }
+        guard finalStatus == kCCSuccess else { throw CryptoError.decryptionFailed }
+        if finalWritten > 0 {
+            totalWritten += finalWritten
+            guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+            try output.write(contentsOf: finalBlock.prefix(finalWritten))
+        }
+
+        return totalWritten
+    }
+}

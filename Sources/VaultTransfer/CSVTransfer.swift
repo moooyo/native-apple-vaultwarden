@@ -1,0 +1,639 @@
+import Foundation
+import VaultProtocol
+
+/// RFC-4180 CSV parser/writer and importers/exporters for Bitwarden CSV,
+/// Apple Passwords CSV, and Chromium/Firefox browser CSV files.
+public enum CSVTransfer {
+    /// Canonical Bitwarden CSV column headers.
+    public static let bitwardenHeaders: [String] = [
+        "folder",
+        "favorite",
+        "type",
+        "name",
+        "notes",
+        "fields",
+        "reprompt",
+        "login_uri",
+        "login_username",
+        "login_password",
+        "login_totp",
+    ]
+
+    // MARK: - RFC-4180 Parser & Writer
+
+    /// Parses UTF-8 CSV data per RFC 4180 (handling UTF-8 BOM, CRLF/LF, quoted commas,
+    /// escaped `""` quotes, and embedded multiline fields).
+    public static func parseCSV(_ data: Data) throws -> [[String]] {
+        guard data.count <= TransferLimits.maxPayloadBytes else {
+            throw TransferError.fileTooLarge
+        }
+        let cleaned = TransferHelpers.strippingUTF8BOM(data)
+        guard let text = String(data: cleaned, encoding: .utf8) else {
+            throw TransferError.invalidFormat("CSV file is not valid UTF-8.")
+        }
+        return try parseCSVString(text)
+    }
+
+    /// Parses a CSV string per RFC 4180.
+    public static func parseCSVString(_ input: String) throws -> [[String]] {
+        // Also strip a Unicode BOM scalar if callers passed a String directly.
+        let source: Substring = input.hasPrefix("\u{FEFF}") ? input.dropFirst() : input[...]
+        guard !source.isEmpty else { return [] }
+
+        let scalars = Array(source.unicodeScalars)
+        let count = scalars.count
+        var index = 0
+
+        var rows: [[String]] = []
+        var currentRow: [String] = []
+        var fieldScalars: [Unicode.Scalar] = []
+        var inQuotes = false
+        var fieldStart = true
+        var sawFieldContent = false
+
+        func finishField() {
+            currentRow.append(String(String.UnicodeScalarView(fieldScalars)))
+            fieldScalars.removeAll(keepingCapacity: true)
+            fieldStart = true
+            sawFieldContent = false
+        }
+
+        func finishRow() {
+            finishField()
+            // Skip completely empty blank lines (single empty string).
+            if !(currentRow.count == 1 && currentRow[0].isEmpty) {
+                rows.append(currentRow)
+            }
+            currentRow.removeAll(keepingCapacity: true)
+        }
+
+        while index < count {
+            let scalar = scalars[index]
+
+            if inQuotes {
+                if scalar == "\"" {
+                    if index + 1 < count, scalars[index + 1] == "\"" {
+                        fieldScalars.append("\"")
+                        index += 2
+                    } else {
+                        inQuotes = false
+                        index += 1
+                        // After a closing quote, only delimiter, line break, or EOF is valid.
+                        if index < count {
+                            let next = scalars[index]
+                            if next != "," && next != "\r" && next != "\n" {
+                                throw TransferError.invalidFormat(
+                                    "Unexpected character after closing quote in CSV."
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    fieldScalars.append(scalar)
+                    index += 1
+                }
+            } else {
+                if scalar == "\"" && fieldStart {
+                    inQuotes = true
+                    fieldStart = false
+                    sawFieldContent = true
+                    index += 1
+                } else if scalar == "," {
+                    finishField()
+                    sawFieldContent = true
+                    index += 1
+                } else if scalar == "\r" {
+                    if index + 1 < count, scalars[index + 1] == "\n" {
+                        index += 2
+                    } else {
+                        index += 1
+                    }
+                    finishRow()
+                } else if scalar == "\n" {
+                    index += 1
+                    finishRow()
+                } else {
+                    fieldScalars.append(scalar)
+                    fieldStart = false
+                    sawFieldContent = true
+                    index += 1
+                }
+            }
+        }
+
+        if inQuotes {
+            throw TransferError.invalidFormat("Unterminated quoted field in CSV.")
+        }
+
+        if sawFieldContent || !currentRow.isEmpty {
+            finishRow()
+        }
+
+        return rows
+    }
+
+    /// Serializes rows to RFC-4180 CSV UTF-8 data.
+    ///
+    /// - Parameters:
+    ///   - rows: Table rows (including header row if desired).
+    ///   - lineEnding: Row delimiter (defaults to `\n`).
+    ///   - protectFormulas: When `true`, prefixes cells starting with spreadsheet formula
+    ///     triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) with `'`. Defaults to `false` so
+    ///     exported passwords and Bitwarden CSV roundtrips stay exact.
+    public static func encodeCSV(
+        _ rows: [[String]],
+        lineEnding: String = "\n",
+        protectFormulas: Bool = false
+    ) -> Data {
+        let lines = rows.map { row in
+            row.map { cell in
+                encodeField(cell, protectFormulas: protectFormulas)
+            }.joined(separator: ",")
+        }
+        let text = lines.isEmpty ? "" : lines.joined(separator: lineEnding) + lineEnding
+        return Data(text.utf8)
+    }
+
+    // MARK: - Bitwarden CSV Export
+
+    /// Exports non-trashed login and secure-note ciphers to Bitwarden CSV format.
+    public static func exportBitwardenCSV(
+        ciphers: [PlaintextCipher],
+        folders: [PlaintextFolder],
+        protectFormulas: Bool = false
+    ) throws -> TransferExportPayload {
+        let folderNameByID = Dictionary(
+            folders.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var excludedTrashCount = 0
+        var excludedAttachmentsCount = 0
+        var rows: [[String]] = [bitwardenHeaders]
+
+        for cipher in ciphers {
+            if cipher.deletedDate != nil {
+                excludedTrashCount += 1
+                continue
+            }
+            excludedAttachmentsCount += cipher.attachments.count
+
+            let typeString: String
+            switch cipher.type {
+            case .login:
+                typeString = "login"
+            case .secureNote:
+                typeString = "note"
+            case .card, .identity, .sshKey:
+                // Bitwarden CSV only represents login and secure note items.
+                continue
+            }
+
+            let folderName = cipher.folderID.flatMap { folderNameByID[$0] } ?? ""
+            let favorite = cipher.favorite ? "1" : ""
+            let reprompt = cipher.reprompt > 0 ? String(cipher.reprompt) : ""
+            let notes = cipher.notes ?? ""
+            let fields = formatCustomFields(cipher.fields)
+
+            let loginUris: String
+            let loginUsername: String
+            let loginPassword: String
+            let loginTotp: String
+            if cipher.type == .login, let login = cipher.login {
+                loginUris = login.uris.map(\.uri).joined(separator: ",")
+                loginUsername = login.username ?? ""
+                loginPassword = login.password ?? ""
+                loginTotp = login.totp ?? ""
+            } else {
+                loginUris = ""
+                loginUsername = ""
+                loginPassword = ""
+                loginTotp = ""
+            }
+
+            rows.append([
+                folderName,
+                favorite,
+                typeString,
+                cipher.name,
+                notes,
+                fields,
+                reprompt,
+                loginUris,
+                loginUsername,
+                loginPassword,
+                loginTotp,
+            ])
+        }
+
+        let encoded = encodeCSV(rows, protectFormulas: protectFormulas)
+        guard encoded.count <= TransferLimits.maxPayloadBytes else {
+            throw TransferError.fileTooLarge
+        }
+
+        return TransferExportPayload(
+            data: encoded,
+            suggestedFileExtension: "csv",
+            isEncrypted: false,
+            excludedAttachmentsCount: excludedAttachmentsCount,
+            excludedTrashCount: excludedTrashCount
+        )
+    }
+
+    // MARK: - Bitwarden CSV Import
+
+    /// Imports a Bitwarden CSV export (`folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp`).
+    public static func importBitwardenCSV(
+        _ data: Data,
+        destinationFolderID: String? = nil
+    ) throws -> TransferImportResult {
+        let rows = try parseCSV(data)
+        guard let headerRow = rows.first, !headerRow.isEmpty else {
+            throw TransferError.emptyImport
+        }
+
+        let columns = headerIndexMap(headerRow)
+        guard columns["name"] != nil,
+              columns["type"] != nil
+                || columns["login_username"] != nil
+                || columns["login_password"] != nil
+                || columns["login_uri"] != nil
+                || columns["folder"] != nil else {
+            throw TransferError.invalidFormat(
+                "CSV header does not match Bitwarden CSV schema."
+            )
+        }
+
+        var folders: [PlaintextFolder] = []
+        var folderIDByName: [String: String] = [:]
+        var ciphers: [PlaintextCipher] = []
+        var skippedCount = 0
+        var warnings: [String] = []
+
+        for (rowOffset, row) in rows.dropFirst().enumerated() {
+            let lineNumber = rowOffset + 2
+            let folderName = TransferHelpers.nonEmptyTrimmed(cell(row, columns["folder"]))
+            let favoriteRaw = TransferHelpers.nonEmptyTrimmed(cell(row, columns["favorite"]))
+            let typeRaw = TransferHelpers.nonEmptyTrimmed(cell(row, columns["type"]))?.lowercased()
+            let nameRaw = TransferHelpers.nonEmptyTrimmed(cell(row, columns["name"]))
+            let notes = TransferHelpers.nonEmpty(cell(row, columns["notes"]))
+            let fieldsRaw = cell(row, columns["fields"])
+            let repromptRaw = TransferHelpers.nonEmptyTrimmed(cell(row, columns["reprompt"]))
+            let urisRaw = cell(row, columns["login_uri"])
+            let username = TransferHelpers.nonEmpty(cell(row, columns["login_username"]))
+            let password = TransferHelpers.nonEmpty(cell(row, columns["login_password"]))
+            let totp = TransferHelpers.nonEmptyTrimmed(cell(row, columns["login_totp"]))
+
+            let uris = parseBitwardenUris(urisRaw)
+            let customFields = parseCustomFields(fieldsRaw)
+
+            if nameRaw == nil && notes == nil && username == nil && password == nil && uris.isEmpty && totp == nil && customFields.isEmpty {
+                skippedCount += 1
+                continue
+            }
+
+            let cipherType: CipherType
+            switch typeRaw {
+            case nil, "", "login":
+                cipherType = .login
+            case "note", "securenote", "secure_note":
+                cipherType = .secureNote
+            default:
+                skippedCount += 1
+                warnings.append("Row \(lineNumber): skipped unsupported Bitwarden CSV type '\(typeRaw ?? "")'.")
+                continue
+            }
+
+            let folderID: String?
+            if let folderName {
+                if let existingID = folderIDByName[folderName] {
+                    folderID = existingID
+                } else {
+                    let newID = UUID().uuidString.lowercased()
+                    folderIDByName[folderName] = newID
+                    folders.append(PlaintextFolder(id: newID, name: folderName))
+                    folderID = newID
+                }
+            } else {
+                folderID = nil
+            }
+
+            let name = nameRaw ?? fallbackItemName(url: uris.first?.uri, username: username)
+            let favorite = parseBitwardenBool(favoriteRaw)
+            let reprompt = parseBitwardenReprompt(repromptRaw)
+
+            let cipher: PlaintextCipher
+            if cipherType == .secureNote {
+                cipher = PlaintextCipher(
+                    type: .secureNote,
+                    name: name,
+                    notes: notes,
+                    folderID: folderID,
+                    favorite: favorite,
+                    reprompt: reprompt,
+                    secureNote: PlaintextSecureNote(type: .generic),
+                    fields: customFields
+                )
+            } else {
+                cipher = PlaintextCipher(
+                    type: .login,
+                    name: name,
+                    notes: notes,
+                    folderID: folderID,
+                    favorite: favorite,
+                    reprompt: reprompt,
+                    login: PlaintextLogin(
+                        username: username,
+                        password: password,
+                        totp: totp,
+                        uris: uris
+                    ),
+                    fields: customFields
+                )
+            }
+
+            ciphers.append(cipher)
+        }
+
+        if ciphers.isEmpty {
+            throw TransferError.emptyImport
+        }
+
+        TransferHelpers.applyDestinationFolder(
+            destinationFolderID,
+            folders: &folders,
+            ciphers: &ciphers
+        )
+
+        return TransferImportResult(
+            folders: folders,
+            ciphers: ciphers,
+            skippedCount: skippedCount,
+            warnings: warnings
+        )
+    }
+
+    // MARK: - Apple Passwords CSV Import
+
+    /// Imports an Apple Passwords / Safari CSV export (`Title,URL,Username,Password,Notes,OTPAuth`).
+    public static func importApplePasswordsCSV(
+        _ data: Data,
+        destinationFolderID: String? = nil
+    ) throws -> TransferImportResult {
+        let rows = try parseCSV(data)
+        guard let headerRow = rows.first, !headerRow.isEmpty else {
+            throw TransferError.emptyImport
+        }
+
+        let columns = headerIndexMap(headerRow)
+        guard columns["title"] != nil,
+              columns["url"] != nil,
+              columns["username"] != nil,
+              columns["password"] != nil else {
+            throw TransferError.invalidFormat(
+                "CSV header does not match Apple Passwords schema (expected Title,URL,Username,Password,Notes,OTPAuth)."
+            )
+        }
+
+        var folders: [PlaintextFolder] = []
+        var ciphers: [PlaintextCipher] = []
+        var skippedCount = 0
+
+        for row in rows.dropFirst() {
+            let title = TransferHelpers.nonEmptyTrimmed(cell(row, columns["title"]))
+            let url = TransferHelpers.nonEmptyTrimmed(cell(row, columns["url"]))
+            let username = TransferHelpers.nonEmpty(cell(row, columns["username"]))
+            let password = TransferHelpers.nonEmpty(cell(row, columns["password"]))
+            let notes = TransferHelpers.nonEmpty(cell(row, columns["notes"]))
+            let otpAuth = TransferHelpers.nonEmptyTrimmed(cell(row, columns["otpauth"]))
+
+            if title == nil && url == nil && username == nil && password == nil && notes == nil && otpAuth == nil {
+                skippedCount += 1
+                continue
+            }
+
+            let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
+            let name = title ?? fallbackItemName(url: url, username: username)
+
+            ciphers.append(
+                PlaintextCipher(
+                    type: .login,
+                    name: name,
+                    notes: notes,
+                    login: PlaintextLogin(
+                        username: username,
+                        password: password,
+                        totp: otpAuth,
+                        uris: uris
+                    )
+                )
+            )
+        }
+
+        if ciphers.isEmpty {
+            throw TransferError.emptyImport
+        }
+
+        TransferHelpers.applyDestinationFolder(
+            destinationFolderID,
+            folders: &folders,
+            ciphers: &ciphers
+        )
+
+        return TransferImportResult(
+            folders: folders,
+            ciphers: ciphers,
+            skippedCount: skippedCount,
+            warnings: []
+        )
+    }
+
+    // MARK: - Chromium / Firefox Browser CSV Import
+
+    /// Imports a Chromium (`name,url,username,password,note`) or Firefox
+    /// (`url,username,password,...`) browser password CSV export.
+    public static func importBrowserCSV(
+        _ data: Data,
+        destinationFolderID: String? = nil
+    ) throws -> TransferImportResult {
+        let rows = try parseCSV(data)
+        guard let headerRow = rows.first, !headerRow.isEmpty else {
+            throw TransferError.emptyImport
+        }
+
+        let columns = headerIndexMap(headerRow)
+        guard columns["url"] != nil,
+              columns["username"] != nil,
+              columns["password"] != nil else {
+            throw TransferError.invalidFormat(
+                "CSV header does not match Chromium or Firefox browser CSV schema."
+            )
+        }
+
+        let noteIndex = columns["note"] ?? columns["notes"]
+
+        var folders: [PlaintextFolder] = []
+        var ciphers: [PlaintextCipher] = []
+        var skippedCount = 0
+
+        for row in rows.dropFirst() {
+            let rawName = TransferHelpers.nonEmptyTrimmed(cell(row, columns["name"]))
+            let url = TransferHelpers.nonEmptyTrimmed(cell(row, columns["url"]))
+            let username = TransferHelpers.nonEmpty(cell(row, columns["username"]))
+            let password = TransferHelpers.nonEmpty(cell(row, columns["password"]))
+            let notes = TransferHelpers.nonEmpty(cell(row, noteIndex))
+
+            if rawName == nil && url == nil && username == nil && password == nil && notes == nil {
+                skippedCount += 1
+                continue
+            }
+
+            // Skip internal Firefox Sync synthetic entry if present.
+            if let url, url.caseInsensitiveCompare("chrome://FirefoxAccounts") == .orderedSame {
+                skippedCount += 1
+                continue
+            }
+
+            let uris = url.map { [PlaintextUri(uri: $0)] } ?? []
+            let name = rawName ?? fallbackItemName(url: url, username: username)
+
+            ciphers.append(
+                PlaintextCipher(
+                    type: .login,
+                    name: name,
+                    notes: notes,
+                    login: PlaintextLogin(
+                        username: username,
+                        password: password,
+                        uris: uris
+                    )
+                )
+            )
+        }
+
+        if ciphers.isEmpty {
+            throw TransferError.emptyImport
+        }
+
+        TransferHelpers.applyDestinationFolder(
+            destinationFolderID,
+            folders: &folders,
+            ciphers: &ciphers
+        )
+
+        return TransferImportResult(
+            folders: folders,
+            ciphers: ciphers,
+            skippedCount: skippedCount,
+            warnings: []
+        )
+    }
+
+    // MARK: - Helpers
+
+    private static func encodeField(_ rawValue: String, protectFormulas: Bool) -> String {
+        var value = rawValue
+        if protectFormulas, let first = value.first, isFormulaPrefix(first) {
+            value = "'" + value
+        }
+        let needsQuoting = value.contains { ch in
+            ch == "," || ch == "\"" || ch == "\n" || ch == "\r"
+        }
+        guard needsQuoting else { return value }
+        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+        return "\"\(escaped)\""
+    }
+
+    private static func isFormulaPrefix(_ character: Character) -> Bool {
+        character == "=" || character == "+" || character == "-"
+            || character == "@" || character == "\t" || character == "\r"
+    }
+
+    private static func headerIndexMap(_ headerRow: [String]) -> [String: Int] {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(headerRow.count)
+        for (index, rawHeader) in headerRow.enumerated() {
+            let key = rawHeader.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !key.isEmpty && map[key] == nil {
+                map[key] = index
+            }
+        }
+        return map
+    }
+
+    private static func cell(_ row: [String], _ index: Int?) -> String? {
+        guard let index, index >= 0, index < row.count else { return nil }
+        return row[index]
+    }
+
+    private static func parseBitwardenBool(_ raw: String?) -> Bool {
+        guard let raw = raw?.lowercased() else { return false }
+        return raw == "1" || raw == "true" || raw == "yes"
+    }
+
+    private static func parseBitwardenReprompt(_ raw: String?) -> Int {
+        guard let raw else { return 0 }
+        if let intValue = Int(raw) {
+            return max(0, intValue)
+        }
+        return raw.lowercased() == "true" ? 1 : 0
+    }
+
+    private static func parseBitwardenUris(_ raw: String?) -> [PlaintextUri] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw
+            .split(separator: ",", omittingEmptySubsequences: true)
+            .compactMap { segment in
+                TransferHelpers.nonEmptyTrimmed(String(segment)).map { PlaintextUri(uri: $0) }
+            }
+    }
+
+    private static func formatCustomFields(_ fields: [PlaintextField]) -> String {
+        fields
+            .compactMap { field -> String? in
+                let name = field.name ?? ""
+                let value = field.value ?? ""
+                if name.isEmpty && value.isEmpty { return nil }
+                return "\(name): \(value)"
+            }
+            .joined(separator: "\n")
+    }
+
+    private static func parseCustomFields(_ raw: String?) -> [PlaintextField] {
+        guard let raw, !raw.isEmpty else { return [] }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        return normalized
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .compactMap { line -> PlaintextField? in
+                let lineString = String(line)
+                guard let colonIndex = lineString.firstIndex(of: ":") else {
+                    guard let trimmed = TransferHelpers.nonEmptyTrimmed(lineString) else { return nil }
+                    return PlaintextField(type: .text, name: trimmed, value: "")
+                }
+                let name = String(lineString[..<colonIndex]).trimmingCharacters(in: .whitespaces)
+                var valueSlice = lineString[lineString.index(after: colonIndex)...]
+                if valueSlice.first == " " {
+                    valueSlice = valueSlice.dropFirst()
+                }
+                let value = String(valueSlice)
+                if name.isEmpty && value.isEmpty { return nil }
+                return PlaintextField(type: .text, name: name.isEmpty ? nil : name, value: value)
+            }
+    }
+
+    private static func fallbackItemName(url: String?, username: String?) -> String {
+        if let url {
+            if let host = URL(string: url)?.host, !host.isEmpty {
+                return host
+            }
+            if let host = URL(string: "https://\(url)")?.host, !host.isEmpty {
+                return host
+            }
+            return url
+        }
+        if let username = TransferHelpers.nonEmptyTrimmed(username) {
+            return username
+        }
+        return "Untitled"
+    }
+}

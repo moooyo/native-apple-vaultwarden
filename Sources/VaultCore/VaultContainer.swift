@@ -1,0 +1,383 @@
+import Foundation
+import SSHAgentCore
+import VaultCrypto
+import VaultKeyring
+import VaultNetwork
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+import VaultSync
+
+/// Default SSH approval prompter that denies all requests when no interactive UI prompter is supplied.
+public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter {
+    public init() {}
+
+    public func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+        _ = request
+        return .denied
+    }
+}
+
+/// Static runtime configuration for `VaultContainer`.
+public struct VaultContainerConfiguration: Sendable {
+    public let runtimeProfile: CoreRuntimeProfile
+    public let deviceMetadata: DeviceMetadata
+    public let pinnedSPKISHA256: Set<Data>
+    public let allowLoopbackHTTPPort: Int?
+    public let sshAgentSocketPath: String
+    public let sshAgentCompatSocketPath: String?
+    public let autoFillAccessMode: AutoFillAccessMode
+    public let autoFillLeaseLifetime: TimeInterval?
+    public let maximumSendFileBytes: Int
+    public let generatorHistoryLimit: Int
+
+    public init(
+        runtimeProfile: CoreRuntimeProfile = .local,
+        deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
+        pinnedSPKISHA256: Set<Data> = [],
+        allowLoopbackHTTPPort: Int? = nil,
+        sshAgentSocketPath: String = VaultContainerConfiguration.defaultSSHAgentSocketPath(),
+        sshAgentCompatSocketPath: String? = nil,
+        autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
+        autoFillLeaseLifetime: TimeInterval? = 3600,
+        maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
+        generatorHistoryLimit: Int = 100
+    ) {
+        self.runtimeProfile = runtimeProfile
+        self.deviceMetadata = deviceMetadata
+        self.pinnedSPKISHA256 = pinnedSPKISHA256
+        self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
+        self.sshAgentSocketPath = sshAgentSocketPath
+        self.sshAgentCompatSocketPath = sshAgentCompatSocketPath
+        self.autoFillAccessMode = autoFillAccessMode
+        self.autoFillLeaseLifetime = autoFillLeaseLifetime
+        self.maximumSendFileBytes = maximumSendFileBytes
+        self.generatorHistoryLimit = max(1, generatorHistoryLimit)
+    }
+
+    public static func defaultDeviceMetadata() -> DeviceMetadata {
+        #if os(iOS)
+        return DeviceMetadata(
+            type: DeviceMetadata.DeviceType.iOS,
+            identifier: UUID().uuidString.lowercased(),
+            name: "OpenVault iOS"
+        )
+        #else
+        return DeviceMetadata(
+            type: DeviceMetadata.DeviceType.macOSDesktop,
+            identifier: UUID().uuidString.lowercased(),
+            name: "OpenVault macOS"
+        )
+        #endif
+    }
+
+    public static func defaultSSHAgentSocketPath() -> String {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-ssh-agent.sock")
+            .path
+    }
+}
+
+/// Factory closure for constructing `BitwardenAPIClient` instances for validated server environments.
+public typealias VaultAPIClientFactory = @Sendable (
+    _ environment: ServerEnvironment,
+    _ authMiddleware: AuthMiddleware
+) -> BitwardenAPIClient
+
+/// Core domain actor composing cryptographic keyring, SQLCipher storage, security bridge,
+/// Bitwarden/Vaultwarden REST networking, synchronization, transfer, audit, and SSH agent services.
+///
+/// Conforms to `VaultCoreServicing` for both direct in-process consumption (iOS, unit tests)
+/// and XPC RPC dispatch (`OpenVaultCore.xpc` on macOS).
+public actor VaultContainer: VaultCoreServicing {
+    // MARK: - Injected Dependencies
+
+    let database: VaultDatabase
+    let keyring: VaultKeyring
+    let keychain: KeychainBridge
+    let autoFillLease: LockFreeAutoFillLease
+    let passkeyHandoff: PasskeyRegistrationHandoff?
+    let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
+    let identityPublisher: any CredentialIdentityPublishing
+    let sshApprovalPrompter: any SSHApprovalPrompter
+    let authMiddleware: AuthMiddleware
+    let mutationCoordinator: VaultMutationCoordinator
+    let configuration: VaultContainerConfiguration
+    let apiClientFactory: VaultAPIClientFactory
+    let now: @Sendable () -> Date
+
+    // MARK: - Actor State
+
+    var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
+    var sessionLeases: [String: AccountSessionLease] = [:]
+    var apiClients: [String: (environment: ServerEnvironment, client: BitwardenAPIClient)] = [:]
+    var syncEngines: [String: (environment: ServerEnvironment, engine: SyncEngine)] = [:]
+
+    /// In-memory UI-safe summary cache (`VaultScope.all`) per unlocked account.
+    /// Strictly cleared on lock, sign-out, and mutated/invalidated via generation tokens.
+    var summaryCache: [String: [CipherSummary]] = [:]
+    var summaryCacheGenerations: [String: UInt64] = [:]
+
+    /// Embedded SSH agent server state.
+    var sshAgentServer: SSHAgentServer?
+    var sshAgentEnabled: Bool = false
+    var sshAgentUseBitwardenCompatPath: Bool = false
+
+    // MARK: - Initialization
+
+    public init(
+        database: VaultDatabase,
+        keyring: VaultKeyring = VaultKeyring(),
+        keychain: KeychainBridge,
+        autoFillLease: LockFreeAutoFillLease? = nil,
+        passkeyHandoff: PasskeyRegistrationHandoff? = nil,
+        localBiometricWrapper: (any LocalBiometricKeyWrapping)? = nil,
+        identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
+        sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
+        authMiddleware: AuthMiddleware = AuthMiddleware(),
+        mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
+        configuration: VaultContainerConfiguration = VaultContainerConfiguration(),
+        apiClientFactory: VaultAPIClientFactory? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.database = database
+        self.keyring = keyring
+        self.keychain = keychain
+        self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
+        self.passkeyHandoff = passkeyHandoff
+        self.localBiometricWrapper = localBiometricWrapper
+        self.identityPublisher = identityPublisher
+        self.sshApprovalPrompter = sshApprovalPrompter
+        self.authMiddleware = authMiddleware
+        self.mutationCoordinator = mutationCoordinator
+        self.configuration = configuration
+        self.apiClientFactory = apiClientFactory ?? { environment, auth in
+            BitwardenAPIClient(
+                environment: environment,
+                transport: HTTPTransport(pinnedSPKISHA256: environment.pinnedSPKISHA256),
+                authMiddleware: auth
+            )
+        }
+        self.now = now
+    }
+
+    deinit {
+        for continuation in eventContinuations.values {
+            continuation.finish()
+        }
+    }
+
+    // MARK: - Event Stream
+
+    public func events() async -> AsyncStream<VaultSessionEvent> {
+        let subscriberID = UUID()
+        let (stream, continuation) = AsyncStream<VaultSessionEvent>.makeStream()
+        eventContinuations[subscriberID] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { [weak self] in
+                await self?.removeEventSubscriber(id: subscriberID)
+            }
+        }
+        return stream
+    }
+
+    private func removeEventSubscriber(id: UUID) {
+        eventContinuations.removeValue(forKey: id)
+    }
+
+    func emit(_ event: VaultSessionEvent) {
+        for continuation in eventContinuations.values {
+            continuation.yield(event)
+        }
+    }
+
+    // MARK: - Summary Cache Management
+
+    func invalidateSummaryCache(accountID: String) {
+        summaryCache.removeValue(forKey: accountID)
+        summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+    }
+
+    func clearAllSummaryCaches() {
+        let keys = Set(summaryCache.keys).union(summaryCacheGenerations.keys)
+        summaryCache.removeAll(keepingCapacity: false)
+        for accountID in keys {
+            summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+        }
+    }
+
+    /// Inspection helper verifying whether `summaryCache` currently holds entries for `accountID`.
+    package func hasCachedSummaries(accountID: String) -> Bool {
+        summaryCache[accountID] != nil
+    }
+
+    // MARK: - Background Lifecycle
+
+    public func suspendForBackground() async throws {
+        do {
+            try await database.suspendAndClose()
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public func resumeFromBackground(passphrase: Data) async throws {
+        do {
+            try await database.reopen(passphrase: passphrase)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - Shared Account & Client Resolution Helpers
+
+    func makeServerEnvironment(
+        serverURL: String,
+        identityURL: String? = nil,
+        apiURL: String? = nil
+    ) throws -> ServerEnvironment {
+        let trimmedBase = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty, let base = URL(string: trimmedBase) else {
+            throw VaultCoreError.invalidInput("Invalid server URL.")
+        }
+
+        let parsedIdentity: URL?
+        if let rawIdentity = identityURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawIdentity.isEmpty {
+            guard let url = URL(string: rawIdentity) else {
+                throw VaultCoreError.invalidInput("Invalid identity URL.")
+            }
+            parsedIdentity = url
+        } else {
+            parsedIdentity = nil
+        }
+
+        let parsedAPI: URL?
+        if let rawAPI = apiURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAPI.isEmpty {
+            guard let url = URL(string: rawAPI) else {
+                throw VaultCoreError.invalidInput("Invalid API URL.")
+            }
+            parsedAPI = url
+        } else {
+            parsedAPI = nil
+        }
+
+        do {
+            return try ServerEnvironment(
+                baseURL: base,
+                identityURL: parsedIdentity,
+                apiURL: parsedAPI,
+                notificationsURL: nil,
+                iconsURL: nil,
+                pinnedSPKISHA256: configuration.pinnedSPKISHA256,
+                allowLoopbackHTTPPort: configuration.allowLoopbackHTTPPort
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    func serverEnvironment(for accountRow: AccountRow) throws -> ServerEnvironment {
+        guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
+            throw VaultCoreError.invalidInput("Account is missing a server URL.")
+        }
+        return try makeServerEnvironment(
+            serverURL: serverURL,
+            identityURL: accountRow.identityURL,
+            apiURL: accountRow.apiURL
+        )
+    }
+
+    func apiClient(for accountID: String) async throws -> BitwardenAPIClient {
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let environment = try serverEnvironment(for: accountRow)
+
+        if let cached = apiClients[accountID], cached.environment == environment {
+            return cached.client
+        }
+
+        let client = apiClientFactory(environment, authMiddleware)
+        await wireRefreshHandler(on: client)
+        apiClients[accountID] = (environment, client)
+        syncEngines.removeValue(forKey: accountID)
+        return client
+    }
+
+    func syncEngine(for accountID: String) async throws -> SyncEngine {
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let environment = try serverEnvironment(for: accountRow)
+
+        if let cached = syncEngines[accountID], cached.environment == environment {
+            return cached.engine
+        }
+
+        let client = try await apiClient(for: accountID)
+        let engine = SyncEngine(
+            api: client,
+            database: database,
+            keyring: keyring,
+            mutationCoordinator: mutationCoordinator,
+            identityPublisher: identityPublisher,
+            now: now
+        )
+        syncEngines[accountID] = (environment, engine)
+        return engine
+    }
+
+    func wireRefreshHandler(on client: BitwardenAPIClient) async {
+        await client.setRefreshHandler { [weak self] refreshedAccountID, lease in
+            guard let self else {
+                throw NetworkingError.accessTokenUnavailable
+            }
+            return try await self.refreshAccessGrant(accountID: refreshedAccountID, lease: lease)
+        }
+    }
+
+    func requireAccountRow(accountID: String) async throws -> AccountRow {
+        do {
+            guard let row = try await database.account(id: accountID) else {
+                throw VaultCoreError.accountNotFound
+            }
+            return row
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    func requireSessionRow(accountID: String) async throws -> AccountSessionRow {
+        do {
+            guard let row = try await database.session(accountID: accountID) else {
+                throw VaultCoreError.notAuthenticated
+            }
+            return row
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    func requireUnlocked(accountID: String) async throws {
+        guard await keyring.isUnlocked(accountID: accountID) else {
+            throw VaultCoreError.locked
+        }
+    }
+
+    func activeLease(for accountID: String) async throws -> AccountSessionLease {
+        if let existing = sessionLeases[accountID] {
+            return existing
+        }
+        let session = try await requireSessionRow(accountID: accountID)
+        let generation = await keyring.generation(for: accountID) ?? 0
+        let lease = AccountSessionLease(
+            accountID: accountID,
+            sessionID: session.sessionID,
+            generation: generation,
+            issuedAt: now()
+        )
+        sessionLeases[accountID] = lease
+        await authMiddleware.registerLease(accountID: accountID, lease: lease)
+        return lease
+    }
+}

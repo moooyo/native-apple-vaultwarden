@@ -1,0 +1,236 @@
+import Foundation
+import Testing
+import VaultProtocol
+@testable import VaultTransfer
+
+@Suite("CSV Transfer and RFC-4180 Edge Cases")
+struct CSVTransferTests {
+    @Test("RFC-4180 parser handles quoted commas, multiline notes, escaped quotes, CRLF, and UTF-8 BOM")
+    func rfc4180EdgeCases() throws {
+        let csvText = [
+            "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp",
+            #""Work, Corp",1,login,"Acme ""Primary"" Portal","Line 1\#r\#nLine 2, with ""quotes""","Region: us-east-1\#nTeam: Core, Ops",1,"https://acme.test,https://sso.acme.test",alice@acme.test,"p@ss""word,1",JBSWY3DPEHPK3PXP"#,
+            #"Personal,,note,Recovery Note,"Multi-line\#nnote body","",0,,,,"#,
+        ].joined(separator: "\r\n") + "\r\n"
+        var bomData = Data([0xEF, 0xBB, 0xBF])
+        bomData.append(Data(csvText.utf8))
+
+        let result = try TransferEngine.importData(bomData, format: .bitwardenCSV)
+
+        #expect(result.folders.count == 2)
+        #expect(result.folders.map(\.name) == ["Work, Corp", "Personal"])
+        #expect(result.ciphers.count == 2)
+
+        let login = result.ciphers[0]
+        #expect(login.type == .login)
+        #expect(login.name == #"Acme "Primary" Portal"#)
+        #expect(login.favorite == true)
+        #expect(login.reprompt == 1)
+        #expect(login.folderID == result.folders[0].id)
+        #expect(login.notes == "Line 1\r\nLine 2, with \"quotes\"")
+        #expect(login.login?.username == "alice@acme.test")
+        #expect(login.login?.password == #"p@ss"word,1"#)
+        #expect(login.login?.totp == "JBSWY3DPEHPK3PXP")
+        #expect(login.login?.uris.map(\.uri) == ["https://acme.test", "https://sso.acme.test"])
+        #expect(login.fields == [
+            PlaintextField(type: .text, name: "Region", value: "us-east-1"),
+            PlaintextField(type: .text, name: "Team", value: "Core, Ops"),
+        ])
+
+        let note = result.ciphers[1]
+        #expect(note.type == .secureNote)
+        #expect(note.name == "Recovery Note")
+        #expect(note.folderID == result.folders[1].id)
+        #expect(note.notes == "Multi-line\nnote body")
+        #expect(note.secureNote == PlaintextSecureNote(type: .generic))
+    }
+
+    @Test("Malformed CSV quotes are rejected")
+    func malformedCSVRejection() {
+        let unterminated = Data("name,url\n\"unterminated,https://example.com".utf8)
+        do {
+            _ = try CSVTransfer.parseCSV(unterminated)
+            Issue.record("Expected invalidFormat for unterminated quoted field")
+        } catch let error as TransferError {
+            if case .invalidFormat = error {
+                // expected
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected non-TransferError: \(error)")
+        }
+
+        let trailingGarbage = Data("name,url\n\"quoted\"extra,https://example.com".utf8)
+        do {
+            _ = try CSVTransfer.parseCSV(trailingGarbage)
+            Issue.record("Expected invalidFormat for characters after closing quote")
+        } catch let error as TransferError {
+            if case .invalidFormat = error {
+                // expected
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected non-TransferError: \(error)")
+        }
+    }
+
+    @Test("Bitwarden CSV export preserves schema, roundtrips, excludes trash, and supports formula protection")
+    func bitwardenCSVExportRoundtrip() throws {
+        let folders = [PlaintextFolder(id: "f-1", name: "Engineering")]
+        let ciphers: [PlaintextCipher] = [
+            PlaintextCipher(
+                type: .login,
+                name: "CI Runner",
+                notes: "Line A\nLine B",
+                folderID: "f-1",
+                favorite: true,
+                reprompt: 1,
+                login: PlaintextLogin(
+                    username: "ci-bot",
+                    password: "=SUM(1,2)!Secret",
+                    totp: "JBSWY3DPEHPK3PXP",
+                    uris: [
+                        PlaintextUri(uri: "https://ci.example.com"),
+                        PlaintextUri(uri: "https://build.example.com"),
+                    ]
+                ),
+                fields: [PlaintextField(type: .text, name: "Env", value: "prod")],
+                attachments: [PlaintextAttachment(id: "a1", fileName: "key.pem")]
+            ),
+            PlaintextCipher(
+                type: .secureNote,
+                name: "DNS Checklist",
+                notes: "Check SPF, DKIM, and \"DMARC\"",
+                secureNote: PlaintextSecureNote(type: .generic)
+            ),
+            PlaintextCipher(
+                type: .card,
+                name: "Ignored Card",
+                card: PlaintextCard(number: "4111111111111111")
+            ),
+            PlaintextCipher(
+                type: .login,
+                name: "Trashed Login",
+                login: PlaintextLogin(username: "old", password: "old"),
+                deletedDate: Date()
+            ),
+        ]
+
+        let exported = try TransferEngine.exportVault(
+            ciphers: ciphers,
+            folders: folders,
+            format: .bitwardenCSV
+        )
+        #expect(exported.suggestedFileExtension == "csv")
+        #expect(exported.isEncrypted == false)
+        #expect(exported.excludedTrashCount == 1)
+        #expect(exported.excludedAttachmentsCount == 1)
+
+        let rawText = try #require(String(data: exported.data, encoding: .utf8))
+        #expect(rawText.hasPrefix("folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n"))
+
+        let reimported = try TransferEngine.importData(exported.data, format: .bitwardenCSV)
+        #expect(reimported.folders.map(\.name) == ["Engineering"])
+        #expect(reimported.ciphers.count == 2)
+        #expect(reimported.ciphers[0].name == "CI Runner")
+        #expect(reimported.ciphers[0].login?.password == "=SUM(1,2)!Secret")
+        #expect(reimported.ciphers[0].login?.uris.map(\.uri) == ["https://ci.example.com", "https://build.example.com"])
+        #expect(reimported.ciphers[0].fields == [PlaintextField(type: .text, name: "Env", value: "prod")])
+        #expect(reimported.ciphers[1].type == .secureNote)
+        #expect(reimported.ciphers[1].notes == #"Check SPF, DKIM, and "DMARC""#)
+
+        // Formula injection protection mode prefixes spreadsheet triggers with apostrophe
+        let protectedExport = try CSVTransfer.exportBitwardenCSV(
+            ciphers: ciphers,
+            folders: folders,
+            protectFormulas: true
+        )
+        let protectedRows = try CSVTransfer.parseCSV(protectedExport.data)
+        #expect(protectedRows[1][9] == "'=SUM(1,2)!Secret")
+    }
+
+    @Test("Apple Passwords CSV import maps Title, URL, Username, Password, Notes, OTPAuth")
+    func applePasswordsCSVImport() throws {
+        let csv = """
+        Title,URL,Username,Password,Notes,OTPAuth
+        iCloud Mail,https://www.icloud.com,user@icloud.com,Apple!Pass123,"Backup note\nSecond line",otpauth://totp/iCloud:user?secret=ABCDEF234567
+        ,https://example.org/signin,nameless@example.org,Pass456,,
+        """
+        let result = try TransferEngine.importData(
+            Data(csv.utf8),
+            format: .applePasswordsCSV,
+            destinationFolderID: "apple-folder"
+        )
+
+        #expect(result.folders.isEmpty)
+        #expect(result.ciphers.count == 2)
+
+        let first = result.ciphers[0]
+        #expect(first.type == .login)
+        #expect(first.name == "iCloud Mail")
+        #expect(first.folderID == "apple-folder")
+        #expect(first.notes == "Backup note\nSecond line")
+        #expect(first.login?.uris == [PlaintextUri(uri: "https://www.icloud.com")])
+        #expect(first.login?.username == "user@icloud.com")
+        #expect(first.login?.password == "Apple!Pass123")
+        #expect(first.login?.totp == "otpauth://totp/iCloud:user?secret=ABCDEF234567")
+
+        let second = result.ciphers[1]
+        #expect(second.name == "example.org")
+        #expect(second.login?.totp == nil)
+        #expect(second.notes == nil)
+    }
+
+    @Test("Browser CSV import supports Chromium and Firefox formats")
+    func browserCSVImport() throws {
+        let chromium = """
+        name,url,username,password,note
+        Example App,https://app.example.com/login,dev@example.com,"secret,pass","Chrome note"
+        """
+        let chromiumResult = try TransferEngine.importData(Data(chromium.utf8), format: .browserCSV)
+        #expect(chromiumResult.ciphers.count == 1)
+        #expect(chromiumResult.ciphers[0].name == "Example App")
+        #expect(chromiumResult.ciphers[0].notes == "Chrome note")
+        #expect(chromiumResult.ciphers[0].login?.password == "secret,pass")
+
+        let firefox = """
+        url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged
+        https://mozilla.org/account,fox@example.com,FoxPass!99,,https://mozilla.org,{uuid-1},1700000000000,1700000001000,1700000002000
+        chrome://FirefoxAccounts,sync@example.com,ignored,,chrome://FirefoxAccounts,{uuid-2},1700000000000,1700000001000,1700000002000
+        """
+        let firefoxResult = try TransferEngine.importData(Data(firefox.utf8), format: .browserCSV)
+        #expect(firefoxResult.ciphers.count == 1)
+        #expect(firefoxResult.skippedCount == 1)
+        #expect(firefoxResult.ciphers[0].name == "mozilla.org")
+        #expect(firefoxResult.ciphers[0].login?.username == "fox@example.com")
+        #expect(firefoxResult.ciphers[0].login?.password == "FoxPass!99")
+        #expect(firefoxResult.ciphers[0].login?.uris == [PlaintextUri(uri: "https://mozilla.org/account")])
+    }
+
+    @Test("Empty CSV returns emptyImport and wrong header returns invalidFormat")
+    func csvEmptyAndInvalidHeader() {
+        #expect(throws: TransferError.emptyImport) {
+            _ = try TransferEngine.importData(Data(), format: .bitwardenCSV)
+        }
+        #expect(throws: TransferError.emptyImport) {
+            _ = try TransferEngine.importData(
+                Data("Title,URL,Username,Password,Notes,OTPAuth\n".utf8),
+                format: .applePasswordsCSV
+            )
+        }
+        do {
+            _ = try TransferEngine.importData(Data("foo,bar\n1,2\n".utf8), format: .browserCSV)
+            Issue.record("Expected TransferError.invalidFormat")
+        } catch let error as TransferError {
+            if case .invalidFormat = error {
+                // expected
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+}

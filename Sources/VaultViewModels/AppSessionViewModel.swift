@@ -1,0 +1,254 @@
+import Foundation
+import Observation
+import VaultCoreAPI
+import VaultProtocol
+
+/// High-level authentication and lock lifecycle phase of the active session.
+public enum SessionPhase: Equatable, Sendable {
+    case loading
+    case signedOut
+    case locked(AccountInfo)
+    case unlocked(AccountInfo)
+
+    public var account: AccountInfo? {
+        switch self {
+        case .loading, .signedOut:
+            return nil
+        case .locked(let account), .unlocked(let account):
+            return account
+        }
+    }
+
+    public var isUnlocked: Bool {
+        if case .unlocked = self {
+            return true
+        }
+        return false
+    }
+}
+
+/// Root session coordinator driven strictly by `VaultCoreServicing.events()`.
+///
+/// Never polls `VaultCore`: all session, account-switch, lock, unlock, and sign-out
+/// transitions are applied reactively from the multicast `AsyncStream<VaultSessionEvent>`.
+@MainActor
+@Observable
+public final class AppSessionViewModel {
+    public private(set) var accounts: [AccountInfo] = []
+    public private(set) var activeAccount: AccountInfo?
+    public private(set) var phase: SessionPhase = .loading
+    /// Rotated on lock, sign-out, and account switches so presentation trees
+    /// discard any decrypted views and ephemeral secrets immediately.
+    public private(set) var contentGeneration: UUID = UUID()
+    public var lastError: String?
+    public private(set) var vaultChangeRevision: UInt64 = 0
+
+    private let core: any VaultCoreServicing
+    private var eventTask: Task<Void, Never>?
+
+    public init(core: any VaultCoreServicing) {
+        self.core = core
+    }
+
+    isolated deinit {
+        eventTask?.cancel()
+    }
+
+    /// Subscribes to `core.events()` and performs the initial account snapshot load.
+    public func start() async {
+        if eventTask == nil {
+            let stream = await core.events()
+            eventTask = Task { [weak self] in
+                for await event in stream {
+                    guard !Task.isCancelled else { break }
+                    guard let self else { break }
+                    await self.handleEvent(event)
+                }
+            }
+        }
+        await refreshAccounts()
+    }
+
+    /// Cancels the active event stream subscription.
+    public func stop() {
+        eventTask?.cancel()
+        eventTask = nil
+    }
+
+    /// Refreshes all accounts and recomputes the active account and `phase`.
+    public func refreshAccounts() async {
+        do {
+            let fetchedAccounts = try await core.accounts()
+            let fetchedActive = try await core.activeAccount()
+            applyAccountState(accounts: fetchedAccounts, activeAccount: fetchedActive)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Switches the active account, rotates `contentGeneration`, and refreshes state.
+    public func switchAccount(_ id: String) async {
+        lastError = nil
+        do {
+            let switched = try await core.switchActiveAccount(accountID: id)
+            rotateContentGeneration()
+            let fetchedAccounts = try await core.accounts()
+            applyAccountState(accounts: fetchedAccounts, activeAccount: switched)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Locks the currently active account and rotates `contentGeneration`.
+    public func lock() async {
+        guard let current = activeAccount else { return }
+        lastError = nil
+        await core.lock(accountID: current.id)
+        rotateContentGeneration()
+        await refreshAccounts()
+    }
+
+    /// Locks every signed-in account and rotates `contentGeneration`.
+    public func lockAll() async {
+        lastError = nil
+        await core.lockAll()
+        rotateContentGeneration()
+        await refreshAccounts()
+    }
+
+    /// Signs out the specified account (or the currently active account when omitted)
+    /// and rotates `contentGeneration`.
+    public func signOut(accountID: String? = nil) async {
+        guard let targetID = accountID ?? activeAccount?.id else { return }
+        lastError = nil
+        do {
+            try await core.signOut(accountID: targetID)
+            rotateContentGeneration()
+            await refreshAccounts()
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Event Handling
+
+    private func handleEvent(_ event: VaultSessionEvent) async {
+        switch event {
+        case .signedIn(let account):
+            upsertAccount(account)
+            if activeAccount?.id != account.id {
+                rotateContentGeneration()
+            }
+            await refreshAccounts()
+
+        case .unlocked(let accountID):
+            updateUnlockedFlag(for: accountID, isUnlocked: true)
+            await refreshAccounts()
+
+        case .locked(let accountID):
+            if activeAccount?.id == accountID || phase.isUnlocked {
+                rotateContentGeneration()
+            }
+            updateUnlockedFlag(for: accountID, isUnlocked: false)
+            await refreshAccounts()
+
+        case .signedOut(let accountID):
+            rotateContentGeneration()
+            accounts.removeAll { $0.id == accountID }
+            if activeAccount?.id == accountID {
+                activeAccount = nil
+            }
+            await refreshAccounts()
+
+        case .activeAccountChanged:
+            rotateContentGeneration()
+            await refreshAccounts()
+
+        case .syncCompleted(let accountID, _):
+            if activeAccount?.id == accountID {
+                vaultChangeRevision &+= 1
+            }
+            await refreshAccounts()
+
+        case .vaultChanged(let accountID):
+            if activeAccount?.id == accountID {
+                vaultChangeRevision &+= 1
+            }
+        }
+    }
+
+    private func applyAccountState(accounts: [AccountInfo], activeAccount: AccountInfo?) {
+        let previousPhase = phase
+        let resolvedActive = activeAccount ?? accounts.first(where: \.isActive) ?? accounts.first
+
+        self.accounts = accounts
+        self.activeAccount = resolvedActive
+
+        let nextPhase: SessionPhase
+        if let resolvedActive {
+            nextPhase = resolvedActive.isUnlocked ? .unlocked(resolvedActive) : .locked(resolvedActive)
+        } else {
+            nextPhase = .signedOut
+        }
+
+        if shouldRotateGeneration(from: previousPhase, to: nextPhase) {
+            rotateContentGeneration()
+        }
+
+        self.phase = nextPhase
+    }
+
+    private func shouldRotateGeneration(from oldPhase: SessionPhase, to newPhase: SessionPhase) -> Bool {
+        switch (oldPhase, newPhase) {
+        case (.unlocked(let oldAccount), .locked):
+            _ = oldAccount
+            return true
+        case (.unlocked, .signedOut):
+            return true
+        case (.unlocked(let oldAccount), .unlocked(let newAccount)):
+            return oldAccount.id != newAccount.id
+        case (.locked(let oldAccount), .locked(let newAccount)):
+            return oldAccount.id != newAccount.id
+        case (.locked, .signedOut):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func rotateContentGeneration() {
+        contentGeneration = UUID()
+    }
+
+    private func upsertAccount(_ account: AccountInfo) {
+        if let index = accounts.firstIndex(where: { $0.id == account.id }) {
+            accounts[index] = account
+        } else {
+            accounts.append(account)
+        }
+    }
+
+    private func updateUnlockedFlag(for accountID: String, isUnlocked: Bool) {
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        let existing = accounts[index]
+        let updated = AccountInfo(
+            id: existing.id,
+            email: existing.email,
+            serverURL: existing.serverURL,
+            kdfType: existing.kdfType,
+            kdfIterations: existing.kdfIterations,
+            kdfMemory: existing.kdfMemory,
+            kdfParallelism: existing.kdfParallelism,
+            isActive: existing.isActive,
+            isUnlocked: isUnlocked,
+            biometricEnabled: existing.biometricEnabled,
+            isKdfBelowRecommendation: existing.isKdfBelowRecommendation,
+            lastSyncedAt: existing.lastSyncedAt
+        )
+        accounts[index] = updated
+        if activeAccount?.id == accountID {
+            activeAccount = updated
+            phase = isUnlocked ? .unlocked(updated) : .locked(updated)
+        }
+    }
+}

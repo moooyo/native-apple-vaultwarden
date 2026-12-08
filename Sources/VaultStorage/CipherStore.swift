@@ -1,0 +1,593 @@
+import Foundation
+import VaultProtocol
+
+extension VaultDatabase {
+    static let cipherSelectColumns = """
+    SELECT id, account_id, type, folder_id, organization_id, favorite, reprompt, edit,
+           view_password, revision_date, creation_date, deleted_date, archived_date,
+           enc_name, enc_notes, enc_blob, enc_cipher_key
+    FROM cipher
+    """
+
+    static func scopePredicate(for scope: VaultScope, tableAlias: String? = nil) -> String {
+        let prefix = tableAlias.map { "\($0)." } ?? ""
+        switch scope {
+        case .active:
+            return "\(prefix)deleted_date IS NULL AND \(prefix)archived_date IS NULL"
+        case .archived:
+            return "\(prefix)deleted_date IS NULL AND \(prefix)archived_date IS NOT NULL"
+        case .trashed:
+            return "\(prefix)deleted_date IS NOT NULL"
+        case .all:
+            return "1 = 1"
+        }
+    }
+
+    // MARK: - Ciphers
+
+    /// Inserts or updates cipher rows atomically.
+    public func upsertCiphers(_ rows: [CipherRow]) throws {
+        guard !rows.isEmpty else { return }
+        try transaction {
+            try upsertCiphersInCurrentTransaction(rows)
+        }
+    }
+
+    func upsertCiphersInCurrentTransaction(_ rows: [CipherRow]) throws {
+        guard !rows.isEmpty else { return }
+        let sql = """
+        INSERT INTO cipher (
+            id, account_id, type, folder_id, organization_id, favorite, reprompt, edit,
+            view_password, revision_date, creation_date, deleted_date, archived_date,
+            enc_name, enc_notes, enc_blob, enc_cipher_key
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+            type = excluded.type,
+            folder_id = excluded.folder_id,
+            organization_id = excluded.organization_id,
+            favorite = excluded.favorite,
+            reprompt = excluded.reprompt,
+            edit = excluded.edit,
+            view_password = excluded.view_password,
+            revision_date = excluded.revision_date,
+            creation_date = excluded.creation_date,
+            deleted_date = excluded.deleted_date,
+            archived_date = excluded.archived_date,
+            enc_name = excluded.enc_name,
+            enc_notes = excluded.enc_notes,
+            enc_blob = excluded.enc_blob,
+            enc_cipher_key = excluded.enc_cipher_key;
+        """
+        let stmt = try prepareWrite(sql)
+        for row in rows {
+            try stmt.bind(row.id, at: 1)
+            try stmt.bind(row.accountID, at: 2)
+            try stmt.bind(row.type, at: 3)
+            try stmt.bind(row.folderID, at: 4)
+            try stmt.bind(row.organizationID, at: 5)
+            try stmt.bind(row.favorite, at: 6)
+            try stmt.bind(row.reprompt, at: 7)
+            try stmt.bind(row.edit, at: 8)
+            try stmt.bind(row.viewPassword, at: 9)
+            try stmt.bind(row.revisionDate, at: 10)
+            try stmt.bind(row.creationDate, at: 11)
+            try stmt.bind(row.deletedDate, at: 12)
+            try stmt.bind(row.archivedDate, at: 13)
+            try stmt.bind(row.encName, at: 14)
+            try stmt.bind(row.encNotes, at: 15)
+            try stmt.bind(row.encBlob, at: 16)
+            try stmt.bind(row.encCipherKey, at: 17)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// Fetches a single cipher row scoped to `accountID`.
+    public func cipher(id: String, accountID: String) throws -> CipherRow? {
+        let sql = "\(Self.cipherSelectColumns) WHERE id = ?1 AND account_id = ?2 LIMIT 1;"
+        let stmt = try prepare(sql)
+        try stmt.bind(id, at: 1)
+        try stmt.bind(accountID, at: 2)
+        guard try stmt.step() == .row else { return nil }
+        return readCipherRow(from: stmt)
+    }
+
+    /// Returns ciphers for `accountID` filtered by `scope`, ordered by revision date descending.
+    public func ciphers(accountID: String, scope: VaultScope = .active) throws -> [CipherRow] {
+        let predicate = Self.scopePredicate(for: scope)
+        let sql = """
+        \(Self.cipherSelectColumns)
+        WHERE account_id = ?1 AND \(predicate)
+        ORDER BY revision_date DESC, id ASC;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        return try collectCipherRows(from: stmt)
+    }
+
+    /// Bounded login cipher query ordered by recent usage for memory-constrained extensions.
+    public func recentLoginCiphers(
+        accountID: String,
+        limit: Int,
+        maximumBlobBytes: Int = 131_072
+    ) throws -> [CipherRow] {
+        let boundedLimit = min(max(limit, 0), 500)
+        let boundedBlobBytes = min(max(maximumBlobBytes, 1), 1_048_576)
+        guard boundedLimit > 0 else { return [] }
+        let sql = """
+        \(Self.cipherSelectColumns)
+        WHERE account_id = ?1 AND type = ?2
+          AND deleted_date IS NULL AND archived_date IS NULL
+          AND length(CAST(COALESCE(enc_blob, '') AS BLOB)) <= ?4
+          AND length(CAST(COALESCE(enc_name, '') AS BLOB)) <= 16384
+          AND length(CAST(COALESCE(enc_cipher_key, '') AS BLOB)) <= 16384
+        ORDER BY (
+            SELECT MAX(u.used_at)
+            FROM recent_use AS u
+            WHERE u.account_id = cipher.account_id
+              AND u.cipher_id = cipher.id
+              AND u.context <> ''
+        ) DESC, revision_date DESC, id ASC
+        LIMIT ?3;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(CipherType.login.rawValue, at: 2)
+        try stmt.bind(boundedLimit, at: 3)
+        try stmt.bind(boundedBlobBytes, at: 4)
+        return try collectCipherRows(from: stmt)
+    }
+
+    /// Deletes a cipher row (and cascades blind indexes, attachments, recent uses, SSH index).
+    /// Throws `VaultStorageError.notFound` if no matching row exists.
+    public func deleteCipher(id: String, accountID: String) throws {
+        try transaction {
+            let stmt = try prepareWrite("DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;")
+            try stmt.bind(id, at: 1)
+            try stmt.bind(accountID, at: 2)
+            try stmt.stepDone()
+            if try changes() == 0 {
+                throw VaultStorageError.notFound
+            }
+        }
+    }
+
+    /// Updates `deleted_date` and `archived_date` visibility timestamps on a cipher.
+    public func setCipherVisibility(
+        id: String,
+        accountID: String,
+        deletedDate: String?,
+        archivedDate: String?
+    ) throws {
+        try transaction {
+            try setCipherVisibilityInCurrentTransaction(
+                id: id,
+                accountID: accountID,
+                deletedDate: deletedDate,
+                archivedDate: archivedDate
+            )
+        }
+    }
+
+    func setCipherVisibilityInCurrentTransaction(
+        id: String,
+        accountID: String,
+        deletedDate: String?,
+        archivedDate: String?
+    ) throws {
+        let stmt = try prepareWrite("""
+        UPDATE cipher
+        SET deleted_date = ?3, archived_date = ?4
+        WHERE id = ?1 AND account_id = ?2;
+        """)
+        try stmt.bind(id, at: 1)
+        try stmt.bind(accountID, at: 2)
+        try stmt.bind(deletedDate, at: 3)
+        try stmt.bind(archivedDate, at: 4)
+        try stmt.stepDone()
+        if try changes() == 0 {
+            throw VaultStorageError.notFound
+        }
+    }
+
+    /// Updates `folder_id` and `favorite` classification fields on a cipher.
+    public func setCipherClassification(
+        id: String,
+        accountID: String,
+        folderID: String?,
+        favorite: Bool
+    ) throws {
+        try transaction {
+            try setCipherClassificationInCurrentTransaction(
+                id: id,
+                accountID: accountID,
+                folderID: folderID,
+                favorite: favorite
+            )
+        }
+    }
+
+    func setCipherClassificationInCurrentTransaction(
+        id: String,
+        accountID: String,
+        folderID: String?,
+        favorite: Bool
+    ) throws {
+        let stmt = try prepareWrite("""
+        UPDATE cipher
+        SET folder_id = ?3, favorite = ?4
+        WHERE id = ?1 AND account_id = ?2;
+        """)
+        try stmt.bind(id, at: 1)
+        try stmt.bind(accountID, at: 2)
+        try stmt.bind(folderID, at: 3)
+        try stmt.bind(favorite, at: 4)
+        try stmt.stepDone()
+        if try changes() == 0 {
+            throw VaultStorageError.notFound
+        }
+    }
+
+    func collectCipherRows(from stmt: SQLiteStatement) throws -> [CipherRow] {
+        var rows: [CipherRow] = []
+        while try stmt.step() == .row {
+            rows.append(readCipherRow(from: stmt))
+        }
+        return rows
+    }
+
+    func readCipherRow(from stmt: SQLiteStatement) -> CipherRow {
+        CipherRow(
+            id: stmt.text(at: 0) ?? "",
+            accountID: stmt.text(at: 1) ?? "",
+            type: stmt.int(at: 2) ?? 0,
+            folderID: stmt.text(at: 3),
+            organizationID: stmt.text(at: 4),
+            favorite: stmt.bool(at: 5) ?? false,
+            reprompt: stmt.int(at: 6) ?? 0,
+            edit: stmt.bool(at: 7) ?? true,
+            viewPassword: stmt.bool(at: 8) ?? true,
+            revisionDate: stmt.text(at: 9) ?? "",
+            creationDate: stmt.text(at: 10) ?? "",
+            deletedDate: stmt.text(at: 11),
+            archivedDate: stmt.text(at: 12),
+            encName: stmt.text(at: 13),
+            encNotes: stmt.text(at: 14),
+            encBlob: stmt.text(at: 15),
+            encCipherKey: stmt.text(at: 16)
+        )
+    }
+
+    // MARK: - Folders
+
+    /// Inserts or updates folder rows atomically.
+    public func upsertFolders(_ rows: [FolderRow]) throws {
+        guard !rows.isEmpty else { return }
+        try transaction {
+            try upsertFoldersInCurrentTransaction(rows)
+        }
+    }
+
+    func upsertFoldersInCurrentTransaction(_ rows: [FolderRow]) throws {
+        guard !rows.isEmpty else { return }
+        let sql = """
+        INSERT INTO folder (id, account_id, enc_name, revision_date)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+            enc_name = excluded.enc_name,
+            revision_date = excluded.revision_date;
+        """
+        let stmt = try prepareWrite(sql)
+        for row in rows {
+            try stmt.bind(row.id, at: 1)
+            try stmt.bind(row.accountID, at: 2)
+            try stmt.bind(row.encName, at: 3)
+            try stmt.bind(row.revisionDate, at: 4)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// Returns all folders for `accountID` ordered by revision date descending.
+    public func folders(accountID: String) throws -> [FolderRow] {
+        let sql = """
+        SELECT id, account_id, enc_name, revision_date
+        FROM folder
+        WHERE account_id = ?1
+        ORDER BY revision_date DESC, id ASC;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        var rows: [FolderRow] = []
+        while try stmt.step() == .row {
+            rows.append(FolderRow(
+                id: stmt.text(at: 0) ?? "",
+                accountID: stmt.text(at: 1) ?? "",
+                encName: stmt.text(at: 2),
+                revisionDate: stmt.text(at: 3) ?? ""
+            ))
+        }
+        return rows
+    }
+
+    /// Fetches a single folder row scoped to `accountID`.
+    public func folder(id: String, accountID: String) throws -> FolderRow? {
+        let sql = """
+        SELECT id, account_id, enc_name, revision_date
+        FROM folder
+        WHERE id = ?1 AND account_id = ?2
+        LIMIT 1;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(id, at: 1)
+        try stmt.bind(accountID, at: 2)
+        guard try stmt.step() == .row else { return nil }
+        return FolderRow(
+            id: stmt.text(at: 0) ?? "",
+            accountID: stmt.text(at: 1) ?? "",
+            encName: stmt.text(at: 2),
+            revisionDate: stmt.text(at: 3) ?? ""
+        )
+    }
+
+    /// Deletes a folder and cleanly nullifies `cipher.folder_id` and `outbox.folder_id`
+    /// directly via relational columns without touching JSON blobs.
+    public func deleteFolder(id: String, accountID: String) throws {
+        try transaction {
+            try deleteFolderInCurrentTransaction(id: id, accountID: accountID, requireExisting: true)
+        }
+    }
+
+    func deleteFolderInCurrentTransaction(
+        id: String,
+        accountID: String,
+        requireExisting: Bool
+    ) throws {
+        let remove = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
+        try remove.bind(id, at: 1)
+        try remove.bind(accountID, at: 2)
+        try remove.stepDone()
+        if requireExisting, try changes() == 0 {
+            throw VaultStorageError.notFound
+        }
+
+        let detachCiphers = try prepareWrite("""
+        UPDATE cipher
+        SET folder_id = NULL
+        WHERE account_id = ?2 AND folder_id = ?1;
+        """)
+        try detachCiphers.bind(id, at: 1)
+        try detachCiphers.bind(accountID, at: 2)
+        try detachCiphers.stepDone()
+
+        let detachOutbox = try prepareWrite("""
+        UPDATE outbox
+        SET folder_id = NULL
+        WHERE account_id = ?2
+          AND entity_type = 'cipher'
+          AND op_type IN ('create', 'update')
+          AND issue IS NULL
+          AND folder_id = ?1;
+        """)
+        try detachOutbox.bind(id, at: 1)
+        try detachOutbox.bind(accountID, at: 2)
+        try detachOutbox.stepDone()
+    }
+
+    // MARK: - Organizations
+
+    /// Inserts or updates organization membership rows atomically.
+    public func upsertOrganizations(_ rows: [OrganizationRow]) throws {
+        guard !rows.isEmpty else { return }
+        try transaction {
+            try upsertOrganizationsInCurrentTransaction(rows)
+        }
+    }
+
+    func upsertOrganizationsInCurrentTransaction(_ rows: [OrganizationRow]) throws {
+        guard !rows.isEmpty else { return }
+        let sql = """
+        INSERT INTO organization (id, account_id, name, enc_org_key, status, enabled)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+            name = excluded.name,
+            enc_org_key = excluded.enc_org_key,
+            status = excluded.status,
+            enabled = excluded.enabled;
+        """
+        let stmt = try prepareWrite(sql)
+        for row in rows {
+            try stmt.bind(row.id, at: 1)
+            try stmt.bind(row.accountID, at: 2)
+            try stmt.bind(row.name, at: 3)
+            try stmt.bind(row.encOrgKey, at: 4)
+            try stmt.bind(row.status, at: 5)
+            try stmt.bind(row.enabled, at: 6)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// Returns all organization rows for `accountID`.
+    public func organizations(accountID: String) throws -> [OrganizationRow] {
+        let sql = """
+        SELECT id, account_id, name, enc_org_key, status, enabled
+        FROM organization
+        WHERE account_id = ?1
+        ORDER BY id ASC;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        var rows: [OrganizationRow] = []
+        while try stmt.step() == .row {
+            rows.append(OrganizationRow(
+                id: stmt.text(at: 0) ?? "",
+                accountID: stmt.text(at: 1) ?? "",
+                name: stmt.text(at: 2),
+                encOrgKey: stmt.text(at: 3),
+                status: stmt.int(at: 4) ?? 2,
+                enabled: stmt.bool(at: 5) ?? true
+            ))
+        }
+        return rows
+    }
+
+    /// Deletes an organization row for `accountID`.
+    public func deleteOrganization(id: String, accountID: String) throws {
+        try transaction {
+            let stmt = try prepareWrite("DELETE FROM organization WHERE id = ?1 AND account_id = ?2;")
+            try stmt.bind(id, at: 1)
+            try stmt.bind(accountID, at: 2)
+            try stmt.stepDone()
+            if try changes() == 0 {
+                throw VaultStorageError.notFound
+            }
+        }
+    }
+
+    // MARK: - Collections
+
+    /// Inserts or updates organization collection rows atomically.
+    public func upsertCollections(_ rows: [CollectionRow]) throws {
+        guard !rows.isEmpty else { return }
+        try transaction {
+            try upsertCollectionsInCurrentTransaction(rows)
+        }
+    }
+
+    func upsertCollectionsInCurrentTransaction(_ rows: [CollectionRow]) throws {
+        guard !rows.isEmpty else { return }
+        let sql = """
+        INSERT INTO collection (id, account_id, organization_id, enc_name)
+        VALUES (?1, ?2, ?3, ?4)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+            organization_id = excluded.organization_id,
+            enc_name = excluded.enc_name;
+        """
+        let stmt = try prepareWrite(sql)
+        for row in rows {
+            try stmt.bind(row.id, at: 1)
+            try stmt.bind(row.accountID, at: 2)
+            try stmt.bind(row.organizationID, at: 3)
+            try stmt.bind(row.encName, at: 4)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// Returns all collection rows for `accountID`.
+    public func collections(accountID: String) throws -> [CollectionRow] {
+        let sql = """
+        SELECT id, account_id, organization_id, enc_name
+        FROM collection
+        WHERE account_id = ?1
+        ORDER BY organization_id ASC, id ASC;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        var rows: [CollectionRow] = []
+        while try stmt.step() == .row {
+            rows.append(CollectionRow(
+                id: stmt.text(at: 0) ?? "",
+                accountID: stmt.text(at: 1) ?? "",
+                organizationID: stmt.text(at: 2) ?? "",
+                encName: stmt.text(at: 3)
+            ))
+        }
+        return rows
+    }
+
+    // MARK: - Attachments
+
+    /// Inserts or updates attachment rows atomically.
+    public func upsertAttachments(_ rows: [AttachmentRow]) throws {
+        guard !rows.isEmpty else { return }
+        try transaction {
+            try upsertAttachmentsInCurrentTransaction(rows)
+        }
+    }
+
+    func upsertAttachmentsInCurrentTransaction(_ rows: [AttachmentRow]) throws {
+        guard !rows.isEmpty else { return }
+        let sql = """
+        INSERT INTO attachment (id, account_id, cipher_id, enc_key, enc_file_name, file_size, url)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(account_id, id) DO UPDATE SET
+            cipher_id = excluded.cipher_id,
+            enc_key = excluded.enc_key,
+            enc_file_name = excluded.enc_file_name,
+            file_size = excluded.file_size,
+            url = excluded.url;
+        """
+        let stmt = try prepareWrite(sql)
+        for row in rows {
+            try stmt.bind(row.id, at: 1)
+            try stmt.bind(row.accountID, at: 2)
+            try stmt.bind(row.cipherID, at: 3)
+            try stmt.bind(row.encKey, at: 4)
+            try stmt.bind(row.encFileName, at: 5)
+            try stmt.bind(row.fileSize, at: 6)
+            try stmt.bind(row.url, at: 7)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+    }
+
+    /// Returns all attachment rows for `(accountID, cipherID)`.
+    public func attachments(accountID: String, cipherID: String) throws -> [AttachmentRow] {
+        let sql = """
+        SELECT id, account_id, cipher_id, enc_key, enc_file_name, file_size, url
+        FROM attachment
+        WHERE account_id = ?1 AND cipher_id = ?2
+        ORDER BY id ASC;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(cipherID, at: 2)
+        var rows: [AttachmentRow] = []
+        while try stmt.step() == .row {
+            rows.append(AttachmentRow(
+                id: stmt.text(at: 0) ?? "",
+                accountID: stmt.text(at: 1) ?? "",
+                cipherID: stmt.text(at: 2) ?? "",
+                encKey: stmt.text(at: 3),
+                encFileName: stmt.text(at: 4),
+                fileSize: stmt.int64(at: 5),
+                url: stmt.text(at: 6)
+            ))
+        }
+        return rows
+    }
+
+    // MARK: - Entity ID Alias Resolution
+
+    /// Resolves an offline-created placeholder cipher ID to its server-assigned ID,
+    /// following chained aliases with cycle protection.
+    public func resolveCipherID(_ id: String, accountID: String) throws -> String {
+        var current = id
+        var visited = Set<String>()
+        let stmt = try prepare("""
+        SELECT server_id
+        FROM entity_id_alias
+        WHERE account_id = ?1 AND local_id = ?2
+        LIMIT 1;
+        """)
+        for _ in 0..<8 {
+            guard visited.insert(current).inserted else {
+                throw VaultStorageError.stepFailed("Cipher ID alias cycle detected")
+            }
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(current, at: 2)
+            let result = try stmt.step()
+            if result == .done {
+                return current
+            }
+            guard let next = stmt.text(at: 0), !next.isEmpty else {
+                throw VaultStorageError.stepFailed("Invalid empty alias target in entity_id_alias")
+            }
+            try stmt.reset()
+            current = next
+        }
+        throw VaultStorageError.stepFailed("Cipher ID alias chain exceeded maximum depth")
+    }
+}

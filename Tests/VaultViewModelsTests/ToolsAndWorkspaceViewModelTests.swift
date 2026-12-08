@@ -1,0 +1,423 @@
+import Foundation
+import Testing
+import VaultCoreAPI
+import VaultGenerators
+import VaultProtocol
+import VaultTransfer
+import VaultViewModels
+
+@Suite("CodesViewModel Tests")
+@MainActor
+struct CodesViewModelTests {
+    @Test("Loads active TOTP entries, filters by search, and refreshes deterministically on tick(at:)")
+    func loadFilterAndDeterministicTick() async {
+        let mock = MockVaultCoreService()
+        let gh = MockFixtures.summary(
+            id: "c1",
+            name: "GitHub",
+            subtitle: "octocat",
+            hasTOTP: true,
+            domains: ["github.com"]
+        )
+        let aws = MockFixtures.summary(
+            id: "c2",
+            name: "AWS Root",
+            subtitle: "admin@acme.io",
+            hasTOTP: true,
+            domains: ["aws.amazon.com"]
+        )
+        let noTotp = MockFixtures.summary(id: "c3", name: "No TOTP", hasTOTP: false)
+
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: [gh, aws, noTotp],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            ),
+            for: .active
+        )
+
+        await mock.setActiveTOTPHandler { _, date in
+            let step = Int(date.timeIntervalSince1970) / 30
+            let remaining = 30 - (Int(date.timeIntervalSince1970) % 30)
+            return [
+                TOTPCodeSnapshot(cipherID: "c1", code: String(format: "%06d", step), secondsRemaining: remaining, period: 30),
+                TOTPCodeSnapshot(cipherID: "c2", code: String(format: "%06d", step + 100), secondsRemaining: remaining, period: 30),
+            ]
+        }
+
+        let vm = CodesViewModel(core: mock)
+        let t0 = Date(timeIntervalSince1970: 300) // step 10
+        await vm.load(accountID: "acct-1", at: t0)
+
+        #expect(vm.entries.map(\.id) == ["c2", "c1"]) // sorted alphabetically: AWS Root, GitHub
+        #expect(vm.entries[0].snapshot.code == "000110")
+        #expect(vm.entries[1].snapshot.code == "000010")
+        #expect(vm.lastUpdatedAt == t0)
+
+        // Search filtering matches name, subtitle, and domains
+        vm.searchQuery = "github.com"
+        #expect(vm.filteredEntries.map(\.id) == ["c1"])
+        vm.searchQuery = "acme"
+        #expect(vm.filteredEntries.map(\.id) == ["c2"])
+        vm.searchQuery = ""
+
+        // Deterministic tick advances to step 11
+        let t1 = Date(timeIntervalSince1970: 335) // step 11, 25s remaining
+        await vm.tick(at: t1)
+        #expect(vm.lastUpdatedAt == t1)
+        #expect(vm.entries[1].snapshot.code == "000011")
+        #expect(vm.entries[1].snapshot.secondsRemaining == 25)
+
+        vm.clear()
+        #expect(vm.entries.isEmpty)
+        #expect(vm.lastUpdatedAt == nil)
+    }
+}
+
+@Suite("GeneratorViewModel Tests")
+@MainActor
+struct GeneratorViewModelTests {
+    @Test("Deterministic password, passphrase, and username generation with live strength & history")
+    func deterministicGenerationAndHistory() async {
+        let mock = MockVaultCoreService()
+
+        let vmA = GeneratorViewModel(core: mock, random: SeededRandomSource(seed: 42))
+        let vmB = GeneratorViewModel(core: mock, random: SeededRandomSource(seed: 42))
+
+        // Password mode determinism + strength
+        vmA.mode = .password
+        vmA.passwordOptions = PasswordOptions(length: 20, includeLowercase: true, includeUppercase: true, includeDigits: true, includeSymbols: true)
+        vmB.mode = .password
+        vmB.passwordOptions = vmA.passwordOptions
+
+        let pwA = vmA.generate()
+        let pwB = vmB.generate()
+        #expect(pwA == pwB)
+        #expect(pwA.count == 20)
+        #expect(vmA.entropyBits > 80)
+        #expect(vmA.strengthLevel == .veryStrong)
+
+        // Passphrase mode determinism
+        vmA.mode = .passphrase
+        vmA.passphraseOptions = PassphraseOptions(wordCount: 5, separator: "-", capitalize: true, includeNumber: true)
+        vmB.mode = .passphrase
+        vmB.passphraseOptions = vmA.passphraseOptions
+
+        let phraseA = vmA.generate()
+        let phraseB = vmB.generate()
+        #expect(phraseA == phraseB)
+        #expect(phraseA.split(separator: "-").count == 5)
+        #expect(vmA.entropyBits > 60)
+        #expect(vmA.strengthLevel >= .strong)
+
+        // Username modes
+        vmA.mode = .username
+        vmA.usernameStrategy = .plusAddressedEmail
+        vmA.usernameBaseEmail = "alice@example.com"
+        vmA.usernameRandomLength = 6
+        let plusEmail = vmA.generate()
+        #expect(plusEmail.hasPrefix("alice+"))
+        #expect(plusEmail.hasSuffix("@example.com"))
+
+        vmA.usernameStrategy = .catchAllEmail
+        vmA.usernameCatchAllDomain = "mail.example.com"
+        let catchAll = vmA.generate()
+        #expect(catchAll.hasSuffix("@mail.example.com"))
+
+        vmA.usernameStrategy = .randomWord
+        let wordUser = vmA.generate()
+        #expect(!wordUser.isEmpty)
+
+        // History recording & clearing
+        await vmA.recordSecret(pwA, accountID: "acct-1")
+        #expect(vmA.history.count == 1)
+        #expect(vmA.history[0].value == pwA)
+
+        await vmA.clearHistory(accountID: "acct-1")
+        #expect(vmA.history.isEmpty)
+    }
+}
+
+@Suite("SendWorkspaceViewModel Tests")
+@MainActor
+struct SendWorkspaceViewModelTests {
+    @Test("Filters, creates, updates, removes password, deletes Sends, and constructs real share URLs")
+    func sendLifecycleAndShareURL() async throws {
+        let mock = MockVaultCoreService()
+        let existingText = PlaintextSend(
+            id: "s-1",
+            accessID: "acc-1",
+            type: .text,
+            name: "Wifi Credentials",
+            text: "guest-pass",
+            hasPassword: true,
+            revisionDate: Date(timeIntervalSince1970: 200),
+            deletionDate: Date(timeIntervalSince1970: 900)
+        )
+        let existingFile = PlaintextSend(
+            id: "s-2",
+            accessID: "acc-2",
+            type: .file,
+            name: "Invoice PDF",
+            fileName: "invoice.pdf",
+            hasPassword: false,
+            revisionDate: Date(timeIntervalSince1970: 100),
+            deletionDate: Date(timeIntervalSince1970: 900)
+        )
+        await mock.setSends([existingText, existingFile])
+
+        let vm = SendWorkspaceViewModel(core: mock)
+        await vm.load(accountID: "acct-1")
+        #expect(vm.filteredSends.count == 2)
+
+        vm.filter = .text
+        #expect(vm.filteredSends.map(\.id) == ["s-1"])
+
+        vm.filter = .file
+        #expect(vm.filteredSends.map(\.id) == ["s-2"])
+
+        vm.filter = .all
+        vm.searchQuery = "invoice"
+        #expect(vm.filteredSends.map(\.id) == ["s-2"])
+        vm.searchQuery = ""
+
+        // Create text Send
+        let created = try await vm.createSend(
+            accountID: "acct-1",
+            draft: SendDraftInput(
+                type: .text,
+                name: "API Token",
+                text: "tok_123",
+                deletionDate: Date(timeIntervalSinceNow: 3600),
+                password: "pw"
+            )
+        )
+        #expect(created.hasPassword == true)
+        #expect(vm.sends.count == 3)
+
+        // Update Send
+        let updated = try await vm.updateSend(
+            accountID: "acct-1",
+            sendID: created.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "API Token Updated",
+                text: "tok_456",
+                deletionDate: Date(timeIntervalSinceNow: 7200)
+            )
+        )
+        #expect(updated.name == "API Token Updated")
+
+        // Remove password
+        let unlockedSend = try await vm.removePassword(accountID: "acct-1", sendID: created.id)
+        #expect(unlockedSend.hasPassword == false)
+
+        // Delete Send
+        try await vm.deleteSend(accountID: "acct-1", sendID: created.id)
+        #expect(!vm.sends.contains(where: { $0.id == created.id }))
+
+        // Real share URL construction (<serverBase>/#/send/<accessID>/<base64urlKey>)
+        // 0xFB, 0xFF, 0xFE encodes in standard base64 as "+//+" -> base64url "-__-" without "=" padding.
+        let keyBytes = Data([0xFB, 0xFF, 0xFE, 0x01])
+        let constructed = SendWorkspaceViewModel.shareURL(
+            serverBaseURL: "https://vault.example.com///",
+            accessID: "abc123",
+            key: keyBytes
+        )
+        #expect(constructed == "https://vault.example.com/#/send/abc123/-__-AQ")
+        #expect(vm.shareURL(for: existingText, serverBaseURL: "https://vault.example.com", key: keyBytes) == "https://vault.example.com/#/send/acc-1/-__-AQ")
+    }
+}
+
+@Suite("Transfer, Audit, Sync & Settings ViewModel Tests")
+@MainActor
+struct TransferAuditSyncSettingsViewModelTests {
+    private func ephemeralDefaults() -> UserDefaults {
+        let suite = "openvault.tests.settings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    @Test("TransferViewModel gates export on master password and clears secrets before suspension")
+    func transferImportAndExport() async throws {
+        let mock = MockVaultCoreService()
+        let vm = TransferViewModel(core: mock)
+
+        // Encrypted JSON import requires password
+        vm.selectedImportFormat = .bitwardenEncryptedJSON
+        await #expect(throws: VaultCoreError.self) {
+            try await vm.importVault(accountID: "acct-1", data: Data("{}".utf8))
+        }
+
+        // Plain JSON import succeeds and clears password
+        vm.selectedImportFormat = .bitwardenJSON
+        vm.destinationFolderID = "folder-1"
+        _ = try await vm.importVault(accountID: "acct-1", data: Data("{}".utf8))
+        #expect(vm.lastImportResult != nil)
+
+        // Export rejects empty master password
+        await #expect(throws: VaultCoreError.self) {
+            try await vm.exportVault(accountID: "acct-1")
+        }
+
+        // Master-password-gated encrypted export clears passwords before suspension
+        let gate = AsyncGate()
+        await mock.setExportHandler { _, _, _ in
+            await gate.enterAndWaitForRelease()
+            return TransferExportPayload(
+                data: Data("encrypted".utf8),
+                suggestedFileExtension: "json",
+                isEncrypted: true,
+                excludedAttachmentsCount: 1,
+                excludedTrashCount: 2
+            )
+        }
+
+        vm.selectedExportFormat = .bitwardenEncryptedJSON
+        vm.exportMasterPassword = "MasterPassword123!"
+        vm.exportEncryptionPassword = "ExportPassword456!"
+
+        let exportTask = Task { try await vm.exportVault(accountID: "acct-1") }
+        await gate.waitUntilStarted()
+        #expect(vm.exportMasterPassword == "")
+        #expect(vm.exportEncryptionPassword == "")
+
+        await gate.release()
+        let payload = try await exportTask.value
+        #expect(payload.isEncrypted == true)
+        #expect(vm.lastExportPayload == payload)
+    }
+
+    @Test("AuditViewModel runs health report and upgrades legacy cipher keys")
+    func auditAndKeyUpgrade() async throws {
+        let mock = MockVaultCoreService()
+        let vm = AuditViewModel(core: mock)
+
+        let report = await vm.runAudit(accountID: "acct-1")
+        #expect(report?.legacyUserKeyedCount == 2)
+
+        let summary = try await vm.upgradeLegacyCipherKeys(accountID: "acct-1")
+        #expect(summary.upgradedCount == 2)
+        #expect(vm.lastUpgradeSummary == summary)
+        #expect(vm.report?.legacyUserKeyedCount == 0)
+    }
+
+    @Test("SyncStatusViewModel syncs, resolves outbox conflicts, and drains passkey handoffs")
+    func syncOutboxAndPasskeys() async throws {
+        let mock = MockVaultCoreService()
+        await mock.setOutbox([
+            OutboxRow(id: 1, accountID: "acct-1", opType: .update, entityType: .cipher, entityID: "c1", payloadJSON: "{}", issue: .updateConflict),
+            OutboxRow(id: 2, accountID: "acct-1", opType: .create, entityType: .cipher, entityID: "c2", payloadJSON: "{}", issue: .unconfirmedCreate),
+            OutboxRow(id: 3, accountID: "acct-1", opType: .update, entityType: .folder, entityID: "f1", payloadJSON: "{}", issue: nil),
+        ])
+        await mock.setDrainedPasskeyCount(4)
+
+        let vm = SyncStatusViewModel(core: mock)
+        let outcome = try await vm.sync(accountID: "acct-1", forceFullSync: true)
+        #expect(outcome.syncedCiphers == 3)
+        #expect(vm.lastOutcome == outcome)
+        #expect(vm.pendingOutbox.count == 3)
+        #expect(vm.conflictedOutbox.count == 2)
+        #expect(vm.hasOutboxIssues == true)
+
+        try await vm.resolveOutboxIssue(accountID: "acct-1", outboxID: 1, action: .useServer)
+        try await vm.resolveOutboxIssue(accountID: "acct-1", outboxID: 2, action: .keepLocalCopy)
+        #expect(vm.conflictedOutbox.isEmpty)
+        #expect(vm.hasOutboxIssues == false)
+
+        let resolved = await mock.resolvedOutboxCalls
+        #expect(resolved.count == 2)
+        #expect(resolved[0].action == .useServer)
+        #expect(resolved[1].action == .keepLocalCopy)
+
+        let drained = try await vm.drainPasskeyHandoffs(accountID: "acct-1")
+        #expect(drained == 4)
+        #expect(vm.lastDrainedPasskeyCount == 4)
+    }
+
+    @Test("SettingsViewModel persists preferences, toggles biometrics/SSH agent, and computes monotonic ContinuousClock deadlines")
+    func settingsPersistenceAndMonotonicTimeouts() async throws {
+        let mock = MockVaultCoreService()
+        let defaults = ephemeralDefaults()
+        let vm = SettingsViewModel(core: mock, defaults: defaults)
+
+        // Preferences & UserDefaults persistence
+        vm.autoLockPolicy = .minutes(5)
+        vm.timeoutAction = .signOut
+        vm.clipboardLifetime = .thirtySeconds
+        vm.copyCodeAfterFill = false
+        vm.showWebsiteIcons = false
+        vm.language = .simplifiedChinese
+        vm.appearance = .dark
+
+        #expect(OpenVaultConstants.Preference.clipboardLifetime(in: defaults) == 30)
+
+        // Re-instantiate against same UserDefaults to verify persistence
+        let reloaded = SettingsViewModel(core: mock, defaults: defaults)
+        #expect(reloaded.autoLockPolicy == .minutes(5))
+        #expect(reloaded.timeoutAction == .signOut)
+        #expect(reloaded.clipboardLifetime == .thirtySeconds)
+        #expect(reloaded.copyCodeAfterFill == false)
+        #expect(reloaded.showWebsiteIcons == false)
+        #expect(reloaded.language == .simplifiedChinese)
+        #expect(reloaded.appearance == .dark)
+
+        // Never clipboard lifetime maps to nil
+        reloaded.clipboardLifetime = .never
+        #expect(reloaded.clipboardLifetime.timeInterval == nil)
+        #expect(OpenVaultConstants.Preference.clipboardLifetime(in: defaults) == nil)
+
+        // Biometric & SSH agent toggles
+        let account = MockFixtures.account(id: "acct-1", biometricEnabled: false)
+        await mock.setAccounts([account], activeID: "acct-1")
+        await vm.loadStatus(for: account)
+        #expect(vm.biometricEnabled == false)
+        #expect(vm.sshAgentStatus?.isEnabled == false)
+
+        try await vm.setBiometricEnabled(true, accountID: "acct-1")
+        #expect(vm.biometricEnabled == true)
+
+        let sshStatus = try await vm.setSSHAgentEnabled(true, useBitwardenCompatPath: true)
+        #expect(sshStatus.isEnabled == true)
+        #expect(sshStatus.useBitwardenCompatPath == true)
+        #expect(vm.sshAgentStatus == sshStatus)
+
+        // Monotonic ContinuousClock per-account session timeout deadlines
+        let t0 = ContinuousClock().now
+        vm.autoLockPolicy = .minutes(5)
+        let deadline1 = vm.recordActivity(for: "acct-1", at: t0)
+        #expect(deadline1 == t0.advanced(by: .seconds(300)))
+        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(299))) == false)
+        #expect(vm.remainingTime(for: "acct-1", at: t0.advanced(by: .seconds(200))) == .seconds(100))
+        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(300))) == true)
+        #expect(vm.remainingTime(for: "acct-1", at: t0.advanced(by: .seconds(350))) == .zero)
+
+        // Per-account isolation: acct-2 recorded later is still active when acct-1 expires
+        _ = vm.recordActivity(for: "acct-2", at: t0.advanced(by: .seconds(120)))
+        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(300))) == true)
+        #expect(vm.isSessionExpired(for: "acct-2", at: t0.advanced(by: .seconds(300))) == false)
+
+        // .immediately expires at t0 and triggers on background/sleep/screenLock/restart
+        vm.autoLockPolicy = .immediately
+        _ = vm.recordActivity(for: "acct-1", at: t0)
+        #expect(vm.isSessionExpired(for: "acct-1", at: t0) == true)
+        #expect(vm.shouldTriggerTimeout(for: .background) == true)
+
+        // Event-driven policies have no timer deadline
+        vm.autoLockPolicy = .onSleep
+        #expect(vm.recordActivity(for: "acct-1", at: t0) == nil)
+        #expect(vm.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(10_000))) == false)
+        #expect(vm.shouldTriggerTimeout(for: .sleep) == true)
+        #expect(vm.shouldTriggerTimeout(for: .screenLock) == false)
+
+        vm.autoLockPolicy = .never
+        #expect(vm.timeoutDeadline(from: t0) == nil)
+        #expect(vm.shouldTriggerTimeout(for: .sleep) == false)
+    }
+}

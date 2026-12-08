@@ -1,0 +1,374 @@
+import Foundation
+import Testing
+import VaultCoreAPI
+import VaultProtocol
+import VaultViewModels
+
+@Suite("AppSessionViewModel Tests")
+@MainActor
+struct AppSessionViewModelTests {
+    private func waitUntil(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let start = ContinuousClock().now
+        while !condition() {
+            if start.duration(to: ContinuousClock().now) >= .nanoseconds(Int64(timeoutNanoseconds)) {
+                return false
+            }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    @Test("Reactive AsyncStream lifecycle rotates contentGeneration on lock, switch, and sign-out")
+    func reactiveLifecycleTransitions() async {
+        let mock = MockVaultCoreService()
+        let vm = AppSessionViewModel(core: mock)
+
+        #expect(vm.phase == .loading)
+        await vm.start()
+        #expect(vm.phase == .signedOut)
+        #expect(await mock.activeSubscriberCount == 1)
+
+        // 1. Sign in via event stream
+        let account1 = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: false)
+        await mock.setAccounts([account1], activeID: "acct-1")
+        await mock.emit(.signedIn(account1))
+
+        let reachedLocked = await waitUntil { vm.phase == .locked(account1) }
+        #expect(reachedLocked)
+        #expect(vm.activeAccount?.id == "acct-1")
+
+        // 2. Unlock via event stream
+        await mock.setAccountUnlocked("acct-1", isUnlocked: true)
+        await mock.emit(.unlocked(accountID: "acct-1"))
+
+        let reachedUnlocked = await waitUntil { vm.phase.isUnlocked }
+        #expect(reachedUnlocked)
+        let unlockedGen = vm.contentGeneration
+
+        // 3. Vault changed increments revision reactively
+        let revBefore = vm.vaultChangeRevision
+        await mock.emit(.vaultChanged(accountID: "acct-1"))
+        let revChanged = await waitUntil { vm.vaultChangeRevision == revBefore + 1 }
+        #expect(revChanged)
+
+        // 4. Lock via event stream rotates contentGeneration
+        await mock.setAccountUnlocked("acct-1", isUnlocked: false)
+        await mock.emit(.locked(accountID: "acct-1"))
+
+        let relocked = await waitUntil { !vm.phase.isUnlocked && vm.contentGeneration != unlockedGen }
+        #expect(relocked)
+        let lockedGen = vm.contentGeneration
+
+        // 5. Switch account rotates contentGeneration
+        let account2 = MockFixtures.account(id: "acct-2", email: "b@example.com", isActive: false, isUnlocked: true)
+        await mock.setAccounts([account1, account2], activeID: "acct-1")
+        await vm.switchAccount("acct-2")
+        #expect(vm.activeAccount?.id == "acct-2")
+        #expect(vm.phase.isUnlocked)
+        #expect(vm.contentGeneration != lockedGen)
+        let switchedGen = vm.contentGeneration
+
+        // 6. Sign out rotates contentGeneration and transitions cleanly
+        await vm.signOut(accountID: "acct-2")
+        #expect(vm.contentGeneration != switchedGen)
+        #expect(vm.activeAccount?.id == "acct-1")
+
+        // Sign out remaining account -> signedOut
+        await vm.signOut()
+        #expect(vm.phase == .signedOut)
+        #expect(vm.accounts.isEmpty)
+
+        vm.stop()
+    }
+
+    @Test("lock() and lockAll() lock accounts and rotate contentGeneration")
+    func explicitLockAndLockAll() async {
+        let mock = MockVaultCoreService()
+        let acct1 = MockFixtures.account(id: "acct-1", isActive: true, isUnlocked: true)
+        let acct2 = MockFixtures.account(id: "acct-2", isActive: false, isUnlocked: true)
+        await mock.setAccounts([acct1, acct2], activeID: "acct-1")
+
+        let vm = AppSessionViewModel(core: mock)
+        await vm.start()
+        #expect(vm.phase.isUnlocked)
+
+        let gen1 = vm.contentGeneration
+        await vm.lock()
+        #expect(!vm.phase.isUnlocked)
+        #expect(vm.contentGeneration != gen1)
+
+        await mock.setAccountUnlocked("acct-1", isUnlocked: true)
+        await vm.refreshAccounts()
+        #expect(vm.phase.isUnlocked)
+
+        let gen2 = vm.contentGeneration
+        await vm.lockAll()
+        #expect(vm.accounts.allSatisfy { !$0.isUnlocked })
+        #expect(vm.contentGeneration != gen2)
+        vm.stop()
+    }
+}
+
+@Suite("LoginViewModel Tests")
+@MainActor
+struct LoginViewModelTests {
+    private func ephemeralDefaults() -> UserDefaults {
+        let suite = "openvault.tests.login.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+
+    @Test("Clears password immediately before async suspension on submit")
+    func clearsPasswordBeforeSuspension() async {
+        let mock = MockVaultCoreService()
+        let gate = AsyncGate()
+
+        await mock.setSignInHandler { request in
+            await gate.enterAndWaitForRelease()
+            return .authenticated(
+                MockFixtures.account(
+                    id: "acct-1",
+                    email: request.email,
+                    serverURL: request.serverURL,
+                    isUnlocked: true
+                )
+            )
+        }
+
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.identityURL = "https://id.example.com"
+        vm.apiURL = "https://api.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "SuperSecretMasterPassword!"
+
+        let submitTask = Task { await vm.submit() }
+        await gate.waitUntilStarted()
+
+        // While suspended in core.signIn, password MUST already be cleared.
+        #expect(vm.password == "")
+        #expect(vm.isSubmitting)
+
+        await gate.release()
+        let outcome = await submitTask.value
+
+        #expect(vm.isSubmitting == false)
+        #expect(vm.password == "")
+        #expect(vm.authenticatedAccount?.email == "alice@example.com")
+        #expect(vm.recentServers == ["https://vault.example.com"])
+
+        if case .authenticated(let account) = outcome {
+            #expect(account.id == "acct-1")
+        } else {
+            Issue.record("Expected .authenticated outcome")
+        }
+
+        let requests = await mock.signInRequests
+        #expect(requests.count == 1)
+        #expect(requests[0].identityURL == "https://id.example.com")
+        #expect(requests[0].apiURL == "https://api.example.com")
+        #expect(requests[0].password == "SuperSecretMasterPassword!")
+    }
+
+    @Test("Handles twoFactorRequired, requestEmailCode, and 2FA completion without leaving password exposed")
+    func twoFactorFlow() async {
+        let mock = MockVaultCoreService()
+
+        await mock.setSignInHandler { request in
+            if request.twoFactorToken == nil {
+                return .twoFactorRequired(
+                    providers: [.email, .authenticator],
+                    details: ["Email": "a***@example.com"]
+                )
+            }
+            if request.twoFactorToken == "123456" {
+                return .authenticated(
+                    MockFixtures.account(
+                        id: "acct-2fa",
+                        email: request.email,
+                        serverURL: request.serverURL,
+                        isUnlocked: true
+                    )
+                )
+            }
+            throw VaultCoreError.invalidCredentials
+        }
+
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "MyMasterPass123!"
+
+        let step1 = await vm.submit()
+        #expect(vm.password == "")
+        if case .twoFactorRequired(let providers, _) = step1 {
+            #expect(providers.contains(.authenticator))
+            #expect(providers.contains(.email))
+        } else {
+            Issue.record("Expected .twoFactorRequired outcome")
+        }
+
+        #expect(vm.twoFactorChallenge?.emailHint == "a***@example.com")
+        // Authenticator is prioritized over email when both exist.
+        #expect(vm.twoFactorProvider == .authenticator)
+
+        // Switch to email provider and request email verification code.
+        vm.twoFactorProvider = .email
+        await vm.requestEmailCode()
+        #expect(vm.password == "")
+        #expect(vm.emailCodeSentMessage != nil)
+        let emailRequests = await mock.emailCodeRequests
+        #expect(emailRequests.count == 1)
+        #expect(emailRequests[0].email == "alice@example.com")
+
+        // Submit valid 2FA code with rememberTwoFactor enabled.
+        vm.twoFactorCode = "123456"
+        vm.rememberTwoFactor = true
+        let step2 = await vm.submit()
+        #expect(vm.password == "")
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.twoFactorCode == "")
+        if case .authenticated(let account) = step2 {
+            #expect(account.id == "acct-2fa")
+        } else {
+            Issue.record("Expected .authenticated after 2FA")
+        }
+
+        let requests = await mock.signInRequests
+        #expect(requests.count == 2)
+        #expect(requests[1].twoFactorProvider == .email)
+        #expect(requests[1].twoFactorToken == "123456")
+        #expect(requests[1].rememberTwoFactor == true)
+    }
+
+    @Test("cancelTwoFactor wipes ephemeral state and prevents 2FA submission")
+    func cancelTwoFactorWipesState() async {
+        let mock = MockVaultCoreService()
+        await mock.setSignInHandler { _ in
+            .twoFactorRequired(providers: [.authenticator], details: [:])
+        }
+
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "Secret123!"
+
+        _ = await vm.submit()
+        #expect(vm.twoFactorChallenge != nil)
+
+        vm.cancelTwoFactor()
+        #expect(vm.twoFactorChallenge == nil)
+        #expect(vm.twoFactorProvider == nil)
+        #expect(vm.canSubmit == false)
+    }
+}
+
+@Suite("UnlockViewModel Tests")
+@MainActor
+struct UnlockViewModelTests {
+    @Test("Password revision fencing prevents stale error from clobbering newer typing")
+    func passwordRevisionFencing() async {
+        let mock = MockVaultCoreService()
+        let gate = AsyncGate()
+
+        await mock.setUnlockPasswordHandler { _, _ in
+            await gate.enterAndWaitForRelease()
+            // Non-wrong-password error would normally clear password if revision matched.
+            throw VaultCoreError.storage("Temporary database error")
+        }
+
+        let account = MockFixtures.account(id: "acct-1", isUnlocked: false, biometricEnabled: false)
+        let vm = UnlockViewModel(core: mock, account: account)
+        vm.password = "first-attempt"
+        let initialRevision = vm.passwordRevision
+
+        let unlockTask = Task { await vm.unlockWithPassword() }
+        await gate.waitUntilStarted()
+
+        // User edits password while the earlier request is still in flight.
+        vm.password = "second-attempt-in-progress"
+        #expect(vm.passwordRevision > initialRevision)
+
+        await gate.release()
+        let result = await unlockTask.value
+
+        #expect(result == nil)
+        // Newer user typing MUST be preserved untouched and no stale error shown.
+        #expect(vm.password == "second-attempt-in-progress")
+        #expect(vm.errorMessage == nil)
+        #expect(vm.isVerifying == false)
+    }
+
+    @Test("Clears password on unlock and on non-wrong-password errors; keeps on invalidCredentials")
+    func passwordClearingRules() async {
+        let mock = MockVaultCoreService()
+        let account = MockFixtures.account(id: "acct-1", isUnlocked: false)
+        let vm = UnlockViewModel(core: mock, account: account)
+
+        // 1. Wrong password keeps password text for user correction.
+        await mock.setUnlockPasswordHandler { _, _ in
+            throw VaultCoreError.invalidCredentials
+        }
+        vm.password = "wrong-pass"
+        _ = await vm.unlockWithPassword()
+        #expect(vm.password == "wrong-pass")
+        #expect(vm.errorMessage != nil)
+
+        // 2. Non-wrong-password error clears password.
+        await mock.setUnlockPasswordHandler { _, _ in
+            throw VaultCoreError.crypto("Keyring corruption")
+        }
+        vm.password = "some-pass"
+        _ = await vm.unlockWithPassword()
+        #expect(vm.password == "")
+        #expect(vm.errorMessage != nil)
+
+        // 3. Successful unlock clears password.
+        await mock.setUnlockPasswordHandler { accountID, _ in
+            MockFixtures.account(id: accountID, isUnlocked: true)
+        }
+        vm.password = "correct-pass"
+        let unlocked = await vm.unlockWithPassword()
+        #expect(unlocked?.isUnlocked == true)
+        #expect(vm.password == "")
+        #expect(vm.errorMessage == nil)
+    }
+
+    @Test("Biometric retry limit enforces maxBiometricRetries = 2 before falling back to password input")
+    func biometricRetryLimit() async {
+        let mock = MockVaultCoreService()
+        await mock.setUnlockBiometricsHandler { _, _, _ in
+            throw VaultCoreError.biometricFailed
+        }
+
+        let account = MockFixtures.account(id: "acct-1", isUnlocked: false, biometricEnabled: true)
+        let vm = UnlockViewModel(core: mock, account: account)
+
+        #expect(vm.maxBiometricRetries == 2)
+        #expect(vm.showPasswordInput == false)
+        #expect(vm.canRetryBiometrics == true)
+
+        // First failure: still allows retry
+        _ = await vm.unlockWithBiometrics(reason: "Unlock vault")
+        #expect(vm.biometricRetryCount == 1)
+        #expect(vm.showPasswordInput == false)
+        #expect(vm.canRetryBiometrics == true)
+
+        // Second failure: reaches maxBiometricRetries -> shows password input
+        _ = await vm.unlockWithBiometrics(reason: "Unlock vault")
+        #expect(vm.biometricRetryCount == 2)
+        #expect(vm.showPasswordInput == true)
+        #expect(vm.canRetryBiometrics == false)
+
+        // Third attempt is blocked locally without invoking core again
+        let countBefore = await mock.biometricUnlockCallCount
+        let result = await vm.unlockWithBiometrics(reason: "Unlock vault")
+        #expect(result == nil)
+        #expect(await mock.biometricUnlockCallCount == countBefore)
+    }
+}

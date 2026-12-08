@@ -1,86 +1,157 @@
 import Foundation
+import VaultProtocol
 
-/// Non-secret metadata for one credential the AutoFill extension may show in its
-/// manual picker. Passwords, TOTP seeds, and passkey private keys are never returned.
-public struct CredentialCandidate: Sendable, Equatable, Hashable, Identifiable {
-    public enum Kind: Sendable, Equatable, Hashable {
-        case password
-        case oneTimeCode
-        case passkey
-    }
+/// Credential modality surfaced by `VaultReader` for AutoFill discovery and manual picking.
+public enum CredentialCandidateKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case password
+    case oneTimeCode
+    case passkey
 
-    /// A stable picker identity. A cipher can own more than one passkey, so `recordID`
-    /// alone is not sufficient to identify a row in the UI.
-    public struct ID: Sendable, Equatable, Hashable {
-        public let kind: Kind
-        public let recordID: String
-        public let serviceIdentifier: String
-        public let credentialID: Data?
-
-        public init(kind: Kind, recordID: String, serviceIdentifier: String,
-                    credentialID: Data?) {
-            self.kind = kind
-            self.recordID = recordID
-            self.serviceIdentifier = serviceIdentifier
-            self.credentialID = credentialID
+    var recordIdentifierKind: CredentialRecordIdentifier.Kind {
+        switch self {
+        case .password:
+            return .password
+        case .oneTimeCode:
+            return .oneTimeCode
+        case .passkey:
+            return .passkey
         }
     }
+}
 
-    public let kind: Kind
-    public let name: String
-    public let user: String
-    public let recordID: String
-    /// A login URI for password/TOTP candidates, or the RP id for passkeys.
-    public let serviceIdentifier: String
-    public internal(set) var recentUseRank: Int?
-    /// Raw WebAuthn credential id. Present only for passkeys.
+/// Display-only AutoFill credential candidate.
+///
+/// By architectural invariant, `CredentialCandidate` never carries plaintext passwords,
+/// TOTP seeds, or FIDO2 private keys.
+public struct CredentialCandidate: Identifiable, Sendable, Equatable {
+    /// Opaque v4 record identifier or deterministic `cipherID:kind` identifier.
+    public let id: String
+    /// Backing cipher identifier (or staged handoff entry identifier when `isPendingHandoff == true`).
+    public let cipherID: String
+    /// Owning account identifier.
+    public let accountID: String
+    /// Credential modality.
+    public let kind: CredentialCandidateKind
+    /// Human-readable item or relying party display title.
+    public let title: String
+    /// Optional login username or passkey user name.
+    public let username: String?
+    /// Normalized service domain associated with the candidate, when available.
+    public let domain: String?
+    /// Normalized WebAuthn Relying Party ID (non-nil for `.passkey` candidates).
+    public let rpID: String?
+    /// Raw WebAuthn credential identifier bytes (non-nil for `.passkey` candidates).
     public let credentialID: Data?
-    /// Raw WebAuthn user handle. Present only for passkeys.
-    public let userHandle: Data?
+    /// Indicates whether the backing login has an attached TOTP authenticator seed.
+    public let hasTOTP: Bool
+    /// Indicates whether this passkey is served from the un-drained `PasskeyRegistrationHandoff` queue.
+    public let isPendingHandoff: Bool
+    /// Indicates whether the backing cipher appears in the account's recent usage list.
+    public let recentlyUsed: Bool
 
-    public var id: ID {
-        ID(kind: kind, recordID: recordID, serviceIdentifier: serviceIdentifier,
-           credentialID: credentialID)
-    }
-
-    public var displayHost: String? { Self.displayHost(for: serviceIdentifier) }
-
-    var usageContext: String { Self.usageContext(for: kind, service: serviceIdentifier, credentialID: credentialID) }
-
-    static func usageContext(for kind: Kind, service: String, credentialID: Data?) -> String {
-        let host = displayHost(for: service) ?? ""
-        switch kind {
-        case .password: return "password|\(host)"
-        case .oneTimeCode: return "code|\(host)"
-        case .passkey: return "passkey|\(host)|\(credentialID?.base64EncodedString() ?? "")"
-        }
-    }
-
-    public static func displayHost(for identifier: String) -> String? {
-        let value = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let address = value.contains("://") || value.hasPrefix("//") ? value : "//\(value)"
-        guard var host = URLComponents(string: address)?.host?.lowercased() else { return nil }
-        while host.hasSuffix(".") { host.removeLast() }
-        let hostCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._:[]"))
-        guard !host.isEmpty, host.unicodeScalars.allSatisfy(hostCharacters.contains) else { return nil }
-        return host
-    }
-
-    public func matchesSearch(_ query: String) -> Bool {
-        query.isEmpty || name.localizedStandardContains(query) || user.localizedStandardContains(query)
-            || displayHost?.localizedStandardContains(query) == true
-    }
-
-    public init(kind: Kind, name: String, user: String, recordID: String,
-                serviceIdentifier: String, credentialID: Data? = nil,
-                userHandle: Data? = nil) {
+    public init(
+        id: String,
+        cipherID: String,
+        accountID: String,
+        kind: CredentialCandidateKind,
+        title: String,
+        username: String? = nil,
+        domain: String? = nil,
+        rpID: String? = nil,
+        credentialID: Data? = nil,
+        hasTOTP: Bool = false,
+        isPendingHandoff: Bool = false,
+        recentlyUsed: Bool = false
+    ) {
+        self.id = id
+        self.cipherID = cipherID
+        self.accountID = accountID
         self.kind = kind
-        self.name = name
-        self.user = user
-        self.recordID = recordID
-        self.serviceIdentifier = serviceIdentifier
+        self.title = title
+        self.username = username
+        self.domain = domain
+        self.rpID = rpID
+        self.credentialID = credentialID
+        self.hasTOTP = hasTOTP
+        self.isPendingHandoff = isPendingHandoff
+        self.recentlyUsed = recentlyUsed
+    }
+}
+
+/// Just-in-time decrypted username and password payload for AutoFill completion.
+public struct FilledPasswordCredential: Sendable, Equatable {
+    public let cipherID: String
+    public let username: String
+    public let password: String
+    /// Optional freshly computed TOTP code when the caller requests `includeTOTP` (e.g. `copyCodeAfterFill`).
+    public let oneTimeCode: String?
+
+    public init(
+        cipherID: String,
+        username: String,
+        password: String,
+        oneTimeCode: String? = nil
+    ) {
+        self.cipherID = cipherID
+        self.username = username
+        self.password = password
+        self.oneTimeCode = oneTimeCode
+    }
+}
+
+/// Just-in-time computed RFC 6238 / Steam Guard one-time code for AutoFill completion.
+public struct FilledOneTimeCodeCredential: Sendable, Equatable {
+    public let cipherID: String
+    public let code: String
+    public let secondsRemaining: Int
+
+    public init(
+        cipherID: String,
+        code: String,
+        secondsRemaining: Int
+    ) {
+        self.cipherID = cipherID
+        self.code = code
+        self.secondsRemaining = secondsRemaining
+    }
+}
+
+/// Signed WebAuthn assertion output for AutoFill passkey authentication.
+public struct FilledPasskeyAssertion: Sendable, Equatable {
+    public let credentialID: Data
+    public let userHandle: Data
+    public let authenticatorData: Data
+    public let signature: Data
+    public let nextSignCount: UInt32
+
+    public init(
+        credentialID: Data,
+        userHandle: Data,
+        authenticatorData: Data,
+        signature: Data,
+        nextSignCount: UInt32
+    ) {
         self.credentialID = credentialID
         self.userHandle = userHandle
-        self.recentUseRank = nil
+        self.authenticatorData = authenticatorData
+        self.signature = signature
+        self.nextSignCount = nextSignCount
+    }
+}
+
+/// Attestation output returned after durably staging a newly registered WebAuthn passkey.
+public struct RegisteredPasskeyOutput: Sendable, Equatable {
+    public let credentialID: Data
+    public let attestationObject: Data
+    public let stagedEntryID: UUID
+
+    public init(
+        credentialID: Data,
+        attestationObject: Data,
+        stagedEntryID: UUID
+    ) {
+        self.credentialID = credentialID
+        self.attestationObject = attestationObject
+        self.stagedEntryID = stagedEntryID
     }
 }

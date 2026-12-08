@@ -1,0 +1,494 @@
+import SwiftUI
+
+// MARK: - ConcentricRectangleCard
+
+/// Content-layer card surface with continuous concentric corners and contrast-aware border.
+public struct ConcentricRectangleCard<Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private let cornerRadius: CGFloat
+    private let padding: CGFloat
+    private let content: Content
+
+    public init(
+        cornerRadius: CGFloat = VaultTokens.cardCornerRadius,
+        padding: CGFloat = VaultTokens.Spacing.lg,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.cornerRadius = cornerRadius
+        self.padding = padding
+        self.content = content()
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isHighContrast = colorSchemeContrast == .increased
+
+        content
+            .padding(padding)
+            .background(VaultTokens.Colors.cardBackground, in: shape)
+            .overlay {
+                if isHighContrast {
+                    shape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                } else {
+                    #if os(macOS)
+                    shape.strokeBorder(VaultTokens.Colors.separator.opacity(0.45), lineWidth: 0.5)
+                    #endif
+                }
+            }
+            .clipShape(shape)
+    }
+}
+
+// MARK: - GlassScrim
+
+/// Navigation and chrome-layer Liquid Glass container with automatic accessibility fallbacks.
+public struct GlassScrim<S: InsettableShape, Content: View>: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private let shape: S
+    private let content: Content
+
+    public init(
+        in shape: S,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.shape = shape
+        self.content = content()
+    }
+
+    public var body: some View {
+        let style = GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast
+        )
+
+        switch style {
+        case .glass:
+            content
+                .glassEffect(.regular, in: shape)
+        case .opaqueMaterial:
+            content
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+                .clipShape(shape)
+                .shadow(color: Color.black.opacity(0.10), radius: 12, y: 4)
+        case .highContrastOpaque:
+            content
+                .background(VaultTokens.Colors.cardBackground, in: shape)
+                .overlay {
+                    shape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                }
+                .clipShape(shape)
+        }
+    }
+}
+
+public extension GlassScrim where S == RoundedRectangle {
+    /// Creates a `GlassScrim` using a continuous rounded rectangle.
+    init(
+        cornerRadius: CGFloat = VaultTokens.cardCornerRadius,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+            content: content
+        )
+    }
+}
+
+// MARK: - ProminentActionButton
+
+/// Opaque, high-contrast primary action button for content-layer workflows.
+public struct ProminentActionButton: View {
+    private let title: Text
+    private let systemImage: String?
+    private let isLoading: Bool
+    private let fullWidth: Bool
+    private let action: () -> Void
+
+    public init(
+        _ titleKey: LocalizedStringKey,
+        bundle: Bundle? = nil,
+        systemImage: String? = nil,
+        isLoading: Bool = false,
+        fullWidth: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.title = Text(titleKey, bundle: bundle)
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.fullWidth = fullWidth
+        self.action = action
+    }
+
+    public init(
+        title: String,
+        systemImage: String? = nil,
+        isLoading: Bool = false,
+        fullWidth: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.title = Text(title)
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.fullWidth = fullWidth
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                }
+                title
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            #if !os(macOS)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            #endif
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(isLoading)
+    }
+}
+
+// MARK: - OTPCountdownBar
+
+/// 3 pt linear OTP countdown bar that shrinks smoothly, turns orange at `<= 5s`,
+/// and steps once per second under Reduce Motion.
+public struct OTPCountdownBar: View {
+    /// Fixed visual height of the countdown bar (3 pt).
+    nonisolated public static let barHeight: CGFloat = 3
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Mode {
+        case fixed(secondsRemaining: TimeInterval)
+        case live(expirationDate: Date)
+    }
+
+    private let mode: Mode
+    private let period: TimeInterval
+    private let normalColor: Color
+
+    /// Creates a countdown bar driven by an explicit `secondsRemaining` value.
+    public init(
+        secondsRemaining: TimeInterval,
+        period: TimeInterval = 30,
+        normalColor: Color = .accentColor
+    ) {
+        self.mode = .fixed(secondsRemaining: secondsRemaining)
+        self.period = period
+        self.normalColor = normalColor
+    }
+
+    /// Creates a self-updating countdown bar targeting `expirationDate`.
+    public init(
+        expirationDate: Date,
+        period: TimeInterval = 30,
+        normalColor: Color = .accentColor
+    ) {
+        self.mode = .live(expirationDate: expirationDate)
+        self.period = period
+        self.normalColor = normalColor
+    }
+
+    public var body: some View {
+        switch mode {
+        case .fixed(let secondsRemaining):
+            bar(for: secondsRemaining)
+        case .live(let expirationDate):
+            TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.1)) { context in
+                bar(for: expirationDate.timeIntervalSince(context.date))
+            }
+        }
+    }
+
+    private func bar(for rawRemaining: TimeInterval) -> some View {
+        let effective = OTPRingMath.effectiveSecondsRemaining(rawRemaining, reduceMotion: reduceMotion)
+        let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
+        let fillColor = expiring ? VaultTokens.Colors.expiring : normalColor
+        let wholeSeconds = Int(ceil(max(0, effective)))
+
+        return GeometryReader { proxy in
+            let width = max(0, proxy.size.width * fraction)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(VaultTokens.Colors.subtleFill)
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: width)
+                    .animation(VaultMotion.countdownStep(reduceMotion: reduceMotion), value: fraction)
+            }
+        }
+        .frame(height: Self.barHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Time remaining", bundle: .module))
+        .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
+    }
+}
+
+// MARK: - ColoredSecretText
+
+/// Character classification for visual syntax highlighting of secrets.
+public enum SecretCharacterKind: Sendable, Equatable, Hashable {
+    case letter
+    case digit
+    case symbol
+}
+
+/// Monospaced secret display that visually distinguishes digits and symbols
+/// and marks the content `.privacySensitive()`.
+public struct ColoredSecretText: View {
+    private let secret: String
+    private let font: Font
+    private let isRevealed: Bool
+    private let lineLimit: Int?
+
+    public init(
+        _ secret: String,
+        font: Font = VaultTokens.Typography.monospacedSecret,
+        isRevealed: Bool = true,
+        lineLimit: Int? = nil
+    ) {
+        self.secret = secret
+        self.font = font
+        self.isRevealed = isRevealed
+        self.lineLimit = lineLimit
+    }
+
+    /// Classifies an individual character for visual styling.
+    nonisolated public static func classify(_ character: Character) -> SecretCharacterKind {
+        if character.isNumber {
+            return .digit
+        }
+        if character.isLetter || character.isWhitespace {
+            return .letter
+        }
+        return .symbol
+    }
+
+    /// Builds a color-coded `AttributedString` distinguishing digits and symbols.
+    nonisolated public static func attributedSecret(_ secret: String) -> AttributedString {
+        var result = AttributedString()
+        for character in secret {
+            var segment = AttributedString(String(character))
+            switch classify(character) {
+            case .digit:
+                segment.foregroundColor = VaultTokens.Colors.secretDigit
+            case .symbol:
+                segment.foregroundColor = VaultTokens.Colors.secretSymbol
+            case .letter:
+                segment.foregroundColor = VaultTokens.Colors.secretLetter
+            }
+            result.append(segment)
+        }
+        return result
+    }
+
+    public var body: some View {
+        Group {
+            if isRevealed {
+                Text(Self.attributedSecret(secret))
+            } else {
+                Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(font)
+        .monospacedDigit()
+        .lineLimit(lineLimit)
+        .privacySensitive()
+    }
+}
+
+// MARK: - InlineCopyBadge
+
+/// Inline `"Copied"` receipt that automatically dismisses after 1.6 seconds.
+public struct InlineCopyBadge: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Binding private var isPresented: Bool
+    private let duration: Duration
+
+    public init(
+        isPresented: Binding<Bool>,
+        duration: Duration = VaultMotion.copyBadgeDuration
+    ) {
+        self._isPresented = isPresented
+        self.duration = duration
+    }
+
+    public var body: some View {
+        Group {
+            if isPresented {
+                HStack(spacing: VaultTokens.Spacing.xxs) {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                    Text("Copied", bundle: .module)
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, VaultTokens.Spacing.sm)
+                .padding(.vertical, VaultTokens.Spacing.xxs)
+                .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                .transition(VaultMotion.receiptTransition(reduceMotion: reduceMotion))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: isPresented)
+        .task(id: isPresented) {
+            guard isPresented else { return }
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
+            isPresented = false
+        }
+    }
+}
+
+// MARK: - VerificationCodeField
+
+/// Interactive verification code field with grouped monospaced digits,
+/// 3 pt countdown bar, and inline 1.6s copy receipt.
+public struct VerificationCodeField: View {
+    @State private var isCopied = false
+
+    private let code: String
+    private let secondsRemaining: TimeInterval
+    private let period: TimeInterval
+    private let font: Font
+    private let onCopy: (() -> Void)?
+
+    public init(
+        code: String,
+        secondsRemaining: TimeInterval,
+        period: TimeInterval = 30,
+        font: Font = VaultTokens.Typography.monospacedCode,
+        onCopy: (() -> Void)? = nil
+    ) {
+        self.code = code
+        self.secondsRemaining = secondsRemaining
+        self.period = period
+        self.font = font
+        self.onCopy = onCopy
+    }
+
+    public var body: some View {
+        let formatted = OTPRingMath.formattedCode(code)
+        let expiring = OTPRingMath.isExpiring(secondsRemaining: secondsRemaining)
+
+        let fieldContent = VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+            HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                Text(formatted)
+                    .font(font)
+                    .monospacedDigit()
+                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                    .privacySensitive()
+                    .accessibilityLabel(Text("Verification code", bundle: .module))
+                    .accessibilityValue(Text(formatted))
+
+                Spacer(minLength: VaultTokens.Spacing.sm)
+
+                InlineCopyBadge(isPresented: $isCopied)
+
+                if onCopy != nil {
+                    Image(systemName: "doc.on.doc")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            OTPCountdownBar(secondsRemaining: secondsRemaining, period: period)
+        }
+        .contentShape(Rectangle())
+
+        if onCopy != nil {
+            Button(action: triggerCopy) {
+                fieldContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(Text("Copy", bundle: .module))
+        } else {
+            fieldContent
+        }
+    }
+
+    private func triggerCopy() {
+        guard let onCopy else { return }
+        onCopy()
+        isCopied = true
+    }
+}
+
+// MARK: - ItemTileBadge
+
+/// Purely visual rounded-square icon or monogram tile with zero brand or domain heuristics.
+public struct ItemTileBadge: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private let symbolName: String?
+    private let monogram: String?
+    private let accentColor: Color
+    private let size: CGFloat
+
+    public init(
+        symbolName: String? = nil,
+        monogram: String? = nil,
+        accentColor: Color = .accentColor,
+        size: CGFloat = 36
+    ) {
+        self.symbolName = symbolName
+        self.monogram = monogram
+        self.accentColor = accentColor
+        self.size = size
+    }
+
+    /// Normalizes a monogram string to at most two uppercased characters, or `nil` if blank.
+    nonisolated public static func normalizedMonogram(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(2)).uppercased()
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: VaultTokens.tileCornerRadius, style: .continuous)
+        let isHighContrast = colorSchemeContrast == .increased
+
+        ZStack {
+            shape.fill(accentColor.opacity(isHighContrast ? 0.24 : 0.14))
+
+            if let symbolName, !symbolName.isEmpty {
+                Image(systemName: symbolName)
+                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .foregroundStyle(accentColor)
+            } else if let text = Self.normalizedMonogram(monogram) {
+                Text(text)
+                    .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+                    .foregroundStyle(accentColor)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "key.fill")
+                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .foregroundStyle(accentColor)
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            if isHighContrast {
+                shape.strokeBorder(accentColor.opacity(0.75), lineWidth: 1)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}

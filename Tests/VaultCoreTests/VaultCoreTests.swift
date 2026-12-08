@@ -1,0 +1,943 @@
+import Foundation
+import Testing
+import VaultAudit
+import VaultCore
+import VaultCrypto
+import VaultFido2
+import VaultGenerators
+import VaultKeyring
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+import VaultSync
+import VaultTransfer
+
+@Suite("VaultCore Integration Tests")
+struct VaultCoreTests {
+    // MARK: - 1. Full PBKDF2 & Argon2id Sign-In, Sync, Summary-First, Search, JIT Reveal, TOTP & Lock
+
+    @Test("PBKDF2 sign-in -> sync -> summary-first -> unified search -> JIT detail & reveal -> lock wipes cache & emits events")
+    func pbkdf2FullLifecycleAndLock() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "alice@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+
+        let githubCipher = try harness.server.makeCipherResponse(
+            email: accountFixture.email,
+            id: "cipher-github",
+            name: "GitHub Enterprise",
+            username: "alice-dev",
+            password: "gh-secret-password-99",
+            totp: "otpauth://totp/GitHub:alice-dev?secret=JBSWY3DPEHPK3PXP&issuer=GitHub",
+            notes: "Private recovery notes",
+            uris: ["https://github.com/login"],
+            favorite: true
+        )
+        let bankCipher = try harness.server.makeCipherResponse(
+            email: accountFixture.email,
+            id: "cipher-bank",
+            name: "Acme Bank",
+            username: "alice@example.com",
+            password: "bank-secret-password-42",
+            uris: ["https://online.acmebank.example"],
+            usePerItemKey: false
+        )
+        harness.server.addCipher(email: accountFixture.email, cipher: githubCipher)
+        harness.server.addCipher(email: accountFixture.email, cipher: bankCipher)
+
+        // Subscribe to multicast session events before signing in.
+        let eventStream = await harness.container.events()
+        let collectedEvents = EventCollector(stream: eventStream)
+        defer { collectedEvents.stop() }
+
+        let loginOutcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+
+        guard case .authenticated(let info) = loginOutcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+        #expect(info.id == accountFixture.accountID)
+        #expect(info.kdfType == .pbkdf2)
+        #expect(info.kdfIterations == 5_000)
+        #expect(info.isKdfBelowRecommendation == true)
+        #expect(info.isActive == true)
+        #expect(info.isUnlocked == true)
+
+        // Sync from stubbed server.
+        let syncOutcome = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        #expect(syncOutcome.skippedUnchanged == false)
+        #expect(syncOutcome.syncedCiphers == 2)
+
+        // Summary-first snapshot.
+        let snapshot = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(snapshot.summaries.count == 2)
+        #expect(await harness.container.hasCachedSummaries(accountID: info.id) == true)
+
+        let ghSummary = try #require(snapshot.summaries.first(where: { $0.id == "cipher-github" }))
+        #expect(ghSummary.name == "GitHub Enterprise")
+        #expect(ghSummary.subtitle == "alice-dev")
+        #expect(ghSummary.hasTOTP == true)
+        #expect(ghSummary.domains.contains("github.com"))
+
+        // Unified in-memory summary search (must NOT match secret passwords or notes).
+        let ghMatches = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "github alice",
+            scope: .active,
+            typeFilter: .login,
+            folderID: nil
+        )
+        #expect(ghMatches.map(\.id) == ["cipher-github"])
+
+        let secretSearchMatches = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "gh-secret-password-99",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(secretSearchMatches.isEmpty)
+
+        // JIT single-item detail & revealSecret.
+        let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-github")
+        #expect(detail.login?.password == "gh-secret-password-99")
+        #expect(detail.notes == "Private recovery notes")
+
+        let revealedPassword = try await harness.container.revealSecret(
+            accountID: info.id,
+            cipherID: "cipher-github",
+            field: .password
+        )
+        #expect(revealedPassword == "gh-secret-password-99")
+
+        let revealedNotes = try await harness.container.revealSecret(
+            accountID: info.id,
+            cipherID: "cipher-github",
+            field: .notes
+        )
+        #expect(revealedNotes == "Private recovery notes")
+
+        // TOTP generation at deterministic timestamp.
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let totp = try await harness.container.totpCode(accountID: info.id, cipherID: "cipher-github", at: fixedDate)
+        #expect(totp.cipherID == "cipher-github")
+        #expect(totp.code.count == 6)
+        #expect(totp.period == 30)
+
+        let activeCodes = try await harness.container.activeTOTPCodes(accountID: info.id, at: fixedDate)
+        #expect(activeCodes == [totp])
+
+        // Health report & legacy per-item key upgrade.
+        let report = try await harness.container.healthReport(accountID: info.id)
+        #expect(report.scannedLoginCount == 2)
+        #expect(report.legacyUserKeyedCount == 1)
+
+        let upgrade = try await harness.container.upgradeLegacyCipherKeys(accountID: info.id)
+        #expect(upgrade.upgradedCount == 1)
+        #expect(upgrade.stoppedEarly == false)
+        let upgradedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-bank")
+        #expect(upgradedDetail.usesPerItemKey == true)
+
+        // Sync once to advance local revision watermark after the server-side key upgrade.
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: false)
+
+        // Lock wipes summary cache, locks keyring, and emits VaultSessionEvent.locked.
+        await harness.container.lock(accountID: info.id)
+        #expect(await harness.container.hasCachedSummaries(accountID: info.id) == false)
+
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        }
+
+        // Wait briefly for event collector task to drain buffered events.
+        let events = await collectedEvents.waitForEvents(minimumCount: 5)
+        #expect(events.contains(where: { if case .signedIn = $0 { return true }; return false }))
+        #expect(events.contains(.unlocked(accountID: info.id)))
+        #expect(events.contains(.locked(accountID: info.id)))
+        #expect(events.contains(where: { if case .syncCompleted(let id, _) = $0 { return id == info.id }; return false }))
+
+        // Unlock with master password restores access & refreshes bearer token cleanly on next sync.
+        let unlockedInfo = try await harness.container.unlockWithMasterPassword(
+            accountID: info.id,
+            password: accountFixture.password
+        )
+        #expect(unlockedInfo.isUnlocked == true)
+        let postUnlockSync = try await harness.container.sync(accountID: info.id, forceFullSync: false)
+        #expect(postUnlockSync.skippedUnchanged == true)
+        #expect(harness.server.refreshCount >= 1)
+    }
+
+    @Test("Argon2id sign-in with 2FA challenge and biometric unlock (including macOS externalizedContext)")
+    func argon2idTwoFactorAndBiometricUnlock() async throws {
+        #if os(macOS)
+        let profile: CoreRuntimeProfile = .local
+        #else
+        let profile: CoreRuntimeProfile = .signed
+        #endif
+        let harness = try VaultCoreTestHarness(runtimeProfile: profile)
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "bob@example.com",
+            password: "Argon2id-Strong-Password!#88",
+            kdfParameters: .argon2id(iterations: 1, memoryMiB: 16, parallelism: 1),
+            requireTwoFactorCode: "123456"
+        )
+
+        // Step 1: First login returns structured 2FA challenge.
+        let challenge = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: account.email,
+                password: account.password
+            )
+        )
+        guard case .twoFactorRequired(let providers, let details) = challenge else {
+            Issue.record("Expected twoFactorRequired outcome")
+            return
+        }
+        #expect(providers.contains(.authenticator))
+        #expect(providers.contains(.email))
+        #expect(details["Email"] == account.email)
+
+        // Request email 2FA code helper works.
+        try await harness.container.sendTwoFactorEmailCode(
+            serverURL: harness.server.baseURLString,
+            email: account.email,
+            password: account.password
+        )
+
+        // Step 2: Retry with 2FA code succeeds.
+        let authed = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: account.email,
+                password: account.password,
+                twoFactorProvider: .authenticator,
+                twoFactorToken: "123456",
+                rememberTwoFactor: true
+            )
+        )
+        guard case .authenticated(let info) = authed else {
+            Issue.record("Expected authenticated outcome after 2FA")
+            return
+        }
+        #expect(info.kdfType == .argon2id)
+        #expect(info.kdfMemory == 16)
+        #expect(info.kdfParallelism == 1)
+        #expect(info.isKdfBelowRecommendation == false)
+
+        // Enable biometrics -> lock -> unlock with biometrics (passing externalizedContext on macOS).
+        try await harness.container.enableBiometricUnlock(accountID: info.id)
+        let updatedAccount = try #require(try await harness.container.activeAccount())
+        #expect(updatedAccount.biometricEnabled == true)
+
+        await harness.container.lock(accountID: info.id)
+
+        let fakeExternalized = Data("xpc-touchid-externalized-context".utf8)
+        let bioUnlocked = try await harness.container.unlockWithBiometrics(
+            accountID: info.id,
+            reason: "Unlock OpenVault",
+            externalizedContext: fakeExternalized
+        )
+        #expect(bioUnlocked.isUnlocked == true)
+
+        #if os(macOS)
+        #expect(harness.touchIDWrapper.receivedExternalizedContexts == [fakeExternalized])
+        #endif
+
+        // Disable biometrics cleans up envelope/key.
+        try await harness.container.disableBiometricUnlock(accountID: info.id)
+        let afterDisable = try #require(try await harness.container.activeAccount())
+        #expect(afterDisable.biometricEnabled == false)
+    }
+
+    // MARK: - 2. Multi-Account Isolation & Switching
+
+    @Test("Multi-account sign-in & switching preserves strict isolation without cross-account leakage")
+    func multiAccountIsolationAndSwitching() async throws {
+        let serverA = MockBitwardenServer()
+        let serverB = MockBitwardenServer()
+        let harness = try VaultCoreTestHarness(server: serverA)
+        defer { harness.cleanup() }
+
+        let acctA = try serverA.addAccount(
+            email: "personal@alpha.test",
+            password: "AlphaPassword#1234",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let acctB = try serverB.addAccount(
+            email: "work@beta.test",
+            password: "BetaPassword#5678",
+            kdfParameters: .argon2id(iterations: 1, memoryMiB: 16, parallelism: 1)
+        )
+
+        serverA.addCipher(
+            email: acctA.email,
+            cipher: try serverA.makeCipherResponse(
+                email: acctA.email,
+                id: "alpha-item",
+                name: "Personal Netflix",
+                username: "personal-user",
+                password: "alpha-password"
+            )
+        )
+        serverB.addCipher(
+            email: acctB.email,
+            cipher: try serverB.makeCipherResponse(
+                email: acctB.email,
+                id: "beta-item",
+                name: "Corporate AWS",
+                username: "work-admin",
+                password: "beta-password"
+            )
+        )
+
+        guard case .authenticated(let infoA) = try await harness.container.signIn(
+            LoginRequest(serverURL: serverA.baseURLString, email: acctA.email, password: acctA.password)
+        ) else {
+            Issue.record("Failed to sign in Account A")
+            return
+        }
+        _ = try await harness.container.sync(accountID: infoA.id, forceFullSync: true)
+
+        guard case .authenticated(let infoB) = try await harness.container.signIn(
+            LoginRequest(serverURL: serverB.baseURLString, email: acctB.email, password: acctB.password)
+        ) else {
+            Issue.record("Failed to sign in Account B")
+            return
+        }
+        _ = try await harness.container.sync(accountID: infoB.id, forceFullSync: true)
+
+        // Account B is active after sign-in; both accounts exist.
+        let allAccounts = try await harness.container.accounts()
+        #expect(allAccounts.count == 2)
+        #expect(try await harness.container.activeAccount()?.id == infoB.id)
+
+        // Verify zero cross-account leakage in snapshots and search.
+        let snapA = try await harness.container.vaultSnapshot(accountID: infoA.id, scope: .active)
+        let snapB = try await harness.container.vaultSnapshot(accountID: infoB.id, scope: .active)
+        #expect(snapA.summaries.map(\.id) == ["alpha-item"])
+        #expect(snapB.summaries.map(\.id) == ["beta-item"])
+
+        let searchAForBeta = try await harness.container.searchSummaries(
+            accountID: infoA.id,
+            query: "Corporate",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(searchAForBeta.isEmpty)
+
+        // Switch active account back to A.
+        let switched = try await harness.container.switchActiveAccount(accountID: infoA.id)
+        #expect(switched.id == infoA.id)
+        #expect(switched.isActive == true)
+        #expect(try await harness.container.activeAccount()?.id == infoA.id)
+
+        // Locking A leaves B unlocked and usable.
+        await harness.container.lock(accountID: infoA.id)
+        let detailB = try await harness.container.cipherDetail(accountID: infoB.id, cipherID: "beta-item")
+        #expect(detailB.login?.password == "beta-password")
+
+        // Signing out A promotes B to active and deletes A's data.
+        try await harness.container.signOut(accountID: infoA.id)
+        #expect(try await harness.container.accounts().map(\.id) == [infoB.id])
+        #expect(try await harness.container.activeAccount()?.id == infoB.id)
+    }
+
+    // MARK: - 3. Offline Create/Update/Delete Coalescing + Flush + Conflict Resolution
+
+    @Test("Offline create/update/delete coalescing, outbox flush, and conflict resolution (.useServer & .keepLocalCopy)")
+    func offlineCoalescingFlushAndConflictResolution() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "offline@example.com",
+            password: "OfflineMasterPassword!99"
+        )
+        let existingCipher = try harness.server.makeCipherResponse(
+            email: account.email,
+            id: "existing-server-id",
+            name: "Original Server Title",
+            username: "user",
+            password: "pw1"
+        )
+        harness.server.addCipher(email: account.email, cipher: existingCipher)
+
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Expected authenticated")
+            return
+        }
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+
+        // Go offline.
+        harness.server.setOffline(true)
+
+        // 1) Offline create -> offline update coalesces into a single `.create` outbox entry.
+        let createdSummary = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Offline Draft v1",
+                login: PlaintextLogin(username: "u1", password: "p1", uris: [PlaintextUri(uri: "https://offline.example")])
+            )
+        )
+        #expect(createdSummary.hasPendingChanges == true)
+
+        var draftV2 = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
+        draftV2.name = "Offline Draft v2"
+        draftV2.login?.password = "p2"
+        let updatedSummary = try await harness.container.updateCipher(accountID: info.id, cipher: draftV2)
+        #expect(updatedSummary.name == "Offline Draft v2")
+
+        // 2) Offline create -> offline delete cancels completely (0 outbox entries for that item).
+        let ephemeral = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: PlaintextCipher(type: .secureNote, name: "Temporary Note", notes: "Discard me", secureNote: PlaintextSecureNote())
+        )
+        try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: ephemeral.id)
+
+        let queued = try await harness.container.pendingOutbox(accountID: info.id)
+        #expect(queued.count == 1)
+        #expect(queued[0].opType == .create)
+        #expect(queued[0].entityID == createdSummary.id)
+
+        // Come back online and sync: flushes outbox and maps local placeholder ID -> server ID.
+        harness.server.setOffline(false)
+        let flushSync = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        #expect(flushSync.flushedOutboxOperations == 1)
+        #expect(try await harness.container.pendingOutbox(accountID: info.id).isEmpty)
+
+        // Alias resolution allows looking up via old local placeholder ID!
+        let resolvedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
+        #expect(resolvedDetail.name == "Offline Draft v2")
+        #expect(resolvedDetail.login?.password == "p2")
+        #expect(resolvedDetail.id != createdSummary.id)
+
+        // 3) Conflict resolution: go offline, edit existing cipher, inject server 409 conflict.
+        harness.server.setOffline(true)
+        var conflictedDraft = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
+        conflictedDraft.name = "Local Conflicted Edit"
+        _ = try await harness.container.updateCipher(accountID: info.id, cipher: conflictedDraft)
+
+        // Server receives newer version and rejects stale update with 409.
+        try harness.server.updateServerCipherName(
+            email: account.email,
+            cipherID: "existing-server-id",
+            newName: "Remote Authoritative Title"
+        )
+        harness.server.setConflict(cipherID: "existing-server-id", enabled: true)
+        harness.server.setOffline(false)
+
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        let conflictedOutbox = try await harness.container.pendingOutbox(accountID: info.id)
+        #expect(conflictedOutbox.count == 1)
+        #expect(conflictedOutbox[0].issue == .updateConflict)
+
+        // Resolve with `.keepLocalCopy`: restores server cipher AND saves local copy as a fresh `.create`.
+        try await harness.container.resolveOutboxIssue(
+            accountID: info.id,
+            outboxID: conflictedOutbox[0].id,
+            action: .keepLocalCopy
+        )
+
+        let serverRestored = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
+        #expect(serverRestored.name == "Remote Authoritative Title")
+
+        let postKeepCopyOutbox = try await harness.container.pendingOutbox(accountID: info.id)
+        #expect(postKeepCopyOutbox.count == 1)
+        #expect(postKeepCopyOutbox[0].opType == .create)
+        #expect(postKeepCopyOutbox[0].issue == nil)
+
+        let copyDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: postKeepCopyOutbox[0].entityID)
+        #expect(copyDetail.name == "Local Conflicted Edit")
+
+        // Also verify `.useServer` clears a conflicted outbox row cleanly.
+        harness.server.setOffline(true)
+        var secondConflict = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
+        secondConflict.name = "Discardable Local Edit"
+        _ = try await harness.container.updateCipher(accountID: info.id, cipher: secondConflict)
+        harness.server.setOffline(false)
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+
+        let useServerTarget = try #require(
+            try await harness.container.pendingOutbox(accountID: info.id).first(where: { $0.entityID == "existing-server-id" })
+        )
+        #expect(useServerTarget.issue == .updateConflict)
+
+        try await harness.container.resolveOutboxIssue(
+            accountID: info.id,
+            outboxID: useServerTarget.id,
+            action: .useServer
+        )
+        let restoredAgain = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
+        #expect(restoredAgain.name == "Remote Authoritative Title")
+        #expect(
+            try await harness.container.pendingOutbox(accountID: info.id)
+                .filter { $0.entityID == "existing-server-id" }
+                .isEmpty
+        )
+    }
+
+    // MARK: - 4. Passkey Handoff Drain -> Atomic Receipt & Cipher Creation
+
+    @Test("Passkey handoff drain atomically records receipt, creates login cipher + outbox, and is idempotent")
+    func passkeyHandoffDrainIsAtomicAndIdempotent() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "passkey@example.com",
+            password: "PasskeyMasterPassword!2026"
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Expected authenticated")
+            return
+        }
+
+        // Generate a real FIDO2 P-256 credential key and stage it via PasskeyRegistrationHandoff.
+        let credKey = try CredentialKey.generate()
+        let pkcs8Base64URL = Base64URL.encode(credKey.pkcs8Representation)
+        let registrationID = UUID().uuidString.lowercased()
+        let credentialIDBytes = Data([0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])
+
+        let staged = StagedPasskeyRegistration(
+            id: registrationID,
+            accountID: info.id,
+            cipherID: nil,
+            rpId: "passkeys.example.com",
+            rpName: "Example Passkeys",
+            userName: "alice@example.com",
+            userHandle: Data("user-handle-1".utf8),
+            userDisplayName: "Alice",
+            credentialID: credentialIDBytes,
+            algorithm: -7,
+            pkcs8PrivateKeyBase64URL: pkcs8Base64URL
+        )
+
+        try await harness.passkeyHandoff.stage(
+            staged,
+            keyring: harness.keyring,
+            lease: harness.autoFillLease
+        )
+
+        // Drain passkey handoffs.
+        let drainedFirst = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
+        #expect(drainedFirst == 1)
+
+        // Verify atomic SQLCipher receipt completion, created cipher, and queued outbox entry.
+        #expect(try await harness.database.isPasskeyImportCompleted(id: registrationID, accountID: info.id) == true)
+
+        let snapshot = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(snapshot.summaries.count == 1)
+        let summary = try #require(snapshot.summaries.first)
+        #expect(summary.name == "Example Passkeys")
+        #expect(summary.hasPasskey == true)
+
+        let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: summary.id)
+        #expect(detail.login?.passkeys.count == 1)
+        #expect(detail.login?.passkeys.first?.rpID == "passkeys.example.com")
+        #expect(detail.login?.passkeys.first?.keyValue == pkcs8Base64URL)
+
+        let outbox = try await harness.container.pendingOutbox(accountID: info.id)
+        #expect(outbox.count == 1)
+        #expect(outbox[0].opType == .create)
+        #expect(outbox[0].entityID == summary.id)
+
+        // Idempotent second drain returns 0 and creates no duplicates.
+        let drainedSecond = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
+        #expect(drainedSecond == 0)
+        #expect(try await harness.container.vaultSnapshot(accountID: info.id, scope: .active).summaries.count == 1)
+    }
+
+    // MARK: - 5. Transfer Export Master-Password Guard & Import Persistence
+
+    @Test("Export enforces valid master password; import encrypts & persists folders and ciphers")
+    func exportRequiresMasterPasswordAndImportPersists() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "transfer@example.com",
+            password: "TransferMasterPassword!42"
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Expected authenticated")
+            return
+        }
+
+        let folder = try await harness.container.createFolder(accountID: info.id, name: "Finance")
+        _ = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Brokerage",
+                notes: "Account #1234",
+                folderID: folder.id,
+                login: PlaintextLogin(
+                    username: "investor",
+                    password: "StrongExportPassword!99",
+                    uris: [PlaintextUri(uri: "https://broker.example")]
+                )
+            )
+        )
+
+        // Wrong master password MUST be rejected with `.invalidCredentials`.
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await harness.container.exportVault(
+                accountID: info.id,
+                masterPassword: "WrongPassword!",
+                format: .bitwardenJSON,
+                exportPassword: nil
+            )
+        }
+
+        // Correct master password produces encrypted Bitwarden JSON export.
+        let encryptedExport = try await harness.container.exportVault(
+            accountID: info.id,
+            masterPassword: account.password,
+            format: .bitwardenEncryptedJSON,
+            exportPassword: "ExportFilePassword!77"
+        )
+        #expect(encryptedExport.isEncrypted == true)
+        #expect(encryptedExport.suggestedFileExtension == "json")
+        #expect(!encryptedExport.data.isEmpty)
+
+        // Import into a second account and verify folders & ciphers are encrypted and persisted.
+        let targetAccount = try harness.server.addAccount(
+            email: "import-target@example.com",
+            password: "TargetPassword!55"
+        )
+        guard case .authenticated(let targetInfo) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: targetAccount.email,
+                password: targetAccount.password
+            )
+        ) else {
+            Issue.record("Expected target account sign-in")
+            return
+        }
+
+        let importResult = try await harness.container.importVault(
+            accountID: targetInfo.id,
+            data: encryptedExport.data,
+            format: .bitwardenEncryptedJSON,
+            password: "ExportFilePassword!77",
+            destinationFolderID: nil
+        )
+        #expect(importResult.folders.count == 1)
+        #expect(importResult.ciphers.count == 1)
+
+        let targetSnap = try await harness.container.vaultSnapshot(accountID: targetInfo.id, scope: .active)
+        #expect(targetSnap.folders.map(\.name) == ["Finance"])
+        #expect(targetSnap.summaries.map(\.name) == ["Brokerage"])
+        #expect(targetSnap.summaries.first?.folderID == targetSnap.folders.first?.id)
+
+        let importedDetail = try await harness.container.cipherDetail(
+            accountID: targetInfo.id,
+            cipherID: try #require(targetSnap.summaries.first?.id)
+        )
+        #expect(importedDetail.login?.password == "StrongExportPassword!99")
+    }
+
+    // MARK: - 6. Sends, Generator History, SSH Agent & Background Suspend/Resume
+
+    @Test("Text & streaming file Sends, encrypted generator history, SSH agent status, and background suspend/resume")
+    func sendsGeneratorHistorySSHAndBackgroundLifecycle() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "tools@example.com",
+            password: "ToolsMasterPassword!11"
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Expected authenticated")
+            return
+        }
+
+        // Create text Send, update it, remove password, and list Sends.
+        let deletionDate = Date().addingTimeInterval(3600)
+        let textSend = try await harness.container.createSend(
+            accountID: info.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Secret Note",
+                text: "Hello Send World",
+                deletionDate: deletionDate,
+                password: "send-password"
+            ),
+            fileURL: nil
+        )
+        #expect(textSend.name == "Secret Note")
+        #expect(textSend.text == "Hello Send World")
+        #expect(textSend.hasPassword == true)
+        #expect(textSend.shareURL?.contains("/#/send/\(textSend.accessID)/") == true)
+
+        let updatedSend = try await harness.container.updateSend(
+            accountID: info.id,
+            sendID: textSend.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Secret Note v2",
+                text: "Updated Send Text",
+                deletionDate: deletionDate
+            )
+        )
+        #expect(updatedSend.name == "Secret Note v2")
+        #expect(updatedSend.shareURL == textSend.shareURL)
+
+        let unlockedSend = try await harness.container.removeSendPassword(accountID: info.id, sendID: textSend.id)
+        #expect(unlockedSend.hasPassword == false)
+
+        // Create streaming encrypted file Send.
+        let sampleFileURL = harness.tempDirectory.appendingPathComponent("secret.txt")
+        let rawFileData = Data("Streaming encrypted send file payload!".utf8)
+        try rawFileData.write(to: sampleFileURL)
+
+        let fileSend = try await harness.container.createSend(
+            accountID: info.id,
+            draft: SendDraftInput(
+                type: .file,
+                name: "Encrypted File",
+                fileName: "secret.txt",
+                deletionDate: deletionDate
+            ),
+            fileURL: sampleFileURL
+        )
+        #expect(fileSend.type == .file)
+        #expect(fileSend.fileName == "secret.txt")
+        let uploadedBytes = try #require(harness.server.uploadedFileBytes(forSendID: fileSend.id))
+        #expect(!uploadedBytes.isEmpty)
+        // Verify uploaded multipart stream contains encrypted bytes, never plaintext.
+        #expect(uploadedBytes.range(of: rawFileData) == nil)
+
+        let allSends = try await harness.container.listSends(accountID: info.id)
+        #expect(allSends.count == 2)
+
+        try await harness.container.deleteSend(accountID: info.id, sendID: textSend.id)
+        #expect(try await harness.container.listSends(accountID: info.id).count == 1)
+
+        // Generator history is encrypted in SQLCipher and round-trips cleanly.
+        try await harness.container.recordGeneratedSecret(accountID: info.id, value: "Gen#Pass1")
+        try await harness.container.recordGeneratedSecret(accountID: info.id, value: "Gen#Pass2")
+        let history = try await harness.container.generatorHistory(accountID: info.id)
+        #expect(history.map(\.value) == ["Gen#Pass2", "Gen#Pass1"])
+        try await harness.container.clearGeneratorHistory(accountID: info.id)
+        #expect(try await harness.container.generatorHistory(accountID: info.id).isEmpty)
+
+        // SSH agent toggle starts and stops cleanly.
+        let initialSSH = await harness.container.sshAgentStatus()
+        #expect(initialSSH.isRunning == false)
+        let startedSSH = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+        #expect(startedSSH.isEnabled == true)
+        #expect(startedSSH.isRunning == true)
+        let stoppedSSH = try await harness.container.setSSHAgentEnabled(false, useBitwardenCompatPath: false)
+        #expect(stoppedSSH.isEnabled == false)
+        #expect(stoppedSSH.isRunning == false)
+
+        // Background suspend closes SQLCipher; resume reopens cleanly.
+        try await harness.container.suspendForBackground()
+        #expect(await harness.database.isOpen == false)
+        try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
+        #expect(await harness.database.isOpen == true)
+        #expect(try await harness.container.accounts().count == 1)
+    }
+
+    // MARK: - 7. XPC Wire Protocol Codable Round-Trip & End-to-End Dispatch
+
+    @Test("XPCRequestEnvelope & XPCResponseEnvelope Codable round-trip and dispatcher verification")
+    func xpcWireProtocolRoundTripAndDispatch() async throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let requests: [XPCRequestEnvelope] = [
+            .accounts,
+            .activeAccount,
+            .switchActiveAccount(accountID: "acct-1"),
+            .signIn(request: LoginRequest(
+                serverURL: "https://vault.example.com",
+                email: "user@example.com",
+                password: "pw",
+                twoFactorProvider: .authenticator,
+                twoFactorToken: "654321",
+                rememberTwoFactor: true
+            )),
+            .unlockWithBiometrics(
+                accountID: "acct-1",
+                reason: "Unlock",
+                externalizedContext: Data([0x01, 0x02, 0x03])
+            ),
+            .vaultSnapshot(accountID: "acct-1", scope: .active),
+            .searchSummaries(
+                accountID: "acct-1",
+                query: "github",
+                scope: .active,
+                typeFilter: .login,
+                folderID: "fld-1"
+            ),
+            .revealSecret(accountID: "acct-1", cipherID: "c-1", field: .customField(name: "PIN")),
+            .totpCode(accountID: "acct-1", cipherID: "c-1", at: fixedDate),
+            .resolveOutboxIssue(accountID: "acct-1", outboxID: 42, action: .keepLocalCopy),
+            .exportVault(
+                accountID: "acct-1",
+                masterPassword: "pw",
+                format: .bitwardenEncryptedJSON,
+                exportPassword: "epw"
+            ),
+            .setSSHAgentEnabled(enabled: true, useBitwardenCompatPath: true),
+            .resumeFromBackground(passphrase: Data([0xAA, 0xBB])),
+        ]
+
+        for request in requests {
+            let encoded = try XPCWireCodec.encode(request)
+            let decoded = try XPCWireCodec.decode(XPCRequestEnvelope.self, from: encoded)
+            #expect(decoded == request)
+        }
+
+        let sampleAccount = AccountInfo(
+            id: "acct-1",
+            email: "user@example.com",
+            serverURL: "https://vault.example.com",
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4,
+            isActive: true,
+            isUnlocked: true,
+            biometricEnabled: true,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: fixedDate
+        )
+        let sampleSyncOutcome = SyncOutcome(
+            skippedUnchanged: false,
+            syncedCiphers: 12,
+            deletedCiphers: 1,
+            syncedFolders: 3,
+            syncedOrganizations: 1,
+            syncedCollections: 2,
+            reconciledCreates: 1,
+            flushedOutboxOperations: 2,
+            droppedMessages: ["warning"],
+            accountKeyChanged: false,
+            revisionDate: "2026-01-01T00:00:00.000Z"
+        )
+        let sampleResponses: [XPCResponseEnvelope] = [
+            .void,
+            .accounts([sampleAccount]),
+            .activeAccount(sampleAccount),
+            .loginOutcome(.twoFactorRequired(providers: [.authenticator, .email], details: ["Email": "u@e.com"])),
+            .totpCode(TOTPCodeSnapshot(cipherID: "c-1", code: "123456", secondsRemaining: 18, period: 30)),
+            .syncOutcome(sampleSyncOutcome),
+            .importResult(TransferImportResult(
+                folders: [PlaintextFolder(id: "f-1", name: "Work", revisionDate: fixedDate)],
+                ciphers: [PlaintextCipher(id: "c-1", name: "VPN")],
+                skippedCount: 0,
+                warnings: []
+            )),
+            .exportPayload(TransferExportPayload(
+                data: Data("{\"items\":[]}".utf8),
+                suggestedFileExtension: "json",
+                isEncrypted: false,
+                excludedAttachmentsCount: 1,
+                excludedTrashCount: 2
+            )),
+            .cipherKeyUpgrade(CipherKeyUpgradeSummary(upgradedCount: 5, skippedCount: 1, stoppedEarly: false)),
+            .sshAgentStatus(SSHAgentStatus(
+                isEnabled: true,
+                isRunning: true,
+                socketPath: "/tmp/agent.sock",
+                useBitwardenCompatPath: false,
+                indexedKeyCount: 2
+            )),
+            .event(.syncCompleted(accountID: "acct-1", outcome: sampleSyncOutcome)),
+            .error(.network(statusCode: 429, message: "Too Many Requests")),
+            .error(.conflict("Revision mismatch")),
+        ]
+
+        for response in sampleResponses {
+            let encoded = try XPCWireCodec.encode(response)
+            let decoded = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: encoded)
+            #expect(decoded == response)
+        }
+
+        // End-to-end dispatch against a real VaultContainer preserves structured errors.
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let lockedResp = await XPCRequestDispatcher.dispatch(
+            .vaultSnapshot(accountID: "missing-account", scope: .active),
+            using: harness.container
+        )
+        #expect(lockedResp == .error(.locked))
+
+        let emptyAccountsResp = await XPCRequestDispatcher.dispatch(.accounts, using: harness.container)
+        #expect(emptyAccountsResp == .accounts([]))
+    }
+}
+
+// MARK: - Event Stream Test Helper
+
+private final class EventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [VaultSessionEvent] = []
+    private var task: Task<Void, Never>?
+
+    init(stream: AsyncStream<VaultSessionEvent>) {
+        self.task = Task { [weak self] in
+            for await event in stream {
+                guard let self else { break }
+                self.append(event)
+            }
+        }
+    }
+
+    private func append(_ event: VaultSessionEvent) {
+        lock.lock()
+        collected.append(event)
+        lock.unlock()
+    }
+
+    func waitForEvents(minimumCount: Int) async -> [VaultSessionEvent] {
+        for _ in 0..<50 {
+            let current = snapshot()
+            if current.count >= minimumCount {
+                return current
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return snapshot()
+    }
+
+    func snapshot() -> [VaultSessionEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        return collected
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+    }
+}

@@ -1,0 +1,320 @@
+import Foundation
+import os
+import Testing
+import VaultProtocol
+@testable import VaultNetwork
+
+@Suite("AuthMiddleware")
+struct AuthMiddlewareTests {
+
+    @Test("AccessGrant computes renewal margin min(30s, lifetime / 10)")
+    func accessGrantRenewalMargin() {
+        let base = ContinuousClock.now
+
+        // Long lifetime (3600s) -> margin capped at 30s
+        let longGrant = AccessGrant(token: "t-long", expiresIn: 3600, now: base)
+        #expect(longGrant.needsRenewal(at: base.advanced(by: .seconds(3569))) == false)
+        #expect(longGrant.needsRenewal(at: base.advanced(by: .seconds(3570))) == true)
+        #expect(longGrant.isExpired(at: base.advanced(by: .seconds(3599))) == false)
+        #expect(longGrant.isExpired(at: base.advanced(by: .seconds(3600))) == true)
+
+        // Short lifetime (60s) -> margin is 60 / 10 = 6s
+        let shortGrant = AccessGrant(token: "t-short", expiresIn: 60, now: base)
+        #expect(shortGrant.needsRenewal(at: base.advanced(by: .seconds(53))) == false)
+        #expect(shortGrant.needsRenewal(at: base.advanced(by: .seconds(54))) == true)
+    }
+
+    @Test("Proactive refresh triggers before expiry when past renewAt")
+    func proactiveRefresh() async throws {
+        let base = ContinuousClock.now
+        let clock = OSAllocatedUnfairLock<ContinuousClock.Instant>(initialState: base)
+        let middleware = AuthMiddleware(now: { clock.withLock { $0 } })
+
+        let lease = AccountSessionLease(accountID: "acct-1", sessionID: UUID(), generation: 1)
+        let initialGrant = AccessGrant(token: "tok-1", expiresIn: 100, now: base) // renewAt = base + 90s
+        await middleware.installGrant(accountID: "acct-1", lease: lease, grant: initialGrant)
+
+        let refreshCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let handler: TokenRefreshHandler = { _, _ in
+            refreshCount.withLock { $0 += 1 }
+            let now = clock.withLock { $0 }
+            return AccessGrant(token: "tok-2", expiresIn: 300, now: now)
+        }
+
+        // Before renewAt -> no refresh
+        let token1 = try await middleware.validBearer(
+            accountID: "acct-1",
+            expectedLease: lease,
+            refreshHandler: handler
+        )
+        #expect(token1 == "tok-1")
+        #expect(refreshCount.withLock { $0 } == 0)
+
+        // Advance past renewAt (90s) but before expiresAt (100s) -> proactive refresh
+        clock.withLock { $0 = base.advanced(by: .seconds(92)) }
+        let token2 = try await middleware.validBearer(
+            accountID: "acct-1",
+            expectedLease: lease,
+            refreshHandler: handler
+        )
+        #expect(token2 == "tok-2")
+        #expect(refreshCount.withLock { $0 } == 1)
+
+        // Subsequent call uses cached tok-2 without another refresh
+        let token3 = try await middleware.validBearer(
+            accountID: "acct-1",
+            expectedLease: lease,
+            refreshHandler: handler
+        )
+        #expect(token3 == "tok-2")
+        #expect(refreshCount.withLock { $0 } == 1)
+    }
+
+    @Test("Concurrent single-flight coalescing collapses 10 callers into 1 refresh")
+    func concurrentSingleFlightCoalescing() async throws {
+        let base = ContinuousClock.now
+        let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
+        let lease = AccountSessionLease(accountID: "acct-coalesce", sessionID: UUID(), generation: 0)
+        await middleware.installGrant(
+            accountID: "acct-coalesce",
+            lease: lease,
+            grant: AccessGrant(token: "stale", expiresIn: 100, now: base)
+        )
+
+        let refreshCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let handler: TokenRefreshHandler = { _, _ in
+            refreshCalls.withLock { $0 += 1 }
+            try await Task.sleep(for: .milliseconds(50))
+            return AccessGrant(token: "fresh-single-flight", expiresIn: 600, now: base.advanced(by: .seconds(95)))
+        }
+
+        let tokens = try await withThrowingTaskGroup(of: String.self) { group in
+            for _ in 0..<10 {
+                group.addTask {
+                    try await middleware.validBearer(
+                        accountID: "acct-coalesce",
+                        expectedLease: lease,
+                        refreshHandler: handler
+                    )
+                }
+            }
+            var collected: [String] = []
+            for try await token in group {
+                collected.append(token)
+            }
+            return collected
+        }
+
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(tokens.count == 10)
+        #expect(tokens.allSatisfy { $0 == "fresh-single-flight" })
+    }
+
+    @Test("401 single-retry refreshes once, succeeds on retry, and respects allowRetryOn401 false")
+    func unauthorizedSingleRetry() async throws {
+        let middleware = AuthMiddleware()
+        let lease = AccountSessionLease(accountID: "acct-401", sessionID: UUID(), generation: 0)
+        await middleware.installGrant(
+            accountID: "acct-401",
+            lease: lease,
+            grant: AccessGrant(token: "tok-old", expiresIn: 3600)
+        )
+
+        let refreshCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let opCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        let handler: TokenRefreshHandler = { _, _ in
+            let count = refreshCalls.withLock { c -> Int in
+                c += 1
+                return c
+            }
+            return AccessGrant(token: "tok-refreshed-\(count)", expiresIn: 3600)
+        }
+
+        let result: String = try await middleware.executeAuthenticated(
+            accountID: "acct-401",
+            expectedLease: lease,
+            allowRetryOn401: true,
+            refreshHandler: handler
+        ) { bearer in
+            opCalls.withLock { $0.append(bearer) }
+            if bearer == "tok-old" {
+                throw NetworkingError.unauthorized(message: "Expired on server")
+            }
+            return "ok:\(bearer)"
+        }
+
+        #expect(result == "ok:tok-refreshed-1")
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(opCalls.withLock { $0 } == ["tok-old", "tok-refreshed-1"])
+
+        // When allowRetryOn401 is false (e.g. non-idempotent cipher create), never retries
+        let noRetryCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await #expect(throws: NetworkingError.unauthorized(message: "Rejected")) {
+            _ = try await middleware.executeAuthenticated(
+                accountID: "acct-401",
+                expectedLease: lease,
+                allowRetryOn401: false,
+                refreshHandler: handler
+            ) { _ in
+                noRetryCalls.withLock { $0 += 1 }
+                throw NetworkingError.unauthorized(message: "Rejected")
+            } as String
+        }
+        #expect(noRetryCalls.withLock { $0 } == 1)
+        #expect(refreshCalls.withLock { $0 } == 1)
+
+        // Persistent 401 only retries once (no infinite loop)
+        let persistentCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await #expect(throws: NetworkingError.unauthorized(message: "Always rejected")) {
+            _ = try await middleware.executeAuthenticated(
+                accountID: "acct-401",
+                expectedLease: lease,
+                allowRetryOn401: true,
+                refreshHandler: handler
+            ) { _ in
+                persistentCalls.withLock { $0 += 1 }
+                throw NetworkingError.unauthorized(message: "Always rejected")
+            } as String
+        }
+        #expect(persistentCalls.withLock { $0 } == 2)
+        #expect(refreshCalls.withLock { $0 } == 2)
+    }
+
+    @Test("Concurrent 401 responses coalesce onto a single refresh and all succeed on retry")
+    func concurrent401Coalescing() async throws {
+        let middleware = AuthMiddleware()
+        let lease = AccountSessionLease(accountID: "acct-c401", sessionID: UUID(), generation: 0)
+        await middleware.installGrant(
+            accountID: "acct-c401",
+            lease: lease,
+            grant: AccessGrant(token: "tok-expired-on-server", expiresIn: 3600)
+        )
+
+        let refreshCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let handler: TokenRefreshHandler = { _, _ in
+            refreshCalls.withLock { $0 += 1 }
+            try await Task.sleep(for: .milliseconds(40))
+            return AccessGrant(token: "tok-recovered", expiresIn: 3600)
+        }
+
+        let results = try await withThrowingTaskGroup(of: String.self) { group in
+            for idx in 0..<5 {
+                group.addTask {
+                    try await middleware.executeAuthenticated(
+                        accountID: "acct-c401",
+                        expectedLease: lease,
+                        allowRetryOn401: true,
+                        refreshHandler: handler
+                    ) { bearer in
+                        if bearer == "tok-expired-on-server" {
+                            throw NetworkingError.unauthorized(message: "Expired")
+                        }
+                        return "ok-\(idx)-\(bearer)"
+                    }
+                }
+            }
+            var collected: [String] = []
+            for try await value in group {
+                collected.append(value)
+            }
+            return collected
+        }
+
+        #expect(refreshCalls.withLock { $0 } == 1)
+        #expect(results.count == 5)
+        #expect(results.allSatisfy { $0.hasSuffix("-tok-recovered") })
+    }
+
+    @Test("ABA session lease rejects stale callers before and after in-flight refresh")
+    func abaLeaseRejection() async throws {
+        let base = ContinuousClock.now
+        let middleware = AuthMiddleware(now: { base.advanced(by: .seconds(95)) })
+
+        let leaseA = AccountSessionLease(accountID: "acct-aba", sessionID: UUID(), generation: 1)
+        let leaseB = AccountSessionLease(accountID: "acct-aba", sessionID: UUID(), generation: 2)
+        await middleware.installGrant(
+            accountID: "acct-aba",
+            lease: leaseA,
+            grant: AccessGrant(token: "tok-a-stale", expiresIn: 100, now: base)
+        )
+
+        // 1. Pre-await lease mismatch fails immediately without calling refreshHandler
+        let wrongLeaseCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        await #expect(throws: NetworkingError.accessTokenUnavailable) {
+            _ = try await middleware.validBearer(
+                accountID: "acct-aba",
+                expectedLease: leaseB,
+                refreshHandler: { _, _ in
+                    wrongLeaseCalls.withLock { $0 += 1 }
+                    return AccessGrant(token: "should-not-happen", expiresIn: 300)
+                }
+            )
+        }
+        #expect(wrongLeaseCalls.withLock { $0 } == 0)
+
+        // 2. Post-await lease rotation while refresh is in-flight prevents stale install
+        let refreshStarted = AsyncStream<Void>.makeStream()
+        let allowRefreshFinish = AsyncStream<Void>.makeStream()
+
+        let staleTask = Task {
+            try await middleware.validBearer(
+                accountID: "acct-aba",
+                expectedLease: leaseA,
+                refreshHandler: { _, _ in
+                    refreshStarted.continuation.yield()
+                    for await _ in allowRefreshFinish.stream {
+                        break
+                    }
+                    return AccessGrant(token: "stale-from-lease-a", expiresIn: 600, now: base.advanced(by: .seconds(95)))
+                }
+            )
+        }
+
+        // Wait until leaseA's refresh is in-flight
+        for await _ in refreshStarted.stream {
+            break
+        }
+
+        // Rotate account to leaseB with a fresh token while leaseA's refresh is mid-flight
+        await middleware.installGrant(
+            accountID: "acct-aba",
+            lease: leaseB,
+            grant: AccessGrant(token: "fresh-lease-b", expiresIn: 600, now: base.advanced(by: .seconds(95)))
+        )
+
+        // Let leaseA's refresh complete
+        allowRefreshFinish.continuation.yield()
+        allowRefreshFinish.continuation.finish()
+
+        do {
+            _ = try await staleTask.value
+            Issue.record("Expected stale leaseA task to fail with accessTokenUnavailable or cancelled")
+        } catch let error as NetworkingError {
+            #expect(error == .accessTokenUnavailable || error == .cancelled)
+        }
+
+        // Confirm leaseB's grant was NOT clobbered by leaseA's stale refresh
+        #expect(await middleware.currentLease(accountID: "acct-aba") == leaseB)
+        let activeToken = try await middleware.validBearer(
+            accountID: "acct-aba",
+            expectedLease: leaseB,
+            refreshHandler: { _, _ in
+                Issue.record("Unexpected refresh for valid leaseB")
+                return AccessGrant(token: "unexpected", expiresIn: 600)
+            }
+        )
+        #expect(activeToken == "fresh-lease-b")
+
+        // 3. Revoke clears account state
+        await middleware.revoke(accountID: "acct-aba")
+        #expect(await middleware.currentLease(accountID: "acct-aba") == nil)
+        await #expect(throws: NetworkingError.accessTokenUnavailable) {
+            _ = try await middleware.validBearer(
+                accountID: "acct-aba",
+                expectedLease: leaseB,
+                refreshHandler: { _, _ in AccessGrant(token: "x", expiresIn: 60) }
+            )
+        }
+    }
+}

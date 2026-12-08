@@ -1,0 +1,681 @@
+import Foundation
+import SwiftUI
+import VaultCoreAPI
+import VaultDesignSystem
+import VaultGenerators
+import VaultProtocol
+import VaultTransfer
+import VaultViewModels
+
+// MARK: - Localization Helpers
+
+/// Localization helper backed by `VaultSharedUI`'s `Bundle.module`.
+enum VaultSharedStrings: Sendable {
+    static func localized(_ key: String, locale: Locale? = nil) -> String {
+        if let locale {
+            var resource = LocalizedStringResource(
+                String.LocalizationValue(key),
+                bundle: .atURL(Bundle.module.bundleURL)
+            )
+            resource.locale = locale
+            return String(localized: resource)
+        }
+        return String(localized: String.LocalizationValue(key), bundle: .module)
+    }
+}
+
+// MARK: - Domain Presentation Extensions
+
+extension CipherType {
+    var symbolName: String {
+        switch self {
+        case .login:
+            return "key.fill"
+        case .secureNote:
+            return "note.text"
+        case .card:
+            return "creditcard.fill"
+        case .identity:
+            return "person.text.rectangle.fill"
+        case .sshKey:
+            return "terminal.fill"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .login:
+            return .blue
+        case .secureNote:
+            return .orange
+        case .card:
+            return .green
+        case .identity:
+            return .purple
+        case .sshKey:
+            return .teal
+        }
+    }
+
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .login:
+            return "Login"
+        case .secureNote:
+            return "Secure Note"
+        case .card:
+            return "Card"
+        case .identity:
+            return "Identity"
+        case .sshKey:
+            return "SSH Key"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension TwoFactorProvider {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .authenticator:
+            return "Authenticator App"
+        case .email:
+            return "Email"
+        case .duo:
+            return "Duo"
+        case .yubikey:
+            return "YubiKey"
+        case .u2f:
+            return "FIDO U2F"
+        case .remember:
+            return "Remembered Device"
+        case .organizationDuo:
+            return "Organization Duo"
+        case .webAuthn:
+            return "WebAuthn Security Key"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension UriMatchType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .domain:
+            return "Base Domain"
+        case .host:
+            return "Host"
+        case .startsWith:
+            return "Starts With"
+        case .exact:
+            return "Exact"
+        case .regex:
+            return "Regular Expression"
+        case .never:
+            return "Never"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension FieldType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .text:
+            return "Text"
+        case .hidden:
+            return "Hidden"
+        case .boolean:
+            return "Boolean"
+        case .linked:
+            return "Linked"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension SendFilter {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .all:
+            return "All"
+        case .text:
+            return "Text"
+        case .file:
+            return "File"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension SendType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .text:
+            return "Text"
+        case .file:
+            return "File"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .text:
+            return "doc.text.fill"
+        case .file:
+            return "doc.fill"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .text:
+            return .blue
+        case .file:
+            return .indigo
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension GeneratorMode {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .password:
+            return "Password"
+        case .passphrase:
+            return "Passphrase"
+        case .username:
+            return "Username"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension UsernameStrategy {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .randomWord:
+            return "Random Word"
+        case .plusAddressedEmail:
+            return "Plus-Addressed Email"
+        case .catchAllEmail:
+            return "Catch-All Email"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension TransferImportFormat {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .bitwardenJSON:
+            return "Bitwarden JSON"
+        case .bitwardenEncryptedJSON:
+            return "Encrypted JSON"
+        case .bitwardenCSV:
+            return "Bitwarden CSV"
+        case .applePasswordsCSV:
+            return "Apple Passwords CSV"
+        case .browserCSV:
+            return "Browser CSV"
+        case .onePassword1PUX:
+            return "1Password 1PUX"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension TransferExportFormat {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .bitwardenJSON:
+            return "Bitwarden JSON"
+        case .bitwardenEncryptedJSON:
+            return "Encrypted JSON"
+        case .bitwardenCSV:
+            return "Bitwarden CSV"
+        }
+    }
+
+    var isUnencrypted: Bool {
+        self != .bitwardenEncryptedJSON
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension PasswordHealthSeverity {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .critical:
+            return "Critical"
+        case .warning:
+            return "Warning"
+        case .good:
+            return "Healthy"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .critical:
+            return VaultTokens.Colors.weak
+        case .warning:
+            return VaultTokens.Colors.fair
+        case .good:
+            return VaultTokens.Colors.strong
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .critical:
+            return "exclamationmark.shield.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .good:
+            return "checkmark.shield.fill"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension WeaknessReason {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .tooShort:
+            return "Too short"
+        case .lowEntropy:
+            return "Low entropy"
+        case .commonPattern:
+            return "Common pattern"
+        case .containsUsernameOrEmail:
+            return "Contains username or email"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension OutboxOpType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .create:
+            return "Create"
+        case .update:
+            return "Update"
+        case .delete:
+            return "Delete"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension OutboxEntityType {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .cipher:
+            return "Item"
+        case .folder:
+            return "Folder"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension OutboxIssue {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .updateConflict:
+            return "The item was modified on another device."
+        case .deleteConflict:
+            return "The item was deleted or changed on the server."
+        case .unconfirmedCreate:
+            return "Creation could not be confirmed with the server."
+        case .accountKeyChanged:
+            return "Your account encryption key changed on the server."
+        case .validationRejected:
+            return "The server rejected this change."
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension ClipboardLifetime {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .tenSeconds:
+            return "10 seconds"
+        case .twentySeconds:
+            return "20 seconds"
+        case .thirtySeconds:
+            return "30 seconds"
+        case .oneMinute:
+            return "1 minute"
+        case .twoMinutes:
+            return "2 minutes"
+        case .fiveMinutes:
+            return "5 minutes"
+        case .never:
+            return "Never"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension TimeoutAction {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .lock:
+            return "Lock Vault"
+        case .signOut:
+            return "Sign Out"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension AppAppearance {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .system:
+            return "System"
+        case .light:
+            return "Light"
+        case .dark:
+            return "Dark"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension AppLanguage {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .system:
+            return "System"
+        case .english:
+            return "English"
+        case .simplifiedChinese:
+            return "简体中文"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension AutoLockPolicy {
+    static let standardPresets: [AutoLockPolicy] = [
+        .immediately,
+        .minutes(1),
+        .minutes(5),
+        .minutes(15),
+        .minutes(30),
+        .minutes(60),
+        .onSystemIdle(15),
+        .onSleep,
+        .onScreenLock,
+        .onRestart,
+        .never,
+    ]
+
+    var labelText: Text {
+        switch self {
+        case .immediately:
+            return Text("Immediately", bundle: .module)
+        case .minutes(let mins):
+            return Text("\(mins) minutes", bundle: .module)
+        case .onSystemIdle(let mins):
+            return Text("On system idle (\(mins) min)", bundle: .module)
+        case .onSleep:
+            return Text("On System Sleep", bundle: .module)
+        case .onScreenLock:
+            return Text("On Screen Lock", bundle: .module)
+        case .onRestart:
+            return Text("On App Restart", bundle: .module)
+        case .never:
+            return Text("Never", bundle: .module)
+        }
+    }
+}
+
+extension CoreRuntimeProfile {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .local:
+            return "Local"
+        case .signed:
+            return "Signed"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
+extension KdfType {
+    var displayName: String {
+        switch self {
+        case .pbkdf2:
+            return "PBKDF2-SHA256"
+        case .argon2id:
+            return "Argon2id"
+        }
+    }
+}
+
+// MARK: - Reusable Internal Views
+
+/// Inline error callout with optional retry action.
+struct ErrorBannerView: View {
+    let message: String
+    var onRetry: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(VaultTokens.Colors.weak)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: VaultTokens.Spacing.xs)
+
+            if let onRetry {
+                Button {
+                    onRetry()
+                } label: {
+                    Text("Retry", bundle: .module)
+                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(VaultTokens.Spacing.md)
+        .background(
+            VaultTokens.Colors.weak.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
+        )
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Compact pill badge used for metadata tags and status flags.
+struct StatusPillBadge: View {
+    let text: Text
+    var systemImage: String? = nil
+    var tint: Color = .secondary
+
+    var body: some View {
+        HStack(spacing: VaultTokens.Spacing.xxs) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.semibold))
+            }
+            text
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, VaultTokens.Spacing.xs)
+        .padding(.vertical, 3)
+        .background(tint.opacity(0.14), in: Capsule())
+    }
+}
+
+/// Tap-to-copy row displaying a labeled value, optional secret reveal toggle, and 1.6s `InlineCopyBadge`.
+struct CopyableFieldRow: View {
+    @State private var isCopied = false
+
+    let label: Text
+    let value: String
+    let isSecret: Bool
+    let isRevealed: Bool
+    let monospaced: Bool
+    let onCopy: () -> Void
+    let onToggleReveal: (() -> Void)?
+
+    init(
+        label: Text,
+        value: String,
+        isSecret: Bool = false,
+        isRevealed: Bool = true,
+        monospaced: Bool = false,
+        onCopy: @escaping () -> Void,
+        onToggleReveal: (() -> Void)? = nil
+    ) {
+        self.label = label
+        self.value = value
+        self.isSecret = isSecret
+        self.isRevealed = isRevealed
+        self.monospaced = monospaced
+        self.onCopy = onCopy
+        self.onToggleReveal = onToggleReveal
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+            Button {
+                onCopy()
+                isCopied = true
+            } label: {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                    label
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+
+                    if isSecret {
+                        ColoredSecretText(
+                            value,
+                            font: VaultTokens.Typography.monospacedSecret,
+                            isRevealed: isRevealed
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(value)
+                            .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .accessibilityHint(Text("Tap to copy", bundle: .module))
+
+            InlineCopyBadge(isPresented: $isCopied)
+
+            if isSecret, let onToggleReveal {
+                Button(action: onToggleReveal) {
+                    Image(systemName: isRevealed ? "eye.slash" : "eye")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(
+                            minWidth: VaultTokens.Spacing.minTouchTarget,
+                            minHeight: VaultTokens.Spacing.minTouchTarget
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    isRevealed
+                        ? Text("Hide secret", bundle: .module)
+                        : Text("Reveal secret", bundle: .module)
+                )
+            }
+
+            Button {
+                onCopy()
+                isCopied = true
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(
+                        minWidth: VaultTokens.Spacing.minTouchTarget,
+                        minHeight: VaultTokens.Spacing.minTouchTarget
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Copy", bundle: .module))
+        }
+    }
+}

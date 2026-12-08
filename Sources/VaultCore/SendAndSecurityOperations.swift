@@ -1,0 +1,730 @@
+import Foundation
+import SSHAgentCore
+import VaultAudit
+import VaultCrypto
+import VaultKeyring
+import VaultNetwork
+import VaultProtocol
+import VaultStorage
+import VaultTransfer
+
+extension VaultContainer {
+    // MARK: - Sends
+
+    public func listSends(accountID: String) async throws -> [PlaintextSend] {
+        try await requireUnlocked(accountID: accountID)
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+
+        let responses: [SendResponse]
+        if let lease = try? await activeLease(for: accountID),
+           let client = try? await apiClient(for: accountID) {
+            do {
+                let remote = try await client.sends(accountID: accountID, lease: lease)
+                _ = try? await database.cacheSends(
+                    remote,
+                    accountID: accountID,
+                    update: .completeListing
+                )
+                responses = remote
+            } catch let error as NetworkingError {
+                if Self.shouldQueueOffline(error),
+                   let cached = try? await database.completeCachedSends(accountID: accountID) {
+                    responses = cached
+                } else {
+                    throw VaultCoreError.mapNetworkingError(error)
+                }
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        } else if let cached = try? await database.completeCachedSends(accountID: accountID) {
+            responses = cached
+        } else {
+            throw VaultCoreError.notAuthenticated
+        }
+
+        var decrypted: [PlaintextSend] = []
+        decrypted.reserveCapacity(responses.count)
+        for response in responses {
+            if let plaintext = try? await keyring.decryptSend(
+                accountID: accountID,
+                send: response,
+                vaultBaseURL: vaultBaseURL
+            ) {
+                decrypted.append(plaintext)
+            }
+        }
+        decrypted.sort { $0.revisionDate > $1.revisionDate }
+        return decrypted
+    }
+
+    public func createSend(
+        accountID: String,
+        draft: SendDraftInput,
+        fileURL: URL?
+    ) async throws -> PlaintextSend {
+        try await requireUnlocked(accountID: accountID)
+        guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VaultCoreError.invalidInput("Send name is required.")
+        }
+
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        switch draft.type {
+        case .text:
+            let sendDraft = SendDraft(
+                type: .text,
+                name: draft.name,
+                notes: draft.notes,
+                text: draft.text,
+                textHidden: draft.textHidden,
+                fileName: nil,
+                fileLength: nil,
+                password: draft.password,
+                maxAccessCount: draft.maxAccessCount,
+                expirationDate: draft.expirationDate,
+                deletionDate: draft.deletionDate,
+                hideEmail: draft.hideEmail,
+                disabled: draft.disabled
+            )
+            let encrypted: EncryptedSendResult
+            do {
+                encrypted = try await keyring.encryptSend(accountID: accountID, draft: sendDraft)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            defer { encrypted.contentKey.erase() }
+
+            let response: SendResponse
+            do {
+                response = try await client.createTextSend(
+                    encrypted.request,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            _ = try? await database.cacheSends([response], accountID: accountID, update: .mutation)
+            do {
+                return try await keyring.decryptSend(
+                    accountID: accountID,
+                    send: response,
+                    vaultBaseURL: vaultBaseURL
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+        case .file:
+            guard let sourceURL = fileURL else {
+                throw VaultCoreError.invalidInput("A file URL is required to create a file Send.")
+            }
+            let effectiveFileName = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedFileName = (effectiveFileName?.isEmpty == false)
+                ? effectiveFileName!
+                : sourceURL.lastPathComponent
+
+            let sendDraft = SendDraft(
+                type: .file,
+                name: draft.name,
+                notes: draft.notes,
+                text: nil,
+                textHidden: false,
+                fileName: resolvedFileName,
+                fileLength: nil,
+                password: draft.password,
+                maxAccessCount: draft.maxAccessCount,
+                expirationDate: draft.expirationDate,
+                deletionDate: draft.deletionDate,
+                hideEmail: draft.hideEmail,
+                disabled: draft.disabled
+            )
+
+            let encrypted: EncryptedSendResult
+            do {
+                encrypted = try await keyring.encryptSend(accountID: accountID, draft: sendDraft)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            defer { encrypted.contentKey.erase() }
+
+            let encryptedTempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-send-\(UUID().uuidString).enc")
+            guard FileManager.default.createFile(atPath: encryptedTempURL.path, contents: nil) else {
+                throw VaultCoreError.storage("Unable to create temporary file for Send encryption.")
+            }
+            defer {
+                try? FileManager.default.removeItem(at: encryptedTempURL)
+            }
+
+            let encryptedByteCount: Int
+            do {
+                let inputHandle = try FileHandle(forReadingFrom: sourceURL)
+                defer { try? inputHandle.close() }
+                let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
+                defer { try? outputHandle.close() }
+
+                encryptedByteCount = try SendCryptography.writeEncryptedFile(
+                    from: inputHandle,
+                    to: outputHandle,
+                    using: encrypted.contentKey,
+                    maximumBytes: configuration.maximumSendFileBytes
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            var fileRequest = encrypted.request
+            fileRequest.fileLength = encryptedByteCount
+
+            let uploadResponse: SendUploadResponse
+            do {
+                uploadResponse = try await client.createFileSend(
+                    fileRequest,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            let fileID = uploadResponse.sendResponse.file?.id ?? uploadResponse.sendResponse.id
+            let uploadType = FileUploadType(rawValue: uploadResponse.fileUploadType) ?? .direct
+
+            do {
+                try await client.uploadSendFile(
+                    sendID: uploadResponse.sendResponse.id,
+                    fileID: fileID,
+                    fileURL: encryptedTempURL,
+                    uploadURL: uploadResponse.url,
+                    uploadType: uploadType,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch {
+                // Best-effort cleanup of orphaned metadata if file upload failed.
+                try? await client.deleteSend(
+                    id: uploadResponse.sendResponse.id,
+                    accountID: accountID,
+                    lease: lease
+                )
+                throw VaultCoreError.map(error)
+            }
+
+            _ = try? await database.cacheSends(
+                [uploadResponse.sendResponse],
+                accountID: accountID,
+                update: .mutation
+            )
+
+            do {
+                return try await keyring.decryptSend(
+                    accountID: accountID,
+                    send: uploadResponse.sendResponse,
+                    vaultBaseURL: vaultBaseURL
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        }
+    }
+
+    public func updateSend(
+        accountID: String,
+        sendID: String,
+        draft: SendDraftInput
+    ) async throws -> PlaintextSend {
+        try await requireUnlocked(accountID: accountID)
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
+
+        let sendDraft = SendDraft(
+            type: existing.type,
+            name: draft.name,
+            notes: draft.notes,
+            text: draft.text,
+            textHidden: draft.textHidden,
+            fileName: draft.fileName,
+            fileLength: nil,
+            password: draft.password,
+            maxAccessCount: draft.maxAccessCount,
+            expirationDate: draft.expirationDate,
+            deletionDate: draft.deletionDate,
+            hideEmail: draft.hideEmail,
+            disabled: draft.disabled
+        )
+
+        let encrypted: EncryptedSendResult
+        do {
+            encrypted = try await keyring.encryptSend(
+                accountID: accountID,
+                draft: sendDraft,
+                existingEncryptedKey: existing.key
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        defer { encrypted.contentKey.erase() }
+
+        let updated: SendResponse
+        do {
+            updated = try await client.updateSend(
+                id: sendID,
+                request: encrypted.request,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        _ = try? await database.cacheSends([updated], accountID: accountID, update: .mutation)
+        do {
+            return try await keyring.decryptSend(
+                accountID: accountID,
+                send: updated,
+                vaultBaseURL: vaultBaseURL
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public func removeSendPassword(
+        accountID: String,
+        sendID: String
+    ) async throws -> PlaintextSend {
+        try await requireUnlocked(accountID: accountID)
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        let updated: SendResponse
+        do {
+            updated = try await client.removeSendPassword(
+                id: sendID,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        _ = try? await database.cacheSends([updated], accountID: accountID, update: .mutation)
+        do {
+            return try await keyring.decryptSend(
+                accountID: accountID,
+                send: updated,
+                vaultBaseURL: vaultBaseURL
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public func deleteSend(accountID: String, sendID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        do {
+            try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        try? await database.evictSend(id: sendID, accountID: accountID)
+    }
+
+    private func resolveExistingSend(
+        accountID: String,
+        sendID: String,
+        client: BitwardenAPIClient,
+        lease: AccountSessionLease
+    ) async throws -> SendResponse {
+        let rows = (try? await database.sendRows(accountID: accountID)) ?? []
+        let decoder = BitwardenJSON.decoder()
+        if let match = rows.first(where: { $0.id == sendID }),
+           let decoded = try? decoder.decode(SendResponse.self, from: Data(match.encBlob.utf8)) {
+            return decoded
+        }
+
+        let remote: [SendResponse]
+        do {
+            remote = try await client.sends(accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        _ = try? await database.cacheSends(remote, accountID: accountID, update: .completeListing)
+        guard let found = remote.first(where: { $0.id == sendID }) else {
+            throw VaultCoreError.invalidInput("Send \(sendID) was not found.")
+        }
+        return found
+    }
+
+    // MARK: - Transfer (Import & Export)
+
+    public func importVault(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportResult {
+        try await requireUnlocked(accountID: accountID)
+
+        let parsed: TransferImportResult
+        do {
+            parsed = try TransferEngine.importData(
+                data,
+                format: format,
+                password: password,
+                destinationFolderID: destinationFolderID
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        var folderIDMap: [String: String] = [:]
+        var createdFolders: [PlaintextFolder] = []
+        createdFolders.reserveCapacity(parsed.folders.count)
+
+        for folder in parsed.folders {
+            let summary = try await createFolder(accountID: accountID, name: folder.name)
+            folderIDMap[folder.id] = summary.id
+            createdFolders.append(
+                PlaintextFolder(
+                    id: summary.id,
+                    name: summary.name,
+                    revisionDate: summary.revisionDate
+                )
+            )
+        }
+
+        var persistedCiphers: [PlaintextCipher] = []
+        persistedCiphers.reserveCapacity(parsed.ciphers.count)
+
+        for var cipher in parsed.ciphers {
+            cipher.id = nil
+            if let oldFolderID = cipher.folderID, let mappedFolderID = folderIDMap[oldFolderID] {
+                cipher.folderID = mappedFolderID
+            } else if let destinationFolderID, !destinationFolderID.isEmpty {
+                cipher.folderID = destinationFolderID
+            }
+            let summary = try await createCipher(accountID: accountID, draft: cipher)
+            cipher.id = summary.id
+            cipher.revisionDate = summary.revisionDate
+            persistedCiphers.append(cipher)
+        }
+
+        return TransferImportResult(
+            folders: createdFolders,
+            ciphers: persistedCiphers,
+            skippedCount: parsed.skippedCount,
+            warnings: parsed.warnings
+        )
+    }
+
+    public func exportVault(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> TransferExportPayload {
+        try await requireUnlocked(accountID: accountID)
+        try await verifyMasterPassword(accountID: accountID, password: masterPassword)
+
+        let allRows: [CipherRow]
+        let folderRows: [FolderRow]
+        do {
+            allRows = try await database.ciphers(accountID: accountID, scope: .all)
+            folderRows = try await database.folders(accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        var decryptedCiphers: [PlaintextCipher] = []
+        decryptedCiphers.reserveCapacity(allRows.count)
+        for row in allRows {
+            if let detail = try? await decryptSingleRow(accountID: accountID, row: row) {
+                decryptedCiphers.append(detail)
+            }
+        }
+
+        let folderInputs: [(id: String, encName: EncString?, revisionDate: Date)] = folderRows.map { row in
+            (
+                id: row.id,
+                encName: row.encName.flatMap { try? EncString(parsing: $0) },
+                revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0)
+            )
+        }
+
+        let decryptedFolders: [PlaintextFolder]
+        do {
+            let summaries = try await keyring.decryptFolderNames(
+                accountID: accountID,
+                folders: folderInputs
+            )
+            decryptedFolders = summaries.map {
+                PlaintextFolder(id: $0.id, name: $0.name, revisionDate: $0.revisionDate)
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        do {
+            return try TransferEngine.exportVault(
+                ciphers: decryptedCiphers,
+                folders: decryptedFolders,
+                format: format,
+                password: exportPassword
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - Audit & Health Report
+
+    public func healthReport(accountID: String) async throws -> VaultHealthReport {
+        try await requireUnlocked(accountID: accountID)
+        do {
+            return try await VaultHealthAnalyzer.analyze(
+                accountID: accountID,
+                database: database,
+                keyring: keyring
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - Generator History
+
+    public func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
+        try await requireUnlocked(accountID: accountID)
+
+        let encryptedPayloads: [String]
+        do {
+            encryptedPayloads = try await database.encryptedGenerationHistory(accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let decoder = BitwardenJSON.decoder()
+        var items: [GeneratorHistoryItem] = []
+        items.reserveCapacity(encryptedPayloads.count)
+
+        for raw in encryptedPayloads {
+            guard let encString = try? EncString(parsing: raw),
+                  let json = try? await keyring.decryptString(encString, accountID: accountID),
+                  let decoded = try? decoder.decode(GeneratorHistoryItem.self, from: Data(json.utf8)) else {
+                continue
+            }
+            items.append(decoded)
+        }
+        return items
+    }
+
+    public func recordGeneratedSecret(accountID: String, value: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        guard !value.isEmpty else {
+            throw VaultCoreError.invalidInput("Generated secret cannot be empty.")
+        }
+
+        let item = GeneratorHistoryItem(id: UUID(), value: value, createdAt: now())
+        let encoded: String
+        do {
+            let data = try BitwardenJSON.encoder(sortedKeys: true).encode(item)
+            encoded = String(decoding: data, as: UTF8.self)
+        } catch {
+            throw VaultCoreError.invalidInput("Unable to encode generator history item.")
+        }
+
+        let encrypted: EncString
+        do {
+            encrypted = try await keyring.encryptString(encoded, accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        do {
+            try await database.insertGeneration(
+                encrypted.stringValue,
+                id: item.id,
+                accountID: accountID,
+                limit: configuration.generatorHistoryLimit
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public func clearGeneratorHistory(accountID: String) async throws {
+        do {
+            try await database.clearGenerationHistory(accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - SSH Agent Integration & Public Identity Indexing
+
+    public func sshAgentStatus() async -> SSHAgentStatus {
+        let isRunning: Bool
+        if let server = sshAgentServer {
+            isRunning = await server.isRunning
+        } else {
+            isRunning = false
+        }
+
+        let indexedCount: Int
+        if let activeID = try? await database.activeSession()?.accountID,
+           let rows = try? await database.sshPublicIdentities(accountID: activeID) {
+            indexedCount = rows.count
+        } else {
+            indexedCount = 0
+        }
+
+        return SSHAgentStatus(
+            isEnabled: sshAgentEnabled,
+            isRunning: isRunning,
+            socketPath: configuration.sshAgentSocketPath,
+            useBitwardenCompatPath: sshAgentUseBitwardenCompatPath,
+            indexedKeyCount: indexedCount
+        )
+    }
+
+    public func setSSHAgentEnabled(
+        _ enabled: Bool,
+        useBitwardenCompatPath: Bool
+    ) async throws -> SSHAgentStatus {
+        if !enabled {
+            if let server = sshAgentServer {
+                await server.stop()
+                sshAgentServer = nil
+            }
+            sshAgentEnabled = false
+            sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
+            return await sshAgentStatus()
+        }
+
+        // Restart if already running with a different compatibility symlink mode.
+        if let existing = sshAgentServer {
+            let running = await existing.isRunning
+            if running && sshAgentUseBitwardenCompatPath == useBitwardenCompatPath {
+                sshAgentEnabled = true
+                if let activeID = try? await database.activeSession()?.accountID,
+                   await keyring.isUnlocked(accountID: activeID) {
+                    await refreshSSHPublicIdentitiesBestEffort(accountID: activeID)
+                }
+                return await sshAgentStatus()
+            }
+            await existing.stop()
+            sshAgentServer = nil
+        }
+
+        if let activeID = try? await database.activeSession()?.accountID,
+           await keyring.isUnlocked(accountID: activeID) {
+            await refreshSSHPublicIdentitiesBestEffort(accountID: activeID)
+        }
+
+        let compatPath = useBitwardenCompatPath ? configuration.sshAgentCompatSocketPath : nil
+        let agentConfig = SSHAgentConfiguration(
+            socketPath: configuration.sshAgentSocketPath,
+            compatibilitySymlinkPath: compatPath
+        )
+        let server = SSHAgentServer(
+            configuration: agentConfig,
+            database: database,
+            keyring: keyring,
+            prompter: sshApprovalPrompter
+        )
+
+        do {
+            try await server.start()
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        sshAgentServer = server
+        sshAgentEnabled = true
+        sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
+        return await sshAgentStatus()
+    }
+
+    /// Indexes ONLY public key strings and item names (never private keys) for active eligible
+    /// SSH key ciphers into `ssh_agent_public_identity`.
+    func refreshSSHPublicIdentitiesBestEffort(accountID: String) async {
+        guard await keyring.isUnlocked(accountID: accountID) else { return }
+        guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
+            return
+        }
+
+        var entries: [SSHPublicIdentityRow] = []
+        for row in activeCiphers where row.type == CipherType.sshKey.rawValue
+            && row.deletedDate == nil
+            && row.archivedDate == nil
+            && row.viewPassword
+            && row.reprompt == 0
+        {
+            guard let rawName = row.encName,
+                  let encName = try? EncString(parsing: rawName),
+                  let encBlob = row.encBlob,
+                  let payload = try? CipherPayload.decode(from: encBlob),
+                  let encPublicKey = payload.sshKey?.publicKey else {
+                continue
+            }
+
+            let itemKey: SymmetricCryptoKey?
+            if let rawCipherKey = row.encCipherKey,
+               let parsedCipherKey = try? EncString(parsing: rawCipherKey) {
+                itemKey = try? await keyring.unwrapCipherKey(
+                    parsedCipherKey,
+                    accountID: accountID,
+                    organizationID: row.organizationID
+                )
+            } else {
+                itemKey = nil
+            }
+            defer { itemKey?.erase() }
+
+            guard let name = try? await keyring.decryptString(
+                      encName,
+                      accountID: accountID,
+                      organizationID: row.organizationID,
+                      cipherKey: itemKey
+                  ),
+                  let publicKey = try? await keyring.decryptString(
+                      encPublicKey,
+                      accountID: accountID,
+                      organizationID: row.organizationID,
+                      cipherKey: itemKey
+                  ),
+                  !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+
+            entries.append(
+                SSHPublicIdentityRow(
+                    accountID: accountID,
+                    cipherID: row.id,
+                    name: name,
+                    publicKey: publicKey
+                )
+            )
+        }
+
+        try? await database.replaceSSHPublicIdentities(entries, accountID: accountID)
+    }
+}

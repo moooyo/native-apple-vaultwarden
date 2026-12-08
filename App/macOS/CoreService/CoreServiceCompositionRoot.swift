@@ -1,0 +1,507 @@
+import Darwin
+import Foundation
+import os
+import SSHAgentCore
+import VaultCore
+import VaultCrypto
+import VaultKeyring
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+import VaultSync
+
+// MARK: - Connected UI Client Registry
+
+/// Thread-safe handle wrapping an accepted `NSXPCConnection` from `OpenVault.app`.
+final class XPCClientHandle: @unchecked Sendable {
+    let id: UUID
+    let connection: NSXPCConnection
+    let processIdentifier: pid_t
+
+    init(id: UUID = UUID(), connection: NSXPCConnection) {
+        self.id = id
+        self.connection = connection
+        self.processIdentifier = connection.processIdentifier
+    }
+
+    func sendSessionEvent(_ eventData: Data) {
+        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
+            // Connection teardown is handled by the connection's invalidationHandler.
+        } as? OpenVaultClientCallbackXPCProtocol
+        proxy?.didEmitSessionEvent(eventData)
+    }
+
+    func requestSSHApproval(
+        _ requestData: Data,
+        completion: @escaping @Sendable (Data?) -> Void
+    ) {
+        let completed = OSAllocatedUnfairLock(initialState: false)
+        let finishOnce: @Sendable (Data?) -> Void = { data in
+            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
+                if alreadyCompleted { return false }
+                alreadyCompleted = true
+                return true
+            }
+            if shouldInvoke {
+                completion(data)
+            }
+        }
+
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            finishOnce(nil)
+        }) as? OpenVaultClientCallbackXPCProtocol else {
+            finishOnce(nil)
+            return
+        }
+
+        proxy.requestSSHApproval(requestData) { decisionData in
+            finishOnce(decisionData)
+        }
+    }
+}
+
+/// Lock-protected registry of currently connected UI clients, used for zero-polling
+/// session event broadcasting and SSH signing approval forwarding.
+final class XPCClientRegistry: Sendable {
+    private let clients = OSAllocatedUnfairLock(initialState: [XPCClientHandle]())
+
+    func register(_ client: XPCClientHandle) {
+        clients.withLock { list in
+            list.removeAll { $0.id == client.id }
+            list.append(client)
+        }
+    }
+
+    func unregister(id: UUID) {
+        clients.withLock { list in
+            list.removeAll { $0.id == id }
+        }
+    }
+
+    func activeClient() -> XPCClientHandle? {
+        clients.withLock { list in
+            list.last
+        }
+    }
+
+    func broadcastSessionEvent(_ event: VaultSessionEvent) {
+        guard let eventData = try? XPCWireCodec.encode(event) else {
+            return
+        }
+        let snapshot = clients.withLock { $0 }
+        for client in snapshot {
+            client.sendSessionEvent(eventData)
+        }
+    }
+}
+
+// MARK: - XPC SSH Approval Prompter
+
+/// Bridges `SSHApprovalPrompter` inside `OpenVaultCore.xpc` to the active connected
+/// `OpenVault.app` UI client over `OpenVaultClientCallbackXPCProtocol`.
+///
+/// Fails closed (`.denied`) whenever no UI client is connected, the XPC callback fails,
+/// the reply cannot be decoded, or the calling task is cancelled (e.g. approval timeout).
+final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
+    private final class ContinuationBox: @unchecked Sendable {
+        private struct State {
+            var continuation: CheckedContinuation<SSHApprovalDecision, Never>?
+            var earlyResult: SSHApprovalDecision?
+            var isCompleted: Bool = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func install(_ continuation: CheckedContinuation<SSHApprovalDecision, Never>) {
+            let immediate: SSHApprovalDecision? = state.withLock { s in
+                if s.isCompleted {
+                    return s.earlyResult ?? .denied
+                }
+                s.continuation = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            }
+        }
+
+        func resume(_ decision: SSHApprovalDecision) {
+            let pending: CheckedContinuation<SSHApprovalDecision, Never>? = state.withLock { s in
+                guard !s.isCompleted else { return nil }
+                s.isCompleted = true
+                if let existing = s.continuation {
+                    s.continuation = nil
+                    return existing
+                } else {
+                    s.earlyResult = decision
+                    return nil
+                }
+            }
+            pending?.resume(returning: decision)
+        }
+    }
+
+    private let clientRegistry: XPCClientRegistry
+
+    init(clientRegistry: XPCClientRegistry) {
+        self.clientRegistry = clientRegistry
+    }
+
+    func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+        guard !Task.isCancelled else {
+            return .denied
+        }
+        guard let client = clientRegistry.activeClient() else {
+            return .denied
+        }
+
+        let requestDTO = XPCSSHApprovalRequestDTO(request)
+        guard let requestData = try? XPCWireCodec.encode(requestDTO) else {
+            return .denied
+        }
+
+        let box = ContinuationBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<SSHApprovalDecision, Never>) in
+                box.install(continuation)
+                client.requestSSHApproval(requestData) { decisionData in
+                    guard let decisionData,
+                          let decoded = try? XPCWireCodec.decode(
+                              XPCSSHApprovalDecisionDTO.self,
+                              from: decisionData
+                          ) else {
+                        box.resume(.denied)
+                        return
+                    }
+                    box.resume(decoded.domainValue)
+                }
+            }
+        } onCancel: {
+            box.resume(.denied)
+        }
+    }
+}
+
+// MARK: - Core Service Composition Root
+
+/// The sole `#if OPENVAULT_SIGNED_PROFILE` composition root inside `OpenVaultCore.xpc`.
+///
+/// Lazily initializes `VaultDatabase` and `VaultContainer` on first RPC, subscribes to
+/// `VaultContainer.events()` to push session updates to all connected UI clients without polling,
+/// and coordinates clean teardown on `shutdownForLock`.
+actor CoreServiceCompositionRoot {
+    private struct ProfileDependencies: Sendable {
+        let runtimeProfile: CoreRuntimeProfile
+        let dataDirectory: URL
+        let keychain: KeychainBridge
+        let databaseKeyProvider: DatabaseKeyProvider
+        let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
+        let identityPublisher: any CredentialIdentityPublishing
+        let passkeyHandoff: PasskeyRegistrationHandoff?
+        let sshAgentSocketPath: String
+        let sshAgentCompatSocketPath: String?
+    }
+
+    nonisolated let clientRegistry: XPCClientRegistry
+
+    private let logger = Logger(
+        subsystem: OpenVaultConstants.xpcServiceName,
+        category: "CompositionRoot"
+    )
+    private var activeContainer: VaultContainer?
+    private var bootstrapTask: Task<VaultContainer, Error>?
+    private var eventForwardingTask: Task<Void, Never>?
+    private var isShuttingDown = false
+
+    init(clientRegistry: XPCClientRegistry = XPCClientRegistry()) {
+        self.clientRegistry = clientRegistry
+    }
+
+    nonisolated func registerClient(_ client: XPCClientHandle) {
+        clientRegistry.register(client)
+    }
+
+    nonisolated func unregisterClient(id: UUID) {
+        clientRegistry.unregister(id: id)
+    }
+
+    /// Returns the initialized `VaultContainer`, coalescing concurrent cold-start RPCs
+    /// onto a single bootstrap task.
+    func container() async throws -> VaultContainer {
+        guard !isShuttingDown else {
+            throw VaultCoreError.locked
+        }
+        if let activeContainer {
+            return activeContainer
+        }
+        if let bootstrapTask {
+            return try await bootstrapTask.value
+        }
+
+        let registry = clientRegistry
+        let task = Task<VaultContainer, Error> {
+            try await Self.bootstrapContainer(clientRegistry: registry)
+        }
+        bootstrapTask = task
+
+        do {
+            let initialized = try await task.value
+            if isShuttingDown {
+                await Self.teardownContainer(initialized)
+                bootstrapTask = nil
+                throw VaultCoreError.locked
+            }
+            activeContainer = initialized
+            bootstrapTask = nil
+            await startEventForwarding(from: initialized)
+            logger.notice("OpenVaultCore container initialized.")
+            return initialized
+        } catch {
+            bootstrapTask = nil
+            logger.error(
+                "OpenVaultCore bootstrap failed: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
+            )
+            throw error
+        }
+    }
+
+    /// Locks every account, wipes key material, stops the SSH agent, checkpoints and closes
+    /// SQLCipher cleanly, and cancels event forwarding in preparation for `exit(0)`.
+    func shutdownForLock() async {
+        isShuttingDown = true
+
+        if let task = bootstrapTask {
+            if let bootstrapped = try? await task.value, activeContainer == nil {
+                activeContainer = bootstrapped
+            }
+            bootstrapTask = nil
+        }
+
+        if let container = activeContainer {
+            await Self.teardownContainer(container)
+            activeContainer = nil
+        }
+
+        eventForwardingTask?.cancel()
+        eventForwardingTask = nil
+        logger.notice("OpenVaultCore locked and closed SQLCipher for clean process exit.")
+    }
+
+    // MARK: - Private Bootstrap & Teardown
+
+    private func startEventForwarding(from container: VaultContainer) async {
+        eventForwardingTask?.cancel()
+        let stream = await container.events()
+        let registry = clientRegistry
+        eventForwardingTask = Task {
+            for await event in stream {
+                if Task.isCancelled { break }
+                registry.broadcastSessionEvent(event)
+            }
+        }
+    }
+
+    private static func teardownContainer(_ container: VaultContainer) async {
+        _ = try? await container.setSSHAgentEnabled(false, useBitwardenCompatPath: false)
+        await container.lockAll()
+        try? await container.suspendForBackground()
+    }
+
+    private static func bootstrapContainer(
+        clientRegistry: XPCClientRegistry
+    ) async throws -> VaultContainer {
+        let profile = try makeProfileDependencies()
+        let databaseURL = profile.dataDirectory.appendingPathComponent(
+            "openvault.sqlite",
+            isDirectory: false
+        )
+
+        var passphrase: Data
+        do {
+            passphrase = try await profile.databaseKeyProvider.loadOrCreate(for: databaseURL)
+        } catch {
+            throw mapBootstrapError(error)
+        }
+        defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let database: VaultDatabase
+        do {
+            database = try VaultDatabase(
+                databaseURL: databaseURL,
+                passphrase: passphrase,
+                mode: .readWrite
+            )
+        } catch {
+            throw mapBootstrapError(error)
+        }
+
+        let keyring = VaultKeyring()
+        let autoFillLease = LockFreeAutoFillLease(keychain: profile.keychain)
+        let prompter = XPCSSHApprovalPrompter(clientRegistry: clientRegistry)
+        let configuration = VaultContainerConfiguration(
+            runtimeProfile: profile.runtimeProfile,
+            deviceMetadata: persistentDeviceMetadata(),
+            sshAgentSocketPath: profile.sshAgentSocketPath,
+            sshAgentCompatSocketPath: profile.sshAgentCompatSocketPath
+        )
+
+        return VaultContainer(
+            database: database,
+            keyring: keyring,
+            keychain: profile.keychain,
+            autoFillLease: autoFillLease,
+            passkeyHandoff: profile.passkeyHandoff,
+            localBiometricWrapper: profile.localBiometricWrapper,
+            identityPublisher: profile.identityPublisher,
+            sshApprovalPrompter: prompter,
+            configuration: configuration
+        )
+    }
+
+    private static func makeProfileDependencies() throws -> ProfileDependencies {
+        let compatSocketPath = resolveRealUserHomeDirectory()
+            .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
+            .path
+
+        #if OPENVAULT_SIGNED_PROFILE
+        guard let groupURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
+        ) else {
+            throw VaultCoreError.storage(
+                "Shared App Group container '\(OpenVaultConstants.appGroupID)' is unavailable."
+            )
+        }
+
+        let accessGroup = OpenVaultConstants.keychainAccessGroup
+        let service = "dev.moooyo.openvault"
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: accessGroup,
+                service: service
+            )
+        )
+        let databaseKeyProvider = DatabaseKeyProvider(
+            storage: .shared(accessGroup: accessGroup, service: service)
+        )
+        let handoffDirectory = groupURL.appendingPathComponent(
+            "passkey-handoff",
+            isDirectory: true
+        )
+        let passkeyHandoff = PasskeyRegistrationHandoff(
+            directoryURL: handoffDirectory,
+            keychain: keychain
+        )
+
+        let groupSocketPath = groupURL
+            .appendingPathComponent("ssh-agent.sock", isDirectory: false)
+            .path
+        let sshSocketPath = groupSocketPath.utf8.count <= 103
+            ? groupSocketPath
+            : VaultContainerConfiguration.defaultSSHAgentSocketPath()
+
+        return ProfileDependencies(
+            runtimeProfile: .signed,
+            dataDirectory: groupURL,
+            keychain: keychain,
+            databaseKeyProvider: databaseKeyProvider,
+            localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
+            identityPublisher: ASCredentialIdentityPublisher(),
+            passkeyHandoff: passkeyHandoff,
+            sshAgentSocketPath: sshSocketPath,
+            sshAgentCompatSocketPath: compatSocketPath
+        )
+        #else
+        let appSupportURL: URL
+        do {
+            appSupportURL = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+        } catch {
+            throw VaultCoreError.storage(
+                "Application Support directory unavailable: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+
+        let dataDirectory = appSupportURL.appendingPathComponent("OpenVault", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dataDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: 0o700)]
+            )
+        } catch {
+            throw VaultCoreError.storage(
+                "Unable to prepare OpenVault data directory: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+
+        let service = "dev.moooyo.openvault.local"
+        let keychain = KeychainBridge(
+            configuration: .localMac(service: service)
+        )
+        let databaseKeyProvider = DatabaseKeyProvider(
+            storage: .macLogin(service: service)
+        )
+
+        return ProfileDependencies(
+            runtimeProfile: .local,
+            dataDirectory: dataDirectory,
+            keychain: keychain,
+            databaseKeyProvider: databaseKeyProvider,
+            localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            passkeyHandoff: nil,
+            sshAgentSocketPath: VaultContainerConfiguration.defaultSSHAgentSocketPath(),
+            sshAgentCompatSocketPath: compatSocketPath
+        )
+        #endif
+    }
+
+    private static func persistentDeviceMetadata() -> DeviceMetadata {
+        let defaultsKey = "dev.moooyo.openvault.core.device-identifier"
+        let defaults = UserDefaults.standard
+        let identifier: String
+        if let existing = defaults.string(forKey: defaultsKey), !existing.isEmpty {
+            identifier = existing
+        } else {
+            let generated = UUID().uuidString.lowercased()
+            defaults.set(generated, forKey: defaultsKey)
+            identifier = generated
+        }
+
+        return DeviceMetadata(
+            type: DeviceMetadata.DeviceType.macOSDesktop,
+            identifier: identifier,
+            name: "OpenVault macOS"
+        )
+    }
+
+    private static func resolveRealUserHomeDirectory() -> URL {
+        if let passwdEntry = Darwin.getpwuid(Darwin.getuid()),
+           let dirPointer = passwdEntry.pointee.pw_dir {
+            let homePath = String(cString: dirPointer)
+            if !homePath.isEmpty {
+                return URL(fileURLWithPath: homePath, isDirectory: true)
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    private static func mapBootstrapError(_ error: any Error) -> VaultCoreError {
+        if let coreError = error as? VaultCoreError {
+            return coreError
+        }
+        if let bridgeError = error as? SecurityBridgeError {
+            return .storage(
+                LogRedaction.redact(bridgeError.errorDescription ?? String(describing: bridgeError))
+            )
+        }
+        if let storageError = error as? VaultStorageError {
+            return .storage(LogRedaction.redact(String(describing: storageError)))
+        }
+        return .storage(LogRedaction.redact(error.localizedDescription))
+    }
+}

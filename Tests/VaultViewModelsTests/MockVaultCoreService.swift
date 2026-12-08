@@ -1,0 +1,841 @@
+import Foundation
+import VaultCoreAPI
+import VaultGenerators
+import VaultProtocol
+import VaultTransfer
+
+/// Deterministic PRNG for repeatable `GeneratorViewModel` tests.
+final class SeededRandomSource: RandomSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state: UInt64
+
+    init(seed: UInt64 = 0x1234_5678_9ABC_DEF0) {
+        self.state = seed
+    }
+
+    func bytes(count: Int) throws -> Data {
+        guard count >= 0 else {
+            throw RandomSourceError.invalidCount(count)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        var data = Data(count: count)
+        for index in 0..<count {
+            // SplitMix64 step
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z = z ^ (z >> 31)
+            data[index] = UInt8(truncatingIfNeeded: z)
+        }
+        return data
+    }
+}
+
+/// Full in-memory `VaultCoreServicing` mock supporting multicast event streaming,
+/// controllable async hooks for race/fencing tests, and call recording.
+actor MockVaultCoreService: VaultCoreServicing {
+    // MARK: - Event Stream
+
+    private var continuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
+
+    func events() async -> AsyncStream<VaultSessionEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id) }
+            }
+        }
+    }
+
+    private func removeContinuation(_ id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    func emit(_ event: VaultSessionEvent) {
+        for continuation in continuations.values {
+            continuation.yield(event)
+        }
+    }
+
+    var activeSubscriberCount: Int {
+        continuations.count
+    }
+
+    // MARK: - Stored State
+
+    var storedAccounts: [AccountInfo] = []
+    var activeAccountID: String?
+    var snapshotsByScope: [VaultScope: VaultSnapshot] = [:]
+    var searchResults: [CipherSummary] = []
+    var ciphersByID: [String: PlaintextCipher] = [:]
+    var secretsByKey: [String: String] = [:]
+    var totpSnapshotsByCipherID: [String: TOTPCodeSnapshot] = [:]
+    var activeTOTPs: [TOTPCodeSnapshot] = []
+    var sends: [PlaintextSend] = []
+    var outboxRows: [OutboxRow] = []
+    var generatorHistoryItems: [GeneratorHistoryItem] = []
+    var healthReportToReturn: VaultHealthReport?
+    var upgradeSummaryToReturn = CipherKeyUpgradeSummary(upgradedCount: 2, skippedCount: 0, stoppedEarly: false)
+    var syncOutcomeToReturn = SyncOutcome(syncedCiphers: 3, syncedFolders: 1)
+    var drainedPasskeyCount = 0
+    var sshStatus = SSHAgentStatus(
+        isEnabled: false,
+        isRunning: false,
+        socketPath: "/tmp/openvault-ssh.sock",
+        useBitwardenCompatPath: false,
+        indexedKeyCount: 0
+    )
+
+    // MARK: - Call Recording & Hooks
+
+    var signInRequests: [LoginRequest] = []
+    var emailCodeRequests: [(serverURL: String, email: String, password: String)] = []
+    var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
+    var createdCiphers: [PlaintextCipher] = []
+    var updatedCiphers: [PlaintextCipher] = []
+    var trashedCipherIDs: [String] = []
+    var restoredCipherIDs: [String] = []
+    var archivedCipherIDs: [String] = []
+    var unarchivedCipherIDs: [String] = []
+    var deletedCipherIDs: [String] = []
+    var recordedUseCalls: [(cipherID: String, context: String)] = []
+    var resolvedOutboxCalls: [(outboxID: Int64, action: OutboxResolutionAction)] = []
+    var biometricUnlockCallCount = 0
+    var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
+    var exportCalls: [(masterPassword: String, format: TransferExportFormat, exportPassword: String?)] = []
+    var importCalls: [(format: TransferImportFormat, password: String?, destinationFolderID: String?)] = []
+
+    var signInHandler: (@Sendable (LoginRequest) async throws -> LoginOutcome)?
+    var unlockPasswordHandler: (@Sendable (String, String) async throws -> AccountInfo)?
+    var unlockBiometricsHandler: (@Sendable (String, String, Data?) async throws -> AccountInfo)?
+    var searchHandler: (@Sendable (String, String, VaultScope, CipherType?, String?) async throws -> [CipherSummary])?
+    var snapshotHandler: (@Sendable (String, VaultScope) async throws -> VaultSnapshot)?
+    var detailHandler: (@Sendable (String, String) async throws -> PlaintextCipher)?
+    var activeTOTPHandler: (@Sendable (String, Date) async throws -> [TOTPCodeSnapshot])?
+    var totpCodeHandler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?
+    var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportResult)?
+    var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?
+    var emailCodeError: (any Error)?
+    var biometricToggleError: (any Error)?
+    var sshToggleError: (any Error)?
+
+    // MARK: - Mutators for Tests
+
+    func setAccounts(_ accounts: [AccountInfo], activeID: String?) {
+        self.storedAccounts = accounts
+        self.activeAccountID = activeID
+    }
+
+    func setAccountUnlocked(_ accountID: String, isUnlocked: Bool) {
+        storedAccounts = storedAccounts.map { account in
+            guard account.id == accountID else { return account }
+            return AccountInfo(
+                id: account.id,
+                email: account.email,
+                serverURL: account.serverURL,
+                kdfType: account.kdfType,
+                kdfIterations: account.kdfIterations,
+                kdfMemory: account.kdfMemory,
+                kdfParallelism: account.kdfParallelism,
+                isActive: account.id == activeAccountID,
+                isUnlocked: isUnlocked,
+                biometricEnabled: account.biometricEnabled,
+                isKdfBelowRecommendation: account.isKdfBelowRecommendation,
+                lastSyncedAt: account.lastSyncedAt
+            )
+        }
+    }
+
+    func setSnapshot(_ snapshot: VaultSnapshot, for scope: VaultScope = .active) {
+        snapshotsByScope[scope] = snapshot
+    }
+
+    func setSearchResults(_ summaries: [CipherSummary]) {
+        searchResults = summaries
+    }
+
+    func setCipherDetail(_ cipher: PlaintextCipher, id: String) {
+        ciphersByID[id] = cipher
+    }
+
+    func setSecret(_ value: String, cipherID: String, field: SecretFieldKind) {
+        secretsByKey["\(cipherID)|\(field)"] = value
+    }
+
+    func setTOTP(_ snapshot: TOTPCodeSnapshot) {
+        totpSnapshotsByCipherID[snapshot.cipherID] = snapshot
+    }
+
+    func setActiveTOTPs(_ snapshots: [TOTPCodeSnapshot]) {
+        activeTOTPs = snapshots
+    }
+
+    func setSends(_ sends: [PlaintextSend]) {
+        self.sends = sends
+    }
+
+    func setOutbox(_ rows: [OutboxRow]) {
+        self.outboxRows = rows
+    }
+
+    func setHealthReport(_ report: VaultHealthReport) {
+        self.healthReportToReturn = report
+    }
+
+    func setDrainedPasskeyCount(_ count: Int) {
+        self.drainedPasskeyCount = count
+    }
+
+    func setSignInHandler(_ handler: (@Sendable (LoginRequest) async throws -> LoginOutcome)?) {
+        signInHandler = handler
+    }
+
+    func setUnlockPasswordHandler(_ handler: (@Sendable (String, String) async throws -> AccountInfo)?) {
+        unlockPasswordHandler = handler
+    }
+
+    func setUnlockBiometricsHandler(_ handler: (@Sendable (String, String, Data?) async throws -> AccountInfo)?) {
+        unlockBiometricsHandler = handler
+    }
+
+    func setSearchHandler(_ handler: (@Sendable (String, String, VaultScope, CipherType?, String?) async throws -> [CipherSummary])?) {
+        searchHandler = handler
+    }
+
+    func setSnapshotHandler(_ handler: (@Sendable (String, VaultScope) async throws -> VaultSnapshot)?) {
+        snapshotHandler = handler
+    }
+
+    func setDetailHandler(_ handler: (@Sendable (String, String) async throws -> PlaintextCipher)?) {
+        detailHandler = handler
+    }
+
+    func setActiveTOTPHandler(_ handler: (@Sendable (String, Date) async throws -> [TOTPCodeSnapshot])?) {
+        activeTOTPHandler = handler
+    }
+
+    func setTOTPCodeHandler(_ handler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?) {
+        totpCodeHandler = handler
+    }
+
+    func setImportHandler(_ handler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportResult)?) {
+        importHandler = handler
+    }
+
+    func setExportHandler(_ handler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?) {
+        exportHandler = handler
+    }
+
+    // MARK: - VaultCoreServicing: Events & Accounts
+
+    func accounts() async throws -> [AccountInfo] {
+        storedAccounts
+    }
+
+    func activeAccount() async throws -> AccountInfo? {
+        guard let activeAccountID else { return nil }
+        return storedAccounts.first { $0.id == activeAccountID }
+    }
+
+    func switchActiveAccount(accountID: String) async throws -> AccountInfo {
+        guard storedAccounts.contains(where: { $0.id == accountID }) else {
+            throw VaultCoreError.accountNotFound
+        }
+        activeAccountID = accountID
+        storedAccounts = storedAccounts.map { account in
+            AccountInfo(
+                id: account.id,
+                email: account.email,
+                serverURL: account.serverURL,
+                kdfType: account.kdfType,
+                kdfIterations: account.kdfIterations,
+                kdfMemory: account.kdfMemory,
+                kdfParallelism: account.kdfParallelism,
+                isActive: account.id == accountID,
+                isUnlocked: account.isUnlocked,
+                biometricEnabled: account.biometricEnabled,
+                isKdfBelowRecommendation: account.isKdfBelowRecommendation,
+                lastSyncedAt: account.lastSyncedAt
+            )
+        }
+        emit(.activeAccountChanged(accountID: accountID))
+        return storedAccounts.first { $0.id == accountID }!
+    }
+
+    // MARK: - VaultCoreServicing: Auth & Unlock
+
+    func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
+        signInRequests.append(request)
+        if let signInHandler {
+            return try await signInHandler(request)
+        }
+        let account = MockFixtures.account(id: "acct-1", email: request.email, serverURL: request.serverURL, isUnlocked: true)
+        storedAccounts = [account]
+        activeAccountID = account.id
+        emit(.signedIn(account))
+        return .authenticated(account)
+    }
+
+    func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {
+        emailCodeRequests.append((serverURL: serverURL, email: email, password: password))
+        if let emailCodeError {
+            throw emailCodeError
+        }
+    }
+
+    func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
+        if let unlockPasswordHandler {
+            return try await unlockPasswordHandler(accountID, password)
+        }
+        setAccountUnlocked(accountID, isUnlocked: true)
+        guard let account = storedAccounts.first(where: { $0.id == accountID }) else {
+            throw VaultCoreError.accountNotFound
+        }
+        emit(.unlocked(accountID: accountID))
+        return account
+    }
+
+    func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo {
+        biometricUnlockCallCount += 1
+        if let unlockBiometricsHandler {
+            return try await unlockBiometricsHandler(accountID, reason, externalizedContext)
+        }
+        setAccountUnlocked(accountID, isUnlocked: true)
+        guard let account = storedAccounts.first(where: { $0.id == accountID }) else {
+            throw VaultCoreError.accountNotFound
+        }
+        emit(.unlocked(accountID: accountID))
+        return account
+    }
+
+    func enableBiometricUnlock(accountID: String) async throws {
+        if let biometricToggleError { throw biometricToggleError }
+        storedAccounts = storedAccounts.map { account in
+            guard account.id == accountID else { return account }
+            return AccountInfo(
+                id: account.id,
+                email: account.email,
+                serverURL: account.serverURL,
+                kdfType: account.kdfType,
+                kdfIterations: account.kdfIterations,
+                kdfMemory: account.kdfMemory,
+                kdfParallelism: account.kdfParallelism,
+                isActive: account.isActive,
+                isUnlocked: account.isUnlocked,
+                biometricEnabled: true,
+                isKdfBelowRecommendation: account.isKdfBelowRecommendation,
+                lastSyncedAt: account.lastSyncedAt
+            )
+        }
+    }
+
+    func disableBiometricUnlock(accountID: String) async throws {
+        if let biometricToggleError { throw biometricToggleError }
+        storedAccounts = storedAccounts.map { account in
+            guard account.id == accountID else { return account }
+            return AccountInfo(
+                id: account.id,
+                email: account.email,
+                serverURL: account.serverURL,
+                kdfType: account.kdfType,
+                kdfIterations: account.kdfIterations,
+                kdfMemory: account.kdfMemory,
+                kdfParallelism: account.kdfParallelism,
+                isActive: account.isActive,
+                isUnlocked: account.isUnlocked,
+                biometricEnabled: false,
+                isKdfBelowRecommendation: account.isKdfBelowRecommendation,
+                lastSyncedAt: account.lastSyncedAt
+            )
+        }
+    }
+
+    func lock(accountID: String) async {
+        setAccountUnlocked(accountID, isUnlocked: false)
+        emit(.locked(accountID: accountID))
+    }
+
+    func lockAll() async {
+        for account in storedAccounts {
+            setAccountUnlocked(account.id, isUnlocked: false)
+            emit(.locked(accountID: account.id))
+        }
+    }
+
+    func signOut(accountID: String) async throws {
+        storedAccounts.removeAll { $0.id == accountID }
+        if activeAccountID == accountID {
+            activeAccountID = storedAccounts.first?.id
+        }
+        emit(.signedOut(accountID: accountID))
+    }
+
+    // MARK: - VaultCoreServicing: Summary-First Vault & Unified Search
+
+    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
+        if let snapshotHandler {
+            return try await snapshotHandler(accountID, scope)
+        }
+        return snapshotsByScope[scope] ?? VaultSnapshot(
+            accountID: accountID,
+            summaries: [],
+            folders: [],
+            organizations: [],
+            collections: [],
+            pendingOutboxCount: 0,
+            outboxIssuesCount: 0
+        )
+    }
+
+    func searchSummaries(
+        accountID: String,
+        query: String,
+        scope: VaultScope,
+        typeFilter: CipherType?,
+        folderID: String?
+    ) async throws -> [CipherSummary] {
+        searchCalls.append((accountID, query, scope, typeFilter, folderID))
+        if let searchHandler {
+            return try await searchHandler(accountID, query, scope, typeFilter, folderID)
+        }
+        return searchResults
+    }
+
+    // MARK: - VaultCoreServicing: JIT Detail & Mutations
+
+    func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher {
+        if let detailHandler {
+            return try await detailHandler(accountID, cipherID)
+        }
+        guard let cipher = ciphersByID[cipherID] else {
+            throw VaultCoreError.storage("Cipher not found")
+        }
+        return cipher
+    }
+
+    func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String {
+        if let value = secretsByKey["\(cipherID)|\(field)"] {
+            return value
+        }
+        throw VaultCoreError.storage("Secret unavailable")
+    }
+
+    func totpCode(accountID: String, cipherID: String, at date: Date) async throws -> TOTPCodeSnapshot {
+        if let totpCodeHandler {
+            return try await totpCodeHandler(accountID, cipherID, date)
+        }
+        guard let snapshot = totpSnapshotsByCipherID[cipherID] else {
+            throw VaultCoreError.invalidInput("No TOTP configured")
+        }
+        return snapshot
+    }
+
+    func activeTOTPCodes(accountID: String, at date: Date) async throws -> [TOTPCodeSnapshot] {
+        if let activeTOTPHandler {
+            return try await activeTOTPHandler(accountID, date)
+        }
+        return activeTOTPs
+    }
+
+    func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary {
+        createdCiphers.append(draft)
+        return MockFixtures.summary(
+            id: draft.id ?? "created-\(createdCiphers.count)",
+            accountID: accountID,
+            type: draft.type,
+            name: draft.name,
+            folderID: draft.folderID,
+            favorite: draft.favorite,
+            hasTOTP: draft.login?.totp != nil
+        )
+    }
+
+    func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary {
+        updatedCiphers.append(cipher)
+        return MockFixtures.summary(
+            id: cipher.id ?? "updated-\(updatedCiphers.count)",
+            accountID: accountID,
+            type: cipher.type,
+            name: cipher.name,
+            folderID: cipher.folderID,
+            favorite: cipher.favorite,
+            hasTOTP: cipher.login?.totp != nil
+        )
+    }
+
+    func trashCipher(accountID: String, cipherID: String) async throws {
+        trashedCipherIDs.append(cipherID)
+    }
+
+    func restoreCipher(accountID: String, cipherID: String) async throws {
+        restoredCipherIDs.append(cipherID)
+    }
+
+    func archiveCipher(accountID: String, cipherID: String) async throws {
+        archivedCipherIDs.append(cipherID)
+    }
+
+    func unarchiveCipher(accountID: String, cipherID: String) async throws {
+        unarchivedCipherIDs.append(cipherID)
+    }
+
+    func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
+        deletedCipherIDs.append(cipherID)
+    }
+
+    func emptyTrash(accountID: String) async throws -> Int {
+        let count = snapshotsByScope[.trashed]?.summaries.count ?? 0
+        snapshotsByScope[.trashed] = VaultSnapshot(
+            accountID: accountID,
+            summaries: [],
+            folders: snapshotsByScope[.active]?.folders ?? [],
+            organizations: [],
+            collections: [],
+            pendingOutboxCount: 0,
+            outboxIssuesCount: 0
+        )
+        return count
+    }
+
+    func recordUse(accountID: String, cipherID: String, context: String) async throws {
+        recordedUseCalls.append((cipherID: cipherID, context: context))
+    }
+
+    // MARK: - VaultCoreServicing: Folders
+
+    func createFolder(accountID: String, name: String) async throws -> FolderSummary {
+        let created = FolderSummary(id: "folder-\(UUID().uuidString)", accountID: accountID, name: name)
+        var snapshot = snapshotsByScope[.active] ?? VaultSnapshot(
+            accountID: accountID,
+            summaries: [],
+            folders: [],
+            organizations: [],
+            collections: [],
+            pendingOutboxCount: 0,
+            outboxIssuesCount: 0
+        )
+        var folders = snapshot.folders
+        folders.append(created)
+        snapshot = VaultSnapshot(
+            accountID: snapshot.accountID,
+            summaries: snapshot.summaries,
+            folders: folders,
+            organizations: snapshot.organizations,
+            collections: snapshot.collections,
+            pendingOutboxCount: snapshot.pendingOutboxCount,
+            outboxIssuesCount: snapshot.outboxIssuesCount
+        )
+        snapshotsByScope[.active] = snapshot
+        return created
+    }
+
+    func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
+        let renamed = FolderSummary(id: folderID, accountID: accountID, name: name)
+        if let snapshot = snapshotsByScope[.active] {
+            let folders = snapshot.folders.map { $0.id == folderID ? renamed : $0 }
+            snapshotsByScope[.active] = VaultSnapshot(
+                accountID: snapshot.accountID,
+                summaries: snapshot.summaries,
+                folders: folders,
+                organizations: snapshot.organizations,
+                collections: snapshot.collections,
+                pendingOutboxCount: snapshot.pendingOutboxCount,
+                outboxIssuesCount: snapshot.outboxIssuesCount
+            )
+        }
+        return renamed
+    }
+
+    func deleteFolder(accountID: String, folderID: String) async throws {
+        if let snapshot = snapshotsByScope[.active] {
+            let folders = snapshot.folders.filter { $0.id != folderID }
+            snapshotsByScope[.active] = VaultSnapshot(
+                accountID: snapshot.accountID,
+                summaries: snapshot.summaries,
+                folders: folders,
+                organizations: snapshot.organizations,
+                collections: snapshot.collections,
+                pendingOutboxCount: snapshot.pendingOutboxCount,
+                outboxIssuesCount: snapshot.outboxIssuesCount
+            )
+        }
+    }
+
+    // MARK: - VaultCoreServicing: Sync & Outbox
+
+    func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
+        syncCalls.append((accountID, forceFullSync))
+        emit(.syncCompleted(accountID: accountID, outcome: syncOutcomeToReturn))
+        return syncOutcomeToReturn
+    }
+
+    func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
+        outboxRows
+    }
+
+    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
+        resolvedOutboxCalls.append((outboxID, action))
+        outboxRows.removeAll { $0.id == outboxID }
+    }
+
+    func drainPasskeyHandoffs(accountID: String) async throws -> Int {
+        drainedPasskeyCount
+    }
+
+    // MARK: - VaultCoreServicing: Sends
+
+    func listSends(accountID: String) async throws -> [PlaintextSend] {
+        sends
+    }
+
+    func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+        let created = PlaintextSend(
+            id: "send-\(sends.count + 1)",
+            accessID: "access-\(sends.count + 1)",
+            type: draft.type,
+            name: draft.name,
+            notes: draft.notes,
+            text: draft.text,
+            textHidden: draft.textHidden,
+            fileName: draft.fileName ?? fileURL?.lastPathComponent,
+            hasPassword: draft.password?.isEmpty == false,
+            maxAccessCount: draft.maxAccessCount,
+            disabled: draft.disabled,
+            hideEmail: draft.hideEmail,
+            revisionDate: Date(),
+            expirationDate: draft.expirationDate,
+            deletionDate: draft.deletionDate,
+            shareURL: "https://vault.example.com/#/send/access-\(sends.count + 1)/testkey"
+        )
+        sends.append(created)
+        return created
+    }
+
+    func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+        guard let index = sends.firstIndex(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found")
+        }
+        var updated = sends[index]
+        updated.name = draft.name
+        updated.notes = draft.notes
+        updated.text = draft.text
+        updated.textHidden = draft.textHidden
+        updated.disabled = draft.disabled
+        updated.hideEmail = draft.hideEmail
+        updated.deletionDate = draft.deletionDate
+        updated.expirationDate = draft.expirationDate
+        updated.maxAccessCount = draft.maxAccessCount
+        if draft.password?.isEmpty == false {
+            updated.hasPassword = true
+        }
+        updated.revisionDate = Date()
+        sends[index] = updated
+        return updated
+    }
+
+    func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+        guard let index = sends.firstIndex(where: { $0.id == sendID }) else {
+            throw VaultCoreError.storage("Send not found")
+        }
+        sends[index].hasPassword = false
+        return sends[index]
+    }
+
+    func deleteSend(accountID: String, sendID: String) async throws {
+        sends.removeAll { $0.id == sendID }
+    }
+
+    // MARK: - VaultCoreServicing: Transfer, Audit & Security Tools
+
+    func importVault(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportResult {
+        importCalls.append((format, password, destinationFolderID))
+        if let importHandler {
+            return try await importHandler(data, format, password, destinationFolderID)
+        }
+        return TransferImportResult(folders: [], ciphers: [], skippedCount: 0, warnings: [])
+    }
+
+    func exportVault(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> TransferExportPayload {
+        exportCalls.append((masterPassword, format, exportPassword))
+        if let exportHandler {
+            return try await exportHandler(masterPassword, format, exportPassword)
+        }
+        return TransferExportPayload(
+            data: Data("{}".utf8),
+            suggestedFileExtension: "json",
+            isEncrypted: format == .bitwardenEncryptedJSON,
+            excludedAttachmentsCount: 0,
+            excludedTrashCount: 0
+        )
+    }
+
+    func healthReport(accountID: String) async throws -> VaultHealthReport {
+        if let healthReportToReturn {
+            return healthReportToReturn
+        }
+        return VaultHealthReport(
+            accountID: accountID,
+            scannedLoginCount: 10,
+            weakFindings: [],
+            reusedGroups: [],
+            insecureURLFindings: [],
+            legacyUserKeyedCount: 2,
+            generatedAt: Date()
+        )
+    }
+
+    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
+        let base = healthReportToReturn ?? VaultHealthReport(
+            accountID: accountID,
+            scannedLoginCount: 10,
+            weakFindings: [],
+            reusedGroups: [],
+            insecureURLFindings: [],
+            legacyUserKeyedCount: 2,
+            generatedAt: Date()
+        )
+        healthReportToReturn = VaultHealthReport(
+            accountID: base.accountID,
+            scannedLoginCount: base.scannedLoginCount,
+            weakFindings: base.weakFindings,
+            reusedGroups: base.reusedGroups,
+            insecureURLFindings: base.insecureURLFindings,
+            legacyUserKeyedCount: 0,
+            generatedAt: Date()
+        )
+        return upgradeSummaryToReturn
+    }
+
+    func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
+        generatorHistoryItems
+    }
+
+    func recordGeneratedSecret(accountID: String, value: String) async throws {
+        generatorHistoryItems.insert(GeneratorHistoryItem(value: value), at: 0)
+    }
+
+    func clearGeneratorHistory(accountID: String) async throws {
+        generatorHistoryItems.removeAll()
+    }
+
+    // MARK: - VaultCoreServicing: SSH Agent & Lifecycle
+
+    func sshAgentStatus() async -> SSHAgentStatus {
+        sshStatus
+    }
+
+    func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus {
+        if let sshToggleError { throw sshToggleError }
+        sshStatus = SSHAgentStatus(
+            isEnabled: enabled,
+            isRunning: enabled,
+            socketPath: useBitwardenCompatPath ? "/tmp/bw-ssh.sock" : "/tmp/openvault-ssh.sock",
+            useBitwardenCompatPath: useBitwardenCompatPath,
+            indexedKeyCount: enabled ? 3 : 0
+        )
+        return sshStatus
+    }
+
+    func suspendForBackground() async throws {}
+    func resumeFromBackground(passphrase: Data) async throws {}
+}
+
+/// Reusable test fixtures.
+enum MockFixtures {
+    static func account(
+        id: String = "acct-1",
+        email: String = "alice@example.com",
+        serverURL: String = "https://vault.example.com",
+        isActive: Bool = true,
+        isUnlocked: Bool = false,
+        biometricEnabled: Bool = false
+    ) -> AccountInfo {
+        AccountInfo(
+            id: id,
+            email: email,
+            serverURL: serverURL,
+            kdfType: .argon2id,
+            kdfIterations: 3,
+            kdfMemory: 64,
+            kdfParallelism: 4,
+            isActive: isActive,
+            isUnlocked: isUnlocked,
+            biometricEnabled: biometricEnabled,
+            isKdfBelowRecommendation: false,
+            lastSyncedAt: nil
+        )
+    }
+
+    static func summary(
+        id: String,
+        accountID: String = "acct-1",
+        type: CipherType = .login,
+        name: String,
+        subtitle: String? = nil,
+        folderID: String? = nil,
+        favorite: Bool = false,
+        hasTOTP: Bool = false,
+        domains: [String] = [],
+        revisionDate: Date = Date(timeIntervalSince1970: 1_700_000_000)
+    ) -> CipherSummary {
+        CipherSummary(
+            id: id,
+            accountID: accountID,
+            type: type,
+            name: name,
+            subtitle: subtitle,
+            folderID: folderID,
+            favorite: favorite,
+            hasTOTP: hasTOTP,
+            domains: domains,
+            revisionDate: revisionDate
+        )
+    }
+}
+
+/// Async gate used to pause a mock call at a deterministic suspension point.
+actor AsyncGate {
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private var hasStarted = false
+    private var isReleased = false
+
+    func waitUntilStarted() async {
+        if hasStarted { return }
+        await withCheckedContinuation { continuation in
+            startedContinuation = continuation
+        }
+    }
+
+    func enterAndWaitForRelease() async {
+        hasStarted = true
+        startedContinuation?.resume()
+        startedContinuation = nil
+
+        if isReleased { return }
+        await withCheckedContinuation { continuation in
+            releaseContinuation = continuation
+        }
+    }
+
+    func release() {
+        isReleased = true
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+}
