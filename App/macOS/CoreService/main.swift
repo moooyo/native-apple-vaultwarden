@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import os
 import VaultCore
+import VaultCrypto
 import VaultProtocol
 
 // MARK: - XPC Concurrency Transfer Wrappers
@@ -133,6 +134,26 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void) {
         reply(true)
+    }
+
+    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void) {
+        reply(compositionRoot.hasExistingDatabase())
+    }
+
+    func bootstrapWithDatabasePassphrase(
+        _ passphrase: Data,
+        reply: @escaping @Sendable (String?) -> Void
+    ) {
+        Task { [compositionRoot] in
+            var copy = passphrase
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            do {
+                try await compositionRoot.bootstrap(databasePassphrase: copy)
+                reply(nil)
+            } catch {
+                reply(LogRedaction.redact(error.localizedDescription))
+            }
+        }
     }
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {

@@ -194,7 +194,7 @@ actor CoreServiceCompositionRoot {
         let runtimeProfile: CoreRuntimeProfile
         let dataDirectory: URL
         let keychain: KeychainBridge
-        let databaseKeyProvider: DatabaseKeyProvider
+        let databaseKeyProvider: DatabaseKeyProvider?
         let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
         let identityPublisher: any CredentialIdentityPublishing
         let passkeyHandoff: PasskeyRegistrationHandoff?
@@ -225,9 +225,28 @@ actor CoreServiceCompositionRoot {
         clientRegistry.unregister(id: id)
     }
 
+    /// Reports whether `openvault.sqlite` already exists on disk in the XPC data directory.
+    nonisolated func hasExistingDatabase() -> Bool {
+        guard let profile = try? Self.makeProfileDependencies() else {
+            return false
+        }
+        let databaseURL = profile.dataDirectory.appendingPathComponent(
+            "openvault.sqlite",
+            isDirectory: false
+        )
+        return FileManager.default.fileExists(atPath: databaseURL.path)
+    }
+
+    /// Initializes the `VaultContainer` using a 32-byte SQLCipher passphrase supplied by the
+    /// foreground host app (`local` profile). In the `signed` profile, the XPC service loads
+    /// its key directly from the shared Data Protection Keychain.
+    func bootstrap(databasePassphrase: Data?) async throws {
+        _ = try await container(suppliedPassphrase: databasePassphrase)
+    }
+
     /// Returns the initialized `VaultContainer`, coalescing concurrent cold-start RPCs
     /// onto a single bootstrap task.
-    func container() async throws -> VaultContainer {
+    func container(suppliedPassphrase: Data? = nil) async throws -> VaultContainer {
         guard !isShuttingDown else {
             throw VaultCoreError.locked
         }
@@ -240,7 +259,10 @@ actor CoreServiceCompositionRoot {
 
         let registry = clientRegistry
         let task = Task<VaultContainer, Error> {
-            try await Self.bootstrapContainer(clientRegistry: registry)
+            try await Self.bootstrapContainer(
+                clientRegistry: registry,
+                suppliedPassphrase: suppliedPassphrase
+            )
         }
         bootstrapTask = task
 
@@ -308,7 +330,8 @@ actor CoreServiceCompositionRoot {
     }
 
     private static func bootstrapContainer(
-        clientRegistry: XPCClientRegistry
+        clientRegistry: XPCClientRegistry,
+        suppliedPassphrase: Data?
     ) async throws -> VaultContainer {
         let profile = try makeProfileDependencies()
         let databaseURL = profile.dataDirectory.appendingPathComponent(
@@ -317,10 +340,21 @@ actor CoreServiceCompositionRoot {
         )
 
         var passphrase: Data
-        do {
-            passphrase = try await profile.databaseKeyProvider.loadOrCreate(for: databaseURL)
-        } catch {
-            throw mapBootstrapError(error)
+        if let provider = profile.databaseKeyProvider {
+            do {
+                passphrase = try await provider.loadOrCreate(for: databaseURL)
+            } catch {
+                throw mapBootstrapError(error)
+            }
+        } else {
+            guard let suppliedPassphrase,
+                  suppliedPassphrase.count == DatabaseKeyProvider.keyLength,
+                  !suppliedPassphrase.allSatisfy({ $0 == 0 }) else {
+                throw VaultCoreError.storage(
+                    "Database passphrase must be bootstrapped by OpenVault.app before invoking core RPCs."
+                )
+            }
+            passphrase = suppliedPassphrase
         }
         defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
 
@@ -438,19 +472,17 @@ actor CoreServiceCompositionRoot {
             )
         }
 
-        let service = "dev.moooyo.openvault.local"
-        let keychain = KeychainBridge(
-            configuration: .localMac(service: service)
-        )
-        let databaseKeyProvider = DatabaseKeyProvider(
-            storage: .macLogin(service: service)
-        )
+        // In the unsigned `local` profile, sandboxed XPC services cannot present legacy Login
+        // Keychain authorization UI. The foreground OpenVault.app supplies the 32-byte database
+        // key once via `bootstrapWithDatabasePassphrase`, and all session/biometric state lives
+        // encrypted inside SQLCipher rather than in separate Login Keychain entries.
+        let keychain = KeychainBridge.unavailable()
 
         return ProfileDependencies(
             runtimeProfile: .local,
             dataDirectory: dataDirectory,
             keychain: keychain,
-            databaseKeyProvider: databaseKeyProvider,
+            databaseKeyProvider: nil,
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: NoopCredentialIdentityPublisher(),
             passkeyHandoff: nil,

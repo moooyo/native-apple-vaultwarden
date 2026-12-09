@@ -25,6 +25,19 @@ protocol OpenVaultCoreXPCProtocol {
     /// Lightweight liveness probe for XPC connection health checks.
     func ping(_ reply: @escaping @Sendable (Bool) -> Void)
 
+    /// Reports whether an encrypted SQLCipher database file already exists inside the
+    /// XPC service's data directory so the foreground host app can guard against generating
+    /// a mismatched key if a local Login Keychain entry is missing.
+    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void)
+
+    /// Supplies the 32-byte SQLCipher database passphrase loaded by the foreground host app
+    /// (required for the unsigned `local` profile because sandboxed XPC services cannot
+    /// interact with the legacy macOS Login Keychain).
+    func bootstrapWithDatabasePassphrase(
+        _ passphrase: Data,
+        reply: @escaping @Sendable (String?) -> Void
+    )
+
     /// Locks all accounts, erases in-memory key material, stops the SSH agent, checkpoints and
     /// closes SQLCipher cleanly, replies to the host app, and exits the XPC service process so
     /// the OS reclaims all virtual memory pages.

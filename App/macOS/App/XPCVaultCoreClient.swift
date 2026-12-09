@@ -18,6 +18,13 @@ protocol OpenVaultCoreXPCProtocol {
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void)
 
+    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void)
+
+    func bootstrapWithDatabasePassphrase(
+        _ passphrase: Data,
+        reply: @escaping @Sendable (String?) -> Void
+    )
+
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void)
 }
 
@@ -94,6 +101,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
 
     private struct State: Sendable {
         var connectionBox: SendableXPCConnectionBox?
+        var bootstrappedConnectionID: UUID?
         var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
         var sshApprovalHandler: SSHApprovalHandler?
     }
@@ -675,6 +683,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 self.state.withLock { inner in
                     if inner.connectionBox?.id == boxID {
                         inner.connectionBox = nil
+                        inner.bootstrappedConnectionID = nil
                     }
                 }
                 self.logger.notice("XPC connection to OpenVaultCore was invalidated")
@@ -700,6 +709,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
 
         let connectionBox = ensureConnection()
+        try await ensureBootstrapped(on: connectionBox)
         let responseData = try await performInvoke(
             on: connectionBox,
             requestData: requestData,
@@ -719,6 +729,74 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             throw coreError
         }
         return decoded
+    }
+
+    private func ensureBootstrapped(on connectionBox: SendableXPCConnectionBox) async throws {
+        #if OPENVAULT_SIGNED_PROFILE
+        _ = connectionBox
+        return
+        #else
+        let alreadyBootstrapped = state.withLock { $0.bootstrappedConnectionID == connectionBox.id }
+        if alreadyBootstrapped {
+            return
+        }
+
+        let dbExists: Bool = try await withCheckedThrowingContinuation { continuation in
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<Bool, Error>) -> Void = { result in
+                let shouldResume = finished.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(with: result) }
+            }
+            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
+                resumeOnce(.failure(VaultCoreError.storage("XPC transport error: \(LogRedaction.redact(error.localizedDescription))")))
+            }) as? OpenVaultCoreXPCProtocol else {
+                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
+                return
+            }
+            proxy.hasExistingDatabase { exists in
+                resumeOnce(.success(exists))
+            }
+        }
+
+        var passphrase = try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists)
+        defer { LocalDatabaseKeyLoader.erase(&passphrase) }
+
+        let keyToSend = passphrase
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let finished = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                let shouldResume = finished.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if shouldResume { continuation.resume(with: result) }
+            }
+            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
+                resumeOnce(.failure(VaultCoreError.storage("XPC transport error: \(LogRedaction.redact(error.localizedDescription))")))
+            }) as? OpenVaultCoreXPCProtocol else {
+                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
+                return
+            }
+            proxy.bootstrapWithDatabasePassphrase(keyToSend) { errorMessage in
+                if let errorMessage {
+                    resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
+                } else {
+                    resumeOnce(.success(()))
+                }
+            }
+        }
+
+        state.withLock { s in
+            if s.connectionBox?.id == connectionBox.id {
+                s.bootstrappedConnectionID = connectionBox.id
+            }
+        }
+        #endif
     }
 
     private func performInvoke(
@@ -772,6 +850,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         let connectionBox = state.withLock { s -> SendableXPCConnectionBox? in
             let current = s.connectionBox
             s.connectionBox = nil
+            s.bootstrappedConnectionID = nil
             return current
         }
 
