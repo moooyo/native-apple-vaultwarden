@@ -120,7 +120,7 @@ struct AutoFillPickerView: View {
                             Section(
                                 requestingDomain.isEmpty
                                     ? "Credentials"
-                                    : "Choose credential for \(requestingDomain)"
+                                    : "Matching Credentials"
                             ) {
                                 ForEach(exactMatches) { candidate in
                                     candidateRow(candidate)

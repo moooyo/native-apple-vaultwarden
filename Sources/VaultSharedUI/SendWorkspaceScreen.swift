@@ -740,6 +740,7 @@ private struct SendDetailContent: View {
                         }
                     }
                     .font(VaultTokens.Typography.subheadline)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if let notes = send.notes, !notes.isEmpty {

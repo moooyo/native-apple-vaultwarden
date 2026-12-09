@@ -442,7 +442,7 @@ private struct IOSUnlockedWorkspace: View {
                             settingsModel: settingsModel,
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
-                            forcedTitle: Self.typeTitle(for: cipherType),
+                            forcedTitleKey: Self.typeTitle(for: cipherType),
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -463,7 +463,7 @@ private struct IOSUnlockedWorkspace: View {
                             settingsModel: settingsModel,
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
-                            forcedTitle: folder.name,
+                            forcedVerbatimTitle: folder.name,
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -663,7 +663,7 @@ private struct IOSUnlockedWorkspace: View {
         }
     }
 
-    private static func typeTitle(for type: CipherType) -> String {
+    private static func typeTitle(for type: CipherType) -> LocalizedStringKey {
         switch type {
         case .login: "Logins"
         case .card: "Cards"
@@ -728,7 +728,8 @@ private struct IOSVaultTab: View {
     let settingsModel: SettingsViewModel
     @Bindable var vaultListModel: VaultListViewModel
     let syncModel: SyncStatusViewModel
-    var forcedTitle: String? = nil
+    var forcedTitleKey: LocalizedStringKey? = nil
+    var forcedVerbatimTitle: String? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -1094,7 +1095,7 @@ private struct IOSVaultTab: View {
 
     @ViewBuilder
     private func vaultListContent(isSplitView: Bool) -> some View {
-        let isScopedSidebarView = (forcedTitle != nil)
+        let isScopedSidebarView = (forcedTitleKey != nil || forcedVerbatimTitle != nil)
         List {
             if !isScopedSidebarView {
                 Section {
@@ -1332,7 +1333,7 @@ private struct IOSVaultTab: View {
                     }
                 }
             } header: {
-                Text(itemsSectionHeader)
+                itemsSectionHeaderView
             }
 
             if !isScopedSidebarView {
@@ -1361,7 +1362,7 @@ private struct IOSVaultTab: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(forcedTitle ?? "Vault")
+        .navigationTitle(resolvedNavigationTitle)
         .refreshable {
             onActivity()
             _ = try? await syncModel.sync(accountID: account.id)
@@ -1467,24 +1468,32 @@ private struct IOSVaultTab: View {
         }
     }
 
-    private var itemsSectionHeader: String {
+    private var resolvedNavigationTitle: Text {
+        if let forcedVerbatimTitle {
+            return Text(verbatim: forcedVerbatimTitle)
+        }
+        if let forcedTitleKey {
+            return Text(forcedTitleKey)
+        }
+        return Text("Vault")
+    }
+
+    @ViewBuilder
+    private var itemsSectionHeaderView: some View {
         if vaultListModel.unfiledOnly {
-            return "Unfiled"
+            Text("Unfiled")
+        } else if let folderID = vaultListModel.folderFilter,
+                  let folder = vaultListModel.folders.first(where: { $0.id == folderID }) {
+            Text(verbatim: folder.name)
+        } else if vaultListModel.favoritesOnly {
+            Text("Pinned")
+        } else if vaultListModel.codesOnly {
+            Text("Codes")
+        } else if let typeFilter = vaultListModel.typeFilter {
+            Text(Self.label(for: typeFilter))
+        } else {
+            Text("All Items")
         }
-        if let folderID = vaultListModel.folderFilter,
-           let folder = vaultListModel.folders.first(where: { $0.id == folderID }) {
-            return folder.name
-        }
-        if vaultListModel.favoritesOnly {
-            return "Pinned"
-        }
-        if vaultListModel.codesOnly {
-            return "Codes"
-        }
-        if let typeFilter = vaultListModel.typeFilter {
-            return Self.label(for: typeFilter)
-        }
-        return "All Items"
     }
 
     private func handleDeleteFolder(_ folder: FolderSummary) {
@@ -1544,7 +1553,7 @@ private struct IOSVaultTab: View {
         }
     }
 
-    private static func label(for type: CipherType) -> String {
+    private static func label(for type: CipherType) -> LocalizedStringKey {
         switch type {
         case .login:
             return "Logins"
@@ -2605,7 +2614,7 @@ private struct IOSTypeFilterStrip: View {
     }
 
     private func chip(
-        title: String,
+        title: LocalizedStringKey,
         count: Int,
         systemImage: String,
         isSelected: Bool,

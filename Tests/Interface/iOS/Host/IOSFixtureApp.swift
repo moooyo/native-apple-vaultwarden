@@ -831,7 +831,7 @@ private struct IOSFixtureVaultTab: View {
                     }
                 }
             } header: {
-                Text(itemsSectionHeader)
+                itemsSectionHeaderView
             }
 
             Section("Hidden Items") {
@@ -957,24 +957,24 @@ private struct IOSFixtureVaultTab: View {
         }
     }
 
-    private var itemsSectionHeader: String {
+    @ViewBuilder
+    private var itemsSectionHeaderView: some View {
         if let folderID = vaultListModel.folderFilter,
            let folder = vaultListModel.folders.first(where: { $0.id == folderID }) {
-            return folder.name
-        }
-        if vaultListModel.favoritesOnly {
-            return "Pinned"
-        }
-        if let typeFilter = vaultListModel.typeFilter {
+            Text(verbatim: folder.name)
+        } else if vaultListModel.favoritesOnly {
+            Text("Pinned")
+        } else if let typeFilter = vaultListModel.typeFilter {
             switch typeFilter {
-            case .login: return "Logins"
-            case .secureNote: return "Secure Notes"
-            case .card: return "Cards"
-            case .identity: return "Identities"
-            case .sshKey: return "SSH Keys"
+            case .login: Text("Logins")
+            case .secureNote: Text("Secure Notes")
+            case .card: Text("Cards")
+            case .identity: Text("Identities")
+            case .sshKey: Text("SSH Keys")
             }
+        } else {
+            Text("Items (\(vaultListModel.summaries.count))")
         }
-        return "Items (\(vaultListModel.summaries.count))"
     }
 
     private func reloadVaultAndCounts() async {
@@ -1362,7 +1362,7 @@ private struct IOSFixtureTypeFilterStrip: View {
     }
 
     private func chip(
-        title: String,
+        title: LocalizedStringKey,
         systemImage: String,
         isSelected: Bool,
         action: @escaping () -> Void

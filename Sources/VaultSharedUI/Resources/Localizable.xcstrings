@@ -2444,7 +2444,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已排除附件：%lld · 已排除回收站项目：%lld"
+            "value": "已排除附件：%lld · 已排除废纸篓项目：%lld"
           }
         }
       }
@@ -2636,7 +2636,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出不包含文件附件、Send 以及回收站中的项目。CSV 导出仅包含登录项和安全笔记字段。"
+            "value": "导出不包含文件附件、Send 以及废纸篓中的项目。CSV 导出仅包含登录项和安全笔记字段。"
           }
         }
       }
@@ -4396,7 +4396,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "移到回收站"
+            "value": "移到废纸篓"
           }
         }
       }
@@ -7084,7 +7084,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此条目在回收站中"
+            "value": "此条目在废纸篓中"
           }
         }
       }

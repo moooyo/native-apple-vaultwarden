@@ -58,7 +58,7 @@ final class MacBoardSnapshots {
 
     /// Captures all 13 boards in both Light and Dark appearances (26 PNGs total) and writes
     /// `<outputDir>/manifest.json`.
-    func captureAll(outputDir: URL) async throws -> MacSnapshotManifest {
+    func captureAll(outputDir: URL, locale: Locale? = nil) async throws -> MacSnapshotManifest {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         let fixture = try await PreparedBoardFixtures.build()
@@ -77,8 +77,13 @@ final class MacBoardSnapshots {
                     outputURL: destination,
                     relativePath: relativePath
                 ) {
-                    self.makeBoardView(name: spec.name, fixture: fixture)
+                    let base = self.makeBoardView(name: spec.name, fixture: fixture)
                         .environment(\.platformBridge, self.bridge)
+                    if let locale {
+                        base.environment(\.locale, locale)
+                    } else {
+                        base
+                    }
                 }
 
                 metrics.append(boardMetrics)
@@ -424,7 +429,7 @@ private struct ReviewThreeColumnWorkspace: View {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     sidebarGroup("Vault") {
                         sidebarRow("All Items", systemImage: "tray.full.fill", section: .allItems)
-                        sidebarRow("Favorites", systemImage: "star.fill", section: .favorites)
+                        sidebarRow("Pinned", systemImage: "star.fill", section: .favorites)
                         sidebarRow("Codes", systemImage: "clock.badge.checkmark.fill", section: .codes)
                     }
 
@@ -439,7 +444,7 @@ private struct ReviewThreeColumnWorkspace: View {
                     sidebarGroup("Folders") {
                         ForEach(vaultListModel.folders) { folder in
                             sidebarRow(
-                                folder.name,
+                                LocalizedStringKey(stringLiteral: folder.name),
                                 systemImage: "folder.fill",
                                 badge: folder.itemCount,
                                 section: .folder(folder.id)
@@ -450,16 +455,9 @@ private struct ReviewThreeColumnWorkspace: View {
                     sidebarGroup("Tools") {
                         sidebarRow("Send", systemImage: "paperplane.fill", section: .send)
                         sidebarRow("Generator", systemImage: "wand.and.stars", section: .generator)
-                        sidebarRow("Audit", systemImage: "shield.lefthalf.filled", section: .audit)
-                        sidebarRow(
-                            "Sync",
-                            systemImage: "arrow.triangle.2.circlepath",
-                            badge: vaultListModel.outboxIssuesCount,
-                            section: .sync
-                        )
                     }
 
-                    sidebarGroup("Status") {
+                    sidebarGroup("Hidden Items") {
                         sidebarRow("Archive", systemImage: "archivebox.fill", section: .archive)
                         sidebarRow("Trash", systemImage: "trash.fill", section: .trash)
                     }
@@ -493,7 +491,7 @@ private struct ReviewThreeColumnWorkspace: View {
     }
 
     private func sidebarGroup<Content: View>(
-        _ title: String,
+        _ title: LocalizedStringKey,
         @ViewBuilder content: () -> Content
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -507,7 +505,7 @@ private struct ReviewThreeColumnWorkspace: View {
     }
 
     private func sidebarRow(
-        _ title: String,
+        _ title: LocalizedStringKey,
         systemImage: String,
         badge: Int = 0,
         section: ReviewSidebarSection
@@ -541,7 +539,7 @@ private struct ReviewThreeColumnWorkspace: View {
     private var listColumn: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(selectedSection == .trash ? "Trash" : "All Items")
+                Text(selectedSection == .trash ? LocalizedStringKey("Trash") : LocalizedStringKey("All Items"))
                     .font(VaultTokens.Typography.headline)
                 Spacer()
                 if selectedSection == .trash {
@@ -637,19 +635,16 @@ private struct ReviewMenuBarPanel: View {
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                Text("Quick Search…")
+                Text("Search vault")
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("⌘K")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, VaultTokens.Spacing.sm)
             .padding(.vertical, VaultTokens.Spacing.xs)
-            .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(VaultTokens.Colors.subtleFill, in: Capsule())
 
-            Text("Recent Items")
+            Text("Recent")
                 .font(VaultTokens.Typography.caption)
                 .foregroundStyle(.secondary)
 
@@ -686,7 +681,7 @@ private struct ReviewMenuBarPanel: View {
 
             HStack(spacing: VaultTokens.Spacing.sm) {
                 Button {} label: {
-                    Label("Generate", systemImage: "wand.and.stars")
+                    Label("Generator", systemImage: "wand.and.stars")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -694,13 +689,13 @@ private struct ReviewMenuBarPanel: View {
                 Spacer()
 
                 Button {} label: {
-                    Label("Lock", systemImage: "lock.fill")
+                    Label("Lock Vault", systemImage: "lock.fill")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 Button {} label: {
-                    Label("Open", systemImage: "macwindow")
+                    Label("Open OpenVault", systemImage: "macwindow")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)

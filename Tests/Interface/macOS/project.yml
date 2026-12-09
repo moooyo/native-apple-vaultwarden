@@ -38,6 +38,7 @@ targets:
       - path: Sources
       - path: ../Shared/InterfaceFixtureCore.swift
       - path: ../../../App/macOS/App/MacClipboard.swift
+      - path: ../../../App/macOS/App/Localizable.xcstrings
       - path: ../../../App/Resources
     dependencies:
       - {package: OpenVault, product: VaultSharedUI}

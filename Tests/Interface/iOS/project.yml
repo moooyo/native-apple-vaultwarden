@@ -38,6 +38,7 @@ targets:
         excludes: [Info.plist]
       - path: ../Shared/InterfaceFixtureCore.swift
       - path: ../../../App/AutoFill/AutoFillPickerView.swift
+      - path: ../../../App/iOS/App/Localizable.xcstrings
       - path: ../../../App/Resources
     dependencies:
       - {package: OpenVault, product: VaultSharedUI}

@@ -4,12 +4,14 @@ import Foundation
 /// Parsed command-line options for `OpenVault-MacReview`.
 private struct MacReviewOptions: Sendable {
     var outputDir: URL
+    var localeIdentifier: String?
     var runInteractions: Bool
     var captureBoards: Bool
     var showHelp: Bool
 
     static func parse(_ args: [String]) throws -> MacReviewOptions {
         var outputDirPath: String?
+        var localeIdentifier: String?
         var explicitInteractions = false
         var explicitBoards = false
         var explicitAll = false
@@ -24,6 +26,12 @@ private struct MacReviewOptions: Sendable {
                     throw CLIError.missingValue("--output-dir")
                 }
                 outputDirPath = args[index + 1]
+                index += 2
+            case "--locale":
+                guard index + 1 < args.count else {
+                    throw CLIError.missingValue("--locale")
+                }
+                localeIdentifier = args[index + 1]
                 index += 2
             case "--check-interactions":
                 explicitInteractions = true
@@ -65,6 +73,7 @@ private struct MacReviewOptions: Sendable {
 
         return MacReviewOptions(
             outputDir: outputDir,
+            localeIdentifier: localeIdentifier,
             runInteractions: runInteractions,
             captureBoards: captureBoards,
             showHelp: showHelp
@@ -125,7 +134,8 @@ private final class MacReviewAppDelegate: NSObject, NSApplicationDelegate {
             print("==> Capturing 13 macOS design boards (Light + Dark = 26 PNGs) -> \(options.outputDir.path)")
             do {
                 let capturer = MacBoardSnapshots()
-                let manifest = try await capturer.captureAll(outputDir: options.outputDir)
+                let locale = options.localeIdentifier.map(Locale.init(identifier:))
+                let manifest = try await capturer.captureAll(outputDir: options.outputDir, locale: locale)
                 let expectedCount = MacBoardSnapshots.allBoards.count * RenderAppearance.allCases.count
                 if manifest.captureCount != expectedCount {
                     hadFailure = true

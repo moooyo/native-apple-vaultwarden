@@ -365,7 +365,8 @@ public struct LoginScreen: View {
                     .keyboardShortcut(.cancelAction)
                 }
 
-                let useDarkHCBlack = viewModel.canSubmit && colorScheme == .dark && colorSchemeContrast == .increased
+                let isActive = viewModel.canSubmit || viewModel.isSubmitting
+                let useDarkHCBlack = isActive && colorScheme == .dark && colorSchemeContrast == .increased
                 Button {
                     submitLogin()
                 } label: {
@@ -377,7 +378,7 @@ public struct LoginScreen: View {
                         }
                         Text(isTwoFactor ? "Verify" : "Sign In", bundle: .module)
                     }
-                    .foregroundStyle(useDarkHCBlack ? Color.black : Color.white)
+                    .foregroundStyle(isActive ? (useDarkHCBlack ? Color.black : Color.white) : Color.secondary)
                     .frame(minWidth: 72)
                 }
                 .buttonStyle(.borderedProminent)
