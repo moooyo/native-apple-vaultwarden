@@ -441,6 +441,28 @@ public actor SyncEngine {
 
             try await database.applySyncBatch(batch)
 
+            // Detect concurrent remote edits, remote trash/archive, or remote deletion BEFORE
+            // flushing queued updates. Vaultwarden does not always enforce `lastKnownRevisionDate`
+            // server-side, so comparing against the fresh `/api/sync` snapshot prevents silent
+            // last-write-wins overwrites of another device's newer changes.
+            for row in liveOutbox where row.entityType == .cipher && row.opType == .update && row.issue == nil {
+                if let remote = preparedCiphersByID[row.entityID] {
+                    let remoteAdvanced: Bool
+                    if let knownRaw = row.lastKnownRevisionDate,
+                       let knownDate = BitwardenJSON.parseISO8601Date(knownRaw) {
+                        remoteAdvanced = remote.response.revisionDate.timeIntervalSince(knownDate) > 0.001
+                    } else {
+                        remoteAdvanced = false
+                    }
+                    let remoteHidden = remote.response.deletedDate != nil || remote.response.archivedDate != nil
+                    if remoteAdvanced || remoteHidden {
+                        _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                    }
+                } else if !suppressOmissionDeletes {
+                    _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                }
+            }
+
             return (
                 false,
                 upsertCiphers.count + reconciliations.count,

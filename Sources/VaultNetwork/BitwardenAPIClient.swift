@@ -1209,6 +1209,12 @@ public actor BitwardenAPIClient {
         request.httpShouldHandleCookies = false
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        #if os(iOS)
+        request.setValue("mobile", forHTTPHeaderField: "Bitwarden-Client-Name")
+        #else
+        request.setValue("desktop", forHTTPHeaderField: "Bitwarden-Client-Name")
+        #endif
+        request.setValue("2025.12.0", forHTTPHeaderField: "Bitwarden-Client-Version")
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }

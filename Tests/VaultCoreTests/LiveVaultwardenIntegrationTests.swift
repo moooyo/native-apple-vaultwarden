@@ -357,10 +357,356 @@ struct LiveVaultwardenIntegrationTests {
         #expect(syncedViaPush, "Client A did not receive real-time SignalR push and auto-sync remote cipher")
     }
 
+    @Test("Concurrent edit 409/400 conflict detection and resolution (.keepLocalCopy and .useServer)")
+    func concurrentEditConflictAndResolutionFlow() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+        let email = "ov-conflict-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let masterPassword = "OpenVault-Conflict-\(UUID().uuidString.prefix(8))!"
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: masterPassword,
+            kdf: .pbkdf2(iterations: 100_000)
+        )
+
+        let clientA = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { clientA.cleanup() }
+        let clientB = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { clientB.cleanup() }
+
+        guard case .authenticated(let accountA) = try await clientA.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Client A sign-in failed")
+            return
+        }
+        guard case .authenticated(let accountB) = try await clientB.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Client B sign-in failed")
+            return
+        }
+
+        // 1. Client A creates v1; Client B syncs so both hold v1.
+        let created = try await clientA.container.createCipher(
+            accountID: accountA.id,
+            draft: PlaintextCipher(
+                type: .secureNote,
+                name: "Shared Conflict Note v1",
+                notes: "Initial body",
+                secureNote: PlaintextSecureNote(type: .generic)
+            )
+        )
+        _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
+
+        // Ensure revisionDate advances strictly on server clock (1s granularity safety).
+        try await Task.sleep(for: .milliseconds(1100))
+
+        // 2. Client B updates online -> "Server Winner v2".
+        var bDetail = try await clientB.container.cipherDetail(accountID: accountB.id, cipherID: created.id)
+        bDetail.name = "Server Winner v2"
+        bDetail.notes = "Updated remotely by Client B"
+        _ = try await clientB.container.updateCipher(accountID: accountB.id, cipher: bDetail)
+
+        // 3. Client A edits OFFLINE (queued into outbox with stale v1 lastKnownRevisionDate)
+        //    then syncs -> Vaultwarden rejects stale update and SyncEngine parks `.updateConflict`.
+        let staleRowA = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
+        var localEditA = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
+        localEditA.name = "Client A Offline Edit"
+        localEditA.notes = "Edited offline on Client A"
+        let encryptedA = try await clientA.keyring.encryptCipher(
+            accountID: accountA.id,
+            plaintext: localEditA,
+            generatePerItemKey: true
+        )
+        let outboxPayloadA = OutboxCipherPayload(
+            type: localEditA.type,
+            name: encryptedA.encName,
+            notes: encryptedA.encNotes,
+            folderId: localEditA.folderID,
+            organizationId: localEditA.organizationID,
+            favorite: localEditA.favorite,
+            reprompt: localEditA.reprompt,
+            key: encryptedA.encCipherKey,
+            payload: encryptedA.payload
+        )
+        _ = try await clientA.database.enqueueAndCoalesceOutbox(OutboxDraft(
+            accountID: accountA.id,
+            opType: .update,
+            entityType: .cipher,
+            entityID: created.id,
+            payloadJSON: try outboxPayloadA.encodedJSON(),
+            lastKnownRevisionDate: staleRowA.revisionDate
+        ))
+
+        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
+        let conflicts1 = try await clientA.container.pendingOutbox(accountID: accountA.id)
+        #expect(conflicts1.count == 1)
+        #expect(conflicts1.first?.issue == .updateConflict)
+
+        // 4. Resolve with `.keepLocalCopy` -> original adopts "Server Winner v2" and local edit uploads as a new copy!
+        let conflictID1 = try #require(conflicts1.first?.id)
+        try await clientA.container.resolveOutboxIssue(
+            accountID: accountA.id,
+            outboxID: conflictID1,
+            action: .keepLocalCopy
+        )
+        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
+
+        let afterKeepCopy = try await clientA.container.vaultSnapshot(accountID: accountA.id, scope: .active)
+        let namesAfterKeepCopy = Set(afterKeepCopy.summaries.map(\.name))
+        #expect(namesAfterKeepCopy.contains("Server Winner v2"))
+        #expect(namesAfterKeepCopy.contains("Client A Offline Edit"))
+        #expect(try await clientA.container.pendingOutbox(accountID: accountA.id).isEmpty)
+
+        // 5. Induce a second conflict and resolve with `.useServer`.
+        try await Task.sleep(for: .milliseconds(1100))
+        _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
+        var bDetail2 = try await clientB.container.cipherDetail(accountID: accountB.id, cipherID: created.id)
+        bDetail2.name = "Server Winner v3"
+        _ = try await clientB.container.updateCipher(accountID: accountB.id, cipher: bDetail2)
+
+        let staleRowA2 = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
+        var localEditA2 = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
+        localEditA2.name = "Client A Discarded Edit"
+        let encryptedA2 = try await clientA.keyring.encryptCipher(
+            accountID: accountA.id,
+            plaintext: localEditA2,
+            generatePerItemKey: true
+        )
+        let outboxPayloadA2 = OutboxCipherPayload(
+            type: localEditA2.type,
+            name: encryptedA2.encName,
+            notes: encryptedA2.encNotes,
+            folderId: localEditA2.folderID,
+            organizationId: localEditA2.organizationID,
+            favorite: localEditA2.favorite,
+            reprompt: localEditA2.reprompt,
+            key: encryptedA2.encCipherKey,
+            payload: encryptedA2.payload
+        )
+        _ = try await clientA.database.enqueueAndCoalesceOutbox(OutboxDraft(
+            accountID: accountA.id,
+            opType: .update,
+            entityType: .cipher,
+            entityID: created.id,
+            payloadJSON: try outboxPayloadA2.encodedJSON(),
+            lastKnownRevisionDate: staleRowA2.revisionDate
+        ))
+
+        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
+        let conflicts2 = try await clientA.container.pendingOutbox(accountID: accountA.id)
+        #expect(conflicts2.count == 1)
+        #expect(conflicts2.first?.issue == .updateConflict)
+
+        let conflictID2 = try #require(conflicts2.first?.id)
+        try await clientA.container.resolveOutboxIssue(
+            accountID: accountA.id,
+            outboxID: conflictID2,
+            action: .useServer
+        )
+
+        let finalOriginal = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
+        #expect(finalOriginal.name == "Server Winner v3")
+        #expect(try await clientA.container.pendingOutbox(accountID: accountA.id).isEmpty)
+    }
+
+    @Test("Cipher file attachment: encrypt, createAttachment v2, upload, sync, download, decrypt, and delete")
+    func attachmentUploadSyncDownloadDecryptDeleteFlow() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+        let email = "ov-attach-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let masterPassword = "OpenVault-Attach-\(UUID().uuidString.prefix(8))!"
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: masterPassword,
+            kdf: .pbkdf2(iterations: 100_000)
+        )
+
+        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { harness.cleanup() }
+
+        guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Attachment test sign-in failed")
+            return
+        }
+
+        let created = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: PlaintextCipher(
+                type: .secureNote,
+                name: "Attachment Host Note",
+                notes: "Holds an encrypted file attachment",
+                secureNote: PlaintextSecureNote(type: .generic)
+            )
+        )
+
+        // 1. Encrypt attachment payload with fresh 64-byte attachment key, wrap key under cipher key.
+        let originalPlaintext = Data("Confidential Vaultwarden 1.37.5 attachment payload — OpenVault v2".utf8)
+        let plainFileURL = harness.tempDir.appendingPathComponent("spec-report.txt")
+        let encFileURL = harness.tempDir.appendingPathComponent("spec-report.enc")
+        try originalPlaintext.write(to: plainFileURL)
+        #expect(FileManager.default.createFile(atPath: encFileURL.path, contents: nil))
+
+        let attachmentKey = try SymmetricCryptoKey.random()
+        defer { attachmentKey.erase() }
+
+        let encryptedSize: Int
+        do {
+            let input = try FileHandle(forReadingFrom: plainFileURL)
+            defer { try? input.close() }
+            let output = try FileHandle(forWritingTo: encFileURL)
+            defer { try? output.close() }
+            encryptedSize = try SendCryptography.writeEncryptedFile(
+                from: input,
+                to: output,
+                using: attachmentKey,
+                maximumBytes: 10 * 1_024 * 1_024
+            )
+        }
+
+        let cipherRow = try #require(try await harness.database.cipher(id: created.id, accountID: account.id))
+        let itemKey: SymmetricCryptoKey?
+        if let rawEncKey = cipherRow.encCipherKey, let parsedEncKey = try? EncString(parsing: rawEncKey) {
+            itemKey = try await harness.keyring.unwrapCipherKey(parsedEncKey, accountID: account.id)
+        } else {
+            itemKey = nil
+        }
+        defer { itemKey?.erase() }
+
+        var rawAttachmentKey = attachmentKey.withCombinedBytes { Data($0) }
+        defer { rawAttachmentKey.withUnsafeMutableBytes(SecureBytes.erase) }
+        let wrappedAttachmentKey = try await harness.keyring.encrypt(
+            rawAttachmentKey,
+            accountID: account.id,
+            cipherKey: itemKey
+        )
+        let encryptedFileName = try await harness.keyring.encryptString(
+            "spec-report.txt",
+            accountID: account.id,
+            cipherKey: itemKey
+        )
+
+        // 2. Upload via BitwardenAPIClient (`POST /api/ciphers/{id}/attachment/v2` + direct upload).
+        let port = baseURL.port ?? (baseURL.scheme?.lowercased() == "http" ? 80 : nil)
+        let env = try ServerEnvironment(
+            baseURL: baseURL,
+            allowLoopbackHTTPPort: baseURL.scheme?.lowercased() == "http" ? port : nil
+        )
+        let client = BitwardenAPIClient(environment: env, authMiddleware: harness.authMiddleware)
+        let lease = try #require(await harness.authMiddleware.currentLease(accountID: account.id))
+
+        let uploadInit = try await client.createAttachment(
+            cipherID: created.id,
+            request: AttachmentUploadRequest(
+                key: wrappedAttachmentKey,
+                fileName: encryptedFileName,
+                fileSize: encryptedSize
+            ),
+            accountID: account.id,
+            lease: lease
+        )
+        #expect(!uploadInit.attachmentId.isEmpty)
+
+        let uploadType = FileUploadType(rawValue: uploadInit.fileUploadType) ?? .direct
+        try await client.uploadAttachment(
+            cipherID: created.id,
+            attachmentID: uploadInit.attachmentId,
+            fileURL: encFileURL,
+            uploadURL: uploadInit.url,
+            uploadType: uploadType,
+            accountID: account.id,
+            lease: lease
+        )
+
+        // 3. Full sync from Vaultwarden and verify attachment metadata appears on cipherDetail.
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let syncedDetail = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
+        #expect(syncedDetail.attachments.count == 1)
+        #expect(syncedDetail.attachments.first?.id == uploadInit.attachmentId)
+        #expect(syncedDetail.attachments.first?.fileName == "spec-report.txt")
+
+        // 4. Fetch download info, download encrypted bytes, decrypt with unwrapped attachment key, and verify byte-exact match.
+        let downloadInfo = try await client.attachmentDownloadInfo(
+            cipherID: created.id,
+            attachmentID: uploadInit.attachmentId,
+            accountID: account.id,
+            lease: lease
+        )
+        let downloadURL: URL
+        if downloadInfo.url.scheme == nil {
+            downloadURL = try #require(URL(string: downloadInfo.url.absoluteString, relativeTo: baseURL)?.absoluteURL)
+        } else {
+            downloadURL = downloadInfo.url
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (downloadedCiphertext, downloadResp) = try await session.data(from: downloadURL)
+        #expect((downloadResp as? HTTPURLResponse)?.statusCode == 200)
+
+        let downloadedEncURL = harness.tempDir.appendingPathComponent("downloaded.enc")
+        let decryptedOutURL = harness.tempDir.appendingPathComponent("downloaded.plain")
+        try downloadedCiphertext.write(to: downloadedEncURL)
+        #expect(FileManager.default.createFile(atPath: decryptedOutURL.path, contents: nil))
+
+        let unwrappedKey: SymmetricCryptoKey
+        if let serverEncKey = downloadInfo.key {
+            let rawKeyBytes = try await harness.keyring.decrypt(
+                serverEncKey,
+                accountID: account.id,
+                cipherKey: itemKey
+            )
+            unwrappedKey = try SymmetricCryptoKey(combined: rawKeyBytes)
+        } else {
+            unwrappedKey = attachmentKey.isolatedCopy()
+        }
+        defer { unwrappedKey.erase() }
+
+        do {
+            let input = try FileHandle(forReadingFrom: downloadedEncURL)
+            defer { try? input.close() }
+            let output = try FileHandle(forWritingTo: decryptedOutURL)
+            defer { try? output.close() }
+            _ = try SendCryptography.readDecryptedFile(
+                from: input,
+                to: output,
+                using: unwrappedKey,
+                maximumBytes: 10 * 1_024 * 1_024
+            )
+        }
+        let recoveredPlaintext = try Data(contentsOf: decryptedOutURL)
+        #expect(recoveredPlaintext == originalPlaintext)
+
+        // 5. Delete attachment, re-sync, and verify removal.
+        try await client.deleteAttachment(
+            cipherID: created.id,
+            attachmentID: uploadInit.attachmentId,
+            accountID: account.id,
+            lease: lease
+        )
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let detailAfterDelete = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
+        #expect(detailAfterDelete.attachments.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private struct LiveHarness {
         let container: VaultContainer
+        let database: VaultDatabase
+        let keyring: VaultKeyring
+        let authMiddleware: AuthMiddleware
         let tempDir: URL
         func cleanup() {
             try? FileManager.default.removeItem(at: tempDir)
@@ -375,6 +721,8 @@ struct LiveVaultwardenIntegrationTests {
         let dbURL = tempDir.appendingPathComponent("live-vault.sqlite")
         let passphrase = try SecureRandom.bytes(32)
         let database = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let keyring = VaultKeyring()
+        let authMiddleware = AuthMiddleware()
         let keychain = KeychainBridge(
             configuration: .dataProtection(accessGroup: "live.test.group", service: "live.test"),
             itemStore: LiveInMemoryKeychainStore(),
@@ -391,10 +739,18 @@ struct LiveVaultwardenIntegrationTests {
         )
         let container = VaultContainer(
             database: database,
+            keyring: keyring,
             keychain: keychain,
+            authMiddleware: authMiddleware,
             configuration: config
         )
-        return LiveHarness(container: container, tempDir: tempDir)
+        return LiveHarness(
+            container: container,
+            database: database,
+            keyring: keyring,
+            authMiddleware: authMiddleware,
+            tempDir: tempDir
+        )
     }
 
     /// Registers a disposable account on Vaultwarden using the modern two-step no-email-verify
