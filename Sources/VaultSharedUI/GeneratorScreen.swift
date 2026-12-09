@@ -24,6 +24,7 @@ public struct GeneratorScreen: View {
     @State private var showHistorySheet = false
     @State private var copyTrigger = 0
     @State private var modeSwitchTrigger = 0
+    @ScaledMetric(relativeTo: .caption) private var strengthRowHeight: CGFloat = 28
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -69,7 +70,7 @@ public struct GeneratorScreen: View {
                 }
             }
             #else
-            generatorMainScroll(viewModel: viewModel, includeInlineHistory: true)
+            generatorMainScroll(viewModel: viewModel, includeInlineHistory: false)
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -253,7 +254,7 @@ public struct GeneratorScreen: View {
                         Color.clear
                     }
                 }
-                .frame(height: 28)
+                .frame(minHeight: strengthRowHeight)
 
                 HStack(spacing: VaultTokens.Spacing.sm) {
                     Button {
@@ -538,7 +539,7 @@ public struct GeneratorScreen: View {
                             .frame(maxWidth: .infinity)
                             .padding(.top, 24)
                     } else if viewModel.history.isEmpty {
-                        Text("Generated values you copy appear here in local encrypted storage.", bundle: .module)
+                        Text("Generated values you copy appear here.", bundle: .module)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .padding(14)
@@ -584,7 +585,7 @@ public struct GeneratorScreen: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                 } else if viewModel.history.isEmpty {
-                    Text("Generated values you copy appear here in local encrypted storage.", bundle: .module)
+                    Text("Generated values you copy appear here.", bundle: .module)
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
                 } else {
@@ -611,7 +612,7 @@ public struct GeneratorScreen: View {
                             Image(systemName: "clock.arrow.circlepath")
                         }
                     } description: {
-                        Text("Generated values you copy appear here in local encrypted storage.", bundle: .module)
+                        Text("Generated values you copy appear here.", bundle: .module)
                     }
                 } else {
                     ForEach(viewModel.history) { item in

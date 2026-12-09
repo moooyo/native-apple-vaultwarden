@@ -13,6 +13,7 @@ import VaultViewModels
 public struct CodesScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -43,7 +44,7 @@ public struct CodesScreen: View {
     public var body: some View {
         @Bindable var viewModel = viewModel
 
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
             let tickSecond = Int(context.date.timeIntervalSince1970)
             let entries = viewModel.filteredEntries
 
@@ -374,7 +375,7 @@ public struct CodesScreen: View {
                         Text(entry.summary.name)
                             .font(.system(size: 22, weight: .bold))
                         Text(
-                            "TOTP · \(entry.snapshot.code.count) digits · Updates every \(entry.snapshot.period)s",
+                            "TOTP · \(entry.snapshot.code.count) digits · Refreshes every \(entry.snapshot.period)s",
                             bundle: .module
                         )
                         .font(.system(size: 12))
@@ -413,7 +414,7 @@ public struct CodesScreen: View {
                         }
 
                         HStack {
-                            Text("Updates in \(wholeSeconds)s", bundle: .module)
+                            Text("Refreshes in \(wholeSeconds)s", bundle: .module)
                                 .font(.system(size: 12, weight: .medium))
                                 .monospacedDigit()
                                 .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
@@ -441,7 +442,21 @@ public struct CodesScreen: View {
                         }
                         if let domain = entry.summary.domains.first, !domain.isEmpty {
                             LabeledContent {
-                                Text(domain)
+                                if let url = URL(string: domain.contains("://") ? domain : "https://\(domain)") {
+                                    Button {
+                                        openURL(url)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(domain)
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                        .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Text(domain)
+                                }
                             } label: {
                                 Text("Website", bundle: .module)
                                     .foregroundStyle(.secondary)
@@ -531,6 +546,7 @@ public struct CodesScreen: View {
                     secondsRemaining: remaining,
                     period: TimeInterval(entry.snapshot.period),
                     font: .system(size: 30, weight: .bold, design: .monospaced),
+                    useCircularCountdown: true,
                     onCopy: {
                         platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
                     }

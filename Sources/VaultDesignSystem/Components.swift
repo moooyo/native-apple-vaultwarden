@@ -106,6 +106,7 @@ public extension GlassScrim where S == RoundedRectangle {
 public struct ProminentActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.isEnabled) private var isEnabled
 
     private let title: Text
     private let systemImage: String?
@@ -147,12 +148,14 @@ public struct ProminentActionButton: View {
             colorScheme: colorScheme,
             contrast: colorSchemeContrast
         )
+        let activeButton = isEnabled && !isLoading
 
         Button(action: action) {
             let label = HStack(spacing: VaultTokens.Spacing.sm) {
                 if isLoading {
                     ProgressView()
                         .controlSize(.small)
+                        .tint(activeButton ? fg : nil)
                 } else if let systemImage {
                     Image(systemName: systemImage)
                 }
@@ -162,15 +165,20 @@ public struct ProminentActionButton: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
 
             #if os(macOS)
-            if colorScheme == .dark && colorSchemeContrast == .increased {
+            if activeButton && colorScheme == .dark && colorSchemeContrast == .increased {
                 label.foregroundStyle(Color.black)
             } else {
                 label
             }
             #else
-            label
-                .foregroundStyle(fg)
-                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            if activeButton {
+                label
+                    .foregroundStyle(fg)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            } else {
+                label
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            }
             #endif
         }
         .buttonStyle(.borderedProminent)
@@ -223,15 +231,15 @@ public struct OTPCountdownBar: View {
     public var body: some View {
         switch mode {
         case .fixed(let secondsRemaining):
-            bar(for: secondsRemaining)
+            bar(for: secondsRemaining, stepDuration: 0.95)
         case .live(let expirationDate):
             TimelineView(.periodic(from: .now, by: reduceMotion ? 1.0 : 0.1)) { context in
-                bar(for: expirationDate.timeIntervalSince(context.date))
+                bar(for: expirationDate.timeIntervalSince(context.date), stepDuration: 0.12)
             }
         }
     }
 
-    private func bar(for rawRemaining: TimeInterval) -> some View {
+    private func bar(for rawRemaining: TimeInterval, stepDuration: TimeInterval) -> some View {
         let effective = OTPRingMath.effectiveSecondsRemaining(rawRemaining, reduceMotion: reduceMotion)
         let fraction = OTPRingMath.fraction(secondsRemaining: effective, period: period)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
@@ -241,7 +249,8 @@ public struct OTPCountdownBar: View {
         return OTPAnimatedBarTrack(
             fraction: fraction,
             fillColor: fillColor,
-            reduceMotion: reduceMotion
+            reduceMotion: reduceMotion,
+            stepDuration: stepDuration
         )
         .frame(height: Self.barHeight)
         .accessibilityElement(children: .ignore)
@@ -255,11 +264,12 @@ private struct OTPAnimatedBarTrack: View {
     let fraction: Double
     let fillColor: Color
     let reduceMotion: Bool
+    let stepDuration: TimeInterval
 
-    @State private var lastFraction: Double = 1
+    @State private var lastFraction: Double?
 
     var body: some View {
-        let isResetting = fraction > lastFraction + 0.1
+        let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
         GeometryReader { proxy in
             let width = max(0, proxy.size.width * fraction)
             ZStack(alignment: .leading) {
@@ -269,12 +279,12 @@ private struct OTPAnimatedBarTrack: View {
                     .fill(fillColor)
                     .frame(width: width)
                     .animation(
-                        isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion),
+                        isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion, duration: stepDuration),
                         value: fraction
                     )
             }
         }
-        .onChange(of: fraction) { _, newValue in
+        .onChange(of: fraction, initial: true) { _, newValue in
             lastFraction = newValue
         }
     }
@@ -339,13 +349,15 @@ public struct ColoredSecretText: View {
     }
 
     public var body: some View {
-        Group {
-            if isRevealed {
-                Text(Self.attributedSecret(secret))
-            } else {
-                Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
-                    .foregroundStyle(.secondary)
-            }
+        ZStack(alignment: .leading) {
+            Text(Self.attributedSecret(secret))
+                .opacity(isRevealed ? 1 : 0)
+                .accessibilityHidden(!isRevealed)
+
+            Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
+                .foregroundStyle(.secondary)
+                .opacity(isRevealed ? 0 : 1)
+                .accessibilityHidden(isRevealed)
         }
         .font(font)
         .monospacedDigit()

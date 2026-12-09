@@ -42,6 +42,7 @@ public struct UnlockScreen: View {
     @State private var isBiometricScanning = false
     @State private var localBiometricError: String?
     @State private var localBiometricFailCount = 0
+    @State private var biometricGeneration = 0
     @State private var passwordClearTask: Task<Void, Never>?
     @State private var biometricTask: Task<Void, Never>?
     #if os(macOS)
@@ -70,7 +71,16 @@ public struct UnlockScreen: View {
     }
 
     private var biometricErrorText: String? {
-        localBiometricError ?? (viewModel.showPasswordInput ? nil : viewModel.errorMessage)
+        if let localBiometricError {
+            return localBiometricError
+        }
+        guard !viewModel.showPasswordInput, let vmError = viewModel.errorMessage else {
+            return nil
+        }
+        if vmError == VaultCoreError.biometricFailed.localizedDescription {
+            return VaultSharedStrings.localized("Face ID Not Recognized", locale: locale)
+        }
+        return vmError
     }
 
     private var passwordErrorText: String? {
@@ -90,6 +100,7 @@ public struct UnlockScreen: View {
         .task(id: viewModel.account.id) {
             hasAttemptedAutoBiometrics = false
             localBiometricError = nil
+            localBiometricFailCount = 0
             #if os(macOS)
             isMacStageFocused = !viewModel.showPasswordInput
             if viewModel.showPasswordInput {
@@ -115,7 +126,16 @@ public struct UnlockScreen: View {
                 if wasBackgrounded {
                     wasBackgrounded = false
                     hasAttemptedAutoBiometrics = false
-                    startBiometricEvaluation(automatic: true)
+                    localBiometricFailCount = 0
+                    #if os(macOS)
+                    if controlActiveState == .key {
+                        startBiometricEvaluation(automatic: true)
+                    }
+                    #else
+                    if !viewModel.showPasswordInput {
+                        startBiometricEvaluation(automatic: true)
+                    }
+                    #endif
                 }
             default:
                 break
@@ -126,6 +146,7 @@ public struct UnlockScreen: View {
             if newState == .key {
                 isMacStageFocused = !viewModel.showPasswordInput
                 hasAttemptedAutoBiometrics = false
+                localBiometricFailCount = 0
                 startBiometricEvaluation(automatic: true)
             } else {
                 cancelBiometricScan()
@@ -239,7 +260,7 @@ public struct UnlockScreen: View {
                                 .font(VaultTokens.Typography.subheadline)
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.center)
-                                .transition(.opacity.combined(with: .offset(y: 4)))
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
                         }
                     }
                     .frame(minHeight: 28)
@@ -385,12 +406,13 @@ public struct UnlockScreen: View {
                         .alignmentGuide(.top) { dimensions in
                             dimensions[.bottom] + 10
                         }
-                        .transition(.opacity.combined(with: .offset(y: 4)))
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
                         .accessibilityAddTraits(.isStaticText)
                 }
             }
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24), value: passwordErrorText)
 
+            let unlockEnabled = !viewModel.password.isEmpty && !isBusy
             Button {
                 submitPassword()
             } label: {
@@ -407,6 +429,7 @@ public struct UnlockScreen: View {
                     } else if viewModel.isVerifying {
                         ProgressView()
                             .controlSize(.small)
+                            .tint(onAccent)
                         Text("Unlocking…", bundle: .module)
                             .fontWeight(.semibold)
                     } else {
@@ -414,7 +437,7 @@ public struct UnlockScreen: View {
                             .fontWeight(.semibold)
                     }
                 }
-                .foregroundStyle(onAccent)
+                .foregroundStyle((unlockEnabled || viewModel.didUnlock || viewModel.isVerifying) ? onAccent : Color.secondary)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                 .contentTransition(.opacity)
@@ -425,6 +448,7 @@ public struct UnlockScreen: View {
 
             if viewModel.canRetryBiometrics {
                 Button {
+                    localBiometricFailCount = 0
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30)) {
                         viewModel.switchToBiometricInput()
                     }
@@ -498,7 +522,7 @@ public struct UnlockScreen: View {
                             }
                     }
 
-                    // 280x40 shared slot: status line rises/fades out while password box springs in
+                    // 280x40 shared slot: status line rises/fades immediately while password box springs in after 0.06s (§7.2)
                     ZStack {
                         if !viewModel.showPasswordInput {
                             Text(macStatusTitle)
@@ -510,6 +534,10 @@ public struct UnlockScreen: View {
                                     reduceMotion
                                         ? .opacity
                                         : .opacity.combined(with: .offset(y: -10))
+                                )
+                                .animation(
+                                    VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22),
+                                    value: viewModel.showPasswordInput
                                 )
                                 .onTapGesture {
                                     revealMacPasswordField(initialCharacter: nil)
@@ -527,14 +555,14 @@ public struct UnlockScreen: View {
                                             .combined(with: .offset(y: 12))
                                             .combined(with: .scale(scale: 0.94))
                                 )
+                                .animation(
+                                    VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
+                                    value: viewModel.showPasswordInput
+                                )
                         }
                     }
                     .frame(width: 280, height: 40)
                     .padding(.top, viewModel.account.biometricEnabled ? 10 : 36)
-                    .animation(
-                        VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
-                        value: viewModel.showPasswordInput
-                    )
 
                     // Fixed 24pt reserved error row (zero layout shift per §9.6 #3)
                     Group {
@@ -649,7 +677,6 @@ public struct UnlockScreen: View {
             .textFieldStyle(.plain)
             .font(.system(size: 13))
             .focused($isPasswordFieldFocused)
-            .disabled(isBusy)
             .onSubmit {
                 submitPassword()
             }
@@ -684,6 +711,7 @@ public struct UnlockScreen: View {
                     } else if viewModel.isVerifying {
                         ProgressView()
                             .controlSize(.mini)
+                            .tint(onAccent)
                     } else {
                         Image(systemName: "arrow.right")
                             .font(.system(size: 11, weight: .bold))
@@ -776,6 +804,8 @@ public struct UnlockScreen: View {
 
     private func scheduleClearAfterShake() {
         passwordClearTask?.cancel()
+        // Keep focus on the password field immediately on failure so rapid re-typing is never dropped (§0, §3.4, §7.2).
+        isPasswordFieldFocused = true
         let submittedRevision = viewModel.passwordRevision
         passwordClearTask = Task {
             if !reduceMotion {
@@ -793,6 +823,7 @@ public struct UnlockScreen: View {
     }
 
     private func cancelBiometricScan() {
+        biometricGeneration &+= 1
         biometricTask?.cancel()
         biometricTask = nil
         isBiometricScanning = false
@@ -802,7 +833,7 @@ public struct UnlockScreen: View {
         #endif
     }
 
-    private func startBiometricEvaluation(automatic: Bool) {
+    private func startBiometricEvaluation(automatic: Bool, preserveError: Bool = false) {
         guard viewModel.account.biometricEnabled,
               viewModel.canRetryBiometrics,
               !viewModel.isVerifying,
@@ -817,8 +848,12 @@ public struct UnlockScreen: View {
             hasAttemptedAutoBiometrics = true
         }
 
-        localBiometricError = nil
+        if !preserveError {
+            localBiometricError = nil
+        }
         isBiometricScanning = true
+        biometricGeneration &+= 1
+        let myGeneration = biometricGeneration
 
         let reason = VaultSharedStrings.localized(
             "Unlock OpenVault to access your vault",
@@ -848,7 +883,9 @@ public struct UnlockScreen: View {
 
         biometricTask = Task {
             defer {
-                isBiometricScanning = false
+                if biometricGeneration == myGeneration {
+                    isBiometricScanning = false
+                }
                 #if os(macOS)
                 if let ctx = activeEmbeddedContext, embeddedTouchIDContext === ctx {
                     embeddedTouchIDContext = nil
@@ -895,25 +932,29 @@ public struct UnlockScreen: View {
                     viewModel.markBiometricsUnavailable()
                 case .biometricFailed:
                     localBiometricFailCount &+= 1
+                    #if os(macOS)
                     localBiometricError = VaultSharedStrings.localized(
-                        "Biometrics not recognized",
+                        "Try Again",
                         locale: locale
                     )
-                    if localBiometricFailCount >= viewModel.maxBiometricRetries {
-                        viewModel.switchToPasswordInput()
-                    }
-                    #if os(macOS)
-                    // On macOS passive Touch ID, re-arm a fresh embedded context for the next touch if retries remain.
+                    // Keep passive Touch ID re-armed on macOS while preserving "Try Again" text (§7.2).
                     if controlActiveState == .key
-                        && localBiometricFailCount < viewModel.maxBiometricRetries
                         && platformBridge.supportsEmbeddedTouchIDView
                         && !embeddedTouchIDFallbackActive {
                         Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(350))
                             if controlActiveState == .key && !viewModel.didUnlock && !isBiometricScanning {
-                                startBiometricEvaluation(automatic: false)
+                                startBiometricEvaluation(automatic: false, preserveError: true)
                             }
                         }
+                    }
+                    #else
+                    localBiometricError = VaultSharedStrings.localized(
+                        "Face ID Not Recognized",
+                        locale: locale
+                    )
+                    if localBiometricFailCount >= viewModel.maxBiometricRetries {
+                        viewModel.switchToPasswordInput()
                     }
                     #endif
                 default:

@@ -731,6 +731,8 @@ private struct MacRootSceneView: View {
     @State private var displayedPhase: SessionPhase?
     @State private var unlockDelayTask: Task<Void, Never>?
     @State private var isFrostingForLock: Bool = false
+    @State private var workspaceRenderID: Int = 0
+    @State private var animateWorkspaceEntrance: Bool = true
 
     private var activePhase: SessionPhase {
         displayedPhase ?? appState.sessionModel.phase
@@ -787,9 +789,10 @@ private struct MacRootSceneView: View {
                 MacMainWorkspaceView(
                     appState: appState,
                     account: account,
-                    isFrostingForLock: isFrostingForLock
+                    isFrostingForLock: isFrostingForLock,
+                    animateEntrance: animateWorkspaceEntrance
                 )
-                    .id(appState.sessionModel.contentGeneration)
+                    .id(workspaceRenderID)
                     .zIndex(1)
                     .transition(.opacity)
             }
@@ -812,6 +815,8 @@ private struct MacRootSceneView: View {
             switch (oldPhase, newPhase) {
             case (.locked, .unlocked):
                 isFrostingForLock = false
+                workspaceRenderID &+= 1
+                animateWorkspaceEntrance = animateTransition && !reduceMotion
                 if reduceMotion || !animateTransition {
                     displayedPhase = newPhase
                 } else {
@@ -825,13 +830,17 @@ private struct MacRootSceneView: View {
                     }
                 }
             case (.unlocked, .locked):
-                if reduceMotion || !animateTransition {
+                // If ⌘L arrived mid-unlock-beat while lock screen is still displayed, stay locked immediately (§3.5).
+                if case .locked = displayedPhase {
+                    isFrostingForLock = false
+                    displayedPhase = newPhase
+                } else if reduceMotion || !animateTransition {
                     // Background auto-lock swaps directly without animation (§3.5).
                     isFrostingForLock = false
                     displayedPhase = newPhase
                 } else {
-                    // Foreground lock: frost workspace blur 0 -> 12 over 0.22s before revealing UnlockScreen (§3.5).
-                    withAnimation(.easeIn(duration: 0.22)) {
+                    // Foreground lock: frost workspace blur 0 -> 12 (0.22s easeOut) before revealing skeleton + UnlockScreen (§3.5).
+                    withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
                         isFrostingForLock = true
                     }
                     unlockDelayTask = Task { @MainActor in
@@ -845,6 +854,10 @@ private struct MacRootSceneView: View {
                 }
             default:
                 isFrostingForLock = false
+                if newPhase.isUnlocked {
+                    workspaceRenderID &+= 1
+                    animateWorkspaceEntrance = animateTransition && !reduceMotion
+                }
                 if animateTransition {
                     withAnimation(VaultMotion.macFrost(isLocked: !newPhase.isUnlocked, reduceMotion: reduceMotion)) {
                         displayedPhase = newPhase
@@ -879,6 +892,7 @@ private struct MacMainWorkspaceView: View {
     @Bindable var appState: MacAppState
     let account: AccountInfo
     var isFrostingForLock: Bool = false
+    var animateEntrance: Bool = true
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var hasEntered: Bool = false
@@ -951,10 +965,29 @@ private struct MacMainWorkspaceView: View {
             }
         }
         .blur(radius: ((!hasEntered || isFrostingForLock) && !reduceMotion) ? 12 : 0)
-        .animation(VaultMotion.macFrost(isLocked: isFrostingForLock, reduceMotion: reduceMotion), value: hasEntered)
-        .animation(.easeIn(duration: 0.22), value: isFrostingForLock)
+        .overlay {
+            Color(nsColor: .windowBackgroundColor)
+                .opacity((!hasEntered || isFrostingForLock) ? 0.46 : 0)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
+        .animation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion), value: hasEntered)
+        .animation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion), value: isFrostingForLock)
         .onAppear {
-            hasEntered = true
+            if !animateEntrance {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    hasEntered = true
+                }
+            } else {
+                hasEntered = true
+            }
+        }
+        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, newBannerID in
+            if newBannerID != nil {
+                appState.resultToastMessage = nil
+            }
         }
         .overlay(alignment: .bottom) {
             if let resultToast = appState.resultToastMessage {
@@ -1703,11 +1736,7 @@ private struct MacSettingsSceneView: View {
                             Label("AutoFill", systemImage: "key.fill")
                         }
                 }
-                .frame(width: 720, height: 330)
-                .background(
-                    MacSettingsWindowConfigurator()
-                        .allowsHitTesting(false)
-                )
+                .frame(width: 720, height: 370)
                 .task(id: account.id) {
                     await appState.settingsModel.loadStatus(for: account)
                     await appState.syncModel.loadOutbox(accountID: account.id)
@@ -1731,6 +1760,10 @@ private struct MacSettingsSceneView: View {
                 .frame(width: 560, height: 320)
             }
         }
+        .background(
+            MacSettingsWindowConfigurator()
+                .allowsHitTesting(false)
+        )
     }
 
     private var generalPane: some View {
@@ -1773,11 +1806,6 @@ private struct MacSettingsSceneView: View {
                     Spacer()
                 }
                 .padding(.vertical, 4)
-
-                LabeledContent("Server") {
-                    Text(account.serverURL)
-                        .foregroundStyle(.secondary)
-                }
 
                 LabeledContent("Key Derivation") {
                     Text(account.kdfType == .argon2id ? "Argon2id" : "PBKDF2-SHA256 (\(account.kdfIterations))")
@@ -1941,11 +1969,6 @@ private struct MacSettingsSceneView: View {
             Section {
                 LabeledContent("Passwords & Passkeys AutoFill") {
                     Text(appState.platformBridge.supportsSystemAutoFill ? LocalizedStringKey("Enabled") : LocalizedStringKey("Local Build"))
-                        .foregroundStyle(.secondary)
-                }
-
-                LabeledContent("Build Profile") {
-                    Text(appState.platformBridge.runtimeProfile == .signed ? LocalizedStringKey("Signed") : LocalizedStringKey("Local"))
                         .foregroundStyle(.secondary)
                 }
             } footer: {
@@ -2116,7 +2139,7 @@ private struct MacMenuBarPopoverView: View {
             }
             .padding(.horizontal, 8)
         }
-        .frame(height: 316)
+        .frame(height: 338)
 
         Divider()
             .padding(.top, 6)
@@ -2231,6 +2254,13 @@ private struct MacMenuBarPopoverView: View {
                     Button {
                         appState.platformBridge.copyPlaintext(username)
                         flashCopied("\(summary.id)-u")
+                        Task {
+                            try? await appState.core.recordUse(
+                                accountID: accountID,
+                                cipherID: summary.id,
+                                context: "menubar.username"
+                            )
+                        }
                     } label: {
                         Image(systemName: isCopied ? "checkmark" : "person")
                             .font(.system(size: 12, weight: .medium))
@@ -2277,6 +2307,11 @@ private struct MacMenuBarPopoverView: View {
             isActive ? VaultTokens.Colors.subtleFill.opacity(0.8) : Color.clear,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
+        .onHover { hovering in
+            if hovering {
+                selectedRowID = summary.id
+            }
+        }
     }
 
     private func refreshQuickResults(accountID: String) async {

@@ -1,8 +1,10 @@
 import AppKit
 import LocalAuthentication
+import Observation
 import SwiftUI
 import VaultCoreAPI
 import VaultDesignSystem
+import VaultProtocol
 
 // MARK: - Non-Activating Glass NSPanel
 
@@ -50,6 +52,7 @@ final class MacSSHApprovalPresenter {
     private var activePanel: NSPanel?
     private var activeTimeoutTask: Task<Void, Never>?
     private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
+    private var activeTimeoutTrigger: (() -> Void)?
     private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
     private var isPresenting: Bool = false
 
@@ -90,9 +93,15 @@ final class MacSSHApprovalPresenter {
                     contentRect: NSRect(origin: .zero, size: Self.panelSize)
                 )
 
+                let timeoutSignal = SSHApprovalTimeoutSignal()
+                self.activeTimeoutTrigger = {
+                    timeoutSignal.trigger()
+                }
+
                 let contentView = SSHApprovalPanelView(
                     request: request,
                     deadline: deadline,
+                    timeoutSignal: timeoutSignal,
                     onUnlockWithMasterPassword: self.onUnlockWithMasterPassword,
                     onUnlockWithBiometrics: self.onUnlockWithBiometrics,
                     onApprovalCommitted: { [weak self] in
@@ -123,7 +132,11 @@ final class MacSSHApprovalPresenter {
                         return
                     }
                     guard !Task.isCancelled else { return }
-                    self?.activeResolution?(.denied)
+                    if let trigger = self?.activeTimeoutTrigger {
+                        trigger()
+                    } else {
+                        self?.activeResolution?(.denied)
+                    }
                 }
             }
         } onCancel: {
@@ -136,6 +149,7 @@ final class MacSSHApprovalPresenter {
     private func tearDownActivePanel() {
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        activeTimeoutTrigger = nil
         activeResolution = nil
 
         if let panel = activePanel {
@@ -183,10 +197,31 @@ final class MacSSHApprovalPresenter {
 
 // MARK: - Approval Duration Option
 
+@MainActor
+@Observable
+private final class SSHApprovalTimeoutSignal {
+    var didTimeOut: Bool = false
+
+    func trigger() {
+        didTimeOut = true
+    }
+}
+
 private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
     case once
     case fifteenMinutes
     case untilLock
+
+    static func defaultFromSettings() -> SSHDurationChoice {
+        switch OpenVaultConstants.Preference.defaults.string(forKey: "openvault.ssh.approvalPolicy") {
+        case "cache15Minutes":
+            return .fifteenMinutes
+        case "untilVaultLocks":
+            return .untilLock
+        default:
+            return .once
+        }
+    }
 
     var id: Int { rawValue }
 
@@ -229,13 +264,14 @@ private struct SSHApprovalPanelView: View {
 
     let request: XPCSSHApprovalRequestDTO
     let deadline: Date
+    let timeoutSignal: SSHApprovalTimeoutSignal
     let onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
     let onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
     let onApprovalCommitted: () -> Void
     let onApprove: (XPCSSHApprovalDurationDTO) -> Void
     let onDeny: () -> Void
 
-    @State private var selectedDuration: SSHDurationChoice = .once
+    @State private var selectedDuration: SSHDurationChoice = SSHDurationChoice.defaultFromSettings()
     @State private var phase: SSHApprovalPhase = .waiting
     @State private var failCount: Int = 0
     @State private var isClosing: Bool = false
@@ -382,6 +418,11 @@ private struct SSHApprovalPanelView: View {
         .onAppear {
             isPanelFocused = true
             startBiometricApproval()
+        }
+        .onChange(of: timeoutSignal.didTimeOut) { _, timedOut in
+            if timedOut {
+                dismissWithAnimation { onDeny() }
+            }
         }
         .onDisappear {
             authTask?.cancel()
@@ -818,7 +859,7 @@ private struct SSHApprovalPanelView: View {
         invalidateEmbeddedTouchID()
         Task { @MainActor in
             if !reduceMotion {
-                try? await Task.sleep(for: .milliseconds(260))
+                try? await Task.sleep(for: .milliseconds(280))
             }
             completion()
         }

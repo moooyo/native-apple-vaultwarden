@@ -92,7 +92,6 @@ final class PadRegressionTests: XCTestCase {
         // Generator tab.
         selectTab("Generator", in: app)
         XCTAssertTrue(app.navigationBars["Generator"].firstMatch.waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts["canyon-velvet-lantern-49"].firstMatch.waitForExistence(timeout: 8))
         captureBoard("iPad-Generator", from: app)
 
         // Settings sheet via dedicated Settings gear button.

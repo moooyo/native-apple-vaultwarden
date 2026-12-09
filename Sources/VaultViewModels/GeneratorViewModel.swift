@@ -65,26 +65,37 @@ public final class GeneratorViewModel {
         case .plusAddressedEmail:
             let trimmed = usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let atIndex = trimmed.firstIndex(of: "@") else {
+                generatedValue = ""
                 return
             }
             let local = String(trimmed[..<atIndex])
             let domain = String(trimmed[trimmed.index(after: atIndex)...])
-            guard !local.isEmpty, !domain.isEmpty else { return }
+            guard !local.isEmpty, !domain.isEmpty else {
+                generatedValue = ""
+                return
+            }
             if let tag = lastPlusTag, !tag.isEmpty {
                 generatedValue = "\(local)+\(tag)@\(domain)"
-            } else {
+            } else if domain.contains(".") {
                 _ = generate()
+            } else {
+                generatedValue = "\(local)@\(domain)"
             }
 
         case .catchAllEmail:
             let domain = usernameCatchAllDomain
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-            guard !domain.isEmpty else { return }
+            guard !domain.isEmpty else {
+                generatedValue = ""
+                return
+            }
             if let local = lastCatchAllLocalPart, !local.isEmpty {
                 generatedValue = "\(local)@\(domain)"
-            } else {
+            } else if domain.contains(".") {
                 _ = generate()
+            } else {
+                generatedValue = ""
             }
 
         case .randomWord:

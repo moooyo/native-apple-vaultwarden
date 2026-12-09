@@ -11,6 +11,8 @@ import VaultViewModels
 ///   checkbox / reserved Resend slot so switching Authenticator <-> Email causes zero jump.
 public struct LoginScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
@@ -139,58 +141,68 @@ public struct LoginScreen: View {
 
     #if !os(macOS)
     private func iosLoginLayout(viewModel: LoginViewModel) -> some View {
-        ScrollView {
-            VStack(spacing: VaultTokens.Spacing.xl) {
-                VStack(spacing: VaultTokens.Spacing.md) {
-                    OpenVaultAppIconTile(size: 64)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Spacer(minLength: VaultTokens.Spacing.lg)
 
-                    Text("Sign in to OpenVault", bundle: .module)
-                        .font(VaultTokens.Typography.title)
-                        .multilineTextAlignment(.center)
+                    VStack(spacing: VaultTokens.Spacing.xl) {
+                        VStack(spacing: VaultTokens.Spacing.md) {
+                            OpenVaultAppIconTile(size: 64)
 
-                    // Server capsule selector below title (§5.1)
-                    if viewModel.twoFactorChallenge == nil {
-                        serverCapsuleMenu(viewModel: viewModel)
+                            Text("Sign in to OpenVault", bundle: .module)
+                                .font(VaultTokens.Typography.title)
+                                .multilineTextAlignment(.center)
+
+                            // Server capsule selector below title (§5.1)
+                            if viewModel.twoFactorChallenge == nil {
+                                serverCapsuleMenu(viewModel: viewModel)
+                            }
+                        }
+
+                        if let challenge = viewModel.twoFactorChallenge {
+                            twoFactorCard(viewModel: viewModel, challenge: challenge)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                        } else {
+                            credentialsCard(viewModel: viewModel)
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                        }
+
+                        if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
+                            HStack(spacing: VaultTokens.Spacing.sm) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(VaultTokens.Colors.strong)
+                                Text(info)
+                                    .font(VaultTokens.Typography.footnote)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                            }
+                            .padding(VaultTokens.Spacing.md)
+                            .background(
+                                VaultTokens.Colors.strong.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
+                            )
+                        }
+
+                        if let error = viewModel.errorMessage {
+                            ErrorBannerView(message: error)
+                        }
                     }
-                }
+                    .frame(maxWidth: 420)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
 
-                if let challenge = viewModel.twoFactorChallenge {
-                    twoFactorCard(viewModel: viewModel, challenge: challenge)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
-                } else {
-                    credentialsCard(viewModel: viewModel)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
+                    // Slightly larger bottom spacer centers the form gently above vertical midline (§5.1, §6.1)
+                    Spacer(minLength: VaultTokens.Spacing.xxl)
+                    Spacer(minLength: VaultTokens.Spacing.lg)
                 }
-
-                if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(VaultTokens.Colors.strong)
-                        Text(info)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                    }
-                    .padding(VaultTokens.Spacing.md)
-                    .background(
-                        VaultTokens.Colors.strong.opacity(0.10),
-                        in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
-                    )
-                }
-
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
-                }
+                .frame(minHeight: proxy.size.height)
+                .animation(
+                    VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.32),
+                    value: viewModel.twoFactorChallenge != nil
+                )
             }
-            .frame(maxWidth: 420)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-            .padding(.top, VaultTokens.Spacing.xxl)
-            .padding(.bottom, VaultTokens.Spacing.xl)
-            .animation(
-                VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.32),
-                value: viewModel.twoFactorChallenge != nil
-            )
+            .scrollBounceBehavior(.basedOnSize)
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
     }
@@ -266,6 +278,7 @@ public struct LoginScreen: View {
                 .padding(.top, 16)
                 .contentTransition(.opacity)
 
+                // Reserve fixed 18pt subtitle height on step 2 only; omit filler copy on step 1 (§1.5, §7.1, §9.6 #5)
                 Group {
                     if let challenge = viewModel.twoFactorChallenge {
                         if let hint = challenge.emailHint, !hint.isEmpty {
@@ -274,13 +287,15 @@ public struct LoginScreen: View {
                             Text("Enter the verification code from your second factor.", bundle: .module)
                         }
                     } else {
-                        Text("Connect to your Bitwarden or Vaultwarden server.", bundle: .module)
+                        Color.clear
+                            .frame(height: 0)
                     }
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
                 .multilineTextAlignment(.center)
-                .padding(.top, 6)
+                .padding(.top, isTwoFactor ? 6 : 0)
 
                 Group {
                     if let challenge = viewModel.twoFactorChallenge {
@@ -347,8 +362,10 @@ public struct LoginScreen: View {
                         Text("Back", bundle: .module)
                     }
                     .controlSize(.large)
+                    .keyboardShortcut(.cancelAction)
                 }
 
+                let useDarkHCBlack = viewModel.canSubmit && colorScheme == .dark && colorSchemeContrast == .increased
                 Button {
                     submitLogin()
                 } label: {
@@ -356,9 +373,11 @@ public struct LoginScreen: View {
                         if viewModel.isSubmitting {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(useDarkHCBlack ? Color.black : nil)
                         }
                         Text(isTwoFactor ? "Verify" : "Sign In", bundle: .module)
                     }
+                    .foregroundStyle(useDarkHCBlack ? Color.black : Color.white)
                     .frame(minWidth: 72)
                 }
                 .buttonStyle(.borderedProminent)
@@ -381,16 +400,16 @@ public struct LoginScreen: View {
         @Bindable var viewModel = viewModel
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Server URL on top with inline trailing recent servers dropdown so all 3 fields align (§0, §7.1)
-            ZStack(alignment: .trailing) {
+            // Server URL on top with dedicated trailing recent servers menu so long URLs never collide under icon (§0, §7.1)
+            HStack(spacing: 4) {
                 TextField(
                     text: $viewModel.serverURL,
                     prompt: Text("https://vault.example.com", bundle: .module)
                 ) {
                     Text("Server URL", bundle: .module)
                 }
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.extraLarge)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
                 .textContentType(.URL)
                 .focused($focusedField, equals: .server)
                 .onSubmit { focusedField = .email }
@@ -420,29 +439,51 @@ public struct LoginScreen: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .padding(.trailing, 4)
                 .accessibilityLabel(Text("Recent Servers", bundle: .module))
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(height: 36)
+            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        focusedField == .server ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
+                        lineWidth: focusedField == .server ? 1.5 : 0.5
+                    )
             }
 
             // Email & Master Password paired together (§0)
-            TextField(
-                text: $viewModel.email,
-                prompt: Text("you@example.com", bundle: .module)
-            ) {
-                Text("Email Address", bundle: .module)
+            HStack(spacing: 4) {
+                TextField(
+                    text: $viewModel.email,
+                    prompt: Text("you@example.com", bundle: .module)
+                ) {
+                    Text("Email Address", bundle: .module)
+                }
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .textContentType(.emailAddress)
+                .focused($focusedField, equals: .email)
+                .onSubmit { focusedField = .password }
             }
-            .textFieldStyle(.roundedBorder)
-            .controlSize(.extraLarge)
-            .textContentType(.emailAddress)
-            .focused($focusedField, equals: .email)
-            .onSubmit { focusedField = .password }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        focusedField == .email ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
+                        lineWidth: focusedField == .email ? 1.5 : 0.5
+                    )
+            }
 
-            ZStack(alignment: .trailing) {
+            HStack(spacing: 4) {
                 Group {
                     if showPassword {
                         TextField(
@@ -460,8 +501,8 @@ public struct LoginScreen: View {
                         }
                     }
                 }
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.extraLarge)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
                 .textContentType(.password)
                 .focused($focusedField, equals: .password)
                 .onSubmit {
@@ -473,15 +514,25 @@ public struct LoginScreen: View {
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 4)
                 .accessibilityLabel(
                     showPassword
                         ? Text("Hide password", bundle: .module)
                         : Text("Show password", bundle: .module)
                 )
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(height: 36)
+            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        focusedField == .password ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
+                        lineWidth: focusedField == .password ? 1.5 : 0.5
+                    )
             }
 
             HStack {
@@ -571,11 +622,9 @@ public struct LoginScreen: View {
                 submitLogin()
             }
 
-            // 3-column symmetric grid keeps "Remember this Mac" strictly centered (§7.1, §9.6 #4)
-            HStack(spacing: 12) {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: 1)
-
+            // Strict 3-column symmetric row keeps "Remember this Mac" centered and reserves Resend height (§1.3, §7.1, §9.6 #4)
+            let isEmailProvider = viewModel.twoFactorProvider == .email
+            ZStack {
                 Toggle(isOn: $viewModel.rememberTwoFactor) {
                     Text("Remember this Mac", bundle: .module)
                         .font(.system(size: 13))
@@ -583,25 +632,26 @@ public struct LoginScreen: View {
                 .fixedSize()
 
                 HStack {
-                    if viewModel.twoFactorProvider == .email {
-                        Button {
-                            Task {
-                                await viewModel.requestEmailCode()
-                                if viewModel.errorMessage == nil {
-                                    emailResentBanner = true
-                                }
-                            }
-                        } label: {
-                            Text(emailResentBanner ? "Resent" : "Resend", bundle: .module)
-                                .font(.system(size: 12))
-                        }
-                        .buttonStyle(.link)
-                        .disabled(viewModel.isRequestingEmailCode)
-                    }
                     Spacer(minLength: 0)
+                    Button {
+                        Task {
+                            await viewModel.requestEmailCode()
+                            if viewModel.errorMessage == nil {
+                                emailResentBanner = true
+                            }
+                        }
+                    } label: {
+                        Text(emailResentBanner ? "Resent" : "Resend", bundle: .module)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(isEmailProvider ? 1 : 0)
+                    .disabled(!isEmailProvider || viewModel.isRequestingEmailCode)
+                    .accessibilityHidden(!isEmailProvider)
                 }
-                .frame(maxWidth: .infinity)
             }
+            .frame(maxWidth: .infinity, minHeight: 24)
         }
     }
     #endif
@@ -644,7 +694,7 @@ public struct LoginScreen: View {
                             .font(VaultTokens.Typography.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
 
-                        ZStack(alignment: .trailing) {
+                        HStack(spacing: VaultTokens.Spacing.xs) {
                             Group {
                                 if showPassword {
                                     TextField(
@@ -682,7 +732,6 @@ public struct LoginScreen: View {
                                     .frame(minWidth: 36, minHeight: 36)
                             }
                             .buttonStyle(.plain)
-                            .padding(.trailing, 4)
                             .accessibilityLabel(
                                 showPassword
                                     ? Text("Hide password", bundle: .module)

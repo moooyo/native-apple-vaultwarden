@@ -65,6 +65,7 @@ public struct TransferScreen: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                 }
+                .vaultHaptic(.selection, trigger: selectedMode)
             }
 
             if let error = fileOperationError ?? viewModel.errorMessage {
@@ -216,6 +217,10 @@ public struct TransferScreen: View {
             }
             .pickerStyle(.menu)
 
+            Text(exportFormatDescription(for: viewModel.selectedExportFormat), bundle: .module)
+                .font(VaultTokens.Typography.caption)
+                .foregroundStyle(.secondary)
+
             if viewModel.selectedExportFormat.isUnencrypted {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -229,18 +234,6 @@ public struct TransferScreen: View {
                 }
                 .padding(.vertical, VaultTokens.Spacing.xxs)
             }
-
-            HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(.secondary)
-                Text(
-                    "Exports exclude file attachments, Sends, and items in Trash. CSV exports contain only login and secure note fields.",
-                    bundle: .module
-                )
-                .font(VaultTokens.Typography.caption)
-                .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, VaultTokens.Spacing.xxs)
 
             if viewModel.selectedExportFormat == .bitwardenEncryptedJSON {
                 SecureField(
@@ -302,6 +295,19 @@ public struct TransferScreen: View {
             }
         } header: {
             Text("Export Vault", bundle: .module)
+        } footer: {
+            Text("Attachments, Sends, and items in Trash are not exported.", bundle: .module)
+        }
+    }
+
+    private func exportFormatDescription(for format: TransferExportFormat) -> LocalizedStringKey {
+        switch format {
+        case .bitwardenEncryptedJSON:
+            return "Encrypted with a password you choose. Compatible with Bitwarden and Vaultwarden."
+        case .bitwardenJSON:
+            return "Complete vault structure including folders, cards, identities, and SSH keys in plaintext JSON."
+        case .bitwardenCSV:
+            return "Plaintext spreadsheet containing only login and secure note fields."
         }
     }
 
@@ -338,6 +344,9 @@ public struct TransferScreen: View {
         fileOperationError = nil
         lastExportSaved = nil
         Task {
+            defer {
+                confirmExportPassword = ""
+            }
             do {
                 let payload = try await viewModel.exportVault(accountID: accountID)
                 let suggestedName = "openvault-export.\(payload.suggestedFileExtension)"

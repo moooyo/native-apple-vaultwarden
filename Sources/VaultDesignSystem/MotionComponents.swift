@@ -237,7 +237,7 @@ private struct AnimatedLockGlyph: View {
 /// alongside an explicit numeric countdown, and steps discretely once per second under Reduce Motion.
 public struct OTPRingCountdown: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var lastFraction: Double = 1
+    @State private var lastFraction: Double?
 
     private let secondsRemaining: TimeInterval
     private let period: TimeInterval
@@ -259,7 +259,7 @@ public struct OTPRingCountdown: View {
         let expiring = OTPRingMath.isExpiring(secondsRemaining: effective)
         let wholeSeconds = max(0, Int(ceil(effective)))
         let ringColor: Color = expiring ? VaultTokens.Colors.expiring : .accentColor
-        let isResetting = fraction > lastFraction + 0.1
+        let isResetting = lastFraction.map { fraction > $0 + 0.1 } ?? false
 
         ZStack {
             Circle()
@@ -284,7 +284,7 @@ public struct OTPRingCountdown: View {
                 .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
         }
         .frame(width: size, height: size)
-        .onChange(of: fraction) { _, newValue in
+        .onChange(of: fraction, initial: true) { _, newValue in
             lastFraction = newValue
         }
         .accessibilityElement(children: .ignore)
@@ -567,22 +567,24 @@ public struct FadingLongSecretText: View {
             }
         }
         .background {
-            // Off-layout intrinsic width measurer so long secrets never push row width.
-            if isRevealed {
-                Text(secret)
-                    .font(font)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .hidden()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                        intrinsicWidth = width
-                        updateTruncation()
-                    }
-            }
+            // Off-layout intrinsic width measurer so long secrets never push row width
+            // and truncation is already known before hover or keyboard focus begins.
+            Text(secret)
+                .font(font)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    intrinsicWidth = width
+                    updateTruncation()
+                }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
             containerWidth = width
+            updateTruncation()
+        }
+        .onChange(of: secret) { _, _ in
             updateTruncation()
         }
     }

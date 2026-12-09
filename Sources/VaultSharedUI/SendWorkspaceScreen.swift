@@ -24,6 +24,11 @@ public struct SendWorkspaceScreen: View {
     @State private var editingSend: PlaintextSend?
     @State private var pendingDeleteSend: PlaintextSend?
     @State private var copiedSendID: String?
+    @State private var copyHapticTrigger = 0
+    @State private var filterHapticTrigger = 0
+    @State private var deleteWarningHapticTrigger = 0
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     public init(
         viewModel: SendWorkspaceViewModel,
@@ -64,6 +69,7 @@ public struct SendWorkspaceScreen: View {
                             isSubmitting: viewModel.isSubmitting,
                             onCopyLink: { link in
                                 platformBridge.copyPlaintext(link)
+                                copyHapticTrigger &+= 1
                             },
                             onEdit: {
                                 editingSend = activeSend
@@ -165,6 +171,7 @@ public struct SendWorkspaceScreen: View {
                 isSubmitting: viewModel.isSubmitting,
                 onCopyLink: { link in
                     platformBridge.copyPlaintext(link)
+                    copyHapticTrigger &+= 1
                 },
                 onEdit: {
                     selectedSend = nil
@@ -182,12 +189,24 @@ public struct SendWorkspaceScreen: View {
                 },
                 onDelete: {
                     selectedSend = nil
+                    deleteWarningHapticTrigger &+= 1
                     pendingDeleteSend = send
                 },
                 onClose: {
                     selectedSend = nil
                 }
             )
+        }
+        .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
+        .vaultHaptic(.selection, trigger: filterHapticTrigger)
+        .vaultHaptic(.warning, trigger: deleteWarningHapticTrigger)
+        .onChange(of: viewModel.filter) { _, _ in
+            filterHapticTrigger &+= 1
+        }
+        .onChange(of: pendingDeleteSend?.id) { _, newValue in
+            if newValue != nil {
+                deleteWarningHapticTrigger &+= 1
+            }
         }
         .alert(
             Text("Delete Send?", bundle: .module),
@@ -262,6 +281,7 @@ public struct SendWorkspaceScreen: View {
         @Bindable var viewModel = viewModel
 
         return VStack(spacing: 0) {
+            #if os(macOS)
             Picker(selection: $viewModel.filter) {
                 ForEach(SendFilter.allCases, id: \.self) { filter in
                     filter.labelText.tag(filter)
@@ -273,6 +293,10 @@ public struct SendWorkspaceScreen: View {
             .labelsHidden()
             .padding(.horizontal, VaultTokens.Spacing.lg)
             .padding(.vertical, VaultTokens.Spacing.sm)
+            #else
+            sendFilterCapsules(viewModel: viewModel)
+                .padding(.vertical, VaultTokens.Spacing.sm)
+            #endif
 
             Group {
                 if viewModel.isLoading && viewModel.sends.isEmpty {
@@ -303,6 +327,50 @@ public struct SendWorkspaceScreen: View {
             }
         }
     }
+
+    #if !os(macOS)
+    private func sendFilterCapsules(viewModel: SendWorkspaceViewModel) -> some View {
+        let allCount = viewModel.sends.count
+        let textCount = viewModel.sends.filter { $0.type == .text }.count
+        let fileCount = viewModel.sends.filter { $0.type == .file }.count
+        let selectedFg = VaultTokens.Colors.onAccentForeground(colorScheme: colorScheme, contrast: contrast)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                ForEach(SendFilter.allCases, id: \.self) { filter in
+                    let isSelected = viewModel.filter == filter
+                    let count: Int = switch filter {
+                    case .all: allCount
+                    case .text: textCount
+                    case .file: fileCount
+                    }
+                    Button {
+                        viewModel.filter = filter
+                    } label: {
+                        HStack(spacing: 5) {
+                            filter.labelText
+                                .font(VaultTokens.Typography.footnote.weight(.semibold))
+                            Text("\(count)")
+                                .font(VaultTokens.Typography.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .opacity(isSelected ? 0.85 : 0.65)
+                        }
+                        .padding(.horizontal, VaultTokens.Spacing.md)
+                        .padding(.vertical, VaultTokens.Spacing.sm)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
+                        .background(
+                            isSelected ? Color.accentColor : VaultTokens.Colors.cardBackground,
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? selectedFg : Color.primary)
+                    }
+                    .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
+                }
+            }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
+        }
+    }
+    #endif
 
     private func sendRow(_ send: PlaintextSend) -> some View {
         let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
@@ -337,13 +405,13 @@ public struct SendWorkspaceScreen: View {
                                 Text("·")
                                 Text("Link expired", bundle: .module)
                             } else {
+                                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
+                                Text("·")
                                 if let maxAccess = send.maxAccessCount {
                                     Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
                                 } else {
                                     Text("Views: \(send.accessCount)", bundle: .module)
                                 }
-                                Text("·")
-                                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
                             }
                         }
                         .font(VaultTokens.Typography.caption)
@@ -475,6 +543,8 @@ private struct SendDetailContent: View {
 
     @State private var copiedLink = false
     @State private var copyTrigger = 0
+    @State private var copiedText = false
+    @State private var textCopyTrigger = 0
 
     var body: some View {
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
@@ -492,9 +562,17 @@ private struct SendDetailContent: View {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                         Text(send.name)
                             .font(VaultTokens.Typography.title)
-                        // Invariant §9.6 #2: Expired tag stays inline on the subtitle row so header height never shifts
+                        // Invariant §9.6 #2: On macOS, expired tag stays inline on the subtitle row so header height never shifts;
+                        // on iOS/iPadOS, expired notice appears only as the footer below the first card (§6.6).
                         HStack(spacing: VaultTokens.Spacing.xs) {
                             send.type.labelText
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                            #if os(macOS)
+                            Text("·")
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                            Text(send.revisionDate, format: .dateTime.month(.abbreviated).day())
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                             if isExpired {
@@ -505,6 +583,7 @@ private struct SendDetailContent: View {
                                     .font(VaultTokens.Typography.footnote.weight(.medium))
                                     .foregroundStyle(VaultTokens.Colors.fair)
                             }
+                            #endif
                         }
                     }
                     Spacer()
@@ -561,16 +640,27 @@ private struct SendDetailContent: View {
                     if send.type == .text, let text = send.text, !text.isEmpty {
                         ConcentricRectangleCard {
                             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                                Text("Text Content", bundle: .module)
-                                    .font(VaultTokens.Typography.footnote.weight(.semibold))
-                                    .foregroundStyle(.secondary)
+                                HStack {
+                                    Text("Text Content", bundle: .module)
+                                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    InlineCopyBadge(isPresented: $copiedText, trigger: textCopyTrigger)
+                                }
                                 Text(text)
                                     .font(VaultTokens.Typography.body)
                                     .privacySensitive()
                                     .textSelection(.enabled)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onCopyLink(text)
+                                textCopyTrigger &+= 1
+                                copiedText = true
+                            }
                         }
+                        .vaultHaptic(.lightImpact, trigger: textCopyTrigger)
                     } else if send.type == .file, let fileName = send.fileName {
                         ConcentricRectangleCard {
                             LabeledContent {
@@ -582,13 +672,15 @@ private struct SendDetailContent: View {
                         }
                     }
 
-                // Invariant §9.6 #2: Expired explanation sits below the first card as a footer, never between header and first card.
+                // Invariant §9.6 #2: On iOS/iPadOS, expired explanation sits below the first card as a footer, never between header and first card.
+                #if !os(macOS)
                 if isExpired {
                     Text("This Send has expired and recipients can no longer open it.", bundle: .module)
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, VaultTokens.Spacing.xs)
                 }
+                #endif
 
                 ConcentricRectangleCard {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
@@ -920,8 +1012,30 @@ private struct SendEditorSheet: View {
                         Text("Limit Access Count", bundle: .module)
                     }
                     if hasMaxAccessCount {
-                        Stepper(value: $maxAccessCount, in: 1...1000) {
-                            Text("Max Views: \(maxAccessCount)", bundle: .module)
+                        HStack {
+                            Text("Max Views", bundle: .module)
+                            Spacer()
+                            TextField(
+                                "5",
+                                text: Binding(
+                                    get: { String(maxAccessCount) },
+                                    set: { raw in
+                                        let digits = raw.filter { $0.isASCII && $0.isNumber }
+                                        if let parsed = Int(digits), parsed > 0 {
+                                            maxAccessCount = min(parsed, 100_000)
+                                        }
+                                    }
+                                )
+                            )
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .frame(width: 72)
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+
+                            Stepper("", value: $maxAccessCount, in: 1...100_000)
+                                .labelsHidden()
                         }
                     }
 
@@ -1002,7 +1116,7 @@ private struct SendEditorSheet: View {
             do {
                 if let url = try await platformBridge.pickSendFileURL() {
                     selectedFileURL = url
-                    if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if !hasManuallyEditedName {
                         name = url.lastPathComponent
                     }
                 }

@@ -145,6 +145,9 @@ public final class ItemEditViewModel {
         self.existingCipherID = nil
         self.type = type
         self.folderID = folderID
+        if type == .login {
+            self.loginURIs = [EditableLoginURI()]
+        }
         self.originalLoginTOTP = nil
         self.preservedOrganizationID = nil
         self.preservedCollectionIDs = []

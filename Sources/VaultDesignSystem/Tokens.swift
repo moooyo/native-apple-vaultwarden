@@ -71,9 +71,27 @@ public enum VaultTokens: Sendable {
         }
         public static let headline: Font = .headline
         public static let body: Font = .body
-        public static let subheadline: Font = .subheadline
-        public static let footnote: Font = .footnote
-        public static let caption: Font = .caption
+        public static var subheadline: Font {
+            #if os(macOS)
+            .system(size: 13)
+            #else
+            .subheadline
+            #endif
+        }
+        public static var footnote: Font {
+            #if os(macOS)
+            .system(size: 11)
+            #else
+            .footnote
+            #endif
+        }
+        public static var caption: Font {
+            #if os(macOS)
+            .system(size: 11)
+            #else
+            .caption
+            #endif
+        }
         public static let monospacedCode: Font = .system(.title3, design: .monospaced).weight(.semibold)
         public static let monospacedCodeLarge: Font = .system(.largeTitle, design: .monospaced).weight(.bold)
         public static let monospacedSecret: Font = .system(.body, design: .monospaced)
@@ -124,7 +142,7 @@ public enum VaultTokens: Sendable {
 
         public static var subtleFill: Color {
             #if os(macOS)
-            Color(nsColor: .quaternaryLabelColor)
+            Color(nsColor: .tertiarySystemFill)
             #else
             Color(uiColor: .tertiarySystemFill)
             #endif

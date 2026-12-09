@@ -150,6 +150,9 @@ public struct ItemEditSheet: View {
         if viewModel.isEditing {
             return Text("Edit Item", bundle: .module)
         }
+        #if os(macOS)
+        return Text("New Item", bundle: .module)
+        #else
         switch viewModel.type {
         case .login: return Text("New Login", bundle: .module)
         case .card: return Text("New Card", bundle: .module)
@@ -157,6 +160,7 @@ public struct ItemEditSheet: View {
         case .secureNote: return Text("New Secure Note", bundle: .module)
         case .sshKey: return Text("New SSH Key", bundle: .module)
         }
+        #endif
     }
 
     // MARK: - General
@@ -280,6 +284,11 @@ public struct ItemEditSheet: View {
             #if os(iOS)
             .textInputAutocapitalization(.never)
             #endif
+            .onSubmit {
+                if viewModel.isValid {
+                    saveItem()
+                }
+            }
 
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Group {
@@ -304,6 +313,11 @@ public struct ItemEditSheet: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+                .onSubmit {
+                    if viewModel.isValid {
+                        saveItem()
+                    }
+                }
 
                 Button {
                     showLoginPassword.toggle()
@@ -358,6 +372,11 @@ public struct ItemEditSheet: View {
             #if os(iOS)
             .textInputAutocapitalization(.never)
             #endif
+            .onSubmit {
+                if viewModel.isValid {
+                    saveItem()
+                }
+            }
         } header: {
             Text("Login Credentials", bundle: .module)
         } footer: {

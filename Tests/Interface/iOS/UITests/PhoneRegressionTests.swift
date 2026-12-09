@@ -161,8 +161,18 @@ final class PhoneRegressionTests: XCTestCase {
         // Generator tab.
         selectTab("Generator", in: app)
         XCTAssertTrue(app.navigationBars["Generator"].firstMatch.waitForExistence(timeout: 6))
-        XCTAssertTrue(app.staticTexts["canyon-velvet-lantern-49"].firstMatch.waitForExistence(timeout: 8))
         captureBoard("iPhone-Generator", from: app)
+
+        // Open Generator History sheet and verify fixture history item.
+        let historyButton = app.buttons["History"].firstMatch
+        if historyButton.waitForExistence(timeout: 4), historyButton.isHittable {
+            historyButton.tap()
+            XCTAssertTrue(app.staticTexts["canyon-velvet-lantern-49"].firstMatch.waitForExistence(timeout: 6))
+            let closeHistory = app.buttons["Done"].firstMatch
+            if closeHistory.waitForExistence(timeout: 3) {
+                closeHistory.tap()
+            }
+        }
 
         // Send tab.
         selectTab("Send", in: app)

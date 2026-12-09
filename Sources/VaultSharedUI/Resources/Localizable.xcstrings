@@ -705,6 +705,22 @@
         }
       }
     },
+    "Attachments, Sends, and items in Trash are not exported.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachments, Sends, and items in Trash are not exported."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附件、Send 和废纸篓中的项目不会导出。"
+          }
+        }
+      }
+    },
     "Attention Needed": {
       "localizations": {
         "en": {
@@ -1373,6 +1389,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "公司"
+          }
+        }
+      }
+    },
+    "Complete vault structure including folders, cards, identities, and SSH keys in plaintext JSON.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Complete vault structure including folders, cards, identities, and SSH keys in plaintext JSON."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以明文 JSON 导出完整保险库结构，包括文件夹、银行卡、身份信息和 SSH 密钥。"
           }
         }
       }
@@ -2273,6 +2305,22 @@
         }
       }
     },
+    "Encrypted with a password you choose. Compatible with Bitwarden and Vaultwarden.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted with a password you choose. Compatible with Bitwarden and Vaultwarden."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用您设定的密码加密，与 Bitwarden 和 Vaultwarden 兼容。"
+          }
+        }
+      }
+    },
     "Encryption": {
       "localizations": {
         "en": {
@@ -2609,6 +2657,22 @@
         }
       }
     },
+    "Face ID Not Recognized": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Face ID Not Recognized"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能识别面容"
+          }
+        }
+      }
+    },
     "Favorite": {
       "localizations": {
         "en": {
@@ -2925,6 +2989,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "您拷贝的生成结果将加密保存在本机历史记录中。"
+          }
+        }
+      }
+    },
+    "Generated values you copy appear here.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generated values you copy appear here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "您拷贝的生成结果会显示在这里。"
           }
         }
       }
@@ -4161,6 +4241,22 @@
         }
       }
     },
+    "Max Views": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Max Views"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大访问次数"
+          }
+        }
+      }
+    },
     "Max Views: %lld": {
       "localizations": {
         "en": {
@@ -5281,6 +5377,22 @@
         }
       }
     },
+    "Plaintext spreadsheet containing only login and secure note fields.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plaintext spreadsheet containing only login and secure note fields."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅包含登录信息和安全笔记字段的明文表格。"
+          }
+        }
+      }
+    },
     "Plus-Addressed Email": {
       "localizations": {
         "en": {
@@ -5393,6 +5505,22 @@
         }
       }
     },
+    "Public key, private key, and fingerprint are required.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public key, private key, and fingerprint are required."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "必须填写公钥、私钥和指纹。"
+          }
+        }
+      }
+    },
     "Random Word": {
       "localizations": {
         "en": {
@@ -5453,6 +5581,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近服务器"
+          }
+        }
+      }
+    },
+    "Refreshes in %llds": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshes in %llds"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 秒后更新"
           }
         }
       }
@@ -6753,6 +6897,22 @@
         }
       }
     },
+    "TOTP · %lld digits · Refreshes every %llds": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TOTP · %lld digits · Refreshes every %llds"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "TOTP · %lld 位 · 每 %lld 秒更新"
+          }
+        }
+      }
+    },
     "TOTP · %lld digits · Updates every %llds": {
       "localizations": {
         "en": {
@@ -7741,6 +7901,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "版本"
+          }
+        }
+      }
+    },
+    "Version %@ (%@)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@ (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "版本 %1$@ (%2$@)"
           }
         }
       }

@@ -122,7 +122,7 @@ public final class CodesViewModel {
             return TOTPEntry(summary: summary, snapshot: codeSnapshot)
         }
         .sorted { lhs, rhs in
-            let cmp = lhs.summary.name.localizedCaseInsensitiveCompare(rhs.summary.name)
+            let cmp = lhs.summary.name.localizedStandardCompare(rhs.summary.name)
             if cmp != .orderedSame {
                 return cmp == .orderedAscending
             }

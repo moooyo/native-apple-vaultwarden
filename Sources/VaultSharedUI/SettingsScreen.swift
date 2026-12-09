@@ -172,20 +172,24 @@ public struct SettingsScreen: View {
                     }
                     .formStyle(.grouped)
                 case .folders:
-                    SettingsFoldersScreen(
-                        folders: folders,
-                        onCreateFolder: onCreateFolder,
-                        onRenameFolder: onRenameFolder,
-                        onDeleteFolder: onDeleteFolder
-                    )
+                    NavigationStack {
+                        SettingsFoldersScreen(
+                            folders: folders,
+                            onCreateFolder: onCreateFolder,
+                            onRenameFolder: onRenameFolder,
+                            onDeleteFolder: onDeleteFolder
+                        )
+                    }
                 case .transfer:
-                    TransferScreen(
-                        viewModel: transferModel,
-                        accountID: account.id,
-                        folders: folders,
-                        accountEmail: account.email,
-                        itemCount: itemCount
-                    )
+                    NavigationStack {
+                        TransferScreen(
+                            viewModel: transferModel,
+                            accountID: account.id,
+                            folders: folders,
+                            accountEmail: account.email,
+                            itemCount: itemCount
+                        )
+                    }
                 case .about:
                     Form {
                         aboutSection
@@ -404,16 +408,6 @@ public struct SettingsScreen: View {
                 }
             }
             #endif
-
-            LabeledContent {
-                StatusPillBadge(
-                    text: platformBridge.runtimeProfile.labelText,
-                    systemImage: platformBridge.runtimeProfile == .signed ? "checkmark.seal.fill" : "wrench.and.screwdriver.fill",
-                    tint: platformBridge.runtimeProfile == .signed ? VaultTokens.Colors.good : VaultTokens.Colors.fair
-                )
-            } label: {
-                Text("Build Profile", bundle: .module)
-            }
         } header: {
             Text("AutoFill", bundle: .module)
         }
@@ -652,13 +646,18 @@ public struct SettingsScreen: View {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         return Section {
-            LabeledContent {
-                Text("\(appVersion) (\(buildNumber))")
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            } label: {
-                Text("Version", bundle: .module)
+            HStack(spacing: VaultTokens.Spacing.md) {
+                OpenVaultAppIconTile(size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OpenVault")
+                        .font(VaultTokens.Typography.headline)
+                    Text("Version \(appVersion) (\(buildNumber))", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
             }
+            .padding(.vertical, VaultTokens.Spacing.xxs)
         } header: {
             Text("About", bundle: .module)
         }

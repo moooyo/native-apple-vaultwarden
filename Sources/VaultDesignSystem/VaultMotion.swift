@@ -140,9 +140,13 @@ public enum VaultMotion: Sendable {
             : .spring(duration: 0.46, bounce: 0.30).delay(0.06)
     }
 
-    /// OTP countdown bar animation: smooth linear normally, discrete step (`nil`) under Reduce Motion.
-    public static func countdownStep(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .linear(duration: 0.95)
+    /// OTP countdown bar animation: smooth linear matching the tick cadence normally,
+    /// discrete step (`nil`) under Reduce Motion.
+    public static func countdownStep(
+        reduceMotion: Bool,
+        duration: TimeInterval = 0.95
+    ) -> Animation? {
+        reduceMotion ? nil : .linear(duration: duration)
     }
 
     /// Transition for inline copy badges and receipts; slides in from the trailing edge normally

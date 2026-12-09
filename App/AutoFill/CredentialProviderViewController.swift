@@ -297,6 +297,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         authenticatorData: assertion.authenticatorData,
                         credentialID: assertion.credentialID
                     )
+                    presentPicker(
+                        candidates: currentCandidates,
+                        status: "Signed in with passkey"
+                    )
+                    try? await Task.sleep(for: .milliseconds(450))
                     await environment.lockAndReset()
                     extensionContext.completeAssertionRequest(using: cred, completionHandler: nil)
                 }

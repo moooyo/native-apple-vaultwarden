@@ -675,9 +675,6 @@ struct CopyableFieldRow: View {
                         }
                     )
                     .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: effectiveRevealed)
-                    .popover(isPresented: $showLargeType, arrowEdge: .bottom) {
-                        LargeTypePasswordPopover(secret: value)
-                    }
                 } else {
                     Text(value)
                         .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
@@ -697,6 +694,33 @@ struct CopyableFieldRow: View {
             isActiveHighlight ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+        .overlay(alignment: .bottomLeading) {
+            if isSecret && showLargeType {
+                LargeTypePasswordPopover(secret: value)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(VaultTokens.Colors.separator.opacity(0.6), lineWidth: 0.5)
+                    }
+                    .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
+                    .fixedSize()
+                    .alignmentGuide(.bottom) { d in d[.top] - 6 }
+                    .padding(.leading, 96)
+                    .allowsHitTesting(false)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity
+                                .combined(with: .scale(scale: 0.94, anchor: .topLeading))
+                                .combined(with: .offset(y: -6))
+                    )
+            }
+        }
+        .animation(
+            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.largeTypeAppearDuration),
+            value: showLargeType
+        )
+        .zIndex(showLargeType ? 50 : 0)
         .contentShape(Rectangle())
         .focusable()
         .focused($isRowFocused)
@@ -731,13 +755,9 @@ struct CopyableFieldRow: View {
         .onChange(of: isRowFocused) { _, focused in
             hoverDelayTask?.cancel()
             if focused && isSecret {
-                // On keyboard focus, reveal large-type popover immediately when truncated (§7.4).
-                hoverDelayTask = Task {
-                    try? await Task.sleep(for: .milliseconds(80))
-                    guard !Task.isCancelled else { return }
-                    if isRowFocused && isTruncated {
-                        showLargeType = true
-                    }
+                // On keyboard focus, reveal non-focus-stealing large-type popover immediately when truncated (§7.4).
+                if isTruncated {
+                    showLargeType = true
                 }
             } else if !isHovering {
                 showLargeType = false

@@ -38,10 +38,23 @@ public struct ItemDetailScreen: View {
     private let onRestore: (() -> Void)?
     private let onDeletePermanently: (() -> Void)?
 
+    private struct DraftURIEntry: Identifiable {
+        let id: UUID
+        var uri: String
+        var match: UriMatchType?
+
+        init(id: UUID = UUID(), uri: String = "", match: UriMatchType? = nil) {
+            self.id = id
+            self.uri = uri
+            self.match = match
+        }
+    }
+
     @State private var isSSNRevealed = false
     @State private var showPasswordHistory = false
     @State private var copiedNoteBadge = false
     @State private var copiedNoteTrigger = 0
+    @State private var urlCopyTrigger = 0
     @State private var showItemInfoPopover = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
@@ -54,7 +67,7 @@ public struct ItemDetailScreen: View {
     @State private var draftUsername = ""
     @State private var draftPassword = ""
     @State private var draftTOTP = ""
-    @State private var draftURIs: [String] = []
+    @State private var draftURIs: [DraftURIEntry] = []
     @State private var draftNotes = ""
     @State private var draftCardholder = ""
     @State private var draftCardBrand = ""
@@ -178,6 +191,8 @@ public struct ItemDetailScreen: View {
         }
         .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: isEditingInPlace)
+        .vaultHaptic(.lightImpact, trigger: copiedNoteTrigger)
+        .vaultHaptic(.lightImpact, trigger: urlCopyTrigger)
         .toolbar {
             detailToolbar
         }
@@ -230,7 +245,7 @@ public struct ItemDetailScreen: View {
     private var detailToolbar: some ToolbarContent {
         if let cipher = viewModel.cipher {
             if isEditingInPlace {
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button {
                         cancelInPlaceEdit()
                     } label: {
@@ -238,7 +253,9 @@ public struct ItemDetailScreen: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSavingInPlace)
+                }
 
+                ToolbarItem(placement: .confirmationAction) {
                     Button {
                         saveInPlaceEdit(original: cipher)
                     } label: {
@@ -351,6 +368,7 @@ public struct ItemDetailScreen: View {
                                 Button {
                                     platformBridge.copyPlaintext(firstURL)
                                     recordUse()
+                                    urlCopyTrigger &+= 1
                                     showToast(VaultSharedStrings.localized("Copied URL"))
                                 } label: {
                                     Label {
@@ -616,27 +634,54 @@ public struct ItemDetailScreen: View {
             }
         }
         #else
-        if hasCredentials {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    loginCredentialRows(
-                        login: login,
-                        hasUsername: hasUsername,
-                        hasPassword: hasPassword,
-                        hasTOTP: hasTOTP
-                    )
+        if isCompactPhoneLayout {
+            // iPhone (§5.4): single unified card for Username, Password, TOTP, Website, Passkey
+            if hasCredentials || hasLinksOrPasskeys {
+                ConcentricRectangleCard {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                        loginCredentialRows(
+                            login: login,
+                            hasUsername: hasUsername,
+                            hasPassword: hasPassword,
+                            hasTOTP: hasTOTP
+                        )
+
+                        if hasCredentials && hasLinksOrPasskeys {
+                            Divider()
+                        }
+
+                        loginLinkAndPasskeyRows(
+                            login: login,
+                            hasURIs: hasURIs,
+                            hasPasskeys: hasPasskeys
+                        )
+                    }
                 }
             }
-        }
+        } else {
+            // iPad (§6.3): Credentials card + Links & Passkeys card
+            if hasCredentials {
+                ConcentricRectangleCard {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                        loginCredentialRows(
+                            login: login,
+                            hasUsername: hasUsername,
+                            hasPassword: hasPassword,
+                            hasTOTP: hasTOTP
+                        )
+                    }
+                }
+            }
 
-        if hasLinksOrPasskeys {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    loginLinkAndPasskeyRows(
-                        login: login,
-                        hasURIs: hasURIs,
-                        hasPasskeys: hasPasskeys
-                    )
+            if hasLinksOrPasskeys {
+                ConcentricRectangleCard {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                        loginLinkAndPasskeyRows(
+                            login: login,
+                            hasURIs: hasURIs,
+                            hasPasskeys: hasPasskeys
+                        )
+                    }
                 }
             }
         }
@@ -1252,12 +1297,18 @@ public struct ItemDetailScreen: View {
     private func inPlaceEditScrollView(for cipher: PlaintextCipher) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 16) {
+                HStack(spacing: isCompactPhoneLayout ? VaultTokens.Spacing.md : 16) {
                     ItemTileBadge(
                         symbolName: cipher.type.symbolName,
                         monogram: draftName.isEmpty ? cipher.name : draftName,
                         accentColor: cipher.type.accentColor,
-                        size: 56
+                        size: {
+                            #if os(macOS)
+                            return 56
+                            #else
+                            return 48
+                            #endif
+                        }()
                     )
 
                     TextField(
@@ -1267,7 +1318,7 @@ public struct ItemDetailScreen: View {
                         Text("Name", bundle: .module)
                     }
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 18, weight: .bold))
+                    .font(VaultTokens.Typography.title)
                     .focused($isInPlaceTitleFocused)
                     .onSubmit {
                         saveInPlaceEdit(original: cipher)
@@ -1327,27 +1378,18 @@ public struct ItemDetailScreen: View {
 
                                 inPlaceRow(label: Text("Website", bundle: .module), alignment: .top) {
                                     VStack(alignment: .leading, spacing: 8) {
-                                        ForEach(Array(draftURIs.indices), id: \.self) { index in
+                                        ForEach($draftURIs) { $entry in
                                             HStack(spacing: 6) {
                                                 TextField(
                                                     "https://example.com",
-                                                    text: Binding(
-                                                        get: { index < draftURIs.count ? draftURIs[index] : "" },
-                                                        set: { newValue in
-                                                            if index < draftURIs.count {
-                                                                draftURIs[index] = newValue
-                                                            }
-                                                        }
-                                                    )
+                                                    text: $entry.uri
                                                 )
                                                 .textFieldStyle(.roundedBorder)
                                                 .onSubmit { saveInPlaceEdit(original: cipher) }
 
                                                 if draftURIs.count > 1 {
                                                     Button(role: .destructive) {
-                                                        if index < draftURIs.count {
-                                                            draftURIs.remove(at: index)
-                                                        }
+                                                        draftURIs.removeAll { $0.id == entry.id }
                                                     } label: {
                                                         Image(systemName: "minus.circle.fill")
                                                             .foregroundStyle(.secondary)
@@ -1359,7 +1401,7 @@ public struct ItemDetailScreen: View {
                                         }
 
                                         Button {
-                                            draftURIs.append("")
+                                            draftURIs.append(DraftURIEntry())
                                         } label: {
                                             Label {
                                                 Text("Add Website", bundle: .module)
@@ -1675,8 +1717,8 @@ public struct ItemDetailScreen: View {
         draftUsername = cipher.login?.username ?? ""
         draftPassword = viewModel.revealedValues[.password] ?? cipher.login?.password ?? ""
         draftTOTP = cipher.login?.totp ?? ""
-        let existingURIs = cipher.login?.uris.map(\.uri) ?? []
-        draftURIs = existingURIs.isEmpty ? [""] : existingURIs
+        let existingURIs = cipher.login?.uris.map { DraftURIEntry(uri: $0.uri, match: $0.match) } ?? []
+        draftURIs = existingURIs.isEmpty ? [DraftURIEntry()] : existingURIs
         draftNotes = viewModel.revealedValues[.notes] ?? cipher.notes ?? ""
         draftCardholder = cipher.card?.cardholderName ?? ""
         draftCardBrand = cipher.card?.brand ?? ""
@@ -1748,17 +1790,20 @@ public struct ItemDetailScreen: View {
             login.username = trimmedUser.isEmpty ? nil : trimmedUser
             login.password = draftPassword.isEmpty ? nil : draftPassword
             let trimmedTOTP = draftTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
-            login.totp = trimmedTOTP.isEmpty ? nil : trimmedTOTP
-            let existingMatches = login.uris.map(\.match)
-            let cleanedURIs = draftURIs
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .enumerated()
-                .compactMap { index, uri -> PlaintextUri? in
-                    guard !uri.isEmpty else { return nil }
-                    let preservedMatch = index < existingMatches.count ? existingMatches[index] : nil
-                    return PlaintextUri(uri: uri, match: preservedMatch)
+            if !trimmedTOTP.isEmpty {
+                do {
+                    _ = try TOTP.parse(trimmedTOTP)
+                } catch {
+                    inPlaceError = error.localizedDescription
+                    return
                 }
-            login.uris = cleanedURIs
+            }
+            login.totp = trimmedTOTP.isEmpty ? nil : trimmedTOTP
+            login.uris = draftURIs.compactMap { entry -> PlaintextUri? in
+                let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                return PlaintextUri(uri: trimmed, match: entry.match)
+            }
             updated.login = login
 
         case .card:
@@ -1798,6 +1843,10 @@ public struct ItemDetailScreen: View {
             ssh.publicKey = trimmedOrNil(draftSSHPublicKey)
             ssh.privateKey = trimmedOrNil(draftSSHPrivateKey)
             ssh.keyFingerprint = trimmedOrNil(draftSSHFingerprint)
+            guard ssh.isComplete else {
+                inPlaceError = VaultSharedStrings.localized("Public key, private key, and fingerprint are required.")
+                return
+            }
             updated.sshKey = ssh
 
         case .secureNote:

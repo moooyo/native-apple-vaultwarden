@@ -34,6 +34,19 @@ struct AutoFillPickerView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if !requestingDomain.isEmpty && !isSearchingOther {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Text("Choose credential for \(requestingDomain)")
+                            .font(VaultTokens.Typography.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.top, VaultTokens.Spacing.sm)
+                    .padding(.bottom, VaultTokens.Spacing.xs)
+                }
+
                 if isSearchingOther {
                     inlineSearchBar
                         .padding(.horizontal, VaultTokens.Spacing.lg)
@@ -42,8 +55,12 @@ struct AutoFillPickerView: View {
                 }
 
                 if let statusMessage, !statusMessage.isEmpty {
+                    let isSuccess = statusMessage.hasPrefix("Signed in")
                     HStack(spacing: VaultTokens.Spacing.sm) {
-                        if statusMessage.hasSuffix("…") {
+                        if isSuccess {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(VaultTokens.Colors.strong)
+                        } else if statusMessage.hasSuffix("…") {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
@@ -51,13 +68,13 @@ struct AutoFillPickerView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Text(statusMessage)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
+                            .font(VaultTokens.Typography.footnote.weight(isSuccess ? .semibold : .regular))
+                            .foregroundStyle(isSuccess ? .primary : .secondary)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, VaultTokens.Spacing.lg)
                     .padding(.vertical, VaultTokens.Spacing.sm)
-                    .background(VaultTokens.Colors.subtleFill.opacity(0.6))
+                    .background((isSuccess ? VaultTokens.Colors.strong.opacity(0.12) : VaultTokens.Colors.subtleFill.opacity(0.6)))
                 }
 
                 List {
@@ -136,6 +153,16 @@ struct AutoFillPickerView: View {
                 }
             }
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.26), value: isSearchingOther)
+            .onKeyPress(.escape) {
+                guard isSearchingOther else { return .ignored }
+                if !searchText.isEmpty {
+                    searchText = ""
+                    onSearch("")
+                } else {
+                    exitInlineSearch()
+                }
+                return .handled
+            }
             .navigationTitle("OpenVault")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
