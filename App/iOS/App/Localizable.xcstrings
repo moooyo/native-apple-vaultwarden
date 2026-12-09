@@ -321,6 +321,26 @@
         }
       }
     },
+    "Copied username": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拷贝用户名"
+          }
+        }
+      }
+    },
+    "Copied verification code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已拷贝验证码"
+          }
+        }
+      }
+    },
     "Copy Password": {
       "localizations": {
         "en": {
@@ -333,6 +353,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "拷贝密码"
+          }
+        }
+      }
+    },
+    "Copy Username": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝用户名"
+          }
+        }
+      }
+    },
+    "Copy Verification Code": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝验证码"
           }
         }
       }
@@ -545,6 +585,16 @@
         }
       }
     },
+    "Edit": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑"
+          }
+        }
+      }
+    },
     "Empty": {
       "localizations": {
         "en": {
@@ -753,6 +803,16 @@
         }
       }
     },
+    "Lock Vault": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁定保险库"
+          }
+        }
+      }
+    },
     "Login": {
       "localizations": {
         "en": {
@@ -909,6 +969,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "在文件夹中新建项目"
+          }
+        }
+      }
+    },
+    "New Send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 Send"
+          }
+        }
+      }
+    },
+    "New Window": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建窗口"
           }
         }
       }

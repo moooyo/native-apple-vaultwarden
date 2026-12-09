@@ -12,10 +12,13 @@ struct OpenVaultIOSApp: App {
     @State private var root = IOSCompositionRoot()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup("OpenVault", id: "main") {
             IOSRootView(root: root)
                 .preferredColorScheme(preferredColorScheme)
                 .modifier(OptionalLocaleModifier(locale: resolvedLocale))
+        }
+        .commands {
+            OpenVaultIOSCommands()
         }
     }
 
@@ -38,6 +41,156 @@ struct OpenVaultIOSApp: App {
             return Locale(identifier: "en")
         case .simplifiedChinese:
             return Locale(identifier: "zh-Hans")
+        }
+    }
+}
+
+// MARK: - iPadOS External Keyboard Shortcuts & Menu Bar Commands
+
+@MainActor
+private struct IOSWorkspaceCommandActions {
+    let hasSelectedItem: Bool
+    let canCopyUsername: Bool
+    let canCopyPassword: Bool
+    let canCopyTOTP: Bool
+    let newItem: () -> Void
+    let newFolder: () -> Void
+    let newSend: () -> Void
+    let openSettings: () -> Void
+    let syncVault: () -> Void
+    let focusSearch: () -> Void
+    let selectTab: (IOSDestination) -> Void
+    let editSelectedItem: () -> Void
+    let copyUsername: () -> Void
+    let copyPassword: () -> Void
+    let copyVerificationCode: () -> Void
+    let lockVault: () -> Void
+}
+
+private extension FocusedValues {
+    @Entry var iosWorkspaceCommands: IOSWorkspaceCommandActions?
+}
+
+private struct OpenVaultIOSCommands: Commands {
+    @FocusedValue(\.iosWorkspaceCommands) private var workspaceCommands
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Item") {
+                workspaceCommands?.newItem()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("New Folder") {
+                workspaceCommands?.newFolder()
+            }
+            .keyboardShortcut("n", modifiers: [.shift, .command])
+            .disabled(workspaceCommands == nil)
+
+            Button("New Send") {
+                workspaceCommands?.newSend()
+            }
+            .keyboardShortcut("n", modifiers: [.option, .command])
+            .disabled(workspaceCommands == nil)
+
+            Divider()
+
+            Button("New Window") {
+                openWindow(id: "main")
+            }
+            .keyboardShortcut("n", modifiers: [.control, .command])
+        }
+
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings") {
+                workspaceCommands?.openSettings()
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+        }
+
+        CommandMenu("Vault") {
+            Button("Sync Vault") {
+                workspaceCommands?.syncVault()
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("Search Vault") {
+                workspaceCommands?.focusSearch()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Divider()
+
+            Button("Edit") {
+                workspaceCommands?.editSelectedItem()
+            }
+            .keyboardShortcut("e", modifiers: .command)
+            .disabled(!(workspaceCommands?.hasSelectedItem ?? false))
+
+            Divider()
+
+            Button("Copy Username") {
+                workspaceCommands?.copyUsername()
+            }
+            .keyboardShortcut("u", modifiers: [.shift, .command])
+            .disabled(!(workspaceCommands?.canCopyUsername ?? false))
+
+            Button("Copy Password") {
+                workspaceCommands?.copyPassword()
+            }
+            .keyboardShortcut("c", modifiers: [.shift, .command])
+            .disabled(!(workspaceCommands?.canCopyPassword ?? false))
+
+            Button("Copy Verification Code") {
+                workspaceCommands?.copyVerificationCode()
+            }
+            .keyboardShortcut("c", modifiers: [.option, .command])
+            .disabled(!(workspaceCommands?.canCopyTOTP ?? false))
+
+            Divider()
+
+            Button("Lock Vault") {
+                workspaceCommands?.lockVault()
+            }
+            .keyboardShortcut("l", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+        }
+
+        CommandGroup(after: .toolbar) {
+            Button("Vault") {
+                workspaceCommands?.selectTab(.vault)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("Codes") {
+                workspaceCommands?.selectTab(.codes)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("Send") {
+                workspaceCommands?.selectTab(.send)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("Generator") {
+                workspaceCommands?.selectTab(.generator)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
+            Button("Search") {
+                workspaceCommands?.focusSearch()
+            }
+            .keyboardShortcut("5", modifiers: .command)
+            .disabled(workspaceCommands == nil)
         }
     }
 }
@@ -340,6 +493,8 @@ private struct IOSUnlockedWorkspace: View {
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.platformBridge) private var platformBridge
     // Per-window navigation, filter, search, and selection models so side-by-side
     // iPad windows stay completely independent while sharing session & VaultCore.
     @State private var vaultListModel: VaultListViewModel
@@ -355,6 +510,12 @@ private struct IOSUnlockedWorkspace: View {
     @State private var sidebarNewFolderName: String = ""
     @State private var sidebarArchivedCount: Int = 0
     @State private var sidebarTrashedCount: Int = 0
+    @State private var sendCreateTrigger: Int = 0
+    @State private var editCommandTrigger: Int = 0
+    @State private var isSearchPresented: Bool = false
+    @State private var commandToastMessage: String?
+    @State private var commandToastTask: Task<Void, Never>?
+    @State private var commandCopyHapticTrigger: Int = 0
 
     init(
         root: IOSCompositionRoot,
@@ -393,6 +554,7 @@ private struct IOSUnlockedWorkspace: View {
                     vaultListModel: vaultListModel,
                     syncModel: syncModel,
                     pendingCompactHiddenRoute: $pendingCompactHiddenRoute,
+                    editCommandTrigger: editCommandTrigger,
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
@@ -426,7 +588,8 @@ private struct IOSUnlockedWorkspace: View {
                     SendWorkspaceScreen(
                         viewModel: sendModel,
                         accountID: account.id,
-                        serverBaseURL: account.serverURL
+                        serverBaseURL: account.serverURL,
+                        createTrigger: sendCreateTrigger
                     )
                     .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
                         await sendModel.load(accountID: account.id)
@@ -466,6 +629,7 @@ private struct IOSUnlockedWorkspace: View {
                     settingsModel: settingsModel,
                     searchModel: searchListModel,
                     vaultListModel: vaultListModel,
+                    isSearchPresented: $isSearchPresented,
                     onActivity: { root.recordUserActivity() }
                 )
             }
@@ -481,6 +645,7 @@ private struct IOSUnlockedWorkspace: View {
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
                             forcedTitleKey: Self.typeTitle(for: cipherType),
+                            editCommandTrigger: editCommandTrigger,
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -502,6 +667,7 @@ private struct IOSUnlockedWorkspace: View {
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
                             forcedVerbatimTitle: folder.name,
+                            editCommandTrigger: editCommandTrigger,
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -615,17 +781,19 @@ private struct IOSUnlockedWorkspace: View {
                 accountID: account.id,
                 folders: vaultListModel.folders,
                 presentation: presentation,
-                onSaved: { _ in
+                onSaved: { saved in
                     codesEditPresentation = nil
+                    vaultListModel.selectedCipherID = saved.id
                     Task {
                         await vaultListModel.load(accountID: account.id)
-                        await codesModel.load(accountID: account.id)
+                        await codesModel.load(accountID: account.id, at: Date())
                     }
                 },
                 onCancel: {
                     codesEditPresentation = nil
                 }
             )
+            .presentationSizing(.form)
         }
         .alert("New Folder", isPresented: $isCreatingSidebarFolder) {
             TextField("Folder name", text: $sidebarNewFolderName)
@@ -672,6 +840,133 @@ private struct IOSUnlockedWorkspace: View {
                 }
             }
             .presentationSizing(.page)
+        }
+        .focusedSceneValue(\.iosWorkspaceCommands, workspaceCommandActions)
+        .vaultHaptic(.lightImpact, trigger: commandCopyHapticTrigger)
+        .overlay(alignment: .bottom) {
+            if let commandToastMessage {
+                VaultToastBanner(message: commandToastMessage) {
+                    commandToastTask?.cancel()
+                    self.commandToastMessage = nil
+                }
+                .id(commandToastMessage)
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.bottom, VaultTokens.Spacing.md)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: commandToastMessage)
+    }
+
+    private var selectedVaultSummary: CipherSummary? {
+        guard let selectedID = vaultListModel.selectedCipherID else { return nil }
+        return vaultListModel.summaries.first(where: { $0.id == selectedID })
+    }
+
+    private var workspaceCommandActions: IOSWorkspaceCommandActions {
+        let selected = selectedVaultSummary
+        return IOSWorkspaceCommandActions(
+            hasSelectedItem: selected != nil,
+            canCopyUsername: selected?.type == .login && !(selected?.subtitle?.isEmpty ?? true),
+            canCopyPassword: selected?.type == .login,
+            canCopyTOTP: selected?.hasTOTP == true,
+            newItem: {
+                root.recordUserActivity()
+                codesEditPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
+            },
+            newFolder: {
+                root.recordUserActivity()
+                sidebarNewFolderName = ""
+                isCreatingSidebarFolder = true
+            },
+            newSend: {
+                root.recordUserActivity()
+                selectedTab = .send
+                sendCreateTrigger &+= 1
+            },
+            openSettings: {
+                root.recordUserActivity()
+                isShowingSettings = true
+            },
+            syncVault: {
+                root.recordUserActivity()
+                Task {
+                    _ = try? await syncModel.sync(accountID: account.id)
+                    await vaultListModel.load(accountID: account.id)
+                    await refreshSidebarHiddenCounts()
+                }
+            },
+            focusSearch: {
+                root.recordUserActivity()
+                selectedTab = .search
+                isSearchPresented = true
+            },
+            selectTab: { destination in
+                root.recordUserActivity()
+                selectedTab = destination
+            },
+            editSelectedItem: {
+                root.recordUserActivity()
+                guard selected != nil else { return }
+                editCommandTrigger &+= 1
+            },
+            copyUsername: {
+                root.recordUserActivity()
+                guard let selected else { return }
+                Task {
+                    if let detail = try? await core.cipherDetail(accountID: account.id, cipherID: selected.id),
+                       let username = detail.login?.username,
+                       !username.isEmpty {
+                        platformBridge.copyPlaintext(username)
+                        try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_username")
+                        commandCopyHapticTrigger &+= 1
+                        showCommandToast(String(localized: "Copied username"))
+                    }
+                }
+            },
+            copyPassword: {
+                root.recordUserActivity()
+                guard let selected, selected.type == .login else { return }
+                Task {
+                    if let secret = try? await core.revealSecret(
+                        accountID: account.id,
+                        cipherID: selected.id,
+                        field: .password
+                    ) {
+                        platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                        try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_password")
+                        commandCopyHapticTrigger &+= 1
+                        showCommandToast(String(localized: "Copied password"))
+                    }
+                }
+            },
+            copyVerificationCode: {
+                root.recordUserActivity()
+                guard let selected, selected.hasTOTP else { return }
+                Task {
+                    if let snapshot = try? await core.totpCode(accountID: account.id, cipherID: selected.id, at: Date()) {
+                        platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                        try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_totp")
+                        commandCopyHapticTrigger &+= 1
+                        showCommandToast(String(localized: "Copied verification code"))
+                    }
+                }
+            },
+            lockVault: {
+                Task {
+                    await sessionModel.lock()
+                }
+            }
+        )
+    }
+
+    private func showCommandToast(_ message: String) {
+        commandToastTask?.cancel()
+        commandToastMessage = message
+        commandToastTask = Task {
+            try? await Task.sleep(for: VaultMotion.resultToastDuration)
+            guard !Task.isCancelled else { return }
+            commandToastMessage = nil
         }
     }
 
@@ -792,6 +1087,7 @@ private struct IOSVaultTab: View {
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
+    var editCommandTrigger: Int = 0
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -849,6 +1145,7 @@ private struct IOSVaultTab: View {
                             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                             folders: vaultListModel.folders,
                             reloadToken: detailReloadToken,
+                            editCommandTrigger: editCommandTrigger,
                             onEdit: { cipher in
                                 editPresentation = .edit(cipher)
                             },
@@ -1161,6 +1458,7 @@ private struct IOSVaultTab: View {
             clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
             folders: vaultListModel.folders,
             reloadToken: detailReloadToken,
+            editCommandTrigger: editCommandTrigger,
             onEdit: { cipher in
                 editPresentation = .edit(cipher)
             },
@@ -1683,6 +1981,7 @@ private struct IOSSearchTab: View {
     let settingsModel: SettingsViewModel
     @Bindable var searchModel: VaultListViewModel
     let vaultListModel: VaultListViewModel
+    @Binding var isSearchPresented: Bool
     let onActivity: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1808,7 +2107,7 @@ private struct IOSSearchTab: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Search")
-            .searchable(text: $searchModel.searchQuery, prompt: Text("Search vault"))
+            .searchable(text: $searchModel.searchQuery, isPresented: $isSearchPresented, prompt: Text("Search vault"))
             .vaultHaptic(.selection, trigger: chipHapticTrigger)
             .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
             .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
@@ -2509,6 +2808,7 @@ private struct IOSItemDetailHost: View {
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
     let reloadToken: Int
+    let editCommandTrigger: Int
     let onEdit: (PlaintextCipher) -> Void
     let onTrash: () -> Void
     let onArchive: () -> Void
@@ -2526,6 +2826,7 @@ private struct IOSItemDetailHost: View {
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         reloadToken: Int = 0,
+        editCommandTrigger: Int = 0,
         onEdit: @escaping (PlaintextCipher) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
@@ -2540,6 +2841,7 @@ private struct IOSItemDetailHost: View {
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
         self.reloadToken = reloadToken
+        self.editCommandTrigger = editCommandTrigger
         self.onEdit = onEdit
         self.onTrash = onTrash
         self.onArchive = onArchive
@@ -2557,6 +2859,7 @@ private struct IOSItemDetailHost: View {
             clipboardLifetime: clipboardLifetime,
             folders: folders,
             reloadToken: reloadToken,
+            editCommandTrigger: editCommandTrigger,
             onEdit: onEdit,
             onTrash: onTrash,
             onArchive: onArchive,
