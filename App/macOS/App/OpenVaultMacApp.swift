@@ -714,6 +714,17 @@ private struct MacRootSceneView: View {
         displayedPhase ?? appState.sessionModel.phase
     }
 
+    private var windowChromeMode: MacRootWindowChromeMode {
+        switch activePhase {
+        case .loading:
+            return .loading
+        case .signedOut:
+            return .compactLogin
+        case .locked, .unlocked:
+            return .mainWorkspace
+        }
+    }
+
     var body: some View {
         ZStack {
             switch activePhase {
@@ -734,7 +745,7 @@ private struct MacRootSceneView: View {
                         }
                     }
                 )
-                .frame(minWidth: 560, minHeight: 500)
+                .frame(width: 560, height: 500)
                 .transition(.opacity)
 
             case .locked(let account):
@@ -757,6 +768,10 @@ private struct MacRootSceneView: View {
                     .transition(.opacity)
             }
         }
+        .background(
+            MacRootWindowChromeController(mode: windowChromeMode)
+                .allowsHitTesting(false)
+        )
         .onAppear {
             if displayedPhase == nil {
                 displayedPhase = appState.sessionModel.phase
@@ -1652,6 +1667,10 @@ private struct MacSettingsSceneView: View {
                         }
                 }
                 .frame(width: 720, height: 330)
+                .background(
+                    MacSettingsWindowConfigurator()
+                        .allowsHitTesting(false)
+                )
                 .task(id: account.id) {
                     await appState.settingsModel.loadStatus(for: account)
                     await appState.syncModel.loadOutbox(accountID: account.id)
@@ -2302,5 +2321,187 @@ private struct MacMenuBarPopoverView: View {
     private func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
+    }
+}
+
+// MARK: - Window Chrome Controllers (§7.1 Compact Login 560×500 & §7.11 Settings)
+
+private enum MacRootWindowChromeMode: Equatable {
+    case loading
+    case compactLogin
+    case mainWorkspace
+}
+
+private struct MacRootWindowChromeController: NSViewRepresentable {
+    let mode: MacRootWindowChromeMode
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> WindowAttachObserverView {
+        let view = WindowAttachObserverView()
+        let coordinator = context.coordinator
+        view.onWindowAttached = { [weak coordinator] window in
+            coordinator?.apply(mode: coordinator?.pendingMode ?? .loading, to: window, allowAnimation: false)
+        }
+        coordinator.pendingMode = mode
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowAttachObserverView, context: Context) {
+        context.coordinator.pendingMode = mode
+        if let window = nsView.window {
+            context.coordinator.apply(mode: mode, to: window, allowAnimation: true)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private static let loginContentSize = NSSize(width: 560, height: 500)
+        private static let defaultWorkspaceContentSize = NSSize(width: 1280, height: 800)
+        private static let minWorkspaceSize = NSSize(width: 720, height: 540)
+
+        var pendingMode: MacRootWindowChromeMode = .loading
+        private var appliedMode: MacRootWindowChromeMode?
+        private var savedWorkspaceFrame: NSRect?
+
+        func apply(mode: MacRootWindowChromeMode, to window: NSWindow, allowAnimation: Bool) {
+            guard mode != .loading else { return }
+            guard appliedMode != mode else { return }
+
+            let previousMode = appliedMode
+            let shouldAnimate = allowAnimation && previousMode != nil
+
+            if previousMode == .mainWorkspace && mode == .compactLogin {
+                savedWorkspaceFrame = window.frame
+            }
+
+            appliedMode = mode
+
+            switch mode {
+            case .loading:
+                break
+
+            case .compactLogin:
+                window.title = ""
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.styleMask.insert(.fullSizeContentView)
+                window.styleMask.remove(.resizable)
+                window.isMovableByWindowBackground = true
+                window.standardWindowButton(.zoomButton)?.isEnabled = false
+
+                let targetRect = window.frameRect(
+                    forContentRect: NSRect(origin: .zero, size: Self.loginContentSize)
+                )
+                let positioned = Self.centeredFrame(
+                    size: targetRect.size,
+                    around: previousMode != nil ? window.frame : nil,
+                    on: window.screen ?? NSScreen.main
+                )
+                window.minSize = targetRect.size
+                window.maxSize = targetRect.size
+                window.setFrame(positioned, display: true, animate: shouldAnimate)
+
+            case .mainWorkspace:
+                window.title = "OpenVault"
+                window.titleVisibility = .visible
+                window.titlebarAppearsTransparent = false
+                window.styleMask.insert(.resizable)
+                window.isMovableByWindowBackground = false
+                window.standardWindowButton(.zoomButton)?.isEnabled = true
+                window.minSize = Self.minWorkspaceSize
+                window.maxSize = NSSize(
+                    width: CGFloat.greatestFiniteMagnitude,
+                    height: CGFloat.greatestFiniteMagnitude
+                )
+
+                // Only resize when transitioning out of compact login (or when currently smaller than min workspace).
+                if previousMode == .compactLogin
+                    || window.frame.width < Self.minWorkspaceSize.width
+                    || window.frame.height < Self.minWorkspaceSize.height {
+                    let targetFrame: NSRect
+                    if let saved = savedWorkspaceFrame {
+                        targetFrame = Self.clampedFrame(saved, to: window.screen ?? NSScreen.main)
+                    } else {
+                        let contentRect = window.frameRect(
+                            forContentRect: NSRect(origin: .zero, size: Self.defaultWorkspaceContentSize)
+                        )
+                        targetFrame = Self.centeredFrame(
+                            size: contentRect.size,
+                            around: previousMode != nil ? window.frame : nil,
+                            on: window.screen ?? NSScreen.main
+                        )
+                    }
+                    window.setFrame(targetFrame, display: true, animate: shouldAnimate)
+                }
+            }
+        }
+
+        private static func centeredFrame(
+            size: NSSize,
+            around referenceFrame: NSRect?,
+            on screen: NSScreen?
+        ) -> NSRect {
+            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let clampedSize = NSSize(
+                width: min(size.width, visible.width),
+                height: min(size.height, visible.height)
+            )
+            let centerX = referenceFrame?.midX ?? visible.midX
+            let centerY = referenceFrame?.midY ?? visible.midY
+            let raw = NSRect(
+                x: round(centerX - clampedSize.width / 2),
+                y: round(centerY - clampedSize.height / 2),
+                width: clampedSize.width,
+                height: clampedSize.height
+            )
+            return clampedFrame(raw, to: screen)
+        }
+
+        private static func clampedFrame(_ frame: NSRect, to screen: NSScreen?) -> NSRect {
+            guard let visible = screen?.visibleFrame else { return frame }
+            var adjusted = frame
+            adjusted.size.width = min(adjusted.size.width, visible.width)
+            adjusted.size.height = min(adjusted.size.height, visible.height)
+            adjusted.origin.x = min(max(adjusted.origin.x, visible.minX), visible.maxX - adjusted.size.width)
+            adjusted.origin.y = min(max(adjusted.origin.y, visible.minY), visible.maxY - adjusted.size.height)
+            return adjusted
+        }
+    }
+}
+
+/// Disables minimize and zoom buttons on the macOS Settings window per §1.1 #13 & §7.11.
+private struct MacSettingsWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowAttachObserverView {
+        let view = WindowAttachObserverView()
+        view.onWindowAttached = { window in
+            Self.configure(window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowAttachObserverView, context: Context) {
+        if let window = nsView.window {
+            Self.configure(window)
+        }
+    }
+
+    @MainActor
+    private static func configure(_ window: NSWindow) {
+        window.styleMask.remove(.resizable)
+        window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
+    }
+}
+
+private final class WindowAttachObserverView: NSView {
+    var onWindowAttached: (@MainActor (NSWindow) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        onWindowAttached?(window)
     }
 }
