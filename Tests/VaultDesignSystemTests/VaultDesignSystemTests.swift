@@ -148,13 +148,37 @@ struct VaultDesignSystemTests {
 
     // MARK: - VaultMotion & Tokens & Component Helpers
 
-    @Test("VaultMotion adapts to Reduce Motion")
+    @Test("VaultMotion adapts to Reduce Motion and encodes 2026-12-09 handoff timing constants")
     func vaultMotionReducedMotionBehavior() {
         #expect(VaultMotion.mode(reduceMotion: false) == .standard)
         #expect(VaultMotion.mode(reduceMotion: true) == .reducedOpacity)
         #expect(VaultMotion.countdownStep(reduceMotion: false) != nil)
         #expect(VaultMotion.countdownStep(reduceMotion: true) == nil)
         #expect(VaultMotion.copyBadgeDuration == .milliseconds(1600))
+        #expect(VaultMotion.undoToastDuration == .milliseconds(4000))
+        #expect(VaultMotion.resultToastDuration == .milliseconds(2400))
+        #expect(VaultMotion.unlockExitDelay == .milliseconds(140))
+        #expect(VaultMotion.unlockExitDuration == 0.30)
+        #expect(VaultMotion.unlockExitScale == 1.05)
+        #expect(VaultMotion.unlockExitBlurRadius == 8)
+        #expect(VaultMotion.shakeDuration == 0.50)
+        #expect(VaultMotion.shakeMaxOffset == 11)
+        #expect(VaultMotion.reducedFadeDuration == 0.20)
+        #expect(VaultMotion.largeTypeHoverDelay == .milliseconds(450))
+        #expect(VaultMotion.macColumnStaggerStep == 0.04)
+    }
+
+    @Test("High-contrast accent foreground and AccountInitialsAvatar initials")
+    func highContrastAndAccountInitials() {
+        #expect(VaultTokens.Colors.onAccentForeground(colorScheme: .light, contrast: .standard) == .white)
+        #expect(VaultTokens.Colors.onAccentForeground(colorScheme: .dark, contrast: .standard) == .white)
+        #expect(VaultTokens.Colors.onAccentForeground(colorScheme: .light, contrast: .increased) == .white)
+        #expect(VaultTokens.Colors.onAccentForeground(colorScheme: .dark, contrast: .increased) == .black)
+
+        #expect(AccountInitialsAvatar.initials(from: "lin.chen@example.com") == "LC")
+        #expect(AccountInitialsAvatar.initials(from: "alice_smith@example.com") == "AS")
+        #expect(AccountInitialsAvatar.initials(from: "alex@example.test") == "AL")
+        #expect(AccountInitialsAvatar.initials(from: "") == "OV")
     }
 
     @Test("Tokens radii, secret classification, and monogram normalization")
@@ -199,8 +223,10 @@ struct VaultDesignSystemTests {
         let zhHans = Locale(identifier: "zh-Hans")
 
         let expectedPairs: [(key: String, en: String, zhHans: String)] = [
-            ("Copied", "Copied", "已复制"),
-            ("Copy", "Copy", "复制"),
+            ("Copied", "Copied", "已拷贝"),
+            ("Copy", "Copy", "拷贝"),
+            ("Undo", "Undo", "撤销"),
+            ("Dismiss", "Dismiss", "关闭"),
             ("Reveal secret", "Reveal secret", "显示私密内容"),
             ("Hide secret", "Hide secret", "隐藏私密内容"),
             ("Verification code", "Verification code", "验证码"),

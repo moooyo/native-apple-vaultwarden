@@ -56,6 +56,27 @@ public final class VaultListViewModel {
     public private(set) var pendingOutboxCount: Int = 0
     public private(set) var outboxIssuesCount: Int = 0
 
+    // Live counts derived from the active snapshot for filter chips and sidebar badges.
+    public private(set) var totalActiveCount: Int = 0
+    public private(set) var pinnedCount: Int = 0
+    public private(set) var codesCount: Int = 0
+    public private(set) var unfiledCount: Int = 0
+    public private(set) var typeCounts: [CipherType: Int] = [:]
+    public private(set) var pinnedSummaries: [CipherSummary] = []
+
+    /// When enabled (e.g. iPad Vault list per §6.3), pinned items sort above unpinned items.
+    public var sortPinnedFirst: Bool = false {
+        didSet {
+            if oldValue != sortPinnedFirst {
+                recomputeDisplayedSummaries()
+            }
+        }
+    }
+
+    public func count(for type: CipherType) -> Int {
+        typeCounts[type] ?? 0
+    }
+
     public var scope: VaultScope = .active
     public var typeFilter: CipherType? {
         didSet {
@@ -67,6 +88,19 @@ public final class VaultListViewModel {
     public var folderFilter: String? {
         didSet {
             if oldValue != folderFilter {
+                if folderFilter != nil {
+                    unfiledOnly = false
+                }
+                recomputeDisplayedSummaries()
+            }
+        }
+    }
+    public var unfiledOnly: Bool = false {
+        didSet {
+            if oldValue != unfiledOnly {
+                if unfiledOnly {
+                    folderFilter = nil
+                }
                 recomputeDisplayedSummaries()
             }
         }
@@ -74,6 +108,13 @@ public final class VaultListViewModel {
     public var favoritesOnly: Bool = false {
         didSet {
             if oldValue != favoritesOnly {
+                recomputeDisplayedSummaries()
+            }
+        }
+    }
+    public var codesOnly: Bool = false {
+        didSet {
+            if oldValue != codesOnly {
                 recomputeDisplayedSummaries()
             }
         }
@@ -135,6 +176,9 @@ public final class VaultListViewModel {
             collections = snapshot.collections
             pendingOutboxCount = snapshot.pendingOutboxCount
             outboxIssuesCount = snapshot.outboxIssuesCount
+            if scope == .active {
+                recomputeActiveCounts(from: snapshot.summaries)
+            }
             rawSummaries = loadedSummaries
             isSearchResult = fromSearch
             recomputeDisplayedSummaries()
@@ -186,11 +230,31 @@ public final class VaultListViewModel {
         collections = []
         pendingOutboxCount = 0
         outboxIssuesCount = 0
+        totalActiveCount = 0
+        pinnedCount = 0
+        codesCount = 0
+        unfiledCount = 0
+        typeCounts = [:]
+        pinnedSummaries = []
         selectedCipherID = nil
         undoBanner = nil
         errorMessage = nil
         isLoading = false
         isSearchResult = false
+    }
+
+    /// Toggles the pinned (`favorite`) flag on `cipherID` and reloads the vault list.
+    public func toggleFavorite(accountID: String, cipherID: String) async throws {
+        errorMessage = nil
+        do {
+            var cipher = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
+            cipher.favorite.toggle()
+            _ = try await core.updateCipher(accountID: accountID, cipher: cipher)
+            await load(accountID: accountID)
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
     }
 
     // MARK: - Folder Mutations
@@ -395,6 +459,38 @@ public final class VaultListViewModel {
             ?? "Item"
     }
 
+    private func recomputeActiveCounts(from activeSummaries: [CipherSummary]) {
+        totalActiveCount = activeSummaries.count
+        var counts: [CipherType: Int] = [:]
+        var pinned: [CipherSummary] = []
+        var totpTotal = 0
+        var unfiledTotal = 0
+
+        for summary in activeSummaries {
+            counts[summary.type, default: 0] += 1
+            if summary.favorite {
+                pinned.append(summary)
+            }
+            if summary.hasTOTP {
+                totpTotal += 1
+            }
+            if summary.folderID == nil || summary.folderID?.isEmpty == true {
+                unfiledTotal += 1
+            }
+        }
+
+        pinned.sort { lhs, rhs in
+            let cmp = lhs.name.localizedStandardCompare(rhs.name)
+            return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
+        }
+
+        typeCounts = counts
+        pinnedCount = pinned.count
+        pinnedSummaries = pinned
+        codesCount = totpTotal
+        unfiledCount = unfiledTotal
+    }
+
     private func recomputeDisplayedSummaries() {
         var filtered = rawSummaries
 
@@ -404,17 +500,25 @@ public final class VaultListViewModel {
             }
             if let folderFilter {
                 filtered = filtered.filter { $0.folderID == folderFilter }
+            } else if unfiledOnly {
+                filtered = filtered.filter { $0.folderID == nil || $0.folderID?.isEmpty == true }
             }
         }
 
         if favoritesOnly {
             filtered = filtered.filter(\.favorite)
         }
+        if codesOnly {
+            filtered = filtered.filter(\.hasTOTP)
+        }
 
         switch sortOrder {
         case .name:
             filtered.sort { lhs, rhs in
-                let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+                if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                    return lhs.favorite && !rhs.favorite
+                }
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
                 if cmp != .orderedSame {
                     return cmp == .orderedAscending
                 }
@@ -422,17 +526,23 @@ public final class VaultListViewModel {
             }
         case .modifiedDate:
             filtered.sort { lhs, rhs in
+                if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                    return lhs.favorite && !rhs.favorite
+                }
                 if lhs.revisionDate != rhs.revisionDate {
                     return lhs.revisionDate > rhs.revisionDate
                 }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         case .type:
             filtered.sort { lhs, rhs in
+                if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                    return lhs.favorite && !rhs.favorite
+                }
                 if lhs.type.rawValue != rhs.type.rawValue {
                     return lhs.type.rawValue < rhs.type.rawValue
                 }
-                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         }
 

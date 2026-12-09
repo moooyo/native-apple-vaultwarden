@@ -334,6 +334,9 @@ public enum AutoLockSystemEvent: Sendable, Equatable, Hashable {
 @Observable
 public final class SettingsViewModel {
     private static let showWebsiteIconsKey = "openvault.privacy.showWebsiteIcons"
+    private static let showUsernamesInListKey = "openvault.privacy.showUsernamesInList"
+    private static let showInMenuBarKey = "openvault.macos.showInMenuBar"
+    private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
 
@@ -373,6 +376,30 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != showWebsiteIcons {
                 defaults.set(showWebsiteIcons, forKey: Self.showWebsiteIconsKey)
+            }
+        }
+    }
+
+    public var showUsernamesInList: Bool {
+        didSet {
+            if oldValue != showUsernamesInList {
+                defaults.set(showUsernamesInList, forKey: Self.showUsernamesInListKey)
+            }
+        }
+    }
+
+    public var showInMenuBar: Bool {
+        didSet {
+            if oldValue != showInMenuBar {
+                defaults.set(showInMenuBar, forKey: Self.showInMenuBarKey)
+            }
+        }
+    }
+
+    public var lockOnSleepOrScreenLock: Bool {
+        didSet {
+            if oldValue != lockOnSleepOrScreenLock {
+                defaults.set(lockOnSleepOrScreenLock, forKey: Self.lockOnSleepOrScreenLockKey)
             }
         }
     }
@@ -440,6 +467,24 @@ public final class SettingsViewModel {
             self.showWebsiteIcons = defaults.bool(forKey: Self.showWebsiteIconsKey)
         } else {
             self.showWebsiteIcons = true
+        }
+
+        if defaults.object(forKey: Self.showUsernamesInListKey) != nil {
+            self.showUsernamesInList = defaults.bool(forKey: Self.showUsernamesInListKey)
+        } else {
+            self.showUsernamesInList = true
+        }
+
+        if defaults.object(forKey: Self.showInMenuBarKey) != nil {
+            self.showInMenuBar = defaults.bool(forKey: Self.showInMenuBarKey)
+        } else {
+            self.showInMenuBar = true
+        }
+
+        if defaults.object(forKey: Self.lockOnSleepOrScreenLockKey) != nil {
+            self.lockOnSleepOrScreenLock = defaults.bool(forKey: Self.lockOnSleepOrScreenLockKey)
+        } else {
+            self.lockOnSleepOrScreenLock = true
         }
 
         if let rawLang = defaults.string(forKey: Self.languageKey),
@@ -595,6 +640,18 @@ public final class SettingsViewModel {
         default:
             return false
         }
+    }
+
+    /// Returns `true` when `event` should lock the vault taking both `autoLockPolicy`
+    /// and the dedicated `lockOnSleepOrScreenLock` toggle into account (§7.11).
+    public func shouldLock(for event: AutoLockSystemEvent) -> Bool {
+        if shouldTriggerTimeout(for: event) {
+            return true
+        }
+        if lockOnSleepOrScreenLock && (event == .sleep || event == .screenLock) {
+            return true
+        }
+        return false
     }
 
     public func clearTimeout(for accountID: String) {

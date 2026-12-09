@@ -44,6 +44,8 @@ public final class GeneratorViewModel {
 
     private let core: (any VaultCoreServicing)?
     private let random: any RandomSource
+    private var lastPlusTag: String?
+    private var lastCatchAllLocalPart: String?
 
     public init(
         core: (any VaultCoreServicing)? = nil,
@@ -51,6 +53,43 @@ public final class GeneratorViewModel {
     ) {
         self.core = core
         self.random = random
+    }
+
+    /// Updates the rendered username live when editing the base email or catch-all domain
+    /// while preserving the previously generated random suffix/local part (§5.9, §7.7).
+    public func refreshUsernamePreservingRandomPart() {
+        guard mode == .username else { return }
+        errorMessage = nil
+
+        switch usernameStrategy {
+        case .plusAddressedEmail:
+            let trimmed = usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let atIndex = trimmed.firstIndex(of: "@") else {
+                return
+            }
+            let local = String(trimmed[..<atIndex])
+            let domain = String(trimmed[trimmed.index(after: atIndex)...])
+            guard !local.isEmpty, !domain.isEmpty else { return }
+            if let tag = lastPlusTag, !tag.isEmpty {
+                generatedValue = "\(local)+\(tag)@\(domain)"
+            } else {
+                _ = generate()
+            }
+
+        case .catchAllEmail:
+            let domain = usernameCatchAllDomain
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            guard !domain.isEmpty else { return }
+            if let local = lastCatchAllLocalPart, !local.isEmpty {
+                generatedValue = "\(local)@\(domain)"
+            } else {
+                _ = generate()
+            }
+
+        case .randomWord:
+            break
+        }
     }
 
     /// Generates a new value for the active `mode` and updates live `entropyBits` and `strengthLevel`.
@@ -78,16 +117,49 @@ public final class GeneratorViewModel {
                 return value
 
             case .username:
+                // Gracefully avoid throwing raw enum errors before the user enters a base email/domain.
+                if usernameStrategy == .plusAddressedEmail,
+                   usernameBaseEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    generatedValue = ""
+                    entropyBits = 0
+                    strengthLevel = .veryWeak
+                    return ""
+                }
+                if usernameStrategy == .catchAllEmail,
+                   usernameCatchAllDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    generatedValue = ""
+                    entropyBits = 0
+                    strengthLevel = .veryWeak
+                    return ""
+                }
                 let usernameMode = buildUsernameMode()
                 let value = try UsernameGenerator.generate(usernameMode, random: random)
                 generatedValue = value
                 entropyBits = 0
                 strengthLevel = .veryWeak
+                captureUsernameRandomPart(from: value)
                 return value
             }
         } catch {
-            errorMessage = String(describing: error)
+            errorMessage = error.localizedDescription
             return ""
+        }
+    }
+
+    private func captureUsernameRandomPart(from value: String) {
+        switch usernameStrategy {
+        case .plusAddressedEmail:
+            if let plus = value.firstIndex(of: "+"),
+               let at = value.firstIndex(of: "@"),
+               plus < at {
+                lastPlusTag = String(value[value.index(after: plus)..<at])
+            }
+        case .catchAllEmail:
+            if let at = value.firstIndex(of: "@") {
+                lastCatchAllLocalPart = String(value[..<at])
+            }
+        case .randomWord:
+            break
         }
     }
 

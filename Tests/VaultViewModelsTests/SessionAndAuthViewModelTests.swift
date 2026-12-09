@@ -370,5 +370,13 @@ struct UnlockViewModelTests {
         let result = await vm.unlockWithBiometrics(reason: "Unlock vault")
         #expect(result == nil)
         #expect(await mock.biometricUnlockCallCount == countBefore)
+
+        // Biometry lockout / unavailable disables retry and opens password input without leaking error text
+        vm.reset(for: account)
+        vm.markBiometricsUnavailable()
+        #expect(vm.biometricUnavailable == true)
+        #expect(vm.canRetryBiometrics == false)
+        #expect(vm.showPasswordInput == true)
+        #expect(vm.errorMessage == nil)
     }
 }

@@ -17,6 +17,9 @@ public struct ItemEditSheet: View {
 
     @State private var showLoginPassword = false
     @State private var showCardCode = false
+    @State private var hasEditedName = false
+    @State private var hasAttemptedSave = false
+    @FocusState private var isNameFieldFocused: Bool
 
     public init(
         viewModel: ItemEditViewModel,
@@ -78,6 +81,7 @@ public struct ItemEditSheet: View {
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
+                    .keyboardShortcut(.cancelAction)
                     .disabled(viewModel.isSaving)
                 }
 
@@ -93,10 +97,39 @@ public struct ItemEditSheet: View {
                                 .fontWeight(.semibold)
                         }
                     }
+                    .keyboardShortcut(.defaultAction)
                     .disabled(!viewModel.isValid || viewModel.isSaving)
+                    .accessibilityLabel(
+                        viewModel.isValid
+                            ? Text("Save", bundle: .module)
+                            : Text("Save (enter a name first)", bundle: .module)
+                    )
+                }
+            }
+            .onAppear {
+                if !viewModel.isEditing {
+                    // Pre-fill a strong editable password for new logins (§5.10, §7.5)
+                    if viewModel.type == .login && viewModel.loginPassword.isEmpty {
+                        if let generated = try? PasswordGenerator.generate() {
+                            viewModel.loginPassword = generated
+                        }
+                    }
+                    Task { @MainActor in
+                        isNameFieldFocused = true
+                    }
+                }
+            }
+            .onChange(of: viewModel.type) { _, newType in
+                if !viewModel.isEditing && newType == .login && viewModel.loginPassword.isEmpty {
+                    if let generated = try? PasswordGenerator.generate() {
+                        viewModel.loginPassword = generated
+                    }
                 }
             }
         }
+        #if os(iOS)
+        .presentationSizing(.form)
+        #endif
     }
 
     // MARK: - General
@@ -119,6 +152,9 @@ public struct ItemEditSheet: View {
                 } label: {
                     Text("Type", bundle: .module)
                 }
+                #if os(macOS)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                #endif
             } else {
                 LabeledContent {
                     viewModel.type.labelText
@@ -133,6 +169,14 @@ public struct ItemEditSheet: View {
             ) {
                 Text("Name", bundle: .module)
             }
+            .focused($isNameFieldFocused)
+            .onChange(of: viewModel.name) { _, _ in
+                hasEditedName = true
+            }
+            .onSubmit {
+                hasAttemptedSave = true
+                saveItem()
+            }
 
             Picker(selection: $viewModel.folderID) {
                 Text("No Folder", bundle: .module)
@@ -146,7 +190,7 @@ public struct ItemEditSheet: View {
             }
 
             Toggle(isOn: $viewModel.favorite) {
-                Text("Favorite", bundle: .module)
+                Text("Pinned", bundle: .module)
             }
 
             Toggle(isOn: $viewModel.reprompt) {
@@ -155,7 +199,7 @@ public struct ItemEditSheet: View {
         } header: {
             Text("Details", bundle: .module)
         } footer: {
-            if viewModel.validationError == .emptyName {
+            if (hasEditedName || hasAttemptedSave) && viewModel.validationError == .emptyName {
                 Text("Item name is required.", bundle: .module)
                     .foregroundStyle(VaultTokens.Colors.weak)
             }
@@ -228,6 +272,23 @@ public struct ItemEditSheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Generate password", bundle: .module))
+            }
+
+            if !viewModel.loginPassword.isEmpty {
+                let bits = PasswordGenerator.entropyBits(for: viewModel.loginPassword)
+                let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
+                let style = PasswordStrengthStyle(score: level.rawValue)
+                HStack(spacing: 4) {
+                    ForEach(0..<4, id: \.self) { index in
+                        Capsule()
+                            .fill(index < style.segmentCount ? style.color : VaultTokens.Colors.subtleFill)
+                            .frame(height: 4)
+                    }
+                    style.labelText
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
+                }
             }
 
             TextField(
@@ -554,7 +615,7 @@ public struct ItemEditSheet: View {
 
         Section {
             TextEditor(text: $viewModel.notes)
-                .frame(minHeight: 96)
+                .frame(minHeight: viewModel.type == .secureNote ? 220 : 96)
         } header: {
             Text("Notes", bundle: .module)
         }

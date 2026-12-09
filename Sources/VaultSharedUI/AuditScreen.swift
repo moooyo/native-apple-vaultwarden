@@ -194,10 +194,19 @@ public struct AuditScreen: View {
                 }
 
                 if report.legacyUserKeyedCount > 0 {
-                    Text(
-                        "\(report.legacyUserKeyedCount) personal items still use the legacy user key. Upgrading assigns each item its own encryption key.",
-                        bundle: .module
-                    )
+                    Group {
+                        if report.legacyUserKeyedCount == 1 {
+                            Text(
+                                "1 personal item still uses the legacy user key. Upgrading assigns it its own encryption key.",
+                                bundle: .module
+                            )
+                        } else {
+                            Text(
+                                "\(report.legacyUserKeyedCount) personal items still use the legacy user key. Upgrading assigns each item its own encryption key.",
+                                bundle: .module
+                            )
+                        }
+                    }
                     .font(VaultTokens.Typography.footnote)
                     .foregroundStyle(.secondary)
 

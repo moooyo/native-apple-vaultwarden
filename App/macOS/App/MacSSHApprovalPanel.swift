@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VaultCoreAPI
 import VaultDesignSystem
 
 // MARK: - Non-Activating Glass NSPanel
@@ -36,12 +37,13 @@ private final class SSHApprovalNSPanel: NSPanel {
 
 // MARK: - Presenter
 
-/// Presents a non-activating 400 x 428 glass approval panel whenever `OpenVaultCore.xpc`
-/// receives an SSH signing request, enforcing a 30-second countdown deadline and fresh
-/// Touch ID / macOS login authentication before approving.
+/// Presents a non-activating 400 x 444 Liquid Glass approval panel whenever `OpenVaultCore.xpc`
+/// receives an SSH signing request, starting fresh Touch ID immediately on appearance,
+/// supporting type-to-reveal password fallback without shifting layout, and enforcing a silent
+/// 30-second idle deadline (§7.14).
 @MainActor
 final class MacSSHApprovalPresenter {
-    private static let panelSize = NSSize(width: 400, height: 428)
+    private static let panelSize = NSSize(width: 400, height: 444)
     private static let defaultTimeoutSeconds: TimeInterval = 30
 
     private var activePanel: NSPanel?
@@ -49,6 +51,10 @@ final class MacSSHApprovalPresenter {
     private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
     private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
     private var isPresenting: Bool = false
+
+    /// Unlock hooks wired by `MacAppState` so locked-vault SSH approvals unlock the vault before signing (§7.14).
+    var onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
+    var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
 
     func present(_ request: XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO {
         await acquirePresentationSlot()
@@ -86,7 +92,12 @@ final class MacSSHApprovalPresenter {
                 let contentView = SSHApprovalPanelView(
                     request: request,
                     deadline: deadline,
-                    totalDuration: effectiveTimeout,
+                    onUnlockWithMasterPassword: self.onUnlockWithMasterPassword,
+                    onUnlockWithBiometrics: self.onUnlockWithBiometrics,
+                    onApprovalCommitted: { [weak self] in
+                        self?.activeTimeoutTask?.cancel()
+                        self?.activeTimeoutTask = nil
+                    },
                     onApprove: { duration in
                         resolve(.approved(duration: duration))
                     },
@@ -185,7 +196,7 @@ private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
         case .fifteenMinutes:
             return "15 Minutes"
         case .untilLock:
-            return "Until Lock"
+            return "Until Vault Locks"
         }
     }
 
@@ -201,273 +212,552 @@ private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - SwiftUI Glass Panel Content
+// MARK: - SwiftUI Liquid Glass Approval Sheet (§7.14)
+
+private enum SSHApprovalPhase: Equatable {
+    case waiting
+    case verifying
+    case approved
+    case failed
+}
 
 private struct SSHApprovalPanelView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let request: XPCSSHApprovalRequestDTO
     let deadline: Date
-    let totalDuration: TimeInterval
+    let onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
+    let onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
+    let onApprovalCommitted: () -> Void
     let onApprove: (XPCSSHApprovalDurationDTO) -> Void
     let onDeny: () -> Void
 
     @State private var selectedDuration: SSHDurationChoice = .once
-    @State private var isAuthenticating: Bool = false
-    @State private var authError: String?
+    @State private var phase: SSHApprovalPhase = .waiting
+    @State private var failCount: Int = 0
+    @State private var isClosing: Bool = false
+    @State private var showPasswordField: Bool = false
+    @State private var passwordDraft: String = ""
+    @State private var passwordError: String?
+    @State private var passwordFailCount: Int = 0
+    @State private var authTask: Task<Void, Never>?
+    @State private var clearTask: Task<Void, Never>?
+    @FocusState private var isPasswordFocused: Bool
+    @FocusState private var isPanelFocused: Bool
 
     var body: some View {
-        GlassScrim(cornerRadius: 20) {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                headerSection
+        GlassScrim(cornerRadius: 30) {
+            VStack(spacing: 0) {
+                // Header: "OpenVault" 20pt bold + trailing glass capsule "Cancel" (no countdown)
+                HStack(alignment: .center) {
+                    Text("OpenVault")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.primary)
 
-                OTPCountdownBar(
-                    expirationDate: deadline,
-                    period: max(1, totalDuration)
+                    Spacer()
+
+                    Button {
+                        dismissWithAnimation { onDeny() }
+                    } label: {
+                        Text("Cancel")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(phase == .approved || isClosing)
+                }
+                .frame(height: 30)
+
+                // Single grouped opaque card (cornerRadius 22, all text 15pt per §7.14)
+                VStack(spacing: 0) {
+                    peerRow
+                    cardDivider
+                    keyRow
+                    cardDivider
+                    durationRow
+                }
+                .background(
+                    VaultTokens.Colors.cardBackground.opacity(contrast == .increased ? 1.0 : 0.88),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
                 )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(
+                            contrast == .increased
+                                ? VaultTokens.Colors.highContrastBorder
+                                : VaultTokens.Colors.separator.opacity(0.45),
+                            lineWidth: contrast == .increased ? 1 : 0.5
+                        )
+                }
+                .padding(.top, 16)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                        peerCard
-                        keyCard
-                        if hasVerifiedHost {
-                            hostCard
+                // Passive Touch ID indicator (40pt) + shared status / password slot
+                VStack(spacing: 6) {
+                    touchIDIndicator
+                        .onTapGesture {
+                            if phase == .waiting || phase == .failed {
+                                startBiometricApproval()
+                            }
                         }
-                        if request.isVaultLocked {
-                            lockedNotice
+
+                    ZStack {
+                        if !showPasswordField {
+                            Text(statusTitle)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .contentTransition(.opacity)
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(with: .offset(y: -10))
+                                )
+                                .onTapGesture {
+                                    revealPasswordInput(initialCharacter: nil)
+                                }
+                        }
+
+                        if showPasswordField {
+                            passwordBox
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity
+                                            .combined(with: .offset(y: 12))
+                                            .combined(with: .scale(scale: 0.94))
+                                )
+                        }
+                    }
+                    .frame(width: 280, height: 36)
+                    .animation(
+                        VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
+                        value: showPasswordField
+                    )
+                    // Error overlays beneath the slot without pushing layout (§9.6 #3)
+                    .overlay(alignment: .bottom) {
+                        if let passwordError {
+                            Text(passwordError)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.primary)
+                                .offset(y: 20)
+                                .transition(.opacity)
+                        }
+                    }
+                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.2), value: passwordError)
+                }
+                .padding(.top, 20)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 20)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 18)
+            .frame(width: 400, height: 444)
+        }
+        .frame(width: 400, height: 444)
+        .scaleEffect(isClosing && !reduceMotion ? 0.96 : 1.0)
+        .opacity(isClosing ? 0 : 1)
+        .animation(
+            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.sshApprovalCloseDuration),
+            value: isClosing
+        )
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isPanelFocused)
+        .onKeyPress(phases: .down) { press in
+            handleKeyPress(press)
+        }
+        .onAppear {
+            isPanelFocused = true
+            startBiometricApproval()
+        }
+        .onDisappear {
+            authTask?.cancel()
+            clearTask?.cancel()
+        }
+    }
+
+    // MARK: - Card Rows (All 15pt per §7.14)
+
+    private var peerRow: some View {
+        HStack(alignment: .center, spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(white: 0.23), Color(white: 0.11)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 44, height: 44)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(request.peer.displayName)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let host = request.verifiedHostName, !host.isEmpty {
+                    Text("Connecting to \(host)")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text("Requesting SSH key")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    private var keyRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(request.itemName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            // Display full SHA256 fingerprint without truncation (§7.14)
+            Text(request.publicKeyFingerprint)
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
+
+    private var durationRow: some View {
+        HStack(spacing: 12) {
+            Text("Approval Duration")
+                .font(.system(size: 15))
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            Menu {
+                ForEach(SSHDurationChoice.allCases) { choice in
+                    Button {
+                        selectedDuration = choice
+                    } label: {
+                        if choice == selectedDuration {
+                            Label(choice.title, systemImage: "checkmark")
+                        } else {
+                            Text(choice.title)
                         }
                     }
                 }
-                .scrollIndicators(.hidden)
-
-                durationSection
-
-                if let authError {
-                    Text(authError)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(VaultTokens.Colors.weak)
-                        .lineLimit(2)
-                }
-
-                actionButtons
-            }
-            .padding(VaultTokens.Spacing.lg)
-            .frame(width: 400, height: 428)
-        }
-        .frame(width: 400, height: 428)
-    }
-
-    private var hasVerifiedHost: Bool {
-        let hasName = !(request.verifiedHostName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let hasFingerprint = !(request.verifiedHostKeyFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return hasName || hasFingerprint
-    }
-
-    private var headerSection: some View {
-        HStack(spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(
-                symbolName: "key.horizontal.fill",
-                accentColor: .accentColor,
-                size: 36
-            )
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("SSH Signing Request")
-                    .font(VaultTokens.Typography.headline)
-                Text("Verify client and key before signing")
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: VaultTokens.Spacing.xs)
-
-            TimelineView(.periodic(from: .now, by: 0.25)) { context in
-                let remaining = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
-                Text("\(remaining)s")
-                    .font(.system(.caption, design: .monospaced).weight(.semibold))
-                    .foregroundStyle(remaining <= 5 ? VaultTokens.Colors.expiring : .secondary)
-                    .padding(.horizontal, VaultTokens.Spacing.sm)
-                    .padding(.vertical, VaultTokens.Spacing.xxs)
-                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
-            }
-        }
-    }
-
-    private var peerCard: some View {
-        ConcentricRectangleCard(cornerRadius: 10, padding: VaultTokens.Spacing.md) {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Requesting App")
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    codeSigningBadge
-                }
-
-                Text(request.peer.displayName)
-                    .font(VaultTokens.Typography.headline)
-                    .lineLimit(1)
-
-                if let detail = peerMetadataLine {
-                    Text(detail)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-        }
-    }
-
-    private var codeSigningBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: request.peer.isCodeSigned ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                .font(.caption2)
-            Text(request.peer.isCodeSigned ? "Code Signed" : "Unsigned")
-                .font(.caption2.weight(.semibold))
-        }
-        .foregroundStyle(request.peer.isCodeSigned ? VaultTokens.Colors.strong : VaultTokens.Colors.expiring)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            (request.peer.isCodeSigned ? VaultTokens.Colors.strong : VaultTokens.Colors.expiring)
-                .opacity(0.14),
-            in: Capsule()
-        )
-    }
-
-    private var peerMetadataLine: String? {
-        var parts: [String] = ["PID \(request.peer.pid)"]
-        if let signingID = request.peer.signingIdentifier, !signingID.isEmpty {
-            parts.append(signingID)
-        } else if let path = request.peer.executablePath, !path.isEmpty {
-            parts.append(path)
-        }
-        return parts.joined(separator: " • ")
-    }
-
-    private var keyCard: some View {
-        ConcentricRectangleCard(cornerRadius: 10, padding: VaultTokens.Spacing.md) {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                Text("SSH Key")
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(request.itemName)
-                    .font(VaultTokens.Typography.headline)
-                    .lineLimit(1)
-
-                Text(request.publicKeyFingerprint)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-            }
-        }
-    }
-
-    private var hostCard: some View {
-        ConcentricRectangleCard(cornerRadius: 10, padding: VaultTokens.Spacing.md) {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                Text("Verified Host")
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-
-                if let hostName = request.verifiedHostName, !hostName.isEmpty {
-                    Text(hostName)
-                        .font(VaultTokens.Typography.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                }
-
-                if let hostFingerprint = request.verifiedHostKeyFingerprint, !hostFingerprint.isEmpty {
-                    Text(hostFingerprint)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-        }
-    }
-
-    private var lockedNotice: some View {
-        HStack(spacing: VaultTokens.Spacing.xs) {
-            Image(systemName: "lock.fill")
-                .font(.caption)
-            Text("Vault is currently locked. Approval requires fresh authentication.")
-                .font(VaultTokens.Typography.caption)
-        }
-        .foregroundStyle(VaultTokens.Colors.expiring)
-        .padding(.horizontal, VaultTokens.Spacing.sm)
-        .padding(.vertical, VaultTokens.Spacing.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(VaultTokens.Colors.expiring.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    private var durationSection: some View {
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-            Text("Approval Duration")
-                .font(VaultTokens.Typography.caption)
-                .foregroundStyle(.secondary)
-
-            Picker("Approval Duration", selection: $selectedDuration) {
-                ForEach(SSHDurationChoice.allCases) { choice in
-                    Text(choice.title).tag(choice)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-        }
-    }
-
-    private var actionButtons: some View {
-        HStack(spacing: VaultTokens.Spacing.sm) {
-            Button(role: .cancel) {
-                onDeny()
             } label: {
-                Text("Deny")
-                    .frame(maxWidth: .infinity)
+                HStack(spacing: 4) {
+                    Text(selectedDuration.title)
+                        .font(.system(size: 15))
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .keyboardShortcut(.cancelAction)
-            .disabled(isAuthenticating)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Approval Duration")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+    }
 
-            ProminentActionButton(
-                title: "Approve",
-                systemImage: "touchid",
-                isLoading: isAuthenticating,
-                fullWidth: true
-            ) {
-                authenticateAndApprove()
-            }
-            .keyboardShortcut(.defaultAction)
+    private var cardDivider: some View {
+        Divider()
+            .padding(.horizontal, 18)
+    }
+
+    // MARK: - Touch ID & Password Slot
+
+    private var statusTitle: String {
+        switch phase {
+        case .waiting:
+            return request.isVaultLocked
+                ? "Unlock & Approve with Touch ID"
+                : "Approve with Touch ID"
+        case .verifying:
+            return "Verifying…"
+        case .approved:
+            return "Approved"
+        case .failed:
+            return "Try Again"
         }
     }
 
-    private func authenticateAndApprove() {
-        guard !isAuthenticating else { return }
+    private var touchIDIndicator: some View {
+        ZStack {
+            Image(systemName: "touchid")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(Color.pink)
+                .opacity((phase == .verifying || phase == .approved) ? 0 : 1)
+                .scaleEffect((phase == .verifying || phase == .approved) && !reduceMotion ? 0.86 : 1)
+                .vaultShake(trigger: failCount)
+
+            if phase == .verifying {
+                ProgressView()
+                    .controlSize(.regular)
+                    .transition(.opacity)
+            }
+
+            if phase == .approved {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 36, weight: .light))
+                    .foregroundStyle(Color.accentColor)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
+            }
+        }
+        .frame(width: 44, height: 44)
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: phase)
+        .accessibilityLabel(statusTitle)
+    }
+
+    private var passwordBox: some View {
+        let placeholder = request.isVaultLocked ? "Master Password" : "Mac Login Password"
+
+        return HStack(spacing: 6) {
+            SecureField(placeholder, text: $passwordDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($isPasswordFocused)
+                .disabled(phase == .verifying || phase == .approved)
+                .onChange(of: passwordDraft) { _, newValue in
+                    if !newValue.isEmpty {
+                        passwordError = nil
+                    }
+                }
+                .onSubmit {
+                    submitPasswordFallback()
+                }
+                .onKeyPress(.escape) {
+                    if passwordDraft.isEmpty {
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+                            showPasswordField = false
+                        }
+                        isPanelFocused = true
+                        return .handled
+                    }
+                    return .ignored
+                }
+
+            Button {
+                submitPasswordFallback()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(passwordDraft.isEmpty ? VaultTokens.Colors.subtleFill : Color.accentColor)
+                    if phase == .verifying {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else if phase == .approved {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                    } else {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(passwordDraft.isEmpty ? Color.secondary : Color.white)
+                    }
+                }
+                .frame(width: 26, height: 26)
+            }
+            .buttonStyle(.plain)
+            .disabled(passwordDraft.isEmpty || phase == .verifying || phase == .approved)
+            .accessibilityLabel(request.isVaultLocked ? "Unlock and Approve" : "Approve")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(width: 280, height: 36)
+        .background(
+            VaultTokens.Colors.cardBackground.opacity(0.92),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isPasswordFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                    lineWidth: isPasswordFocused ? 1.5 : 0.5
+                )
+        }
+        .vaultShake(trigger: passwordFailCount)
+    }
+
+    // MARK: - Authentication & Transitions
+
+    private func startBiometricApproval() {
+        guard phase != .verifying && phase != .approved && !isClosing else { return }
         guard Date() < deadline else {
-            onDeny()
+            dismissWithAnimation { onDeny() }
             return
         }
 
-        isAuthenticating = true
-        authError = nil
-        let chosenDuration = selectedDuration.dto
+        authTask?.cancel()
         let reason = "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
 
-        Task { @MainActor in
-            defer { isAuthenticating = false }
+        authTask = Task { @MainActor in
+            phase = .verifying
             do {
-                try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                let externalizedContext = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                guard !Task.isCancelled else { return }
                 guard Date() < deadline else {
-                    onDeny()
+                    dismissWithAnimation { onDeny() }
                     return
                 }
-                onApprove(chosenDuration)
+                if request.isVaultLocked, let onUnlockWithBiometrics {
+                    try await onUnlockWithBiometrics(request.accountID, reason, externalizedContext)
+                }
+                guard !Task.isCancelled else { return }
+                completeApproval()
+            } catch let coreError as VaultCoreError {
+                guard !Task.isCancelled else { return }
+                switch coreError {
+                case .biometricCanceled:
+                    phase = .waiting
+                case .biometricUnavailable:
+                    phase = .waiting
+                    revealPasswordInput(initialCharacter: nil)
+                default:
+                    failCount &+= 1
+                    phase = .failed
+                }
             } catch {
-                authError = error.localizedDescription
+                guard !Task.isCancelled else { return }
+                failCount &+= 1
+                phase = .failed
             }
+        }
+    }
+
+    private func submitPasswordFallback() {
+        let enteredPassword = passwordDraft
+        guard !enteredPassword.isEmpty, phase != .verifying, phase != .approved else { return }
+        guard Date() < deadline else {
+            dismissWithAnimation { onDeny() }
+            return
+        }
+
+        authTask?.cancel()
+        let reason = "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
+
+        authTask = Task { @MainActor in
+            phase = .verifying
+            do {
+                if request.isVaultLocked {
+                    guard let onUnlockWithMasterPassword else {
+                        throw VaultCoreError.invalidCredentials
+                    }
+                    try await onUnlockWithMasterPassword(request.accountID, enteredPassword)
+                } else {
+                    _ = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                }
+                guard !Task.isCancelled else { return }
+                guard Date() < deadline else {
+                    dismissWithAnimation { onDeny() }
+                    return
+                }
+                completeApproval()
+            } catch {
+                guard !Task.isCancelled else { return }
+                phase = .waiting
+                passwordFailCount &+= 1
+                passwordError = request.isVaultLocked
+                    ? "Incorrect master password"
+                    : "Incorrect Mac login password"
+                clearTask?.cancel()
+                clearTask = Task { @MainActor in
+                    if !reduceMotion {
+                        try? await Task.sleep(for: .milliseconds(500))
+                    }
+                    guard !Task.isCancelled else { return }
+                    let err = passwordError
+                    passwordDraft = ""
+                    passwordError = err
+                    isPasswordFocused = true
+                }
+            }
+        }
+    }
+
+    private func completeApproval() {
+        onApprovalCommitted()
+        let chosen = selectedDuration.dto
+        phase = .approved
+        Task { @MainActor in
+            try? await Task.sleep(for: VaultMotion.sshApprovalDwellDuration)
+            dismissWithAnimation {
+                onApprove(chosen)
+            }
+        }
+    }
+
+    private func dismissWithAnimation(completion: @escaping () -> Void) {
+        guard !isClosing else { return }
+        isClosing = true
+        authTask?.cancel()
+        Task { @MainActor in
+            if !reduceMotion {
+                try? await Task.sleep(for: .milliseconds(260))
+            }
+            completion()
+        }
+    }
+
+    private func handleKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard phase != .approved, !isClosing else {
+            return .ignored
+        }
+        let disallowed: EventModifiers = [.command, .control, .option]
+        guard press.modifiers.intersection(disallowed).isEmpty else { return .ignored }
+        guard press.characters.count == 1,
+              let scalar = press.characters.unicodeScalars.first,
+              scalar != " ",
+              !CharacterSet.controlCharacters.contains(scalar),
+              !CharacterSet.newlines.contains(scalar) else {
+            return .ignored
+        }
+        if showPasswordField {
+            guard !isPasswordFocused else { return .ignored }
+            passwordDraft.append(press.characters)
+            isPasswordFocused = true
+            return .handled
+        }
+        // Cancel active Touch ID evaluation so typing reveals the password field immediately (§7.14).
+        authTask?.cancel()
+        phase = .waiting
+        revealPasswordInput(initialCharacter: press.characters)
+        return .handled
+    }
+
+    private func revealPasswordInput(initialCharacter: String?) {
+        if let initialCharacter, !initialCharacter.isEmpty {
+            passwordDraft.append(initialCharacter)
+        }
+        withAnimation(VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion)) {
+            showPasswordField = true
+        }
+        Task { @MainActor in
+            isPasswordFocused = true
         }
     }
 }

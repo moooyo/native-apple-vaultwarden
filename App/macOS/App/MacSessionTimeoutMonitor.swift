@@ -185,7 +185,7 @@ final class MacSessionTimeoutMonitor {
 
     private func handleSystemEvent(_ event: AutoLockSystemEvent) {
         guard case .unlocked(let account) = sessionModel.phase else { return }
-        guard settingsModel.shouldTriggerTimeout(for: event) else { return }
+        guard settingsModel.shouldLock(for: event) else { return }
         triggerTimeoutAction(for: account.id)
     }
 

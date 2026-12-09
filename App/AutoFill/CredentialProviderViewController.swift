@@ -220,7 +220,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 if trimmed.isEmpty {
                     list = try await reader.candidates(forDomain: currentDomain, kind: currentKindFilter)
                 } else {
-                    list = try await reader.searchCandidates(query: trimmed, limit: 100)
+                    let allMatches = try await reader.searchCandidates(query: trimmed, limit: 100)
+                    if let currentKindFilter {
+                        list = allMatches.filter { $0.kind == currentKindFilter }
+                    } else if currentPasskeyRequest == nil {
+                        // In credential-list mode without a passkey assertion request, only password/TOTP logins can be returned (§5.12).
+                        list = allMatches.filter { $0.kind != .passkey }
+                    } else {
+                        list = allMatches
+                    }
                 }
                 presentPicker(candidates: list, status: nil)
             } catch {

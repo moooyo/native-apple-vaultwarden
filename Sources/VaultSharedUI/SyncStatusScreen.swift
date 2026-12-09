@@ -107,7 +107,9 @@ public struct SyncStatusScreen: View {
                         }
                     } label: {
                         Text("Full Sync", bundle: .module)
+                            #if !os(macOS)
                             .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                            #endif
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)

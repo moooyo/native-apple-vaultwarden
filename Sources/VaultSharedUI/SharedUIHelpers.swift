@@ -26,7 +26,7 @@ enum VaultSharedStrings: Sendable {
 
 // MARK: - Domain Presentation Extensions
 
-extension CipherType {
+public extension CipherType {
     var symbolName: String {
         switch self {
         case .login:
@@ -479,7 +479,13 @@ extension AutoLockPolicy {
         case .immediately:
             return Text("Immediately", bundle: .module)
         case .minutes(let mins):
-            return Text("\(mins) minutes", bundle: .module)
+            if mins == 1 {
+                return Text("1 minute", bundle: .module)
+            } else if mins == 60 {
+                return Text("1 hour", bundle: .module)
+            } else {
+                return Text("\(mins) minutes", bundle: .module)
+            }
         case .onSystemIdle(let mins):
             return Text("On system idle (\(mins) min)", bundle: .module)
         case .onSleep:
@@ -582,8 +588,20 @@ struct StatusPillBadge: View {
 }
 
 /// Tap-to-copy row displaying a labeled value, optional secret reveal toggle, and 1.6s `InlineCopyBadge`.
+/// On macOS: hover/focus highlights the row, reveals secrets in-place with a 40pt trailing fade for
+/// clipped long passwords, and presents `LargeTypePasswordPopover` after 0.45s without resizing the row.
 struct CopyableFieldRow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCopied = false
+    @State private var copyTrigger = 0
+    @State private var isHovering = false
+    @State private var isTruncated = false
+    @State private var showLargeType = false
+    @State private var hoverDelayTask: Task<Void, Never>?
+
+    #if os(macOS)
+    @FocusState private var isRowFocused: Bool
+    #endif
 
     let label: Text
     let value: String
@@ -611,10 +629,141 @@ struct CopyableFieldRow: View {
         self.onToggleReveal = onToggleReveal
     }
 
+    private var isActiveHighlight: Bool {
+        #if os(macOS)
+        return isHovering || isRowFocused
+        #else
+        return false
+        #endif
+    }
+
+    private var effectiveRevealed: Bool {
+        #if os(macOS)
+        return isRevealed || (isSecret && isActiveHighlight)
+        #else
+        return isRevealed
+        #endif
+    }
+
     var body: some View {
+        #if os(macOS)
+        macRowBody
+        #else
+        iosRowBody
+        #endif
+    }
+
+    #if os(macOS)
+    private var macRowBody: some View {
+        HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+            label
+                .font(VaultTokens.Typography.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(width: 88, alignment: .leading)
+
+            Group {
+                if isSecret {
+                    FadingLongSecretText(
+                        value,
+                        font: VaultTokens.Typography.monospacedSecret,
+                        isRevealed: effectiveRevealed,
+                        onTruncationChanged: { truncated in
+                            isTruncated = truncated
+                            if !truncated {
+                                showLargeType = false
+                            }
+                        }
+                    )
+                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: effectiveRevealed)
+                    .popover(isPresented: $showLargeType, arrowEdge: .bottom) {
+                        LargeTypePasswordPopover(secret: value)
+                    }
+                } else {
+                    Text(value)
+                        .font(monospaced ? VaultTokens.Typography.monospacedSecret : VaultTokens.Typography.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .frame(minHeight: 38)
+        .background(
+            isActiveHighlight ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .contentShape(Rectangle())
+        .focusable()
+        .focused($isRowFocused)
+        .onKeyPress(.return) {
+            triggerCopy()
+            return .handled
+        }
+        .onKeyPress(.space) {
+            triggerCopy()
+            return .handled
+        }
+        .onTapGesture {
+            triggerCopy()
+        }
+        .onHover { hovering in
+            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.16)) {
+                isHovering = hovering
+            }
+            hoverDelayTask?.cancel()
+            if hovering && isSecret {
+                hoverDelayTask = Task {
+                    try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
+                    guard !Task.isCancelled else { return }
+                    if isActiveHighlight && isTruncated {
+                        showLargeType = true
+                    }
+                }
+            } else if !isRowFocused {
+                showLargeType = false
+            }
+        }
+        .onChange(of: isRowFocused) { _, focused in
+            hoverDelayTask?.cancel()
+            if focused && isSecret {
+                // On keyboard focus, reveal large-type popover immediately when truncated (§7.4).
+                hoverDelayTask = Task {
+                    try? await Task.sleep(for: .milliseconds(80))
+                    guard !Task.isCancelled else { return }
+                    if isRowFocused && isTruncated {
+                        showLargeType = true
+                    }
+                }
+            } else if !isHovering {
+                showLargeType = false
+            }
+        }
+        .onDisappear {
+            hoverDelayTask?.cancel()
+            showLargeType = false
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(Text("Click to copy", bundle: .module))
+    }
+
+    private func triggerCopy() {
+        onCopy()
+        copyTrigger &+= 1
+        isCopied = true
+    }
+    #endif
+
+    private var iosRowBody: some View {
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Button {
                 onCopy()
+                copyTrigger &+= 1
                 isCopied = true
             } label: {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
@@ -642,7 +791,7 @@ struct CopyableFieldRow: View {
             .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             .accessibilityHint(Text("Tap to copy", bundle: .module))
 
-            InlineCopyBadge(isPresented: $isCopied)
+            InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
 
             if isSecret, let onToggleReveal {
                 Button(action: onToggleReveal) {
@@ -661,21 +810,7 @@ struct CopyableFieldRow: View {
                         : Text("Reveal secret", bundle: .module)
                 )
             }
-
-            Button {
-                onCopy()
-                isCopied = true
-            } label: {
-                Image(systemName: "doc.on.doc")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(
-                        minWidth: VaultTokens.Spacing.minTouchTarget,
-                        minHeight: VaultTokens.Spacing.minTouchTarget
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text("Copy", bundle: .module))
         }
+        .vaultHaptic(.lightImpact, trigger: copyTrigger)
     }
 }

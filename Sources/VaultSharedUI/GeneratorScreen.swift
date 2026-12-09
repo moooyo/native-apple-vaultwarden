@@ -1,14 +1,17 @@
 import SwiftUI
 import VaultCoreAPI
-import VaultProtocol
 import VaultDesignSystem
 import VaultGenerators
+import VaultProtocol
 import VaultViewModels
 
-/// Password, passphrase, and username generator workspace with live monospaced output,
-/// 4-segment `PasswordStrengthStyle` meter, copy-and-record, and encrypted local history.
+/// Password, passphrase, and username generator workspace aligned with the 2026-12-09 handoff:
+/// - Fixed-height output card across all 3 modes so options below never jump (§9.6 #10).
+/// - Live editable username base email / domain preserving the random suffix (§5.9, §7.7).
+/// - Collapsible right-hand encrypted History inspector on macOS; sheet & card on mobile.
 public struct GeneratorScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let viewModel: GeneratorViewModel
     private let accountID: String
@@ -17,6 +20,13 @@ public struct GeneratorScreen: View {
     @State private var showCopiedBadge = false
     @State private var copiedHistoryID: UUID?
     @State private var showClearHistoryConfirmation = false
+    @State private var showHistoryInspector = true
+    @State private var showHistorySheet = false
+    @State private var copyTrigger = 0
+    @State private var modeSwitchTrigger = 0
+    #if !os(macOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     public init(
         viewModel: GeneratorViewModel,
@@ -31,32 +41,69 @@ public struct GeneratorScreen: View {
     public var body: some View {
         @Bindable var viewModel = viewModel
 
-        ScrollView {
-            VStack(spacing: VaultTokens.Spacing.lg) {
-                Picker(selection: $viewModel.mode) {
-                    ForEach(GeneratorMode.allCases, id: \.self) { mode in
-                        mode.labelText.tag(mode)
-                    }
-                } label: {
-                    Text("Generator Mode", bundle: .module)
+        Group {
+            #if os(macOS)
+            HStack(spacing: 0) {
+                generatorMainScroll(viewModel: viewModel, includeInlineHistory: false)
+
+                if showHistoryInspector {
+                    Divider()
+                    macHistoryPane(viewModel: viewModel)
+                        .frame(width: 280)
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
                 }
-                .pickerStyle(.segmented)
-
-                outputCard(viewModel: viewModel)
-
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
-                }
-
-                optionsCard(viewModel: viewModel)
-                historyCard(viewModel: viewModel)
             }
-            .frame(maxWidth: 560)
-            .frame(maxWidth: .infinity)
-            .padding(VaultTokens.Spacing.lg)
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: showHistoryInspector)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showHistoryInspector.toggle()
+                    } label: {
+                        Label {
+                            Text("History", bundle: .module)
+                        } icon: {
+                            Image(systemName: "clock.arrow.circlepath")
+                        }
+                    }
+                    .help(Text("Toggle History", bundle: .module))
+                }
+            }
+            #else
+            generatorMainScroll(viewModel: viewModel, includeInlineHistory: true)
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            showHistorySheet = true
+                        } label: {
+                            Label {
+                                Text("History", bundle: .module)
+                            } icon: {
+                                Image(systemName: "clock.arrow.circlepath")
+                            }
+                        }
+                        .accessibilityLabel(Text("History", bundle: .module))
+                        .popover(isPresented: Binding(
+                            get: { showHistorySheet && horizontalSizeClass == .regular },
+                            set: { showHistorySheet = $0 }
+                        )) {
+                            mobileHistorySheet(viewModel: viewModel)
+                                .frame(minWidth: 340, minHeight: 360)
+                        }
+                    }
+                }
+                .sheet(isPresented: Binding(
+                    get: { showHistorySheet && horizontalSizeClass != .regular },
+                    set: { showHistorySheet = $0 }
+                )) {
+                    mobileHistorySheet(viewModel: viewModel)
+                        .presentationDetents([.medium, .large])
+                }
+            #endif
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(Text("Generator", bundle: .module))
+        .vaultHaptic(.lightImpact, trigger: copyTrigger)
+        .vaultHaptic(.selection, trigger: modeSwitchTrigger)
         .task(id: accountID) {
             if viewModel.generatedValue.isEmpty {
                 viewModel.generate()
@@ -64,6 +111,7 @@ public struct GeneratorScreen: View {
             await viewModel.loadHistory(accountID: accountID)
         }
         .onChange(of: viewModel.mode) { _, _ in
+            modeSwitchTrigger &+= 1
             viewModel.generate()
         }
         .onChange(of: viewModel.passwordOptions) { _, _ in
@@ -75,6 +123,37 @@ public struct GeneratorScreen: View {
             if viewModel.mode == .passphrase {
                 viewModel.generate()
             }
+        }
+        .onChange(of: viewModel.usernameStrategy) { _, _ in
+            if viewModel.mode == .username {
+                viewModel.generate()
+            }
+        }
+        .onChange(of: viewModel.usernameRandomLength) { _, _ in
+            if viewModel.mode == .username {
+                viewModel.generate()
+            }
+        }
+        .onChange(of: viewModel.usernameCapitalize) { _, _ in
+            if viewModel.mode == .username {
+                viewModel.generate()
+            }
+        }
+        .onChange(of: viewModel.usernameIncludeNumber) { _, _ in
+            if viewModel.mode == .username {
+                viewModel.generate()
+            }
+        }
+        .onChange(of: viewModel.usernameDigitCount) { _, _ in
+            if viewModel.mode == .username {
+                viewModel.generate()
+            }
+        }
+        .onChange(of: viewModel.usernameBaseEmail) { _, _ in
+            viewModel.refreshUsernamePreservingRandomPart()
+        }
+        .onChange(of: viewModel.usernameCatchAllDomain) { _, _ in
+            viewModel.refreshUsernamePreservingRandomPart()
         }
         .alert(
             Text("Clear Generator History?", bundle: .module),
@@ -96,39 +175,104 @@ public struct GeneratorScreen: View {
         }
     }
 
-    // MARK: - Output Card
+    private func generatorMainScroll(
+        viewModel: GeneratorViewModel,
+        includeInlineHistory: Bool
+    ) -> some View {
+        @Bindable var viewModel = viewModel
+
+        return ScrollView {
+            VStack(spacing: VaultTokens.Spacing.lg) {
+                Picker(selection: $viewModel.mode) {
+                    ForEach(GeneratorMode.allCases, id: \.self) { mode in
+                        mode.labelText.tag(mode)
+                    }
+                } label: {
+                    Text("Generator Mode", bundle: .module)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                outputCard(viewModel: viewModel)
+
+                if let error = viewModel.errorMessage {
+                    ErrorBannerView(message: error)
+                }
+
+                optionsCard(viewModel: viewModel)
+
+                if includeInlineHistory {
+                    historyCard(viewModel: viewModel)
+                }
+            }
+            .frame(maxWidth: 560)
+            .frame(maxWidth: .infinity)
+            .padding(VaultTokens.Spacing.lg)
+        }
+    }
+
+    // MARK: - Output Card (Fixed Height Invariant §9.6 #10)
 
     private func outputCard(viewModel: GeneratorViewModel) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
                     Group {
                         if viewModel.mode == .username {
                             Text(viewModel.generatedValue.isEmpty ? "—" : viewModel.generatedValue)
                                 .font(VaultTokens.Typography.monospacedCode)
                                 .foregroundStyle(.primary)
+                                .lineLimit(3)
+                                .minimumScaleFactor(0.75)
                                 .textSelection(.enabled)
                         } else {
                             ColoredSecretText(
                                 viewModel.generatedValue,
                                 font: VaultTokens.Typography.monospacedCode,
-                                isRevealed: true
+                                isRevealed: true,
+                                lineLimit: 3
                             )
+                            .minimumScaleFactor(0.75)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentTransition(.opacity)
 
-                    InlineCopyBadge(isPresented: $showCopiedBadge)
+                    InlineCopyBadge(isPresented: $showCopiedBadge, trigger: copyTrigger)
                 }
+                .frame(height: 76)
 
-                if viewModel.mode != .username {
-                    strengthBar(
-                        style: PasswordStrengthStyle(score: viewModel.strengthLevel.rawValue),
-                        entropyBits: viewModel.entropyBits
-                    )
+                // Reserve identical height for strength meter across all 3 modes (§9.6 #10)
+                Group {
+                    if viewModel.mode != .username {
+                        strengthBar(
+                            style: PasswordStrengthStyle(score: viewModel.strengthLevel.rawValue),
+                            entropyBits: viewModel.entropyBits
+                        )
+                    } else {
+                        Color.clear
+                    }
                 }
+                .frame(height: 28)
 
                 HStack(spacing: VaultTokens.Spacing.sm) {
+                    Button {
+                        withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
+                            _ = viewModel.generate()
+                        }
+                    } label: {
+                        Label {
+                            Text("Regenerate", bundle: .module)
+                        } icon: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        #if !os(macOS)
+                        .frame(maxWidth: .infinity, minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                        #endif
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+
                     ProminentActionButton(
                         "Copy",
                         bundle: .module,
@@ -137,19 +281,6 @@ public struct GeneratorScreen: View {
                         copyGeneratedValue()
                     }
                     .disabled(viewModel.generatedValue.isEmpty)
-
-                    Button {
-                        viewModel.generate()
-                    } label: {
-                        Label {
-                            Text("Regenerate", bundle: .module)
-                        } icon: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
                 }
             }
         }
@@ -164,6 +295,7 @@ public struct GeneratorScreen: View {
                         .frame(height: 5)
                 }
             }
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24), value: style.segmentCount)
 
             HStack {
                 style.labelText
@@ -375,7 +507,57 @@ public struct GeneratorScreen: View {
         }
     }
 
-    // MARK: - Encrypted History Card
+    // MARK: - Encrypted History (macOS Right Pane & Mobile Card)
+
+    #if os(macOS)
+    private func macHistoryPane(viewModel: GeneratorViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("History", bundle: .module)
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if !viewModel.history.isEmpty {
+                    Button(role: .destructive) {
+                        showClearHistoryConfirmation = true
+                    } label: {
+                        Text("Clear", bundle: .module)
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if viewModel.isLoadingHistory {
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 24)
+                    } else if viewModel.history.isEmpty {
+                        Text("Generated values you copy appear here in local encrypted storage.", bundle: .module)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(14)
+                    } else {
+                        ForEach(viewModel.history) { item in
+                            historyRow(item: item)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                            Divider()
+                                .padding(.leading, 12)
+                        }
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+        .background(VaultTokens.Colors.groupedBackground)
+    }
+    #endif
 
     private func historyCard(viewModel: GeneratorViewModel) -> some View {
         ConcentricRectangleCard {
@@ -410,40 +592,105 @@ public struct GeneratorScreen: View {
                         if index > 0 {
                             Divider()
                         }
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            Button {
-                                platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
-                                copiedHistoryID = item.id
-                            } label: {
-                                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                                    Text(item.value)
-                                        .font(VaultTokens.Typography.monospacedSecret)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .privacySensitive()
+                        historyRow(item: item)
+                    }
+                }
+            }
+        }
+    }
 
-                                    Text(item.createdAt, format: .dateTime.month().day().hour().minute())
-                                        .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            InlineCopyBadge(
-                                isPresented: Binding(
-                                    get: { copiedHistoryID == item.id },
-                                    set: { presented in
-                                        if !presented && copiedHistoryID == item.id {
-                                            copiedHistoryID = nil
-                                        }
-                                    }
-                                )
-                            )
+    #if !os(macOS)
+    private func mobileHistorySheet(viewModel: GeneratorViewModel) -> some View {
+        NavigationStack {
+            List {
+                if viewModel.history.isEmpty {
+                    ContentUnavailableView {
+                        Label {
+                            Text("History", bundle: .module)
+                        } icon: {
+                            Image(systemName: "clock.arrow.circlepath")
+                        }
+                    } description: {
+                        Text("Generated values you copy appear here in local encrypted storage.", bundle: .module)
+                    }
+                } else {
+                    ForEach(viewModel.history) { item in
+                        historyRow(item: item)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(Text("History", bundle: .module))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !viewModel.history.isEmpty {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(role: .destructive) {
+                            showClearHistoryConfirmation = true
+                        } label: {
+                            Text("Clear", bundle: .module)
                         }
                     }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        showHistorySheet = false
+                    } label: {
+                        Text("Done", bundle: .module)
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    private func historyRow(item: GeneratorHistoryItem) -> some View {
+        HStack(spacing: VaultTokens.Spacing.sm) {
+            Button {
+                platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
+                copyTrigger &+= 1
+                copiedHistoryID = item.id
+            } label: {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                    Text(item.value)
+                        .font(VaultTokens.Typography.monospacedSecret)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .privacySensitive()
+
+                    Text(item.createdAt, format: .relative(presentation: .named))
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if copiedHistoryID == item.id {
+                InlineCopyBadge(
+                    isPresented: Binding(
+                        get: { copiedHistoryID == item.id },
+                        set: { presented in
+                            if !presented && copiedHistoryID == item.id {
+                                copiedHistoryID = nil
+                            }
+                        }
+                    ),
+                    trigger: copyTrigger
+                )
+            } else {
+                Button {
+                    platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
+                    copyTrigger &+= 1
+                    copiedHistoryID = item.id
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text("Copy", bundle: .module))
             }
         }
     }
@@ -454,6 +701,7 @@ public struct GeneratorScreen: View {
         let value = viewModel.generatedValue
         guard !value.isEmpty else { return }
         platformBridge.copySecret(value, lifetime: clipboardLifetime)
+        copyTrigger &+= 1
         showCopiedBadge = true
         Task {
             await viewModel.recordCurrentSecret(accountID: accountID)

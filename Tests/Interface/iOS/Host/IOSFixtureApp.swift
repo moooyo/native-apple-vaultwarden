@@ -303,7 +303,7 @@ private struct IOSAutoFillPreviewHost: View {
         AutoFillPickerView(
             requestingDomain: "github.com",
             candidates: filteredCandidates,
-            statusMessage: selectedTitle.map { "Selected \($0)" } ?? "Face ID ready · Offline vault index",
+            statusMessage: selectedTitle.map { "Selected \($0)" },
             onSearch: { newValue in
                 query = newValue
             },
@@ -341,11 +341,9 @@ private struct IOSFixtureSessionRouterView: View {
                 }
 
             case .locked(let account):
-                IOSFixtureCenteredAuthContainer(maxWidth: horizontalSizeClass == .regular ? 400 : .infinity) {
-                    IOSFixtureUnlockHostView(core: root.core, account: account) {
-                        Task {
-                            await root.sessionModel.signOut(accountID: account.id)
-                        }
+                IOSFixtureUnlockHostView(core: root.core, account: account) {
+                    Task {
+                        await root.sessionModel.signOut(accountID: account.id)
                     }
                 }
                 .id(account.id)
@@ -1013,17 +1011,19 @@ private struct IOSFixtureSearchTab: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    IOSFixtureTypeFilterStrip(
-                        selectedType: $searchModel.typeFilter,
-                        favoritesOnly: $searchModel.favoritesOnly
-                    )
-                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                    .listRowBackground(Color.clear)
-                }
+            let trimmedQuery = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                let trimmedQuery = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            List {
+                if trimmedQuery.isEmpty {
+                    Section {
+                        IOSFixtureTypeFilterStrip(
+                            selectedType: $searchModel.typeFilter,
+                            favoritesOnly: $searchModel.favoritesOnly
+                        )
+                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                        .listRowBackground(Color.clear)
+                    }
+                }
 
                 if trimmedQuery.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly {
                     ContentUnavailableView(
@@ -1039,7 +1039,8 @@ private struct IOSFixtureSearchTab: View {
                     ContentUnavailableView.search(text: searchModel.searchQuery)
                         .listRowBackground(Color.clear)
                 } else {
-                    Section("\(searchModel.summaries.count) Results") {
+                    let count = searchModel.summaries.count
+                    Section(count == 1 ? "1 Result" : "\(count) Results") {
                         ForEach(searchModel.summaries) { summary in
                             NavigationLink(value: summary.id) {
                                 VaultItemRow(summary: summary)

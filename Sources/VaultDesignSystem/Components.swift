@@ -71,6 +71,9 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
         case .opaqueMaterial:
             content
                 .background(VaultTokens.Colors.cardBackground, in: shape)
+                .overlay {
+                    shape.strokeBorder(VaultTokens.Colors.separator, lineWidth: 1)
+                }
                 .clipShape(shape)
                 .shadow(color: Color.black.opacity(0.10), radius: 12, y: 4)
         case .highContrastOpaque:
@@ -101,6 +104,9 @@ public extension GlassScrim where S == RoundedRectangle {
 
 /// Opaque, high-contrast primary action button for content-layer workflows.
 public struct ProminentActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     private let title: Text
     private let systemImage: String?
     private let isLoading: Bool
@@ -137,8 +143,13 @@ public struct ProminentActionButton: View {
     }
 
     public var body: some View {
+        let fg = VaultTokens.Colors.onAccentForeground(
+            colorScheme: colorScheme,
+            contrast: colorSchemeContrast
+        )
+
         Button(action: action) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
+            let label = HStack(spacing: VaultTokens.Spacing.sm) {
                 if isLoading {
                     ProgressView()
                         .controlSize(.small)
@@ -149,8 +160,17 @@ public struct ProminentActionButton: View {
                     .fontWeight(.semibold)
             }
             .frame(maxWidth: fullWidth ? .infinity : nil)
-            #if !os(macOS)
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+
+            #if os(macOS)
+            if colorScheme == .dark && colorSchemeContrast == .increased {
+                label.foregroundStyle(Color.black)
+            } else {
+                label
+            }
+            #else
+            label
+                .foregroundStyle(fg)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
             #endif
         }
         .buttonStyle(.borderedProminent)
@@ -218,7 +238,29 @@ public struct OTPCountdownBar: View {
         let fillColor = expiring ? VaultTokens.Colors.expiring : normalColor
         let wholeSeconds = Int(ceil(max(0, effective)))
 
-        return GeometryReader { proxy in
+        return OTPAnimatedBarTrack(
+            fraction: fraction,
+            fillColor: fillColor,
+            reduceMotion: reduceMotion
+        )
+        .frame(height: Self.barHeight)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Time remaining", bundle: .module))
+        .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
+    }
+}
+
+/// Internal progress track that animates smoothly downward and snaps instantaneously on period reset.
+private struct OTPAnimatedBarTrack: View {
+    let fraction: Double
+    let fillColor: Color
+    let reduceMotion: Bool
+
+    @State private var lastFraction: Double = 1
+
+    var body: some View {
+        let isResetting = fraction > lastFraction + 0.1
+        GeometryReader { proxy in
             let width = max(0, proxy.size.width * fraction)
             ZStack(alignment: .leading) {
                 Capsule()
@@ -226,13 +268,15 @@ public struct OTPCountdownBar: View {
                 Capsule()
                     .fill(fillColor)
                     .frame(width: width)
-                    .animation(VaultMotion.countdownStep(reduceMotion: reduceMotion), value: fraction)
+                    .animation(
+                        isResetting ? nil : VaultMotion.countdownStep(reduceMotion: reduceMotion),
+                        value: fraction
+                    )
             }
         }
-        .frame(height: Self.barHeight)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Time remaining", bundle: .module))
-        .accessibilityValue(Text("\(wholeSeconds) seconds remaining", bundle: .module))
+        .onChange(of: fraction) { _, newValue in
+            lastFraction = newValue
+        }
     }
 }
 
@@ -318,13 +362,16 @@ public struct InlineCopyBadge: View {
 
     @Binding private var isPresented: Bool
     private let duration: Duration
+    private let trigger: Int
 
     public init(
         isPresented: Binding<Bool>,
-        duration: Duration = VaultMotion.copyBadgeDuration
+        duration: Duration = VaultMotion.copyBadgeDuration,
+        trigger: Int = 0
     ) {
         self._isPresented = isPresented
         self.duration = duration
+        self.trigger = trigger
     }
 
     public var body: some View {
@@ -333,6 +380,11 @@ public struct InlineCopyBadge: View {
                 HStack(spacing: VaultTokens.Spacing.xxs) {
                     Image(systemName: "checkmark")
                         .font(.caption.weight(.bold))
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.35).combined(with: .opacity)
+                        )
                     Text("Copied", bundle: .module)
                         .font(.caption.weight(.semibold))
                 }
@@ -344,12 +396,19 @@ public struct InlineCopyBadge: View {
                 .accessibilityElement(children: .combine)
             }
         }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: isPresented)
-        .task(id: isPresented) {
+        .animation(
+            isPresented
+                ? VaultMotion.snappy(reduceMotion: reduceMotion)
+                : VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24),
+            value: isPresented
+        )
+        .task(id: "\(isPresented)-\(trigger)") {
             guard isPresented else { return }
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
-            isPresented = false
+            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+                isPresented = false
+            }
         }
     }
 }
@@ -359,7 +418,9 @@ public struct InlineCopyBadge: View {
 /// Interactive verification code field with grouped monospaced digits,
 /// 3 pt countdown bar, and inline 1.6s copy receipt.
 public struct VerificationCodeField: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isCopied = false
+    @State private var copyCount = 0
 
     private let code: String
     private let secondsRemaining: TimeInterval
@@ -384,6 +445,7 @@ public struct VerificationCodeField: View {
     public var body: some View {
         let formatted = OTPRingMath.formattedCode(code)
         let expiring = OTPRingMath.isExpiring(secondsRemaining: secondsRemaining)
+        let wholeSeconds = max(0, Int(ceil(secondsRemaining)))
 
         let fieldContent = VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
             HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
@@ -397,19 +459,31 @@ public struct VerificationCodeField: View {
 
                 Spacer(minLength: VaultTokens.Spacing.sm)
 
-                InlineCopyBadge(isPresented: $isCopied)
+                InlineCopyBadge(isPresented: $isCopied, trigger: copyCount)
 
+                if expiring {
+                    Text("\(wholeSeconds)s")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(VaultTokens.Colors.expiring)
+                        .contentTransition(reduceMotion ? .identity : .numericText(countsDown: true))
+                        .accessibilityHidden(true)
+                }
+
+                #if !os(macOS)
                 if onCopy != nil {
                     Image(systemName: "doc.on.doc")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }
+                #endif
             }
 
             OTPCountdownBar(secondsRemaining: secondsRemaining, period: period)
         }
         .contentShape(Rectangle())
+        .vaultHaptic(.lightImpact, trigger: copyCount)
 
         if onCopy != nil {
             Button(action: triggerCopy) {
@@ -425,6 +499,7 @@ public struct VerificationCodeField: View {
     private func triggerCopy() {
         guard let onCopy else { return }
         onCopy()
+        copyCount &+= 1
         isCopied = true
     }
 }

@@ -51,11 +51,24 @@ public enum VaultTokens: Sendable {
         max(compactRadius, outer - max(0, inset))
     }
 
-    /// Dynamic-Type-scaling typography roles.
+    /// Dynamic-Type-scaling typography roles aligned with platform HIG scales
+    /// (macOS uses 13pt body/sidebar, 11pt captions, 15pt toolbar title, 22pt detail heading).
     public enum Typography: Sendable {
         public static let largeTitle: Font = .largeTitle.weight(.bold)
-        public static let title: Font = .title2.weight(.bold)
-        public static let sectionTitle: Font = .title3.weight(.semibold)
+        public static var title: Font {
+            #if os(macOS)
+            .system(size: 22, weight: .bold)
+            #else
+            .title2.weight(.bold)
+            #endif
+        }
+        public static var sectionTitle: Font {
+            #if os(macOS)
+            .system(size: 15, weight: .semibold)
+            #else
+            .title3.weight(.semibold)
+            #endif
+        }
         public static let headline: Font = .headline
         public static let body: Font = .body
         public static let subheadline: Font = .subheadline
@@ -74,11 +87,23 @@ public enum VaultTokens: Sendable {
         public static let good: Color = .blue
         public static let strong: Color = .green
         public static let expiring: Color = .orange
+        /// Fixed system orange for Pinned stars and Pinned sidebar item.
+        public static let pinned: Color = .orange
 
         // MARK: Secret character classes
         public static let secretLetter: Color = .primary
         public static let secretDigit: Color = .indigo
         public static let secretSymbol: Color = .pink
+
+        // MARK: High-contrast foreground on accent fill
+        /// Returns black text over accent fills in dark high-contrast mode (9.76:1),
+        /// and white otherwise.
+        public static func onAccentForeground(
+            colorScheme: ColorScheme,
+            contrast: ColorSchemeContrast
+        ) -> Color {
+            (colorScheme == .dark && contrast == .increased) ? .black : .white
+        }
 
         // MARK: Adaptive surfaces
         public static var cardBackground: Color {
@@ -113,6 +138,20 @@ public enum VaultTokens: Sendable {
             #endif
         }
 
+        public static var placeholderText: Color {
+            #if os(macOS)
+            Color(nsColor: .placeholderTextColor)
+            #else
+            Color(uiColor: .placeholderText)
+            #endif
+        }
+
+        #if os(macOS)
+        public static var selectedContentBackground: Color {
+            Color(nsColor: .selectedContentBackgroundColor)
+        }
+        #endif
+
         public static var highContrastBorder: Color {
             Color.primary.opacity(0.45)
         }
@@ -130,6 +169,8 @@ public enum VaultDesignStrings: Sendable {
     public static let hideSecretKey = "Hide secret"
     public static let verificationCodeKey = "Verification code"
     public static let timeRemainingKey = "Time remaining"
+    public static let undoKey = "Undo"
+    public static let dismissKey = "Dismiss"
 
     /// Resolves a design-system localization key from `Bundle.module`.
     public static func localized(

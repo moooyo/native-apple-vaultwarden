@@ -5,15 +5,26 @@ import VaultProtocol
 import VaultTransfer
 import VaultViewModels
 
+/// Active pane in `TransferScreen`.
+public enum TransferWorkspaceMode: String, CaseIterable, Sendable, Equatable, Hashable {
+    case importVault
+    case exportVault
+}
+
 /// Vault import and master-password-gated export screen supporting all 6 import formats
-/// and explicit cleartext & exclusion disclosures before writing export files.
+/// and explicit cleartext & exclusion disclosures before writing export files (§5.16, §7.10).
 public struct TransferScreen: View {
     @Environment(\.platformBridge) private var platformBridge
 
     private let viewModel: TransferViewModel
     private let accountID: String
     private let folders: [FolderSummary]
+    private let lockedMode: TransferWorkspaceMode?
+    private let accountEmail: String?
+    private let itemCount: Int?
 
+    @State private var selectedMode: TransferWorkspaceMode
+    @State private var confirmExportPassword: String = ""
     @State private var lastExportSaved: Bool?
     @State private var lastPickedFileName: String?
     @State private var fileOperationError: String?
@@ -21,28 +32,67 @@ public struct TransferScreen: View {
     public init(
         viewModel: TransferViewModel,
         accountID: String,
-        folders: [FolderSummary]
+        folders: [FolderSummary],
+        lockedMode: TransferWorkspaceMode? = nil,
+        accountEmail: String? = nil,
+        itemCount: Int? = nil
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.folders = folders
+        self.lockedMode = lockedMode
+        self.accountEmail = accountEmail
+        self.itemCount = itemCount
+        self._selectedMode = State(initialValue: lockedMode ?? .importVault)
+    }
+
+    private var activeMode: TransferWorkspaceMode {
+        lockedMode ?? selectedMode
     }
 
     public var body: some View {
         @Bindable var viewModel = viewModel
 
         Form {
+            if lockedMode == nil {
+                Section {
+                    Picker(selection: $selectedMode) {
+                        Text("Import", bundle: .module).tag(TransferWorkspaceMode.importVault)
+                        Text("Export", bundle: .module).tag(TransferWorkspaceMode.exportVault)
+                    } label: {
+                        Text("Transfer Mode", bundle: .module)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+            }
+
             if let error = fileOperationError ?? viewModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error)
                 }
             }
 
-            importSection(viewModel: viewModel)
-            exportSection(viewModel: viewModel)
+            switch activeMode {
+            case .importVault:
+                importSection(viewModel: viewModel)
+            case .exportVault:
+                exportSection(viewModel: viewModel)
+            }
         }
         .formStyle(.grouped)
-        .navigationTitle(Text("Import & Export", bundle: .module))
+        .navigationTitle(navigationTitleText)
+    }
+
+    private var navigationTitleText: Text {
+        switch lockedMode {
+        case .importVault:
+            return Text("Import Vault", bundle: .module)
+        case .exportVault:
+            return Text("Export Vault", bundle: .module)
+        case nil:
+            return Text("Import & Export", bundle: .module)
+        }
     }
 
     // MARK: - Import Section
@@ -59,6 +109,7 @@ public struct TransferScreen: View {
             } label: {
                 Text("Source Format", bundle: .module)
             }
+            .pickerStyle(.menu)
 
             if viewModel.selectedImportFormat == .bitwardenEncryptedJSON {
                 SecureField(
@@ -70,15 +121,16 @@ public struct TransferScreen: View {
             }
 
             Picker(selection: $viewModel.destinationFolderID) {
-                Text("Keep Original Folders", bundle: .module)
+                Text("Keep Original", bundle: .module)
                     .tag(Optional<String>.none)
                 ForEach(folders) { folder in
                     Text(folder.name)
                         .tag(Optional(folder.id))
                 }
             } label: {
-                Text("Destination Folder", bundle: .module)
+                Text("Folder", bundle: .module)
             }
+            .pickerStyle(.menu)
 
             ProminentActionButton(
                 "Choose File & Import",
@@ -101,7 +153,7 @@ public struct TransferScreen: View {
             Text("Import Vault", bundle: .module)
         } footer: {
             Text(
-                "Imported items are encrypted locally before syncing to your server.",
+                "Duplicate items will not be merged automatically.",
                 bundle: .module
             )
         }
@@ -146,6 +198,15 @@ public struct TransferScreen: View {
         @Bindable var viewModel = viewModel
 
         Section {
+            if let accountEmail, let itemCount {
+                Text(
+                    "Exporting \(accountEmail)'s personal vault (\(itemCount) items, \(folders.count) folders).",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.secondary)
+            }
+
             Picker(selection: $viewModel.selectedExportFormat) {
                 ForEach(TransferExportFormat.allCases, id: \.self) { format in
                     format.labelText.tag(format)
@@ -153,17 +214,18 @@ public struct TransferScreen: View {
             } label: {
                 Text("Export Format", bundle: .module)
             }
+            .pickerStyle(.menu)
 
             if viewModel.selectedExportFormat.isUnencrypted {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(VaultTokens.Colors.fair)
+                        .foregroundStyle(VaultTokens.Colors.weak)
                     Text(
                         "Warning: This format exports your vault in unencrypted plaintext. Anyone with access to the file can read your passwords.",
                         bundle: .module
                     )
                     .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(VaultTokens.Colors.weak)
                 }
                 .padding(.vertical, VaultTokens.Spacing.xxs)
             }
@@ -180,20 +242,33 @@ public struct TransferScreen: View {
             }
             .padding(.vertical, VaultTokens.Spacing.xxs)
 
-            SecureField(
-                text: $viewModel.exportMasterPassword,
-                prompt: Text("Confirm master password", bundle: .module)
-            ) {
-                Text("Master Password", bundle: .module)
-            }
-
             if viewModel.selectedExportFormat == .bitwardenEncryptedJSON {
                 SecureField(
                     text: $viewModel.exportEncryptionPassword,
                     prompt: Text("Password to encrypt export file", bundle: .module)
                 ) {
-                    Text("Export Password", bundle: .module)
+                    Text("File Password", bundle: .module)
                 }
+
+                SecureField(
+                    text: $confirmExportPassword,
+                    prompt: Text("Re-enter file password", bundle: .module)
+                ) {
+                    Text("Confirm File Password", bundle: .module)
+                }
+
+                if !confirmExportPassword.isEmpty && confirmExportPassword != viewModel.exportEncryptionPassword {
+                    Text("File passwords do not match.", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(VaultTokens.Colors.weak)
+                }
+            }
+
+            SecureField(
+                text: $viewModel.exportMasterPassword,
+                prompt: Text("Enter master password", bundle: .module)
+            ) {
+                Text("Master Password", bundle: .module)
             }
 
             ProminentActionButton(
@@ -237,6 +312,7 @@ public struct TransferScreen: View {
         guard !viewModel.exportMasterPassword.isEmpty else { return false }
         if viewModel.selectedExportFormat == .bitwardenEncryptedJSON {
             return !viewModel.exportEncryptionPassword.isEmpty
+                && confirmExportPassword == viewModel.exportEncryptionPassword
         }
         return true
     }

@@ -325,8 +325,9 @@ final class MacInteractionChecks {
         let sharedBundle = try locateResourceBundle(named: "OpenVault_VaultSharedUI")
 
         let designCases: [(key: String, expectedEN: String, expectedZH: String)] = [
-            ("Copied", "Copied", "已复制"),
-            ("Copy", "Copy", "复制"),
+            ("Copied", "Copied", "已拷贝"),
+            ("Copy", "Copy", "拷贝"),
+            ("Undo", "Undo", "撤销"),
         ]
         for testCase in designCases {
             let enValue = localizedString(key: testCase.key, bundle: designBundle, localeID: "en")

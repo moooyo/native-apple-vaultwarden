@@ -1,45 +1,110 @@
 import SwiftUI
 import VaultCoreAPI
 import VaultDesignSystem
+import VaultGenerators
 import VaultProtocol
 import VaultViewModels
 
-/// Single-item just-in-time (JIT) detail view displaying type-specific grouped cards,
-/// tap-to-copy rows with 1.6s `InlineCopyBadge`, JIT reveal toggles with `ColoredSecretText`
-/// and `.privacySensitive()`, and live `OTPCountdownBar` for login TOTP.
+/// Single-item just-in-time (JIT) detail view aligned with the 2026-12-09 handoff (§5.4, §6.3, §7.4):
+/// - Constant 22pt gap from header to the first card (zero layout jump across items, §9.6 #1).
+/// - Tap-to-copy rows with 1.6s `InlineCopyBadge` and light haptic on iPhone/iPad.
+/// - Passkeys display creation timestamp ("Created yyyy/M/d HH:mm").
+/// - On macOS: 56pt icon + 22pt bold title + orange pinned star (no subtitle), metadata inside
+///   toolbar Item Info popover, hover-to-reveal single-line long passwords with 40pt trailing fade
+///   + 0.45s hover/focus `LargeTypePasswordPopover` (zero row resizing, §9.6 #12), and in-place editing!
 public struct ItemDetailScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let viewModel: ItemDetailViewModel
     private let accountID: String
     private let cipherID: String
     private let clipboardLifetime: TimeInterval?
+    private let folders: [FolderSummary]
+    private let reloadToken: Int
+    private let editCommandTrigger: Int
+    private let infoCommandTrigger: Int
+    private let contextResetToken: String
     private let onEdit: (PlaintextCipher) -> Void
     private let onTrash: () -> Void
     private let onArchive: () -> Void
+    private let onToggleFavorite: (() -> Void)?
+    private let onSaveInPlace: ((PlaintextCipher) async throws -> Void)?
+    private let onRestore: (() -> Void)?
+    private let onDeletePermanently: (() -> Void)?
 
     @State private var isSSNRevealed = false
     @State private var showPasswordHistory = false
     @State private var copiedNoteBadge = false
+    @State private var copiedNoteTrigger = 0
+    @State private var showItemInfoPopover = false
+    @State private var toastMessage: String?
+    @State private var toastTask: Task<Void, Never>?
+
+    // macOS in-place draft editing state (§0, §7.4)
+    @State private var isEditingInPlace = false
+    @State private var isSavingInPlace = false
+    @State private var inPlaceError: String?
+    @State private var draftName = ""
+    @State private var draftUsername = ""
+    @State private var draftPassword = ""
+    @State private var draftTOTP = ""
+    @State private var draftURI = ""
+    @State private var draftNotes = ""
+    @State private var draftCardholder = ""
+    @State private var draftCardBrand = ""
+    @State private var draftCardNumber = ""
+    @State private var draftCardExpMonth = ""
+    @State private var draftCardExpYear = ""
+    @State private var draftCardCode = ""
+    @State private var draftIdentityFirstName = ""
+    @State private var draftIdentityLastName = ""
+    @State private var draftIdentityEmail = ""
+    @State private var draftIdentityPhone = ""
+    @State private var draftIdentityCompany = ""
+    @State private var draftSSHPublicKey = ""
+    @State private var draftSSHPrivateKey = ""
+    @State private var draftSSHFingerprint = ""
+    @State private var draftFolderID: String?
+    @State private var draftFavorite = false
+    @FocusState private var isInPlaceTitleFocused: Bool
 
     public init(
         viewModel: ItemDetailViewModel,
         accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
+        folders: [FolderSummary] = [],
+        reloadToken: Int = 0,
+        editCommandTrigger: Int = 0,
+        infoCommandTrigger: Int = 0,
+        contextResetToken: String = "",
         onEdit: @escaping (PlaintextCipher) -> Void,
         onTrash: @escaping () -> Void,
-        onArchive: @escaping () -> Void
+        onArchive: @escaping () -> Void,
+        onToggleFavorite: (() -> Void)? = nil,
+        onSaveInPlace: ((PlaintextCipher) async throws -> Void)? = nil,
+        onRestore: (() -> Void)? = nil,
+        onDeletePermanently: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.cipherID = cipherID
         self.clipboardLifetime = clipboardLifetime
+        self.folders = folders
+        self.reloadToken = reloadToken
+        self.editCommandTrigger = editCommandTrigger
+        self.infoCommandTrigger = infoCommandTrigger
+        self.contextResetToken = contextResetToken
         self.onEdit = onEdit
         self.onTrash = onTrash
         self.onArchive = onArchive
+        self.onToggleFavorite = onToggleFavorite
+        self.onSaveInPlace = onSaveInPlace
+        self.onRestore = onRestore
+        self.onDeletePermanently = onDeletePermanently
     }
 
     public var body: some View {
@@ -53,7 +118,13 @@ public struct ItemDetailScreen: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let cipher = viewModel.cipher {
-                detailScrollView(for: cipher)
+                if isEditingInPlace {
+                    inPlaceEditScrollView(for: cipher)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
+                } else {
+                    detailScrollView(for: cipher)
+                        .transition(.opacity)
+                }
             } else if let error = viewModel.errorMessage {
                 VStack(spacing: VaultTokens.Spacing.lg) {
                     ErrorBannerView(message: error) {
@@ -78,58 +149,55 @@ public struct ItemDetailScreen: View {
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .toolbar {
-            if let cipher = viewModel.cipher {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if cipher.edit {
-                        Button {
-                            onEdit(cipher)
-                        } label: {
-                            Label {
-                                Text("Edit", bundle: .module)
-                            } icon: {
-                                Image(systemName: "pencil")
-                            }
-                        }
-                    }
-
-                    Menu {
-                        Button {
-                            onArchive()
-                        } label: {
-                            Label {
-                                Text("Archive", bundle: .module)
-                            } icon: {
-                                Image(systemName: "archivebox")
-                            }
-                        }
-
-                        Button(role: .destructive) {
-                            onTrash()
-                        } label: {
-                            Label {
-                                Text("Move to Trash", bundle: .module)
-                            } icon: {
-                                Image(systemName: "trash")
-                            }
-                        }
-                    } label: {
-                        Label {
-                            Text("Item Actions", bundle: .module)
-                        } icon: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                    }
+        .overlay(alignment: .bottom) {
+            if let toastMessage {
+                VaultToastBanner(message: toastMessage) {
+                    dismissToast()
                 }
+                .id(toastMessage)
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.bottom, VaultTokens.Spacing.lg)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             }
         }
-        .task(id: "\(accountID)::\(cipherID)") {
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: isEditingInPlace)
+        .toolbar {
+            detailToolbar
+        }
+        .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
             isSSNRevealed = false
             showPasswordHistory = false
+            isEditingInPlace = false
+            showItemInfoPopover = false
+            inPlaceError = nil
             await viewModel.load(accountID: accountID, cipherID: cipherID)
+        }
+        .onChange(of: contextResetToken) { _, _ in
+            // Switching sidebar category discards unsaved in-place edits (§7.4)
+            if isEditingInPlace {
+                cancelInPlaceEdit()
+            }
+            showItemInfoPopover = false
+        }
+        .onChange(of: editCommandTrigger) { _, newValue in
+            guard newValue > 0, let cipher = viewModel.cipher, cipher.edit, cipher.deletedDate == nil else {
+                return
+            }
+            if onSaveInPlace != nil {
+                startInPlaceEdit(from: cipher)
+            } else {
+                onEdit(cipher)
+            }
+        }
+        .onChange(of: infoCommandTrigger) { _, newValue in
+            guard newValue > 0, viewModel.cipher != nil else { return }
+            showItemInfoPopover.toggle()
         }
         .onDisappear {
             isSSNRevealed = false
+            isEditingInPlace = false
+            toastTask?.cancel()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -140,66 +208,303 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Main Content
+    // MARK: - Toolbar (§5.4, §6.3, §7.4)
+
+    @ToolbarContentBuilder
+    private var detailToolbar: some ToolbarContent {
+        if let cipher = viewModel.cipher {
+            if isEditingInPlace {
+                ToolbarItemGroup(placement: .cancellationAction) {
+                    Button {
+                        cancelInPlaceEdit()
+                    } label: {
+                        Text("Cancel", bundle: .module)
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isSavingInPlace)
+                }
+
+                ToolbarItemGroup(placement: .confirmationAction) {
+                    Button {
+                        saveInPlaceEdit(original: cipher)
+                    } label: {
+                        if isSavingInPlace {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save", bundle: .module)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingInPlace)
+                }
+            } else {
+                #if os(macOS)
+                // Group 1: Edit text button in its own toolbar group (§1.1 #6 & §7.4)
+                if cipher.edit && cipher.deletedDate == nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            if onSaveInPlace != nil {
+                                startInPlaceEdit(from: cipher)
+                            } else {
+                                onEdit(cipher)
+                            }
+                        } label: {
+                            Text("Edit", bundle: .module)
+                        }
+                        .help(Text("Edit Item", bundle: .module))
+                    }
+
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+
+                // Group 2: Archive, Move to Trash, Item Info popover
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if cipher.deletedDate == nil {
+                        Button {
+                            onArchive()
+                        } label: {
+                            Label {
+                                Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module)
+                            } icon: {
+                                Image(systemName: "archivebox")
+                            }
+                        }
+                        .help(Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module))
+
+                        Button {
+                            onTrash()
+                        } label: {
+                            Label {
+                                Text("Move to Trash", bundle: .module)
+                            } icon: {
+                                Image(systemName: "trash")
+                            }
+                        }
+                        .help(Text("Move to Trash", bundle: .module))
+                    }
+
+                    Button {
+                        showItemInfoPopover.toggle()
+                    } label: {
+                        Label {
+                            Text("Item Info", bundle: .module)
+                        } icon: {
+                            Image(systemName: "info.circle")
+                        }
+                    }
+                    .help(Text("Item Info", bundle: .module))
+                    .popover(isPresented: $showItemInfoPopover, arrowEdge: .bottom) {
+                        macItemInfoPopover(cipher: cipher)
+                    }
+                }
+                #else
+                // iOS / iPadOS Toolbar: Edit standalone group, then Pin + More (§1.1 #6, §5.4, §6.3)
+                if cipher.edit && cipher.deletedDate == nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            onEdit(cipher)
+                        } label: {
+                            Text("Edit", bundle: .module)
+                        }
+                    }
+
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let onToggleFavorite, cipher.deletedDate == nil {
+                        Button(action: onToggleFavorite) {
+                            Image(systemName: cipher.favorite ? "star.fill" : "star")
+                                .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
+                        }
+                        .accessibilityLabel(
+                            cipher.favorite
+                                ? Text("Unpin", bundle: .module)
+                                : Text("Pin", bundle: .module)
+                        )
+                    }
+
+                    if cipher.deletedDate == nil {
+                        Menu {
+                            if let firstURL = cipher.login?.uris.first?.uri, !firstURL.isEmpty {
+                                Button {
+                                    platformBridge.copyPlaintext(firstURL)
+                                    recordUse()
+                                    showToast(VaultSharedStrings.localized("Copied URL"))
+                                } label: {
+                                    Label {
+                                        Text("Copy Website", bundle: .module)
+                                    } icon: {
+                                        Image(systemName: "link")
+                                    }
+                                }
+                            }
+
+                            Button {
+                                onArchive()
+                            } label: {
+                                Label {
+                                    Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "archivebox")
+                                }
+                            }
+
+                            Button(role: .destructive) {
+                                onTrash()
+                            } label: {
+                                Label {
+                                    Text("Move to Trash", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "trash")
+                                }
+                            }
+                        } label: {
+                            Label {
+                                Text("Item Actions", bundle: .module)
+                            } icon: {
+                                Image(systemName: "ellipsis")
+                            }
+                        }
+                    }
+                }
+                #endif
+            }
+        }
+    }
+
+    // MARK: - Main Detail Content
 
     @ViewBuilder
     private func detailScrollView(for cipher: PlaintextCipher) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
+            VStack(alignment: .leading, spacing: 0) {
+                if cipher.deletedDate != nil {
+                    trashBanner
+                        .padding(.bottom, VaultTokens.Spacing.lg)
+                }
+
                 headerView(for: cipher)
 
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
-                }
-
-                switch cipher.type {
-                case .login:
-                    if let login = cipher.login {
-                        loginSections(login: login, canViewPassword: cipher.viewPassword)
+                // Invariant §9.6 #1 & #2: First card always sits exactly 22pt below the header (no error banners inserted above it)
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md + 2) {
+                    switch cipher.type {
+                    case .login:
+                        if let login = cipher.login {
+                            loginSections(login: login, canViewPassword: cipher.viewPassword)
+                        }
+                    case .card:
+                        if let card = cipher.card {
+                            cardSection(card: card)
+                        }
+                    case .identity:
+                        if let identity = cipher.identity {
+                            identitySections(identity: identity)
+                        }
+                    case .sshKey:
+                        if let sshKey = cipher.sshKey {
+                            sshKeySection(sshKey: sshKey)
+                        }
+                    case .secureNote:
+                        EmptyView()
                     }
-                case .card:
-                    if let card = cipher.card {
-                        cardSection(card: card)
+
+                    if let notes = cipher.notes, !notes.isEmpty {
+                        notesSection(notes: notes, isSecureNote: cipher.type == .secureNote)
                     }
-                case .identity:
-                    if let identity = cipher.identity {
-                        identitySections(identity: identity)
+
+                    if !cipher.fields.isEmpty {
+                        customFieldsSection(fields: cipher.fields)
                     }
-                case .sshKey:
-                    if let sshKey = cipher.sshKey {
-                        sshKeySection(sshKey: sshKey)
+
+                    if !cipher.attachments.isEmpty {
+                        attachmentsSection(attachments: cipher.attachments)
                     }
-                case .secureNote:
-                    EmptyView()
-                }
 
-                if let notes = cipher.notes, !notes.isEmpty {
-                    notesSection(notes: notes)
-                }
+                    if !cipher.passwordHistory.isEmpty {
+                        passwordHistorySection(history: cipher.passwordHistory)
+                    }
 
-                if !cipher.fields.isEmpty {
-                    customFieldsSection(fields: cipher.fields)
+                    #if !os(macOS)
+                    metadataSection(cipher: cipher)
+                    #endif
                 }
-
-                if !cipher.attachments.isEmpty {
-                    attachmentsSection(attachments: cipher.attachments)
-                }
-
-                if !cipher.passwordHistory.isEmpty {
-                    passwordHistorySection(history: cipher.passwordHistory)
-                }
-
-                metadataSection(cipher: cipher)
+                .padding(.top, 22)
             }
             .frame(maxWidth: 560, alignment: .leading)
             .frame(maxWidth: .infinity)
+            #if os(macOS)
+            .padding(.horizontal, 48)
+            .padding(.top, 36)
+            .padding(.bottom, 28)
+            #else
             .padding(VaultTokens.Spacing.lg)
+            #endif
         }
     }
 
-    // MARK: - Header
+    private var trashBanner: some View {
+        HStack(spacing: VaultTokens.Spacing.md) {
+            Image(systemName: "trash.fill")
+                .foregroundStyle(.secondary)
+            Text("This item is in Trash", bundle: .module)
+                .font(VaultTokens.Typography.subheadline.weight(.medium))
+            Spacer()
+            if let onDeletePermanently {
+                Button(role: .destructive, action: onDeletePermanently) {
+                    Text("Delete Permanently…", bundle: .module)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if let onRestore {
+                Button(action: onRestore) {
+                    Text("Restore", bundle: .module)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, VaultTokens.Spacing.md)
+        .padding(.vertical, VaultTokens.Spacing.sm)
+        .background(
+            VaultTokens.Colors.subtleFill,
+            in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius + 2, style: .continuous)
+        )
+    }
+
+    // MARK: - Header (§5.4, §7.4)
 
     private func headerView(for cipher: PlaintextCipher) -> some View {
+        #if os(macOS)
+        HStack(spacing: 16) {
+            ItemTileBadge(
+                symbolName: cipher.type.symbolName,
+                monogram: cipher.name,
+                accentColor: cipher.type.accentColor,
+                size: 56
+            )
+
+            HStack(spacing: 8) {
+                Text(cipher.name)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                if cipher.favorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(VaultTokens.Colors.pinned)
+                        .accessibilityLabel(Text("Favorite", bundle: .module))
+                }
+            }
+
+            Spacer()
+        }
+        #else
         HStack(spacing: VaultTokens.Spacing.md) {
             ItemTileBadge(
                 symbolName: cipher.type.symbolName,
@@ -217,7 +522,7 @@ public struct ItemDetailScreen: View {
                     if cipher.favorite {
                         Image(systemName: "star.fill")
                             .font(.subheadline)
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(VaultTokens.Colors.pinned)
                             .accessibilityLabel(Text("Favorite", bundle: .module))
                     }
                 }
@@ -226,6 +531,25 @@ public struct ItemDetailScreen: View {
                     cipher.type.labelText
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
+
+                    if let folderID = cipher.folderID,
+                       let folder = folders.first(where: { $0.id == folderID }) {
+                        Text("·")
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Text(folder.name)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let updated = cipher.revisionDate {
+                        Text("·")
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("Modified \(updated, format: .dateTime.month(.abbreviated).day())", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if cipher.reprompt != 0 {
                         StatusPillBadge(
@@ -239,6 +563,7 @@ public struct ItemDetailScreen: View {
 
             Spacer()
         }
+        #endif
     }
 
     // MARK: - Login Sections
@@ -246,10 +571,12 @@ public struct ItemDetailScreen: View {
     @ViewBuilder
     private func loginSections(login: PlaintextLogin, canViewPassword: Bool) -> some View {
         let hasUsername = !(login.username?.isEmpty ?? true)
-        let hasPassword = !(login.password?.isEmpty ?? true)
+        let hasPassword = !(login.password?.isEmpty ?? true) && canViewPassword
         let hasTOTP = !(login.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasPasskeys = !login.passkeys.isEmpty
+        let hasURIs = !login.uris.isEmpty
 
-        if hasUsername || hasPassword || hasTOTP {
+        if hasUsername || hasPassword || hasTOTP || hasPasskeys || hasURIs {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     if let username = login.username, !username.isEmpty {
@@ -278,7 +605,7 @@ public struct ItemDetailScreen: View {
                     }
 
                     if hasTOTP {
-                        if hasUsername || (hasPassword && canViewPassword) {
+                        if hasUsername || hasPassword {
                             Divider()
                         }
                         DetailLiveTOTPRow(
@@ -286,85 +613,53 @@ public struct ItemDetailScreen: View {
                             onCopy: { code in copySecret(code) }
                         )
                     }
-                }
-            }
-        }
 
-        if !login.uris.isEmpty {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    Text("Websites", bundle: .module)
-                        .font(VaultTokens.Typography.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    ForEach(Array(login.uris.enumerated()), id: \.offset) { index, entry in
-                        if index > 0 {
+                    if hasPasskeys {
+                        if hasUsername || hasPassword || hasTOTP {
                             Divider()
                         }
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            CopyableFieldRow(
-                                label: entry.match?.labelText ?? Text("Website", bundle: .module),
-                                value: entry.uri,
-                                isSecret: false,
-                                onCopy: {
-                                    platformBridge.copyPlaintext(entry.uri)
-                                    recordUse()
-                                }
-                            )
-
-                            if let url = normalizedURL(from: entry.uri) {
-                                Button {
-                                    openURL(url)
-                                } label: {
-                                    Image(systemName: "safari")
-                                        .font(.body)
-                                        .foregroundStyle(Color.accentColor)
-                                        .frame(
-                                            minWidth: VaultTokens.Spacing.minTouchTarget,
-                                            minHeight: VaultTokens.Spacing.minTouchTarget
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(Text("Open website", bundle: .module))
+                        ForEach(Array(login.passkeys.enumerated()), id: \.offset) { index, passkey in
+                            if index > 0 {
+                                Divider()
                             }
+                            passkeyRow(passkey)
                         }
                     }
-                }
-            }
-        }
 
-        if !login.passkeys.isEmpty {
-            ConcentricRectangleCard {
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    Text("Passkeys", bundle: .module)
-                        .font(VaultTokens.Typography.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    ForEach(Array(login.passkeys.enumerated()), id: \.offset) { index, passkey in
-                        if index > 0 {
+                    if hasURIs {
+                        if hasUsername || hasPassword || hasTOTP || hasPasskeys {
                             Divider()
                         }
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            Image(systemName: "person.badge.key.fill")
-                                .foregroundStyle(Color.accentColor)
-                                .accessibilityHidden(true)
-
-                            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                                Text(passkey.rpName ?? passkey.rpID ?? "")
-                                    .font(VaultTokens.Typography.body.weight(.medium))
-                                if let userName = passkey.userName, !userName.isEmpty {
-                                    Text(userName)
-                                        .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                        ForEach(Array(login.uris.enumerated()), id: \.offset) { index, entry in
+                            if index > 0 {
+                                Divider()
                             }
+                            HStack(spacing: VaultTokens.Spacing.sm) {
+                                CopyableFieldRow(
+                                    label: Text("Website", bundle: .module),
+                                    value: entry.uri,
+                                    isSecret: false,
+                                    onCopy: {
+                                        platformBridge.copyPlaintext(entry.uri)
+                                        recordUse()
+                                    }
+                                )
 
-                            Spacer()
-
-                            if let created = passkey.creationDate {
-                                Text(created, style: .date)
-                                    .font(VaultTokens.Typography.caption)
-                                    .foregroundStyle(.secondary)
+                                if let url = normalizedURL(from: entry.uri) {
+                                    Button {
+                                        openURL(url)
+                                    } label: {
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .frame(
+                                                minWidth: 36,
+                                                minHeight: 36
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(Text("Open website", bundle: .module))
+                                }
                             }
                         }
                     }
@@ -372,6 +667,76 @@ public struct ItemDetailScreen: View {
             }
         }
     }
+
+    private func passkeyRow(_ passkey: PlaintextPasskey) -> some View {
+        let createdLabel: String = {
+            if let created = passkey.creationDate {
+                return Self.passkeyDateFormatter.string(from: created)
+            }
+            return passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
+        }()
+
+        return Group {
+            #if os(macOS)
+            HStack(alignment: .firstTextBaseline, spacing: VaultTokens.Spacing.md) {
+                Text("Passkey", bundle: .module)
+                    .font(VaultTokens.Typography.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+
+                if passkey.creationDate != nil {
+                    Text("Created \(createdLabel)", bundle: .module)
+                        .font(VaultTokens.Typography.body)
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(createdLabel)
+                        .font(VaultTokens.Typography.body)
+                        .foregroundStyle(.primary)
+                }
+
+                Spacer()
+            }
+            .frame(minHeight: 36)
+            #else
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                    Text("Passkey", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+
+                    if passkey.creationDate != nil {
+                        Text("Created \(createdLabel)", bundle: .module)
+                            .font(VaultTokens.Typography.body)
+                            .foregroundStyle(.primary)
+                    } else {
+                        Text(passkey.rpName ?? passkey.rpID ?? "")
+                            .font(VaultTokens.Typography.body)
+                            .foregroundStyle(.primary)
+                    }
+
+                    if let userName = passkey.userName, !userName.isEmpty {
+                        Text(userName)
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                Image(systemName: "person.badge.key.fill")
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            #endif
+        }
+    }
+
+    private static let passkeyDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy/M/d HH:mm"
+        return formatter
+    }()
 
     // MARK: - Card Section
 
@@ -605,10 +970,9 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Notes Section
+    // MARK: - Notes Section (§5.4, §6.3, §7.4 — always visible directly without gesture instructions)
 
-    private func notesSection(notes: String) -> some View {
-        let isRevealed = viewModel.isRevealed(.notes)
+    private func notesSection(notes: String, isSecureNote: Bool) -> some View {
         let displayed = viewModel.revealedValues[.notes] ?? notes
 
         return ConcentricRectangleCard {
@@ -620,49 +984,25 @@ public struct ItemDetailScreen: View {
 
                     Spacer()
 
-                    InlineCopyBadge(isPresented: $copiedNoteBadge)
-
-                    Button {
-                        toggleReveal(.notes)
-                    } label: {
-                        Image(systemName: isRevealed ? "eye.slash" : "eye")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        isRevealed
-                            ? Text("Hide secret", bundle: .module)
-                            : Text("Reveal secret", bundle: .module)
-                    )
-
-                    Button {
-                        copySecret(displayed)
-                        copiedNoteBadge = true
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Copy", bundle: .module))
+                    InlineCopyBadge(isPresented: $copiedNoteBadge, trigger: copiedNoteTrigger)
                 }
 
-                if isRevealed {
-                    Text(displayed)
-                        .font(VaultTokens.Typography.body)
-                        .textSelection(.enabled)
-                        .privacySensitive()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text("Hidden note — tap the eye icon to reveal.", bundle: .module)
-                        .font(VaultTokens.Typography.subheadline)
-                        .foregroundStyle(.secondary)
-                        .privacySensitive()
-                }
+                Text(displayed)
+                    .font(VaultTokens.Typography.body)
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                copySecret(displayed)
+                copiedNoteTrigger &+= 1
+                copiedNoteBadge = true
             }
         }
     }
 
-    // MARK: - Custom Fields Section
+    // MARK: - Custom Fields, Attachments, History, Metadata
 
     private func customFieldsSection(fields: [PlaintextField]) -> some View {
         ConcentricRectangleCard {
@@ -712,8 +1052,6 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Attachments Section
-
     private func attachmentsSection(attachments: [PlaintextAttachment]) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
@@ -739,8 +1077,6 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Password History Section
-
     private func passwordHistorySection(history: [PlaintextPasswordHistory]) -> some View {
         ConcentricRectangleCard {
             DisclosureGroup(isExpanded: $showPasswordHistory) {
@@ -765,8 +1101,6 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Metadata Section
-
     private func metadataSection(cipher: PlaintextCipher) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
@@ -774,45 +1108,444 @@ public struct ItemDetailScreen: View {
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if let updated = cipher.revisionDate {
-                    LabeledContent {
-                        Text(updated, format: .dateTime.year().month().day().hour().minute())
-                    } label: {
-                        Text("Updated", bundle: .module)
-                            .foregroundStyle(.secondary)
+                itemInfoRows(cipher: cipher)
+            }
+        }
+    }
+
+    private func macItemInfoPopover(cipher: PlaintextCipher) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(cipher.name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+
+            Divider()
+
+            itemInfoRows(cipher: cipher)
+        }
+        .padding(14)
+        .frame(minWidth: 250)
+    }
+
+    @ViewBuilder
+    private func itemInfoRows(cipher: PlaintextCipher) -> some View {
+        LabeledContent {
+            cipher.type.labelText
+        } label: {
+            Text("Type", bundle: .module)
+                .foregroundStyle(.secondary)
+        }
+        .font(VaultTokens.Typography.footnote)
+
+        if let folderID = cipher.folderID,
+           let folder = folders.first(where: { $0.id == folderID }) {
+            LabeledContent {
+                Text(folder.name)
+            } label: {
+                Text("Folder", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+            .font(VaultTokens.Typography.footnote)
+        }
+
+        if let updated = cipher.revisionDate {
+            LabeledContent {
+                Text(updated, format: .dateTime.year().month().day().hour().minute())
+            } label: {
+                Text("Updated", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+            .font(VaultTokens.Typography.footnote)
+        }
+
+        if let created = cipher.creationDate {
+            LabeledContent {
+                Text(created, format: .dateTime.year().month().day().hour().minute())
+            } label: {
+                Text("Created", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+            .font(VaultTokens.Typography.footnote)
+        }
+    }
+
+    // MARK: - macOS In-Place Editing (§0, §7.4)
+
+    private func inPlaceEditScrollView(for cipher: PlaintextCipher) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 16) {
+                    ItemTileBadge(
+                        symbolName: cipher.type.symbolName,
+                        monogram: draftName.isEmpty ? cipher.name : draftName,
+                        accentColor: cipher.type.accentColor,
+                        size: 56
+                    )
+
+                    TextField(
+                        text: $draftName,
+                        prompt: Text("Item name", bundle: .module)
+                    ) {
+                        Text("Name", bundle: .module)
                     }
-                    .font(VaultTokens.Typography.footnote)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 18, weight: .bold))
+                    .focused($isInPlaceTitleFocused)
+                    .onSubmit {
+                        saveInPlaceEdit(original: cipher)
+                    }
                 }
 
-                if let created = cipher.creationDate {
-                    LabeledContent {
-                        Text(created, format: .dateTime.year().month().day().hour().minute())
-                    } label: {
-                        Text("Created", bundle: .module)
-                            .foregroundStyle(.secondary)
-                    }
-                    .font(VaultTokens.Typography.footnote)
+                if let inPlaceError {
+                    ErrorBannerView(message: inPlaceError)
+                        .padding(.top, VaultTokens.Spacing.md)
                 }
 
-                LabeledContent {
-                    if cipher.usesPerItemKey {
-                        StatusPillBadge(
-                            text: Text("Per-Item Key", bundle: .module),
-                            systemImage: "checkmark.shield.fill",
-                            tint: VaultTokens.Colors.strong
-                        )
-                    } else {
-                        StatusPillBadge(
-                            text: Text("Legacy User Key", bundle: .module),
-                            systemImage: "exclamationmark.triangle.fill",
-                            tint: VaultTokens.Colors.fair
-                        )
+                VStack(alignment: .leading, spacing: 14) {
+                    if cipher.type == .login {
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Username", bundle: .module)) {
+                                    TextField("", text: $draftUsername)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+
+                                Divider()
+
+                                inPlaceRow(label: Text("Password", bundle: .module)) {
+                                    HStack(spacing: 8) {
+                                        TextField("", text: $draftPassword)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(VaultTokens.Typography.monospacedSecret)
+                                            .onSubmit { saveInPlaceEdit(original: cipher) }
+
+                                        Button {
+                                            if let generated = try? PasswordGenerator.generate() {
+                                                draftPassword = generated
+                                            }
+                                        } label: {
+                                            Label {
+                                                Text("Generate", bundle: .module)
+                                            } icon: {
+                                                Image(systemName: "wand.and.stars")
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                }
+
+                                Divider()
+
+                                inPlaceRow(label: Text("Authenticator Key (TOTP)", bundle: .module)) {
+                                    TextField("", text: $draftTOTP)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+
+                                Divider()
+
+                                inPlaceRow(label: Text("Website", bundle: .module)) {
+                                    TextField("https://example.com", text: $draftURI)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                            }
+                        }
+                    } else if cipher.type == .card {
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Cardholder Name", bundle: .module)) {
+                                    TextField("", text: $draftCardholder)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Brand", bundle: .module)) {
+                                    TextField("", text: $draftCardBrand)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Card Number", bundle: .module)) {
+                                    TextField("", text: $draftCardNumber)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Expiration", bundle: .module)) {
+                                    HStack(spacing: 8) {
+                                        TextField("MM", text: $draftCardExpMonth)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 64)
+                                            .onSubmit { saveInPlaceEdit(original: cipher) }
+                                        Text("/")
+                                        TextField("YYYY", text: $draftCardExpYear)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 84)
+                                            .onSubmit { saveInPlaceEdit(original: cipher) }
+                                    }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Security Code", bundle: .module)) {
+                                    TextField("", text: $draftCardCode)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .frame(width: 100)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                            }
+                        }
+                    } else if cipher.type == .identity {
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("First Name", bundle: .module)) {
+                                    TextField("", text: $draftIdentityFirstName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Last Name", bundle: .module)) {
+                                    TextField("", text: $draftIdentityLastName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Email", bundle: .module)) {
+                                    TextField("", text: $draftIdentityEmail)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Phone", bundle: .module)) {
+                                    TextField("", text: $draftIdentityPhone)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Company", bundle: .module)) {
+                                    TextField("", text: $draftIdentityCompany)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                            }
+                        }
+                    } else if cipher.type == .sshKey {
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Public Key", bundle: .module)) {
+                                    TextField("", text: $draftSSHPublicKey)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Private Key", bundle: .module), alignment: .top) {
+                                    TextEditor(text: $draftSSHPrivateKey)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .frame(minHeight: 72)
+                                        .scrollContentBackground(.hidden)
+                                        .padding(6)
+                                        .background(
+                                            VaultTokens.Colors.subtleFill.opacity(0.6),
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        )
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Fingerprint", bundle: .module)) {
+                                    TextField("", text: $draftSSHFingerprint)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                            }
+                        }
                     }
-                } label: {
-                    Text("Encryption", bundle: .module)
-                        .foregroundStyle(.secondary)
+
+                    ConcentricRectangleCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            inPlaceRow(label: Text("Folder", bundle: .module)) {
+                                Picker("", selection: $draftFolderID) {
+                                    Text("No Folder", bundle: .module).tag(Optional<String>.none)
+                                    ForEach(folders) { folder in
+                                        Text(folder.name).tag(Optional(folder.id))
+                                    }
+                                }
+                                .labelsHidden()
+                            }
+
+                            Divider()
+
+                            inPlaceRow(label: Text("Pinned", bundle: .module)) {
+                                Toggle("", isOn: $draftFavorite)
+                                    .labelsHidden()
+                            }
+                        }
+                    }
+
+                    ConcentricRectangleCard {
+                        inPlaceRow(label: Text("Notes", bundle: .module), alignment: .top) {
+                            TextEditor(text: $draftNotes)
+                                .font(VaultTokens.Typography.body)
+                                .frame(minHeight: 84)
+                                .scrollContentBackground(.hidden)
+                                .padding(6)
+                                .background(
+                                    VaultTokens.Colors.subtleFill.opacity(0.6),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                        }
+                    }
                 }
-                .font(VaultTokens.Typography.footnote)
+                .padding(.top, 22)
+            }
+            .frame(maxWidth: 560, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 48)
+            .padding(.top, 36)
+            .padding(.bottom, 28)
+        }
+    }
+
+    private func inPlaceRow<Field: View>(
+        label: Text,
+        alignment: VerticalAlignment = .center,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        HStack(alignment: alignment, spacing: VaultTokens.Spacing.md) {
+            label
+                .font(VaultTokens.Typography.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(width: 88, alignment: .leading)
+            field()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func startInPlaceEdit(from cipher: PlaintextCipher) {
+        showItemInfoPopover = false
+        inPlaceError = nil
+        draftName = cipher.name
+        draftUsername = cipher.login?.username ?? ""
+        draftPassword = viewModel.revealedValues[.password] ?? cipher.login?.password ?? ""
+        draftTOTP = cipher.login?.totp ?? ""
+        draftURI = cipher.login?.uris.first?.uri ?? ""
+        draftNotes = viewModel.revealedValues[.notes] ?? cipher.notes ?? ""
+        draftCardholder = cipher.card?.cardholderName ?? ""
+        draftCardBrand = cipher.card?.brand ?? ""
+        draftCardNumber = viewModel.revealedValues[.cardNumber] ?? cipher.card?.number ?? ""
+        draftCardExpMonth = cipher.card?.expMonth ?? ""
+        draftCardExpYear = cipher.card?.expYear ?? ""
+        draftCardCode = viewModel.revealedValues[.cardCode] ?? cipher.card?.code ?? ""
+        draftIdentityFirstName = cipher.identity?.firstName ?? ""
+        draftIdentityLastName = cipher.identity?.lastName ?? ""
+        draftIdentityEmail = cipher.identity?.email ?? ""
+        draftIdentityPhone = cipher.identity?.phone ?? ""
+        draftIdentityCompany = cipher.identity?.company ?? ""
+        draftSSHPublicKey = cipher.sshKey?.publicKey ?? ""
+        draftSSHPrivateKey = viewModel.revealedValues[.sshPrivateKey] ?? cipher.sshKey?.privateKey ?? ""
+        draftSSHFingerprint = cipher.sshKey?.keyFingerprint ?? ""
+        draftFolderID = cipher.folderID
+        draftFavorite = cipher.favorite
+
+        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
+            isEditingInPlace = true
+        }
+        Task { @MainActor in
+            isInPlaceTitleFocused = true
+            #if os(macOS)
+            try? await Task.sleep(for: .milliseconds(30))
+            NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+            #endif
+        }
+    }
+
+    private func cancelInPlaceEdit() {
+        inPlaceError = nil
+        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+            isEditingInPlace = false
+        }
+    }
+
+    private func saveInPlaceEdit(original: PlaintextCipher) {
+        guard let onSaveInPlace, !isSavingInPlace else { return }
+        let trimmedName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            inPlaceError = VaultSharedStrings.localized("Item name is required.")
+            return
+        }
+
+        var updated = original
+        updated.name = trimmedName
+        updated.notes = draftNotes.isEmpty ? nil : draftNotes
+        updated.folderID = draftFolderID
+        updated.favorite = draftFavorite
+
+        switch original.type {
+        case .login:
+            var login = original.login ?? PlaintextLogin()
+            let trimmedUser = draftUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+            login.username = trimmedUser.isEmpty ? nil : trimmedUser
+            login.password = draftPassword.isEmpty ? nil : draftPassword
+            let trimmedTOTP = draftTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
+            login.totp = trimmedTOTP.isEmpty ? nil : trimmedTOTP
+            let trimmedURI = draftURI.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedURI.isEmpty {
+                if !login.uris.isEmpty {
+                    login.uris.removeFirst()
+                }
+            } else if login.uris.isEmpty {
+                login.uris = [PlaintextUri(uri: trimmedURI)]
+            } else {
+                login.uris[0].uri = trimmedURI
+            }
+            updated.login = login
+
+        case .card:
+            var card = original.card ?? PlaintextCard()
+            card.cardholderName = draftCardholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardholder.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.brand = draftCardBrand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardBrand.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.number = draftCardNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.expMonth = draftCardExpMonth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardExpMonth.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.expYear = draftCardExpYear.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardExpYear.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.code = draftCardCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.card = card
+
+        case .identity:
+            var identity = original.identity ?? PlaintextIdentity()
+            identity.firstName = draftIdentityFirstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityFirstName.trimmingCharacters(in: .whitespacesAndNewlines)
+            identity.lastName = draftIdentityLastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityLastName.trimmingCharacters(in: .whitespacesAndNewlines)
+            identity.email = draftIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            identity.phone = draftIdentityPhone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityPhone.trimmingCharacters(in: .whitespacesAndNewlines)
+            identity.company = draftIdentityCompany.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityCompany.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.identity = identity
+
+        case .sshKey:
+            var ssh = original.sshKey ?? PlaintextSshKey()
+            ssh.publicKey = draftSSHPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            ssh.privateKey = draftSSHPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            ssh.keyFingerprint = draftSSHFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.sshKey = ssh
+
+        case .secureNote:
+            break
+        }
+
+        isSavingInPlace = true
+        inPlaceError = nil
+        Task {
+            defer { isSavingInPlace = false }
+            do {
+                try await onSaveInPlace(updated)
+                await viewModel.load(accountID: accountID, cipherID: cipherID)
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+                    isEditingInPlace = false
+                }
+            } catch {
+                inPlaceError = error.localizedDescription
             }
         }
     }
@@ -844,6 +1577,21 @@ public struct ItemDetailScreen: View {
         }
     }
 
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task {
+            try? await Task.sleep(for: VaultMotion.resultToastDuration)
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
+    }
+
+    private func dismissToast() {
+        toastTask?.cancel()
+        toastMessage = nil
+    }
+
     private func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -862,23 +1610,49 @@ private struct DetailLiveTOTPRow: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let tickSecond = Int(context.date.timeIntervalSince1970)
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                Text("Verification Code", bundle: .module)
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-
-                if let snapshot = viewModel.currentTOTP {
-                    VerificationCodeField(
-                        code: snapshot.code,
-                        secondsRemaining: TimeInterval(snapshot.secondsRemaining),
-                        period: TimeInterval(snapshot.period),
-                        onCopy: { onCopy(snapshot.code) }
-                    )
-                } else {
-                    Text("Generating verification code…", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
+            Group {
+                #if os(macOS)
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+                    Text("Verification Code", bundle: .module)
+                        .font(VaultTokens.Typography.subheadline)
                         .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+
+                    if let snapshot = viewModel.currentTOTP {
+                        VerificationCodeField(
+                            code: snapshot.code,
+                            secondsRemaining: TimeInterval(snapshot.secondsRemaining),
+                            period: TimeInterval(snapshot.period),
+                            onCopy: { onCopy(snapshot.code) }
+                        )
+                    } else {
+                        Text("Generating verification code…", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                #else
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    Text("Verification Code", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+
+                    if let snapshot = viewModel.currentTOTP {
+                        VerificationCodeField(
+                            code: snapshot.code,
+                            secondsRemaining: TimeInterval(snapshot.secondsRemaining),
+                            period: TimeInterval(snapshot.period),
+                            onCopy: { onCopy(snapshot.code) }
+                        )
+                    } else {
+                        Text("Generating verification code…", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                #endif
             }
             .task(id: tickSecond) {
                 await viewModel.refreshTOTP(at: context.date)

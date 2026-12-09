@@ -57,6 +57,12 @@ struct VaultListViewModelTests {
         #expect(vm.collections.count == 1)
         #expect(vm.pendingOutboxCount == 2)
         #expect(vm.outboxIssuesCount == 1)
+        #expect(vm.totalActiveCount == 3)
+        #expect(vm.pinnedCount == 2)
+        #expect(vm.count(for: .login) == 1)
+        #expect(vm.count(for: .card) == 1)
+        #expect(vm.count(for: .secureNote) == 1)
+        #expect(vm.unfiledCount == 0)
         // Default sort: .name ascending
         #expect(vm.summaries.map(\.id) == ["c2", "c3", "c1"])
 

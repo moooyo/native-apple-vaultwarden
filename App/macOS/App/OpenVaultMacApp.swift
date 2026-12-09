@@ -6,6 +6,7 @@ import VaultDesignSystem
 import VaultGenerators
 import VaultProtocol
 import VaultSharedUI
+import VaultTransfer
 import VaultViewModels
 
 // MARK: - App Delegate
@@ -50,7 +51,7 @@ enum MacSidebarDestination: Hashable {
         case .allItems:
             return "All Items"
         case .favorites:
-            return "Favorites"
+            return "Pinned"
         case .codes:
             return "Codes"
         case .type(let cipherType):
@@ -118,6 +119,15 @@ private extension VaultSortOrder {
     }
 }
 
+// MARK: - Transfer Sheet Mode
+
+enum MacTransferSheetMode: String, Identifiable {
+    case importVault
+    case exportVault
+
+    var id: String { rawValue }
+}
+
 // MARK: - Shared App Composition Root
 
 @MainActor
@@ -148,17 +158,38 @@ final class MacAppState {
     var sidebarSelection: MacSidebarDestination? = .allItems
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
+    var transferSheetMode: MacTransferSheetMode?
     var isPresentingAddAccountSheet: Bool = false
     var isPresentingNewFolderAlert: Bool = false
     var newFolderName: String = ""
     var renamingFolder: FolderSummary?
     var renameFolderName: String = ""
+    var deletingFolder: FolderSummary?
+    var archivedCount: Int = 0
+    var trashedCount: Int = 0
+    var resultToastMessage: String?
+    var editCommandTrigger: Int = 0
+    var infoCommandTrigger: Int = 0
+    var createSendTrigger: Int = 0
+    var recentActiveSummaries: [CipherSummary] = []
+
+    private var resultToastTask: Task<Void, Never>?
 
     init() {
         let clipboard = MacClipboard()
         let sshPresenter = MacSSHApprovalPresenter()
         let core = XPCVaultCoreClient { request in
             await sshPresenter.present(request)
+        }
+        sshPresenter.onUnlockWithMasterPassword = { accountID, password in
+            _ = try await core.unlockWithMasterPassword(accountID: accountID, password: password)
+        }
+        sshPresenter.onUnlockWithBiometrics = { accountID, reason, externalizedContext in
+            _ = try await core.unlockWithBiometrics(
+                accountID: accountID,
+                reason: reason,
+                externalizedContext: externalizedContext
+            )
         }
         let bridge = MacPlatformBridge(clipboard: clipboard)
 
@@ -190,17 +221,6 @@ final class MacAppState {
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
         )
-    }
-
-    var preferredColorScheme: ColorScheme? {
-        switch settingsModel.appearance {
-        case .system:
-            return nil
-        case .light:
-            return .light
-        case .dark:
-            return .dark
-        }
     }
 
     var localeOverride: Locale? {
@@ -247,9 +267,16 @@ final class MacAppState {
         clipboard.clearIfOwned()
 
         activeEditModel = nil
+        transferSheetMode = nil
         isPresentingNewFolderAlert = false
         renamingFolder = nil
+        deletingFolder = nil
         isSearchPresented = false
+        archivedCount = 0
+        trashedCount = 0
+        resultToastTask?.cancel()
+        resultToastMessage = nil
+        recentActiveSummaries = []
 
         vaultListModel.clear()
         itemDetailModel.clear()
@@ -267,6 +294,8 @@ final class MacAppState {
             timeoutMonitor.noteUnlocked(accountID: account.id)
             await settingsModel.loadStatus(for: account)
             await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
+            await refreshHiddenCounts(accountID: account.id)
+            await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
 
         case .locked(let account):
@@ -276,6 +305,15 @@ final class MacAppState {
         case .signedOut, .loading:
             cachedUnlockModel = nil
             await settingsModel.loadStatus(for: nil)
+        }
+    }
+
+    func refreshHiddenCounts(accountID: String) async {
+        if let archived = try? await core.vaultSnapshot(accountID: accountID, scope: .archived) {
+            archivedCount = archived.summaries.count
+        }
+        if let trashed = try? await core.vaultSnapshot(accountID: accountID, scope: .trashed) {
+            trashedCount = trashed.summaries.count
         }
     }
 
@@ -347,7 +385,7 @@ final class MacAppState {
         }
     }
 
-    // MARK: - Command Actions
+    // MARK: - Command Actions (§7.13)
 
     func beginCreatingNewItem() {
         guard case .unlocked = sessionModel.phase else { return }
@@ -398,6 +436,100 @@ final class MacAppState {
         Task {
             _ = try? await syncModel.sync(accountID: account.id, forceFullSync: false)
             await vaultListModel.load(accountID: account.id)
+            await refreshHiddenCounts(accountID: account.id)
+            showResultToast("Synced")
+        }
+    }
+
+    func copySelectedUsername() {
+        guard case .unlocked(let account) = sessionModel.phase,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        Task {
+            if let detail = try? await core.cipherDetail(accountID: account.id, cipherID: cipherID),
+               let username = detail.login?.username, !username.isEmpty {
+                platformBridge.copyPlaintext(username)
+                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.username")
+                showResultToast("Copied username")
+            }
+        }
+    }
+
+    func copySelectedPassword() {
+        guard case .unlocked(let account) = sessionModel.phase,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        Task {
+            if let password = try? await core.revealSecret(
+                accountID: account.id,
+                cipherID: cipherID,
+                field: .password
+            ) {
+                platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.password")
+                showResultToast("Copied password")
+            }
+        }
+    }
+
+    func copySelectedTOTP() {
+        guard case .unlocked(let account) = sessionModel.phase,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        Task {
+            if let snapshot = try? await core.totpCode(accountID: account.id, cipherID: cipherID, at: Date()) {
+                platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.totp")
+                showResultToast("Copied verification code")
+            }
+        }
+    }
+
+    func trashSelectedItem() {
+        guard case .unlocked(let account) = sessionModel.phase,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        Task {
+            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
+            await refreshHiddenCounts(accountID: account.id)
+            itemDetailModel.clear()
+        }
+    }
+
+    func refreshRecentActiveSummaries(accountID: String) async {
+        if let active = try? await core.vaultSnapshot(accountID: accountID, scope: .active) {
+            recentActiveSummaries = active.summaries
+                .sorted { lhs, rhs in
+                    if lhs.revisionDate != rhs.revisionDate {
+                        return lhs.revisionDate > rhs.revisionDate
+                    }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                }
+        }
+    }
+
+    func archiveSelectedItem() {
+        guard let account = sessionModel.activeAccount,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        let selectedSummary = vaultListModel.summaries.first { $0.id == cipherID }
+        Task {
+            if selectedSummary?.isArchived == true {
+                try? await vaultListModel.unarchiveCipher(accountID: account.id, cipherID: cipherID)
+            } else {
+                try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+            }
+            await refreshHiddenCounts(accountID: account.id)
+            await refreshRecentActiveSummaries(accountID: account.id)
+            itemDetailModel.clear()
+        }
+    }
+
+    func showResultToast(_ message: String) {
+        resultToastTask?.cancel()
+        vaultListModel.dismissUndoBanner()
+        resultToastMessage = message
+        resultToastTask = Task {
+            try? await Task.sleep(for: VaultMotion.resultToastDuration)
+            guard !Task.isCancelled else { return }
+            if resultToastMessage == message {
+                resultToastMessage = nil
+            }
         }
     }
 }
@@ -413,13 +545,12 @@ struct OpenVaultMacApp: App {
         WindowGroup("OpenVault", id: "main") {
             MacRootSceneView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
-                .preferredColorScheme(appState.preferredColorScheme)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
                 .task {
                     await appState.startIfNeeded(appDelegate: appDelegate)
                 }
         }
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1280, height: 800)
         .commands {
             OpenVaultCommands(appState: appState)
         }
@@ -427,14 +558,19 @@ struct OpenVaultMacApp: App {
         Settings {
             MacSettingsSceneView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
-                .preferredColorScheme(appState.preferredColorScheme)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
         }
 
-        MenuBarExtra("OpenVault", image: "OpenVaultMenuBar") {
+        MenuBarExtra(
+            "OpenVault",
+            image: "OpenVaultMenuBar",
+            isInserted: Binding(
+                get: { appState.settingsModel.showInMenuBar },
+                set: { appState.settingsModel.showInMenuBar = $0 }
+            )
+        ) {
             MacMenuBarPopoverView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
-                .preferredColorScheme(appState.preferredColorScheme)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
         }
         .menuBarExtraStyle(.window)
@@ -455,7 +591,7 @@ private struct OptionalLocaleModifier: ViewModifier {
     }
 }
 
-// MARK: - Menu Commands
+// MARK: - Complete Menu Commands (§7.13)
 
 private struct OpenVaultCommands: Commands {
     let appState: MacAppState
@@ -467,46 +603,127 @@ private struct OpenVaultCommands: Commands {
             }
             .keyboardShortcut("n", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Button("New Folder") {
+                appState.newFolderName = ""
+                appState.isPresentingNewFolderAlert = true
+            }
+            .keyboardShortcut("n", modifiers: [.shift, .command])
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Button("New Send") {
+                appState.sidebarSelection = .send
+                appState.createSendTrigger &+= 1
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Divider()
+
+            Button("Import…") {
+                appState.transferSheetMode = .importVault
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Button("Export…") {
+                appState.transferSheetMode = .exportVault
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked)
         }
 
         CommandMenu("Vault") {
-            Button("Search Vault") {
-                appState.focusSearch()
-            }
-            .keyboardShortcut("k", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
-
             Button("Sync Vault") {
                 appState.triggerSync()
             }
             .keyboardShortcut("r", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
+            Button("Search Vault") {
+                appState.focusSearch()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Divider()
+
+            Button("Edit") {
+                appState.editCommandTrigger &+= 1
+            }
+            .keyboardShortcut("e", modifiers: .command)
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Button("Item Info") {
+                appState.infoCommandTrigger &+= 1
+            }
+            .keyboardShortcut("i", modifiers: .command)
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Divider()
+
+            Button("Copy Username") {
+                appState.copySelectedUsername()
+            }
+            .keyboardShortcut("u", modifiers: [.shift, .command])
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Button("Copy Password") {
+                appState.copySelectedPassword()
+            }
+            .keyboardShortcut("c", modifiers: [.shift, .command])
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Button("Copy Verification Code") {
+                appState.copySelectedTOTP()
+            }
+            .keyboardShortcut("c", modifiers: [.option, .command])
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Divider()
+
+            Button("Archive") {
+                appState.archiveSelectedItem()
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
+            Button("Move to Trash", role: .destructive) {
+                appState.trashSelectedItem()
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+
             Divider()
 
             Button("Lock Vault") {
                 appState.lockVault()
             }
-            .keyboardShortcut("l", modifiers: [.shift, .command])
+            .keyboardShortcut("l", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
         }
     }
 }
 
-// MARK: - Root Scene Switching
+// MARK: - Root Scene Switching (Interruptible Frosted Transition §3.5)
 
 private struct MacRootSceneView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var appState: MacAppState
 
+    @State private var displayedPhase: SessionPhase?
+    @State private var unlockDelayTask: Task<Void, Never>?
+
+    private var activePhase: SessionPhase {
+        displayedPhase ?? appState.sessionModel.phase
+    }
+
     var body: some View {
-        Group {
-            switch appState.sessionModel.phase {
+        ZStack {
+            switch activePhase {
             case .loading:
                 VStack(spacing: VaultTokens.Spacing.md) {
-                    OpenVaultMark(size: 56)
+                    OpenVaultAppIconTile(size: 64)
                     ProgressView("Loading OpenVault…")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
 
             case .signedOut:
                 LoginScreen(
@@ -517,7 +734,8 @@ private struct MacRootSceneView: View {
                         }
                     }
                 )
-                .frame(minWidth: 480, minHeight: 520)
+                .frame(minWidth: 560, minHeight: 500)
+                .transition(.opacity)
 
             case .locked(let account):
                 UnlockScreen(
@@ -528,17 +746,52 @@ private struct MacRootSceneView: View {
                         }
                     }
                 )
-                .frame(minWidth: 460, minHeight: 460)
+                .frame(minWidth: 720, minHeight: 540)
+                .zIndex(2)
+                .transition(VaultMotion.macLockOverlayTransition(reduceMotion: reduceMotion))
 
             case .unlocked(let account):
                 MacMainWorkspaceView(appState: appState, account: account)
+                    .id(appState.sessionModel.contentGeneration)
+                    .zIndex(1)
+                    .transition(.opacity)
             }
         }
-        .id(appState.sessionModel.contentGeneration)
+        .onAppear {
+            if displayedPhase == nil {
+                displayedPhase = appState.sessionModel.phase
+            }
+        }
         .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
             appState.handleContentGenerationChanged()
         }
-        .onChange(of: appState.sessionModel.phase) { _, _ in
+        .onChange(of: appState.sessionModel.phase) { oldPhase, newPhase in
+            unlockDelayTask?.cancel()
+            let animateTransition = (controlActiveState == .key)
+            switch (oldPhase, newPhase) {
+            case (.locked, .unlocked):
+                if reduceMotion || !animateTransition {
+                    displayedPhase = newPhase
+                } else {
+                    // Hold 0.14s so the lock badge shackle swings open before frosted content reveals (§3.5).
+                    unlockDelayTask = Task { @MainActor in
+                        try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion)) {
+                            displayedPhase = newPhase
+                        }
+                    }
+                }
+            default:
+                if animateTransition {
+                    withAnimation(VaultMotion.macFrost(isLocked: !newPhase.isUnlocked, reduceMotion: reduceMotion)) {
+                        displayedPhase = newPhase
+                    }
+                } else {
+                    // Background auto-lock swaps directly without animation (§3.5).
+                    displayedPhase = newPhase
+                }
+            }
             Task {
                 await appState.handlePhaseChanged()
             }
@@ -550,6 +803,7 @@ private struct MacRootSceneView: View {
             guard case .unlocked(let account) = appState.sessionModel.phase else { return }
             Task {
                 await appState.vaultListModel.load(accountID: account.id)
+                await appState.refreshHiddenCounts(accountID: account.id)
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
         }
@@ -563,30 +817,125 @@ private struct MacRootSceneView: View {
                     }
                 }
             )
-            .frame(minWidth: 460, minHeight: 500)
+            .frame(width: 560, height: 500)
         }
     }
 }
 
-// MARK: - 3-Column Native macOS Workspace
+// MARK: - 3-Column Native macOS Workspace (§7.4)
 
 private struct MacMainWorkspaceView: View {
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var appState: MacAppState
     let account: AccountInfo
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var hasEntered: Bool = false
+    @State private var isConfirmingEmptyTrash: Bool = false
+    @State private var pendingPermanentDeleteID: String?
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarColumn
-                .navigationSplitViewColumnWidth(min: 200, ideal: 225, max: 280)
-        } content: {
-            listColumn
-                .navigationSplitViewColumnWidth(min: 260, ideal: 310, max: 420)
-        } detail: {
-            detailColumn
-                .navigationSplitViewColumnWidth(min: 380, ideal: 560)
+        let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
+
+        Group {
+            if isWorkspaceOnly {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebarColumn
+                        .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 280)
+                        .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
+                        .opacity(hasEntered ? 1 : 0)
+                        .animation(
+                            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration),
+                            value: hasEntered
+                        )
+                } detail: {
+                    detailColumn
+                        .navigationSplitViewColumnWidth(min: 540, ideal: 960)
+                        .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
+                        .opacity(hasEntered ? 1 : 0)
+                        .animation(
+                            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration)
+                                .delay(reduceMotion ? 0 : VaultMotion.macColumnStaggerStep),
+                            value: hasEntered
+                        )
+                }
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebarColumn
+                        .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 280)
+                        .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
+                        .opacity(hasEntered ? 1 : 0)
+                        .animation(
+                            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration),
+                            value: hasEntered
+                        )
+                } content: {
+                    listColumn
+                        .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
+                        .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
+                        .opacity(hasEntered ? 1 : 0)
+                        .animation(
+                            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration)
+                                .delay(reduceMotion ? 0 : VaultMotion.macColumnStaggerStep),
+                            value: hasEntered
+                        )
+                } detail: {
+                    detailColumn
+                        .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+                        .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
+                        .opacity(hasEntered ? 1 : 0)
+                        .animation(
+                            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration)
+                                .delay(reduceMotion ? 0 : VaultMotion.macColumnStaggerStep * 2),
+                            value: hasEntered
+                        )
+                }
+            }
         }
+        .blur(radius: (hasEntered || reduceMotion) ? 0 : 12)
+        .animation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion), value: hasEntered)
+        .onAppear {
+            hasEntered = true
+        }
+        .overlay(alignment: .bottom) {
+            if let resultToast = appState.resultToastMessage {
+                VaultToastBanner(message: resultToast) {
+                    appState.resultToastMessage = nil
+                }
+                .id(resultToast)
+                .padding(.bottom, 24)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+            } else if let banner = appState.vaultListModel.undoBanner {
+                VaultToastBanner(
+                    message: banner.message,
+                    undoTitle: "Undo",
+                    onUndo: {
+                        Task {
+                            try? await appState.vaultListModel.performUndo(accountID: account.id)
+                            await appState.refreshHiddenCounts(accountID: account.id)
+                            await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        }
+                    },
+                    onDismiss: {
+                        appState.vaultListModel.dismissUndoBanner()
+                    }
+                )
+                .id(banner.id)
+                .padding(.bottom, 24)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+                .task(id: banner.id) {
+                    try? await Task.sleep(for: VaultMotion.undoToastDuration)
+                    guard !Task.isCancelled else { return }
+                    if appState.vaultListModel.undoBanner?.id == banner.id {
+                        appState.vaultListModel.dismissUndoBanner()
+                    }
+                }
+            }
+        }
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.vaultListModel.undoBanner?.id)
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.resultToastMessage)
+        // New Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
         .sheet(item: Binding(
             get: { appState.activeEditModel.map(EditSheetToken.init) },
             set: { token in
@@ -617,11 +966,33 @@ private struct MacMainWorkspaceView: View {
                     appState.activeEditModel = nil
                 }
             )
-            .frame(minWidth: 520, minHeight: 560)
+            .frame(width: 560, height: 614)
+        }
+        // Dedicated Import / Export modal sheet (§7.10)
+        .sheet(item: $appState.transferSheetMode) { mode in
+            NavigationStack {
+                TransferScreen(
+                    viewModel: appState.transferModel,
+                    accountID: account.id,
+                    folders: appState.vaultListModel.folders,
+                    lockedMode: mode == .importVault ? .importVault : .exportVault,
+                    accountEmail: account.email,
+                    itemCount: appState.vaultListModel.totalActiveCount
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") {
+                            appState.transferSheetMode = nil
+                        }
+                        .keyboardShortcut(.cancelAction)
+                    }
+                }
+            }
+            .frame(width: 560, height: mode == .importVault ? 300 : 440)
         }
         .alert("New Folder", isPresented: $appState.isPresentingNewFolderAlert) {
             TextField("Folder name", text: $appState.newFolderName)
-            Button("Create") {
+            Button("Save") {
                 let name = appState.newFolderName
                 appState.newFolderName = ""
                 Task {
@@ -631,6 +1002,7 @@ private struct MacMainWorkspaceView: View {
                     )
                 }
             }
+            .disabled(appState.newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {
                 appState.newFolderName = ""
             }
@@ -661,10 +1033,71 @@ private struct MacMainWorkspaceView: View {
                     )
                 }
             }
+            .disabled(appState.renameFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {
                 appState.renamingFolder = nil
                 appState.renameFolderName = ""
             }
+        }
+        .alert(
+            appState.deletingFolder.map { "Delete \"\($0.name)\"?" } ?? "Delete Folder?",
+            isPresented: Binding(
+                get: { appState.deletingFolder != nil },
+                set: { if !$0 { appState.deletingFolder = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                appState.deletingFolder = nil
+            }
+            Button("Delete Folder", role: .destructive) {
+                guard let folder = appState.deletingFolder else { return }
+                appState.deletingFolder = nil
+                Task {
+                    try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
+                    if appState.sidebarSelection == .folder(folder.id) {
+                        appState.sidebarSelection = .allItems
+                    }
+                }
+            }
+        } message: {
+            if let folder = appState.deletingFolder {
+                Text("The \(folder.itemCount) item(s) in this folder will not be deleted and will move to Unfiled.")
+            }
+        }
+        .alert("Empty Trash?", isPresented: $isConfirmingEmptyTrash) {
+            Button("Cancel", role: .cancel) {}
+            Button("Empty Trash", role: .destructive) {
+                Task {
+                    _ = try? await appState.vaultListModel.emptyTrash(accountID: account.id)
+                    await appState.refreshHiddenCounts(accountID: account.id)
+                    appState.showResultToast("Trash emptied")
+                }
+            }
+        } message: {
+            Text("All trashed items will be permanently destroyed and cannot be recovered.")
+        }
+        .alert(
+            "Delete Permanently?",
+            isPresented: Binding(
+                get: { pendingPermanentDeleteID != nil },
+                set: { if !$0 { pendingPermanentDeleteID = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) {
+                pendingPermanentDeleteID = nil
+            }
+            Button("Delete Permanently", role: .destructive) {
+                guard let targetID = pendingPermanentDeleteID else { return }
+                pendingPermanentDeleteID = nil
+                Task {
+                    try? await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
+                    await appState.refreshHiddenCounts(accountID: account.id)
+                    appState.itemDetailModel.clear()
+                    appState.showResultToast("Deleted permanently")
+                }
+            }
+        } message: {
+            Text("This item will be permanently destroyed and cannot be recovered.")
         }
         .onChange(of: appState.sidebarSelection) { _, newValue in
             guard let destination = newValue else { return }
@@ -679,27 +1112,37 @@ private struct MacMainWorkspaceView: View {
         }
         .task(id: account.id) {
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
+            await appState.refreshHiddenCounts(accountID: account.id)
         }
     }
 
-    // MARK: Sidebar Column
+    // MARK: Sidebar Column (§1.1 #10, §7)
 
     private var sidebarColumn: some View {
         List(selection: $appState.sidebarSelection) {
-            Section("Vault") {
+            Section {
                 Label("All Items", systemImage: "tray.full.fill")
+                    .badge(appState.vaultListModel.totalActiveCount)
                     .tag(MacSidebarDestination.allItems)
 
-                Label("Favorites", systemImage: "star.fill")
-                    .tag(MacSidebarDestination.favorites)
+                Label {
+                    Text("Pinned")
+                } icon: {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(VaultTokens.Colors.pinned)
+                }
+                .badge(appState.vaultListModel.pinnedCount)
+                .tag(MacSidebarDestination.favorites)
 
                 Label("Codes", systemImage: "clock.badge.checkmark.fill")
+                    .badge(appState.vaultListModel.codesCount)
                     .tag(MacSidebarDestination.codes)
             }
 
             Section("Types") {
-                ForEach(CipherType.allCases, id: \.self) { cipherType in
+                ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
                     Label(cipherType.macDisplayTitle, systemImage: cipherType.macSystemImage)
+                        .badge(appState.vaultListModel.count(for: cipherType))
                         .tag(MacSidebarDestination.type(cipherType))
                 }
             }
@@ -715,14 +1158,18 @@ private struct MacMainWorkspaceView: View {
                                 appState.renameFolderName = folder.name
                             }
                             Button("Delete Folder", role: .destructive) {
-                                Task {
-                                    try? await appState.vaultListModel.deleteFolder(
-                                        accountID: account.id,
-                                        folderID: folder.id
-                                    )
-                                    if appState.sidebarSelection == .folder(folder.id) {
-                                        appState.sidebarSelection = .allItems
+                                if folder.itemCount == 0 {
+                                    Task {
+                                        try? await appState.vaultListModel.deleteFolder(
+                                            accountID: account.id,
+                                            folderID: folder.id
+                                        )
+                                        if appState.sidebarSelection == .folder(folder.id) {
+                                            appState.sidebarSelection = .allItems
+                                        }
                                     }
+                                } else {
+                                    appState.deletingFolder = folder
                                 }
                             }
                         }
@@ -758,11 +1205,13 @@ private struct MacMainWorkspaceView: View {
                     .tag(MacSidebarDestination.sync)
             }
 
-            Section("Status") {
+            Section("Hidden Items") {
                 Label("Archive", systemImage: "archivebox.fill")
+                    .badge(appState.archivedCount)
                     .tag(MacSidebarDestination.archive)
 
                 Label("Trash", systemImage: "trash.fill")
+                    .badge(appState.trashedCount)
                     .tag(MacSidebarDestination.trash)
             }
         }
@@ -772,135 +1221,132 @@ private struct MacMainWorkspaceView: View {
         }
     }
 
+    /// Sidebar bottom account row & upward Account Menu (§0, §1.1 #2, §7)
     private var sidebarAccountFooter: some View {
-        HStack(spacing: VaultTokens.Spacing.sm) {
+        HStack(spacing: 6) {
             Menu {
-                ForEach(appState.sessionModel.accounts) { candidate in
-                    Button {
-                        guard candidate.id != account.id else { return }
-                        Task {
-                            await appState.sessionModel.switchAccount(candidate.id)
-                        }
-                    } label: {
-                        if candidate.id == account.id {
-                            Label(candidate.email, systemImage: "checkmark")
-                        } else {
-                            Text(candidate.email)
-                        }
-                    }
+                Section {
+                    Text(account.email)
+                    Text(account.serverURL)
                 }
 
                 Divider()
+
+                Button("Settings…") {
+                    openSettings()
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                Button("Import…") {
+                    appState.transferSheetMode = .importVault
+                }
+
+                Button("Export…") {
+                    appState.transferSheetMode = .exportVault
+                }
+
+                Divider()
+
+                if appState.sessionModel.accounts.count > 1 {
+                    Menu("Switch Account") {
+                        ForEach(appState.sessionModel.accounts) { candidate in
+                            Button {
+                                guard candidate.id != account.id else { return }
+                                Task {
+                                    await appState.sessionModel.switchAccount(candidate.id)
+                                }
+                            } label: {
+                                if candidate.id == account.id {
+                                    Label(candidate.email, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate.email)
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Button("Add Account…") {
                     appState.isPresentingAddAccountSheet = true
                 }
 
+                Divider()
+
                 Button("Lock Vault") {
                     appState.lockVault()
                 }
-
-                Button("Sign Out", role: .destructive) {
-                    Task {
-                        await appState.sessionModel.signOut(accountID: account.id)
-                    }
-                }
+                .keyboardShortcut("l", modifiers: .command)
             } label: {
-                HStack(spacing: VaultTokens.Spacing.xs) {
-                    Image(systemName: "person.crop.circle.fill")
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(account.email)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Text(account.serverURL)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                HStack(spacing: 9) {
+                    AccountInitialsAvatar(email: account.email, size: 26)
+                    Text(account.email)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .frame(height: 34)
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
 
             Button {
                 appState.lockVault()
             } label: {
                 Image(systemName: "lock.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
-            .help("Lock Vault (⇧⌘L)")
+            .buttonStyle(.plain)
+            .help("Lock Vault (⌘L)")
+            .accessibilityLabel("Lock Vault")
         }
-        .padding(.horizontal, VaultTokens.Spacing.md)
-        .padding(.vertical, VaultTokens.Spacing.sm)
-        .background(.bar)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
-    // MARK: List Column
+    // MARK: List Column (§7.4 — no Sync button in toolbar)
 
     private var listColumn: some View {
         @Bindable var vaultListModel = appState.vaultListModel
 
-        return VStack(spacing: 0) {
-            if let banner = vaultListModel.undoBanner {
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    Text(banner.message)
-                        .font(VaultTokens.Typography.caption)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Undo") {
-                        Task {
-                            try? await vaultListModel.performUndo(accountID: account.id)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption.weight(.semibold))
-                    Button {
-                        vaultListModel.dismissUndoBanner()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, VaultTokens.Spacing.md)
-                .padding(.vertical, VaultTokens.Spacing.sm)
-                .background(.thinMaterial)
-                Divider()
-            }
-
-            List(selection: Binding(
-                get: { vaultListModel.selectedCipherID },
-                set: { newID in
-                    vaultListModel.selectedCipherID = newID
-                    if newID != nil, appState.sidebarSelection?.isWorkspaceOnly == true {
-                        appState.sidebarSelection = .allItems
-                    }
-                }
-            )) {
-                ForEach(vaultListModel.summaries) { summary in
-                    VaultItemRow(summary: summary)
-                        .tag(summary.id)
-                        .contextMenu {
-                            rowContextMenu(for: summary)
-                        }
+        return List(selection: Binding(
+            get: { vaultListModel.selectedCipherID },
+            set: { newID in
+                vaultListModel.selectedCipherID = newID
+                if newID != nil, appState.sidebarSelection?.isWorkspaceOnly == true {
+                    appState.sidebarSelection = .allItems
                 }
             }
-            .listStyle(.inset)
-            .overlay {
-                if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
-                    ProgressView("Loading items…")
-                } else if vaultListModel.summaries.isEmpty {
-                    ContentUnavailableView(
-                        vaultListModel.searchQuery.isEmpty ? "No Items" : "No Matching Items",
-                        systemImage: vaultListModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
-                        description: Text(
-                            vaultListModel.searchQuery.isEmpty
-                                ? "Create a new item or sync your vault to see items here."
-                                : "Try a different search term or clear your filter."
-                        )
+        )) {
+            ForEach(vaultListModel.summaries) { summary in
+                VaultItemRow(summary: summary, showUsername: appState.settingsModel.showUsernamesInList)
+                    .tag(summary.id)
+                    .contextMenu {
+                        rowContextMenu(for: summary)
+                    }
+            }
+        }
+        .listStyle(.inset)
+        .overlay {
+            if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
+                ProgressView("Loading items…")
+            } else if vaultListModel.summaries.isEmpty {
+                ContentUnavailableView(
+                    vaultListModel.searchQuery.isEmpty ? "No Items" : "No Matching Items",
+                    systemImage: vaultListModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
+                    description: Text(
+                        vaultListModel.searchQuery.isEmpty
+                            ? "Create a new item or sync your vault to see items here."
+                            : "Try a different search term or clear your filter."
                     )
-                }
+                )
             }
         }
         .navigationTitle(listColumnTitle)
@@ -908,7 +1354,7 @@ private struct MacMainWorkspaceView: View {
             text: $vaultListModel.searchQuery,
             isPresented: $appState.isSearchPresented,
             placement: .toolbar,
-            prompt: "Search Vault"
+            prompt: "Search"
         )
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -925,23 +1371,13 @@ private struct MacMainWorkspaceView: View {
 
                 if appState.sidebarSelection == .trash {
                     Button(role: .destructive) {
-                        Task {
-                            _ = try? await vaultListModel.emptyTrash(accountID: account.id)
-                        }
+                        isConfirmingEmptyTrash = true
                     } label: {
-                        Label("Empty Trash", systemImage: "trash.slash")
+                        Label("Empty Trash…", systemImage: "trash.slash")
                     }
                     .disabled(vaultListModel.summaries.isEmpty)
                     .help("Empty Trash")
                 }
-
-                Button {
-                    appState.triggerSync()
-                } label: {
-                    Label("Sync", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(appState.syncModel.isSyncing)
-                .help("Sync Vault (⌘R)")
 
                 Button {
                     appState.beginCreatingNewItem()
@@ -973,33 +1409,28 @@ private struct MacMainWorkspaceView: View {
                         accountID: account.id,
                         cipherID: summary.id
                     )
+                    await appState.refreshHiddenCounts(accountID: account.id)
+                    appState.showResultToast("Restored \"\(summary.name)\"")
                 }
             }
-            Button("Delete Permanently", role: .destructive) {
-                Task {
-                    try? await appState.vaultListModel.permanentlyDeleteCipher(
-                        accountID: account.id,
-                        cipherID: summary.id
-                    )
-                }
+            Button("Delete Permanently…", role: .destructive) {
+                pendingPermanentDeleteID = summary.id
             }
         } else {
-            if summary.isArchived {
-                Button("Unarchive") {
+            if summary.type == .login {
+                Button("Copy Password") {
                     Task {
-                        try? await appState.vaultListModel.unarchiveCipher(
+                        if let secret = try? await appState.core.revealSecret(
                             accountID: account.id,
-                            cipherID: summary.id
-                        )
-                    }
-                }
-            } else {
-                Button("Archive") {
-                    Task {
-                        try? await appState.vaultListModel.archiveCipher(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
+                            cipherID: summary.id,
+                            field: .password
+                        ) {
+                            appState.platformBridge.copySecret(
+                                secret,
+                                lifetime: appState.settingsModel.clipboardLifetime.timeInterval
+                            )
+                            appState.showResultToast("Copied password")
+                        }
                     }
                 }
             }
@@ -1010,6 +1441,29 @@ private struct MacMainWorkspaceView: View {
                         accountID: account.id,
                         cipherID: summary.id
                     )
+                    await appState.refreshHiddenCounts(accountID: account.id)
+                }
+            }
+
+            if summary.isArchived {
+                Button("Unarchive") {
+                    Task {
+                        try? await appState.vaultListModel.unarchiveCipher(
+                            accountID: account.id,
+                            cipherID: summary.id
+                        )
+                        await appState.refreshHiddenCounts(accountID: account.id)
+                    }
+                }
+            } else {
+                Button("Archive") {
+                    Task {
+                        try? await appState.vaultListModel.archiveCipher(
+                            accountID: account.id,
+                            cipherID: summary.id
+                        )
+                        await appState.refreshHiddenCounts(accountID: account.id)
+                    }
                 }
             }
         }
@@ -1026,14 +1480,18 @@ private struct MacMainWorkspaceView: View {
             CodesScreen(
                 viewModel: appState.codesModel,
                 accountID: account.id,
-                clipboardLifetime: clipboardLifetime
+                clipboardLifetime: clipboardLifetime,
+                onAddCodeLogin: {
+                    appState.beginCreatingNewItem()
+                }
             )
 
         case .send:
             SendWorkspaceScreen(
                 viewModel: appState.sendModel,
                 accountID: account.id,
-                serverBaseURL: account.serverURL
+                serverBaseURL: account.serverURL,
+                createTrigger: appState.createSendTrigger
             )
 
         case .generator:
@@ -1058,11 +1516,16 @@ private struct MacMainWorkspaceView: View {
         default:
             if let selectedID = appState.vaultListModel.selectedCipherID {
                 let selectedSummary = appState.vaultListModel.summaries.first { $0.id == selectedID }
+                let sidebarToken = String(describing: appState.sidebarSelection)
                 ItemDetailScreen(
                     viewModel: appState.itemDetailModel,
                     accountID: account.id,
                     cipherID: selectedID,
                     clipboardLifetime: clipboardLifetime,
+                    folders: appState.vaultListModel.folders,
+                    editCommandTrigger: appState.editCommandTrigger,
+                    infoCommandTrigger: appState.infoCommandTrigger,
+                    contextResetToken: sidebarToken,
                     onEdit: { cipher in
                         appState.beginEditing(cipher: cipher)
                     },
@@ -1079,6 +1542,7 @@ private struct MacMainWorkspaceView: View {
                                     cipherID: selectedID
                                 )
                             }
+                            await appState.refreshHiddenCounts(accountID: account.id)
                             appState.itemDetailModel.clear()
                         }
                     },
@@ -1095,8 +1559,38 @@ private struct MacMainWorkspaceView: View {
                                     cipherID: selectedID
                                 )
                             }
+                            await appState.refreshHiddenCounts(accountID: account.id)
                             appState.itemDetailModel.clear()
                         }
+                    },
+                    onToggleFavorite: {
+                        Task {
+                            try? await appState.vaultListModel.toggleFavorite(
+                                accountID: account.id,
+                                cipherID: selectedID
+                            )
+                        }
+                    },
+                    onSaveInPlace: { updatedCipher in
+                        _ = try await appState.core.updateCipher(
+                            accountID: account.id,
+                            cipher: updatedCipher
+                        )
+                        await appState.vaultListModel.load(accountID: account.id)
+                    },
+                    onRestore: {
+                        Task {
+                            try? await appState.vaultListModel.restoreCipher(
+                                accountID: account.id,
+                                cipherID: selectedID
+                            )
+                            await appState.refreshHiddenCounts(accountID: account.id)
+                            appState.itemDetailModel.clear()
+                            appState.showResultToast("Restored item")
+                        }
+                    },
+                    onDeletePermanently: {
+                        pendingPermanentDeleteID = selectedID
                     }
                 )
                 .id(selectedID)
@@ -1116,36 +1610,314 @@ private struct EditSheetToken: Identifiable {
     let viewModel: ItemEditViewModel
 }
 
-// MARK: - Settings Scene (Command-,)
+// MARK: - Tabbed macOS Settings Window (⌘, — 6 Panes §7.11)
 
 private struct MacSettingsSceneView: View {
-    let appState: MacAppState
+    @Bindable var appState: MacAppState
+    @State private var showSignOutConfirmation = false
+    @State private var copiedSocketPath = false
 
     var body: some View {
         Group {
             if let account = appState.sessionModel.activeAccount {
-                SettingsScreen(
-                    settingsModel: appState.settingsModel,
-                    syncModel: appState.syncModel,
-                    auditModel: appState.auditModel,
-                    transferModel: appState.transferModel,
-                    sessionModel: appState.sessionModel,
-                    account: account,
-                    folders: appState.vaultListModel.folders
-                )
+                TabView {
+                    generalPane
+                        .tabItem {
+                            Label("General", systemImage: "gearshape")
+                        }
+
+                    accountPane(account: account)
+                        .tabItem {
+                            Label("Account", systemImage: "person.crop.circle")
+                        }
+
+                    securityPane(account: account)
+                        .tabItem {
+                            Label("Security", systemImage: "lock.shield")
+                        }
+
+                    syncPane(account: account)
+                        .tabItem {
+                            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
+
+                    sshPane
+                        .tabItem {
+                            Label("SSH", systemImage: "terminal")
+                        }
+
+                    autoFillPane
+                        .tabItem {
+                            Label("AutoFill", systemImage: "key.fill")
+                        }
+                }
+                .frame(width: 720, height: 330)
+                .task(id: account.id) {
+                    await appState.settingsModel.loadStatus(for: account)
+                    await appState.syncModel.loadOutbox(accountID: account.id)
+                }
+                .alert("Sign Out of OpenVault?", isPresented: $showSignOutConfirmation) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("Sign Out", role: .destructive) {
+                        Task {
+                            await appState.sessionModel.signOut(accountID: account.id)
+                        }
+                    }
+                } message: {
+                    Text("Signing out removes the locally cached vault and encryption keys for \(account.email) from this Mac.")
+                }
             } else {
                 ContentUnavailableView(
                     "No Account Signed In",
                     systemImage: "gearshape",
                     description: Text("Sign in to your OpenVault account to configure security, sync, and vault settings.")
                 )
+                .frame(width: 560, height: 320)
             }
         }
-        .frame(minWidth: 580, minHeight: 440)
+    }
+
+    private var generalPane: some View {
+        @Bindable var settings = appState.settingsModel
+        return Form {
+            Section {
+                Toggle("Show OpenVault in Menu Bar", isOn: $settings.showInMenuBar)
+
+                Picker("Clear Clipboard", selection: $settings.clipboardLifetime) {
+                    ForEach(ClipboardLifetime.allCases, id: \.self) { lifetime in
+                        Text(clipboardLabel(lifetime)).tag(lifetime)
+                    }
+                }
+
+                Toggle("Show Website Icons", isOn: $settings.showWebsiteIcons)
+                Toggle("Show Usernames in List", isOn: $settings.showUsernamesInList)
+
+                Picker("Language", selection: $settings.language) {
+                    Text("System").tag(AppLanguage.system)
+                    Text("English").tag(AppLanguage.english)
+                    Text("简体中文").tag(AppLanguage.simplifiedChinese)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func accountPane(account: AccountInfo) -> some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    AccountInitialsAvatar(email: account.email, size: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.email)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(account.serverURL)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+
+                LabeledContent("Server") {
+                    Text(account.serverURL)
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Key Derivation") {
+                    Text(account.kdfType == .argon2id ? "Argon2id" : "PBKDF2-SHA256 (\(account.kdfIterations))")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                HStack {
+                    Spacer()
+                    Button("Sign Out…", role: .destructive) {
+                        showSignOutConfirmation = true
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func securityPane(account: AccountInfo) -> some View {
+        @Bindable var settings = appState.settingsModel
+        let presets: [AutoLockPolicy] = [
+            .immediately, .minutes(1), .minutes(5), .minutes(15), .minutes(60), .onSleep, .never
+        ]
+
+        return Form {
+            Section {
+                Toggle(
+                    "Unlock with Touch ID",
+                    isOn: Binding(
+                        get: { settings.biometricEnabled },
+                        set: { enabled in
+                            Task {
+                                _ = try? await settings.setBiometricEnabled(enabled, accountID: account.id)
+                            }
+                        }
+                    )
+                )
+                .disabled(settings.isUpdatingBiometrics)
+
+                Picker("Auto-Lock", selection: $settings.autoLockPolicy) {
+                    ForEach(presets, id: \.self) { policy in
+                        Text(autoLockLabel(policy)).tag(policy)
+                    }
+                }
+
+                Toggle("Lock Immediately on Sleep or Screen Lock", isOn: $settings.lockOnSleepOrScreenLock)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func syncPane(account: AccountInfo) -> some View {
+        Form {
+            Section {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(VaultTokens.Colors.strong)
+                        .frame(width: 7, height: 7)
+                    if let syncedAt = appState.syncModel.lastSyncedAt ?? account.lastSyncedAt {
+                        Text("Synced \(syncedAt, style: .relative)")
+                    } else {
+                        Text("Synced")
+                    }
+                    Spacer()
+                    Button {
+                        appState.triggerSync()
+                    } label: {
+                        if appState.syncModel.isSyncing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Sync Now")
+                        }
+                    }
+                    .disabled(appState.syncModel.isSyncing)
+                }
+
+                if appState.syncModel.hasOutboxIssues {
+                    LabeledContent("Pending Conflicts") {
+                        Text("\(appState.syncModel.conflictedOutbox.count)")
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var sshPane: some View {
+        let status = appState.settingsModel.sshAgentStatus
+        return Form {
+            Section {
+                Toggle(
+                    "Enable SSH Agent",
+                    isOn: Binding(
+                        get: { status?.isEnabled ?? false },
+                        set: { enabled in
+                            Task {
+                                _ = try? await appState.settingsModel.setSSHAgentEnabled(enabled)
+                            }
+                        }
+                    )
+                )
+                .disabled(appState.settingsModel.isUpdatingSSHAgent)
+
+                if let status {
+                    Toggle(
+                        "Use Bitwarden Compatible Socket Path",
+                        isOn: Binding(
+                            get: { status.useBitwardenCompatPath },
+                            set: { compat in
+                                Task {
+                                    _ = try? await appState.settingsModel.setSSHAgentEnabled(
+                                        status.isEnabled,
+                                        useBitwardenCompatPath: compat
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .disabled(appState.settingsModel.isUpdatingSSHAgent)
+
+                    if !status.socketPath.isEmpty {
+                        HStack {
+                            Text("export SSH_AUTH_SOCK=\(status.socketPath)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            InlineCopyBadge(isPresented: $copiedSocketPath)
+                            Button {
+                                appState.platformBridge.copyPlaintext("export SSH_AUTH_SOCK=\"\(status.socketPath)\"")
+                                copiedSocketPath = true
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy export command")
+                        }
+                    }
+                }
+            } footer: {
+                if let status {
+                    Text("\(status.indexedKeyCount) SSH key(s) loaded.")
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var autoFillPane: some View {
+        Form {
+            Section {
+                LabeledContent("Passwords & Passkeys AutoFill") {
+                    Text(appState.platformBridge.supportsSystemAutoFill ? "Enabled" : "Local Build")
+                        .foregroundStyle(.secondary)
+                }
+
+                LabeledContent("Build Profile") {
+                    Text(appState.platformBridge.runtimeProfile == .signed ? "Signed" : "Local")
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Choose OpenVault in System Settings › General › AutoFill & Passwords.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func clipboardLabel(_ lifetime: ClipboardLifetime) -> String {
+        switch lifetime {
+        case .tenSeconds: "10 seconds"
+        case .twentySeconds: "20 seconds"
+        case .thirtySeconds: "30 seconds"
+        case .oneMinute: "1 minute"
+        case .twoMinutes: "2 minutes"
+        case .fiveMinutes: "5 minutes"
+        case .never: "Never"
+        }
+    }
+
+    private func autoLockLabel(_ policy: AutoLockPolicy) -> String {
+        switch policy {
+        case .immediately: "Immediately"
+        case .minutes(let m): "\(m) minutes"
+        case .onSystemIdle(let m): "Idle (\(m) min)"
+        case .onSleep: "On System Sleep"
+        case .onScreenLock: "On Screen Lock"
+        case .onRestart: "On App Restart"
+        case .never: "Never"
+        }
     }
 }
 
-// MARK: - Menu Bar Extra Popover
+// MARK: - Menu Bar Extra Popover (380x560 — §7.12, §9.6 #7)
 
 private struct MacMenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
@@ -1153,20 +1925,39 @@ private struct MacMenuBarPopoverView: View {
 
     @State private var quickQuery: String = ""
     @State private var quickResults: [CipherSummary] = []
-    @State private var statusFeedback: String?
+    @State private var selectedRowID: String?
+    @State private var copiedKey: String?
+    @State private var copiedResetTask: Task<Void, Never>?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header: brand icon + OpenVault + status pill (§7.12)
+            HStack(spacing: 8) {
+                OpenVaultAppIconTile(size: 24)
+                Text("OpenVault")
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(appState.sessionModel.phase.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
+                        .frame(width: 6, height: 6)
+                    Text(appState.sessionModel.phase.isUnlocked ? "Unlocked" : "Locked")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
             switch appState.sessionModel.phase {
             case .unlocked(let account):
                 unlockedMenuContent(account: account)
 
             case .locked(let account):
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Label("Vault Locked", systemImage: "lock.fill")
-                        .font(VaultTokens.Typography.headline)
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     Text(account.email)
-                        .font(VaultTokens.Typography.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
 
                     if account.biometricEnabled {
@@ -1190,99 +1981,140 @@ private struct MacMenuBarPopoverView: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
 
             case .signedOut, .loading:
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    Label("OpenVault", systemImage: "key.fill")
-                        .font(VaultTokens.Typography.headline)
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     Text("Sign in to access your vault from the menu bar.")
-                        .font(VaultTokens.Typography.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     Button("Open OpenVault") {
                         openMainWindow()
                     }
+                    .buttonStyle(.borderedProminent)
                     .frame(maxWidth: .infinity)
                 }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
             }
         }
-        .padding(VaultTokens.Spacing.md)
-        .frame(width: 320)
+        .frame(width: 380)
         .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
             quickQuery = ""
             quickResults = []
-            statusFeedback = nil
+            selectedRowID = nil
+            copiedKey = nil
         }
     }
 
     @ViewBuilder
     private func unlockedMenuContent(account: AccountInfo) -> some View {
-        HStack(spacing: VaultTokens.Spacing.xs) {
+        // Capsule search bar (no stacked glass on menu bar popover per §1.1 #2)
+        HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            TextField("Quick Search…", text: $quickQuery)
+            TextField("Search vault", text: $quickQuery)
                 .textFieldStyle(.plain)
+                .font(.system(size: 13))
         }
-        .padding(.horizontal, VaultTokens.Spacing.sm)
-        .padding(.vertical, VaultTokens.Spacing.xs)
-        .background(VaultTokens.Colors.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(VaultTokens.Colors.subtleFill, in: Capsule())
+        .padding(.horizontal, 10)
         .task(id: quickQuery) {
             await refreshQuickResults(accountID: account.id)
         }
 
-        if let statusFeedback {
-            Text(statusFeedback)
-                .font(VaultTokens.Typography.caption)
-                .foregroundStyle(.secondary)
-                .transition(.opacity)
-        }
+        Text(quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Recent" : "Results")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
 
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+            LazyVStack(alignment: .leading, spacing: 2) {
                 let items = displayedQuickItems
                 if items.isEmpty {
-                    Text(quickQuery.isEmpty ? "No recent items" : "No matches")
-                        .font(VaultTokens.Typography.caption)
+                    Text(quickQuery.isEmpty ? "No recent items" : "No matching items")
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, VaultTokens.Spacing.md)
+                        .padding(.vertical, 24)
                 } else {
                     ForEach(items) { summary in
                         quickItemRow(summary: summary, accountID: account.id)
                     }
                 }
             }
+            .padding(.horizontal, 8)
         }
-        .frame(maxHeight: 220)
+        .frame(height: 316)
 
         Divider()
+            .padding(.top, 6)
 
-        HStack(spacing: VaultTokens.Spacing.sm) {
-            Button {
+        // Footer actions (§7.12)
+        VStack(spacing: 1) {
+            menuFooterButton(
+                title: copiedKey == "gen" ? "Copied New Password" : "Generate & Copy Password",
+                systemImage: "wand.and.stars",
+                shortcutHint: "⌥⌘G"
+            ) {
                 generateAndCopyPassword(accountID: account.id)
-            } label: {
-                Label("Generate", systemImage: "wand.and.stars")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .keyboardShortcut("g", modifiers: [.option, .command])
 
-            Spacer()
-
-            Button {
-                appState.lockVault()
-            } label: {
-                Label("Lock", systemImage: "lock.fill")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
+            menuFooterButton(
+                title: "Open OpenVault",
+                systemImage: "macwindow",
+                shortcutHint: nil
+            ) {
                 openMainWindow()
-            } label: {
-                Label("Open", systemImage: "macwindow")
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+
+            menuFooterButton(
+                title: "Lock Vault",
+                systemImage: "lock.fill",
+                shortcutHint: "⇧⌘L"
+            ) {
+                appState.lockVault()
+            }
+            .keyboardShortcut("l", modifiers: [.shift, .command])
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func menuFooterButton(
+        title: String,
+        systemImage: String,
+        shortcutHint: String?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.primary)
+                Spacer()
+                if let shortcutHint {
+                    Text(shortcutHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 30)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 
     private var displayedQuickItems: [CipherSummary] {
@@ -1290,59 +2122,96 @@ private struct MacMenuBarPopoverView: View {
         if !trimmed.isEmpty {
             return Array(quickResults.prefix(8))
         }
-        return Array(appState.vaultListModel.summaries.prefix(6))
+        let source = appState.recentActiveSummaries.isEmpty
+            ? appState.vaultListModel.summaries
+            : appState.recentActiveSummaries
+        return Array(source.prefix(7))
     }
 
     private func quickItemRow(summary: CipherSummary, accountID: String) -> some View {
-        HStack(spacing: VaultTokens.Spacing.sm) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(summary.name)
-                    .font(VaultTokens.Typography.subheadline.weight(.medium))
-                    .lineLimit(1)
-                if let subtitle = summary.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        let isActive = (selectedRowID ?? displayedQuickItems.first?.id) == summary.id
+
+        return HStack(spacing: 8) {
+            Button {
+                selectedRowID = summary.id
+            } label: {
+                HStack(spacing: 10) {
+                    ItemTileBadge(
+                        symbolName: summary.type.symbolName,
+                        monogram: summary.name,
+                        accentColor: summary.type.accentColor,
+                        size: 28
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(summary.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let subtitle = summary.subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer(minLength: VaultTokens.Spacing.xs)
-
-            if let username = summary.subtitle, !username.isEmpty, summary.type == .login {
-                Button {
-                    appState.platformBridge.copyPlaintext(username)
-                    showFeedback("Copied username")
-                } label: {
-                    Image(systemName: "person")
+            if isActive {
+                if let username = summary.subtitle, !username.isEmpty, summary.type == .login {
+                    let isCopied = copiedKey == "\(summary.id)-u"
+                    Button {
+                        appState.platformBridge.copyPlaintext(username)
+                        flashCopied("\(summary.id)-u")
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark" : "person")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 30, height: 30)
+                            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Username")
                 }
-                .buttonStyle(.borderless)
-                .help("Copy Username")
-            }
 
-            if summary.type == .login {
-                Button {
-                    copySecretField(accountID: accountID, cipherID: summary.id, field: .password, label: "password")
-                } label: {
-                    Image(systemName: "key.fill")
+                if summary.type == .login {
+                    let isCopied = copiedKey == "\(summary.id)-p"
+                    Button {
+                        copySecretField(accountID: accountID, cipherID: summary.id, field: .password, key: "\(summary.id)-p")
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark" : "key.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 30, height: 30)
+                            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Password")
                 }
-                .buttonStyle(.borderless)
-                .help("Copy Password")
-            }
 
-            if summary.hasTOTP {
-                Button {
-                    copyTOTP(accountID: accountID, cipherID: summary.id)
-                } label: {
-                    Image(systemName: "clock")
+                if summary.hasTOTP {
+                    // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7)
+                    let isCopied = copiedKey == "\(summary.id)-c"
+                    Button {
+                        copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
+                    } label: {
+                        Text(isCopied ? "Copied" : "Code")
+                            .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+                            .frame(width: 68, height: 30)
+                            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Verification Code")
                 }
-                .buttonStyle(.borderless)
-                .help("Copy Verification Code")
             }
         }
-        .padding(.horizontal, VaultTokens.Spacing.xs)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+        .padding(.horizontal, 8)
+        .frame(height: 46)
+        .background(
+            isActive ? VaultTokens.Colors.subtleFill.opacity(0.8) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
     private func refreshQuickResults(accountID: String) async {
@@ -1366,7 +2235,7 @@ private struct MacMenuBarPopoverView: View {
         accountID: String,
         cipherID: String,
         field: SecretFieldKind,
-        label: String
+        key: String
     ) {
         let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
         Task {
@@ -1381,12 +2250,12 @@ private struct MacMenuBarPopoverView: View {
                     cipherID: cipherID,
                     context: "menubar"
                 )
-                showFeedback("Copied \(label)")
+                flashCopied(key)
             }
         }
     }
 
-    private func copyTOTP(accountID: String, cipherID: String) {
+    private func copyTOTP(accountID: String, cipherID: String, key: String) {
         let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
         Task {
             if let snapshot = try? await appState.core.totpCode(
@@ -1400,7 +2269,7 @@ private struct MacMenuBarPopoverView: View {
                     cipherID: cipherID,
                     context: "menubar.totp"
                 )
-                showFeedback("Copied verification code")
+                flashCopied(key)
             }
         }
     }
@@ -1412,18 +2281,20 @@ private struct MacMenuBarPopoverView: View {
         guard !generated.isEmpty else { return }
 
         appState.platformBridge.copySecret(generated, lifetime: lifetime)
-        showFeedback("Generated & copied password")
+        flashCopied("gen")
         Task {
             await appState.generatorModel.recordSecret(generated, accountID: accountID)
         }
     }
 
-    private func showFeedback(_ message: String) {
-        statusFeedback = message
-        Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if statusFeedback == message {
-                statusFeedback = nil
+    private func flashCopied(_ key: String) {
+        copiedResetTask?.cancel()
+        copiedKey = key
+        copiedResetTask = Task {
+            try? await Task.sleep(for: VaultMotion.copyBadgeDuration)
+            guard !Task.isCancelled else { return }
+            if copiedKey == key {
+                copiedKey = nil
             }
         }
     }

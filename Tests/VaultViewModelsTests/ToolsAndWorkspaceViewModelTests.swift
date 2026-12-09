@@ -123,11 +123,24 @@ struct GeneratorViewModelTests {
         let plusEmail = vmA.generate()
         #expect(plusEmail.hasPrefix("alice+"))
         #expect(plusEmail.hasSuffix("@example.com"))
+        let tagBeforeEdit = plusEmail
+            .dropFirst("alice+".count)
+            .dropLast("@example.com".count)
+
+        // Editing base email preserves the random suffix live (§5.9, §7.7)
+        vmA.usernameBaseEmail = "bob@work.org"
+        vmA.refreshUsernamePreservingRandomPart()
+        #expect(vmA.generatedValue == "bob+\(tagBeforeEdit)@work.org")
 
         vmA.usernameStrategy = .catchAllEmail
         vmA.usernameCatchAllDomain = "mail.example.com"
         let catchAll = vmA.generate()
         #expect(catchAll.hasSuffix("@mail.example.com"))
+        let localBeforeEdit = catchAll.split(separator: "@").first.map(String.init) ?? ""
+
+        vmA.usernameCatchAllDomain = "custom.io"
+        vmA.refreshUsernamePreservingRandomPart()
+        #expect(vmA.generatedValue == "\(localBeforeEdit)@custom.io")
 
         vmA.usernameStrategy = .randomWord
         let wordUser = vmA.generate()
@@ -419,5 +432,16 @@ struct TransferAuditSyncSettingsViewModelTests {
         vm.autoLockPolicy = .never
         #expect(vm.timeoutDeadline(from: t0) == nil)
         #expect(vm.shouldTriggerTimeout(for: .sleep) == false)
+
+        // Dedicated lockOnSleepOrScreenLock toggle drives shouldLock(for:) (§7.11)
+        vm.autoLockPolicy = .minutes(15)
+        vm.lockOnSleepOrScreenLock = true
+        #expect(vm.shouldLock(for: .sleep) == true)
+        #expect(vm.shouldLock(for: .screenLock) == true)
+        #expect(vm.shouldLock(for: .background) == false)
+
+        vm.lockOnSleepOrScreenLock = false
+        #expect(vm.shouldLock(for: .sleep) == false)
+        #expect(vm.shouldLock(for: .screenLock) == false)
     }
 }

@@ -1,86 +1,152 @@
 import SwiftUI
 import VaultCoreAPI
-import VaultProtocol
 import VaultDesignSystem
+import VaultProtocol
 import VaultViewModels
 
-/// Vault lock screen supporting biometric unlock via `PlatformBridge`, master-password
-/// fallback, and confirmed sign-out.
+/// Vault lock screen aligned with the 2026-12-09 Liquid Glass & motion handoff:
+/// - No "Vault Locked" heading; displays the folded-key logo with an animated lock badge
+///   and the account email.
+/// - On iPhone/iPad: automatically starts Face ID on appearance and foreground return,
+///   places password errors above the field without shifting layout, shakes for 0.5s and
+///   clears wrong passwords while keeping focus, and immediately triggers biometrics when
+///   tapping "Use Face ID" from password mode.
+/// - On macOS: renders over a frosted pure-shape skeleton (`VaultSkeletonBackdrop`),
+///   activates passive Touch ID when the window is `.key` (dimming when `.inactive`),
+///   and reveals the hidden-by-default master password field on the first printable keystroke
+///   while preserving that character.
 public struct UnlockScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.locale) private var locale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #else
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private let viewModel: UnlockViewModel
     private let onSignOut: () -> Void
+    private let onUnlocked: (() -> Void)?
 
     @State private var showSignOutConfirmation = false
     @State private var showPassword = false
     @State private var hasAttemptedAutoBiometrics = false
     @State private var wasBackgrounded = false
+    @State private var isBiometricScanning = false
+    @State private var localBiometricError: String?
+    @State private var localBiometricFailCount = 0
+    @State private var passwordClearTask: Task<Void, Never>?
+    @State private var biometricTask: Task<Void, Never>?
+    @FocusState private var isPasswordFieldFocused: Bool
+    @FocusState private var isMacStageFocused: Bool
 
     public init(
         viewModel: UnlockViewModel,
-        onSignOut: @escaping () -> Void
+        onSignOut: @escaping () -> Void,
+        onUnlocked: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.onSignOut = onSignOut
+        self.onUnlocked = onUnlocked
+    }
+
+    private var activeBiometricFailTrigger: Int {
+        viewModel.biometricFailureCount + localBiometricFailCount
+    }
+
+    private var combinedErrorCount: Int {
+        activeBiometricFailTrigger + viewModel.passwordFailureCount
+    }
+
+    private var biometricErrorText: String? {
+        localBiometricError ?? (viewModel.showPasswordInput ? nil : viewModel.errorMessage)
+    }
+
+    private var passwordErrorText: String? {
+        viewModel.showPasswordInput ? viewModel.errorMessage : nil
     }
 
     public var body: some View {
-        @Bindable var viewModel = viewModel
-
-        ScrollView {
-            VStack(spacing: VaultTokens.Spacing.xl) {
-                headerSection
-
-                ConcentricRectangleCard {
-                    VStack(spacing: VaultTokens.Spacing.lg) {
-                        if viewModel.account.biometricEnabled && !viewModel.showPasswordInput {
-                            biometricSection(viewModel: viewModel)
-                        } else {
-                            passwordSection(viewModel: viewModel)
-                        }
-                    }
-                }
-
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
-                }
-
-                Button(role: .destructive) {
-                    showSignOutConfirmation = true
-                } label: {
-                    Text("Sign Out", bundle: .module)
-                        .font(VaultTokens.Typography.subheadline.weight(.medium))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.red)
-                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-            }
-            .frame(maxWidth: 400)
-            .frame(maxWidth: .infinity)
-            .padding(VaultTokens.Spacing.xl)
+        Group {
+            #if os(macOS)
+            macUnlockBody
+            #else
+            iosUnlockBody
+            #endif
         }
-        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        .vaultHaptic(.success, trigger: viewModel.unlockSuccessCount)
+        .vaultHaptic(.error, trigger: combinedErrorCount)
         .task(id: viewModel.account.id) {
             hasAttemptedAutoBiometrics = false
-            await triggerBiometricsIfEligible(automatic: true)
+            localBiometricError = nil
+            #if os(macOS)
+            isMacStageFocused = !viewModel.showPasswordInput
+            if viewModel.showPasswordInput {
+                isPasswordFieldFocused = true
+            } else if controlActiveState == .key {
+                startBiometricEvaluation(automatic: true)
+            }
+            #else
+            if viewModel.showPasswordInput {
+                // Auto-focus password input on entry when biometrics are disabled (§5.2, §9.1)
+                isPasswordFieldFocused = true
+            } else {
+                startBiometricEvaluation(automatic: true)
+            }
+            #endif
         }
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .background:
                 wasBackgrounded = true
+                cancelBiometricScan()
             case .active:
                 if wasBackgrounded {
                     wasBackgrounded = false
-                    Task {
-                        await triggerBiometricsIfEligible(automatic: true)
-                    }
+                    hasAttemptedAutoBiometrics = false
+                    startBiometricEvaluation(automatic: true)
                 }
             default:
                 break
             }
+        }
+        #if os(macOS)
+        .onChange(of: controlActiveState) { _, newState in
+            if newState == .key {
+                isMacStageFocused = !viewModel.showPasswordInput
+                hasAttemptedAutoBiometrics = false
+                startBiometricEvaluation(automatic: true)
+            } else {
+                cancelBiometricScan()
+            }
+        }
+        #endif
+        .onChange(of: viewModel.showPasswordInput) { _, showingPassword in
+            if showingPassword {
+                #if !os(macOS)
+                cancelBiometricScan()
+                #endif
+                Task { @MainActor in
+                    isPasswordFieldFocused = true
+                }
+            } else {
+                isPasswordFieldFocused = false
+                #if os(macOS)
+                isMacStageFocused = true
+                #endif
+            }
+        }
+        .onChange(of: viewModel.passwordFailureCount) { _, newCount in
+            guard newCount > 0 else { return }
+            scheduleClearAfterShake()
+        }
+        .onDisappear {
+            cancelBiometricScan()
+            passwordClearTask?.cancel()
         }
         .alert(
             Text("Sign Out of OpenVault?", bundle: .module),
@@ -103,74 +169,156 @@ public struct UnlockScreen: View {
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - iOS / iPadOS Layout (§5.2, §6.2, §3.4)
 
-    private var headerSection: some View {
-        VStack(spacing: VaultTokens.Spacing.md) {
-            OpenVaultMark(size: 64)
+    #if !os(macOS)
+    private var iosUnlockBody: some View {
+        ZStack {
+            VaultTokens.Colors.groupedBackground
+                .ignoresSafeArea()
 
-            Text("Vault Locked", bundle: .module)
-                .font(VaultTokens.Typography.title)
+            VStack(spacing: 0) {
+                // Top trailing More glass menu containing Sign Out
+                HStack {
+                    Spacer()
+                    Menu {
+                        Button(role: .destructive) {
+                            showSignOutConfirmation = true
+                        } label: {
+                            Label {
+                                Text("Sign Out", bundle: .module)
+                            } icon: {
+                                Image(systemName: "rectangle.portrait.and.arrow.right")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(Text("More", bundle: .module))
+                    .accessibilityIdentifier("unlock-more-menu")
+                }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.top, VaultTokens.Spacing.sm)
 
-            VStack(spacing: VaultTokens.Spacing.xxs) {
-                Text(viewModel.account.email)
-                    .font(VaultTokens.Typography.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                Spacer(minLength: VaultTokens.Spacing.xl)
 
-                Text(viewModel.account.serverURL)
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-    }
+                // Centered hero: app icon tile + animated lock badge + email only (no "Vault Locked" text)
+                VStack(spacing: 0) {
+                    OpenVaultLockBadgeIcon(
+                        size: 96,
+                        isUnlocked: viewModel.didUnlock,
+                        unlockTrigger: viewModel.unlockSuccessCount
+                    )
+                    .vaultShake(trigger: activeBiometricFailTrigger)
 
-    @ViewBuilder
-    private func biometricSection(viewModel: UnlockViewModel) -> some View {
-        VStack(spacing: VaultTokens.Spacing.lg) {
-            Image(systemName: "touchid")
-                .font(.system(size: 40, weight: .regular))
-                .foregroundStyle(Color.accentColor)
-                .accessibilityHidden(true)
+                    Text(viewModel.account.email)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 18)
+                        .accessibilityLabel(
+                            Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
+                        )
 
-            Text("Unlock with biometrics to access your vault.", bundle: .module)
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                    // Fixed-height slot under email for biometric failure message (no layout jump)
+                    Group {
+                        if let bioError = biometricErrorText, !viewModel.showPasswordInput {
+                            Label(bioError, systemImage: "exclamationmark.circle")
+                                .font(VaultTokens.Typography.subheadline)
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.center)
+                                .transition(.opacity.combined(with: .offset(y: 4)))
+                        }
+                    }
+                    .frame(minHeight: 28)
+                    .padding(.top, 12)
+                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: biometricErrorText)
+                }
+                .padding(.horizontal, VaultTokens.Spacing.xxl)
 
-            ProminentActionButton(
-                "Unlock with Biometrics",
-                bundle: .module,
-                systemImage: "faceid",
-                isLoading: viewModel.isVerifying
-            ) {
-                Task {
-                    await triggerBiometricsIfEligible(automatic: false)
+                if horizontalSizeClass == .regular {
+                    // iPad centered column: buttons sit 44pt below email instead of pinned to bottom (§6.2)
+                    Spacer().frame(height: 44)
+                } else {
+                    Spacer(minLength: VaultTokens.Spacing.xl)
+                }
+
+                // Action stack
+                Group {
+                    if viewModel.account.biometricEnabled && !viewModel.showPasswordInput {
+                        iosBiometricActions
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .offset(y: 12))
+                            )
+                    } else {
+                        iosPasswordActions
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .offset(y: 12))
+                            )
+                    }
+                }
+                .frame(maxWidth: 400)
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.bottom, horizontalSizeClass == .regular ? 0 : 42)
+                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34), value: viewModel.showPasswordInput)
+
+                if horizontalSizeClass == .regular {
+                    Spacer(minLength: VaultTokens.Spacing.xl)
                 }
             }
-            .disabled(!viewModel.canRetryBiometrics || viewModel.isVerifying)
-
-            Button {
-                viewModel.switchToPasswordInput()
-            } label: {
-                Text("Use Master Password", bundle: .module)
-                    .font(VaultTokens.Typography.subheadline)
-            }
-            .buttonStyle(.borderless)
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    @ViewBuilder
-    private func passwordSection(viewModel: UnlockViewModel) -> some View {
+    private var iosBiometricActions: some View {
+        let hasFailed = biometricErrorText != nil
+        let isBusy = isBiometricScanning || viewModel.isVerifying || viewModel.didUnlock
+
+        return VStack(spacing: VaultTokens.Spacing.md) {
+            ProminentActionButton(
+                hasFailed ? "Try Again" : "Unlock with Face ID",
+                bundle: .module,
+                systemImage: "faceid",
+                isLoading: false
+            ) {
+                startBiometricEvaluation(automatic: false)
+            }
+            .disabled(!viewModel.canRetryBiometrics || isBusy)
+            .opacity(isBusy ? 0.4 : 1.0)
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+
+            Button {
+                cancelBiometricScan()
+                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34)) {
+                    viewModel.switchToPasswordInput()
+                }
+            } label: {
+                Text("Use Master Password", bundle: .module)
+                    .font(.body.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .opacity(isBusy ? 0.4 : 1.0)
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+        }
+    }
+
+    private var iosPasswordActions: some View {
         @Bindable var viewModel = viewModel
+        let isBusy = viewModel.isVerifying || viewModel.didUnlock
 
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-            Text("Master Password", bundle: .module)
-                .font(VaultTokens.Typography.footnote.weight(.medium))
-                .foregroundStyle(.secondary)
-
+        return VStack(spacing: VaultTokens.Spacing.md) {
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Group {
                     if showPassword {
@@ -189,12 +337,11 @@ public struct UnlockScreen: View {
                         }
                     }
                 }
-                .textFieldStyle(.roundedBorder)
                 .textContentType(.password)
                 .autocorrectionDisabled()
-                #if os(iOS)
                 .textInputAutocapitalization(.never)
-                #endif
+                .submitLabel(.go)
+                .focused($isPasswordFieldFocused)
                 .onSubmit {
                     submitPassword()
                 }
@@ -213,49 +360,425 @@ public struct UnlockScreen: View {
                         : Text("Show password", bundle: .module)
                 )
             }
-
-            ProminentActionButton(
-                "Unlock Vault",
-                bundle: .module,
-                systemImage: "lock.open.fill",
-                isLoading: viewModel.isVerifying
-            ) {
-                submitPassword()
+            .padding(.horizontal, VaultTokens.Spacing.lg)
+            .frame(minHeight: 56)
+            .background(
+                VaultTokens.Colors.cardBackground,
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .vaultShake(trigger: viewModel.passwordFailureCount)
+            // Error anchors its bottom edge 10pt above the field out of layout flow so field and buttons never shift, even at AX1-AX5 (§9.6 #3)
+            .overlay(alignment: .top) {
+                if let error = passwordErrorText {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(VaultTokens.Typography.subheadline)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .alignmentGuide(.top) { dimensions in
+                            dimensions[.bottom] + 10
+                        }
+                        .transition(.opacity.combined(with: .offset(y: 4)))
+                        .accessibilityAddTraits(.isStaticText)
+                }
             }
-            .disabled(viewModel.password.isEmpty || viewModel.isVerifying)
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24), value: passwordErrorText)
+
+            Button {
+                submitPassword()
+            } label: {
+                let onAccent = VaultTokens.Colors.onAccentForeground(
+                    colorScheme: colorScheme,
+                    contrast: colorSchemeContrast
+                )
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    if viewModel.didUnlock {
+                        Image(systemName: "checkmark")
+                            .fontWeight(.bold)
+                        Text("Unlocked", bundle: .module)
+                            .fontWeight(.semibold)
+                    } else if viewModel.isVerifying {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Unlocking…", bundle: .module)
+                            .fontWeight(.semibold)
+                    } else {
+                        Text("Unlock Vault", bundle: .module)
+                            .fontWeight(.semibold)
+                    }
+                }
+                .foregroundStyle(onAccent)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                .contentTransition(.opacity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(viewModel.password.isEmpty || isBusy)
 
             if viewModel.canRetryBiometrics {
                 Button {
-                    Task {
-                        await triggerBiometricsIfEligible(automatic: false)
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30)) {
+                        viewModel.switchToBiometricInput()
                     }
+                    // Immediately trigger Face ID per §0
+                    startBiometricEvaluation(automatic: false)
                 } label: {
                     Label {
-                        Text("Unlock with Biometrics", bundle: .module)
+                        Text("Use Face ID", bundle: .module)
+                            .fontWeight(.semibold)
                     } icon: {
                         Image(systemName: "faceid")
                     }
                     .frame(maxWidth: .infinity)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                 }
                 .buttonStyle(.bordered)
-                .disabled(viewModel.isVerifying)
+                .controlSize(.large)
+                .disabled(isBusy)
+            }
+        }
+    }
+    #endif
+
+    // MARK: - macOS Layout (§3.5, §7.2)
+
+    #if os(macOS)
+    private var macUnlockBody: some View {
+        let isWindowActive = controlActiveState == .key
+
+        return ZStack {
+            // Pure-shape frosted workspace skeleton (NEVER renders real vault items)
+            VaultSkeletonBackdrop()
+                .blur(radius: 12)
+                .scaleEffect(reduceMotion ? 1.0 : 1.015)
+
+            Color(nsColor: .windowBackgroundColor)
+                .opacity(0.46)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 48)
+
+                // Hero icon + email (stable position across active/inactive)
+                VStack(spacing: 0) {
+                    OpenVaultLockBadgeIcon(
+                        size: 84,
+                        isUnlocked: viewModel.didUnlock,
+                        unlockTrigger: viewModel.unlockSuccessCount
+                    )
+
+                    Text(viewModel.account.email)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .padding(.top, 16)
+                        .accessibilityLabel(
+                            Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
+                        )
+                }
+
+                // Passive Touch ID glyph + shared status/password slot
+                VStack(spacing: 0) {
+                    if viewModel.account.biometricEnabled {
+                        macTouchIDGlyph(isWindowActive: isWindowActive)
+                            .padding(.top, 48)
+                            .opacity(isWindowActive ? 1.0 : 0.32)
+                            .saturation(isWindowActive ? 1.0 : 0.0)
+                            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: isWindowActive)
+                            .onTapGesture {
+                                guard isWindowActive else { return }
+                                startBiometricEvaluation(automatic: false)
+                            }
+                    }
+
+                    // 280x40 shared slot: status line rises/fades out while password box springs in
+                    ZStack {
+                        if !viewModel.showPasswordInput {
+                            Text(macStatusTitle)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .contentTransition(.opacity)
+                                .opacity(isWindowActive ? 1.0 : 0.0)
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(with: .offset(y: -10))
+                                )
+                                .onTapGesture {
+                                    revealMacPasswordField(initialCharacter: nil)
+                                }
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityHint(Text("Type your master password or click to enter it", bundle: .module))
+                        }
+
+                        if viewModel.showPasswordInput {
+                            macPasswordBox
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity
+                                            .combined(with: .offset(y: 12))
+                                            .combined(with: .scale(scale: 0.94))
+                                )
+                        }
+                    }
+                    .frame(width: 280, height: 40)
+                    .padding(.top, viewModel.account.biometricEnabled ? 10 : 36)
+                    .animation(
+                        VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
+                        value: viewModel.showPasswordInput
+                    )
+
+                    // Fixed 24pt reserved error row (zero layout shift per §9.6 #3)
+                    Group {
+                        if let error = passwordErrorText {
+                            Text(error)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .transition(.opacity)
+                        }
+                    }
+                    .frame(height: 24)
+                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: passwordErrorText)
+                }
+
+                Spacer(minLength: 48)
+
+                // Bottom-centered Sign Out link
+                Button {
+                    showSignOutConfirmation = true
+                } label: {
+                    Text("Sign Out…", bundle: .module)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 26)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .focusable()
+        .focusEffectDisabled()
+        .focused($isMacStageFocused)
+        .onKeyPress(phases: .down) { press in
+            handleMacStageKeyPress(press)
+        }
+    }
+
+    private var macStatusTitle: LocalizedStringKey {
+        if viewModel.didUnlock {
+            return "Unlocked"
+        }
+        if isBiometricScanning || viewModel.isVerifying {
+            return "Unlocking…"
+        }
+        if biometricErrorText != nil {
+            return "Try Again"
+        }
+        return "Unlock with Touch ID"
+    }
+
+    private func macTouchIDGlyph(isWindowActive: Bool) -> some View {
+        let isBusy = isBiometricScanning || viewModel.isVerifying
+        let isDone = viewModel.didUnlock
+
+        return ZStack {
+            Image(systemName: "touchid")
+                .font(.system(size: 46, weight: .light))
+                .foregroundStyle(Color.pink)
+                .opacity((isBusy || isDone) ? 0 : 1)
+                .scaleEffect((isBusy || isDone) && !reduceMotion ? 0.86 : 1)
+                .vaultShake(trigger: activeBiometricFailTrigger)
+
+            if isBusy && !isDone {
+                ProgressView()
+                    .controlSize(.regular)
+                    .transition(.opacity)
+            }
+
+            if isDone {
+                Image(systemName: "checkmark.circle")
+                    .font(.system(size: 42, weight: .light))
+                    .foregroundStyle(Color.accentColor)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
+            }
+        }
+        .frame(width: 60, height: 60)
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isDone)
+        .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
+    }
+
+    private var macPasswordBox: some View {
+        @Bindable var viewModel = viewModel
+        let isBusy = viewModel.isVerifying || viewModel.didUnlock
+
+        return HStack(spacing: 6) {
+            SecureField(
+                text: $viewModel.password,
+                prompt: Text("Master Password", bundle: .module)
+            ) {
+                Text("Master Password", bundle: .module)
+            }
+            .textFieldStyle(.plain)
+            .font(.system(size: 13))
+            .focused($isPasswordFieldFocused)
+            .disabled(isBusy)
+            .onSubmit {
+                submitPassword()
+            }
+            .onKeyPress(.escape) {
+                if viewModel.password.isEmpty && viewModel.account.biometricEnabled {
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
+                        viewModel.switchToBiometricInput()
+                    }
+                    return .handled
+                }
+                return .ignored
+            }
+
+            Button {
+                submitPassword()
+            } label: {
+                let onAccent = VaultTokens.Colors.onAccentForeground(
+                    colorScheme: colorScheme,
+                    contrast: colorSchemeContrast
+                )
+                ZStack {
+                    Circle()
+                        .fill(
+                            (viewModel.password.isEmpty && !viewModel.didUnlock)
+                                ? VaultTokens.Colors.subtleFill
+                                : Color.accentColor
+                        )
+                    if viewModel.didUnlock {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(onAccent)
+                    } else if viewModel.isVerifying {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(viewModel.password.isEmpty ? Color.secondary : onAccent)
+                    }
+                }
+                .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.password.isEmpty || isBusy)
+            .accessibilityLabel(Text("Unlock Vault", bundle: .module))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 5)
+        .frame(width: 280, height: 36)
+        .background(
+            VaultTokens.Colors.cardBackground,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
+                    lineWidth: isPasswordFieldFocused ? 1.5 : 0.5
+                )
+        }
+        .vaultShake(trigger: viewModel.passwordFailureCount)
+    }
+
+    private func handleMacStageKeyPress(_ press: KeyPress) -> KeyPress.Result {
+        guard controlActiveState == .key,
+              !viewModel.isVerifying,
+              !viewModel.didUnlock else {
+            return .ignored
+        }
+
+        // Ignore shortcuts with Command, Control, or Option modifiers
+        let disallowedModifiers: EventModifiers = [.command, .control, .option]
+        guard press.modifiers.intersection(disallowedModifiers).isEmpty else {
+            return .ignored
+        }
+
+        // Ignore spacebar and non-printable control characters (§7.2)
+        guard press.characters.count == 1,
+              let scalar = press.characters.unicodeScalars.first,
+              scalar != " ",
+              !CharacterSet.controlCharacters.contains(scalar),
+              !CharacterSet.newlines.contains(scalar) else {
+            return .ignored
+        }
+
+        if viewModel.showPasswordInput {
+            // Preserve rapid keystrokes typed before SecureField finishes focusing (§7.2)
+            guard !isPasswordFieldFocused else { return .ignored }
+            viewModel.password.append(press.characters)
+            isPasswordFieldFocused = true
+            return .handled
+        }
+
+        revealMacPasswordField(initialCharacter: press.characters)
+        return .handled
+    }
+
+    private func revealMacPasswordField(initialCharacter: String?) {
+        // Touch ID stays active while the password field is expanded (§7.2).
+        if let initialCharacter, !initialCharacter.isEmpty {
+            viewModel.password.append(initialCharacter)
+        }
+        withAnimation(VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion)) {
+            viewModel.switchToPasswordInput()
+        }
+        Task { @MainActor in
+            isPasswordFieldFocused = true
+        }
+    }
+    #endif
+
+    // MARK: - Actions & Timing
+
+    private func submitPassword() {
+        guard !viewModel.password.isEmpty, !viewModel.isVerifying, !viewModel.didUnlock else { return }
+        passwordClearTask?.cancel()
+        Task {
+            let unlocked = await viewModel.unlockWithPassword()
+            if unlocked != nil {
+                await finishUnlockTransition()
             }
         }
     }
 
-    // MARK: - Actions
-
-    private func submitPassword() {
-        guard !viewModel.password.isEmpty, !viewModel.isVerifying else { return }
-        Task {
-            await viewModel.unlockWithPassword()
+    private func scheduleClearAfterShake() {
+        passwordClearTask?.cancel()
+        let submittedRevision = viewModel.passwordRevision
+        passwordClearTask = Task {
+            if !reduceMotion {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard !Task.isCancelled else { return }
+            if viewModel.passwordRevision == submittedRevision && !viewModel.password.isEmpty {
+                let savedError = viewModel.errorMessage
+                viewModel.password = ""
+                // Preserve the error prompt until the user types again (§0, §3.4)
+                viewModel.errorMessage = savedError
+            }
+            isPasswordFieldFocused = true
         }
     }
 
-    private func triggerBiometricsIfEligible(automatic: Bool) async {
+    private func cancelBiometricScan() {
+        biometricTask?.cancel()
+        biometricTask = nil
+        isBiometricScanning = false
+    }
+
+    private func startBiometricEvaluation(automatic: Bool) {
         guard viewModel.account.biometricEnabled,
               viewModel.canRetryBiometrics,
-              !viewModel.isVerifying else {
+              !viewModel.isVerifying,
+              !viewModel.didUnlock,
+              !isBiometricScanning else {
             return
         }
         if automatic && hasAttemptedAutoBiometrics {
@@ -265,22 +788,65 @@ public struct UnlockScreen: View {
             hasAttemptedAutoBiometrics = true
         }
 
+        localBiometricError = nil
+        isBiometricScanning = true
+
         let reason = VaultSharedStrings.localized(
             "Unlock OpenVault to access your vault",
             locale: locale
         )
 
-        do {
-            let externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(reason: reason)
-            _ = await viewModel.unlockWithBiometrics(
-                reason: reason,
-                externalizedContext: externalizedContext
-            )
-        } catch {
-            // Silent cancellation on automatic trigger; fall back to master password if unavailable.
-            if !automatic {
-                viewModel.switchToPasswordInput()
+        biometricTask?.cancel()
+        biometricTask = Task {
+            defer { isBiometricScanning = false }
+            do {
+                let externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(reason: reason)
+                guard !Task.isCancelled else { return }
+                let unlocked = await viewModel.unlockWithBiometrics(
+                    reason: reason,
+                    externalizedContext: externalizedContext
+                )
+                if unlocked != nil {
+                    await finishUnlockTransition()
+                }
+            } catch let coreError as VaultCoreError {
+                guard !Task.isCancelled else { return }
+                switch coreError {
+                case .biometricCanceled:
+                    // Silent cancel: remain on lock screen without error (§3.4)
+                    localBiometricError = nil
+                case .biometricUnavailable:
+                    // Unavailable / lockout: hide Touch/Face ID retry and open master-password input directly (§3.4)
+                    viewModel.markBiometricsUnavailable()
+                case .biometricFailed:
+                    localBiometricFailCount &+= 1
+                    localBiometricError = VaultSharedStrings.localized(
+                        "Biometrics not recognized",
+                        locale: locale
+                    )
+                    if localBiometricFailCount >= viewModel.maxBiometricRetries {
+                        viewModel.switchToPasswordInput()
+                    }
+                default:
+                    if !automatic {
+                        viewModel.switchToPasswordInput()
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !automatic {
+                    viewModel.switchToPasswordInput()
+                }
             }
         }
+    }
+
+    private func finishUnlockTransition() async {
+        // Begin exit within 0.14s of auth callback so lock badge shackle swings open
+        // without blocking on any system HUD dismissal (§0, §3.4, §3.5)
+        if !reduceMotion {
+            try? await Task.sleep(for: VaultMotion.unlockExitDelay)
+        }
+        onUnlocked?()
     }
 }

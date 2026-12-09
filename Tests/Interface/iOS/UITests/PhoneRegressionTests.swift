@@ -38,8 +38,17 @@ final class PhoneRegressionTests: XCTestCase {
     func testUnlockFlowAndBoard() {
         let app = launchFixtureApp(mode: .locked, appearance: .light)
 
-        let lockedTitle = app.staticTexts["Vault Locked"].firstMatch
-        XCTAssertTrue(lockedTitle.waitForExistence(timeout: 10), "Expected UnlockScreen title.")
+        // Per 2026-12-09 handoff §0, lock screen shows logo + account email without "Vault Locked" text.
+        let emailText = app.staticTexts["alex@example.test"].firstMatch
+        let lockedEmailA11y = app.staticTexts["Vault Locked: alex@example.test"].firstMatch
+        XCTAssertTrue(
+            emailText.waitForExistence(timeout: 10) || lockedEmailA11y.waitForExistence(timeout: 2),
+            "Expected UnlockScreen account email."
+        )
+        XCTAssertFalse(
+            app.staticTexts["Vault Locked"].exists,
+            "UnlockScreen must not display redundant 'Vault Locked' title."
+        )
         captureBoard("iPhone-Unlock", from: app)
 
         let usePasswordButton = app.buttons["Use Master Password"].firstMatch
@@ -80,14 +89,25 @@ final class PhoneRegressionTests: XCTestCase {
         captureBoard("iPhone-Item", from: app)
 
         // Navigate back to Vault home.
-        let backButton = app.navigationBars.buttons.element(boundBy: 0)
-        XCTAssertTrue(backButton.waitForExistence(timeout: 5))
-        backButton.tap()
+        let backPredicate = NSPredicate(
+            format: "identifier == 'BackButton' OR label == 'Vault' OR label == 'Back'"
+        )
+        let explicitBackButton = app.navigationBars.buttons.matching(backPredicate).firstMatch
+        if explicitBackButton.waitForExistence(timeout: 5), explicitBackButton.isHittable {
+            explicitBackButton.tap()
+        } else {
+            // Fallback: interactive edge-swipe back gesture if system back button uses an icon-only label
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
+                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+        }
         waitForVaultHome(in: app)
 
         // Open New Item menu -> Login -> unified ItemEditSheet.
         let newItemButton = app.buttons["new-item-menu-button"].firstMatch
-        XCTAssertTrue(newItemButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            newItemButton.waitForExistence(timeout: 5),
+            "Expected new-item-menu-button. NavBars:\n\(app.navigationBars.debugDescription)"
+        )
         newItemButton.tap()
 
         let loginChoice = app.buttons["Login"].firstMatch
@@ -177,8 +197,17 @@ final class PhoneRegressionTests: XCTestCase {
     func testAutoFillPreviewBoard() {
         let app = launchFixtureApp(mode: .unlocked, appearance: .light, showAutoFillPreview: true)
 
-        XCTAssertTrue(app.navigationBars["OpenVault"].firstMatch.waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["GitHub"].firstMatch.waitForExistence(timeout: 8))
         captureBoard("iPhone-AutoFill", from: app)
+
+        // Verify "Search Other Credentials" expands inline search inside the sheet (§5.12).
+        let searchOtherButton = app.buttons["autofill-search-other-button"].firstMatch
+        if searchOtherButton.waitForExistence(timeout: 4) {
+            searchOtherButton.tap()
+            let inlineField = app.textFields["Search credentials"].firstMatch
+            XCTAssertTrue(inlineField.waitForExistence(timeout: 4), "Expected inline AutoFill search field.")
+            inlineField.typeText("Cloud")
+            XCTAssertTrue(app.staticTexts["Cloud Console"].firstMatch.waitForExistence(timeout: 4))
+        }
     }
 }

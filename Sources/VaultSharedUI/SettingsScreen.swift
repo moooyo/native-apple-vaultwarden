@@ -10,6 +10,10 @@ import VaultViewModels
 /// confirmed sign-out.
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    #if os(iOS)
+    @Environment(\.openURL) private var openURL
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private let settingsModel: SettingsViewModel
     private let syncModel: SyncStatusViewModel
@@ -18,9 +22,13 @@ public struct SettingsScreen: View {
     private let sessionModel: AppSessionViewModel
     private let account: AccountInfo
     private let folders: [FolderSummary]
+    private let onCreateFolder: ((String) async -> Void)?
+    private let onRenameFolder: ((String, String) async -> Void)?
+    private let onDeleteFolder: ((String) async -> Void)?
 
     @State private var showSignOutConfirmation = false
     @State private var copiedSocketPath = false
+    @State private var selectedPadCategory: PadSettingsCategory? = .account
 
     public init(
         settingsModel: SettingsViewModel,
@@ -29,7 +37,10 @@ public struct SettingsScreen: View {
         transferModel: TransferViewModel,
         sessionModel: AppSessionViewModel,
         account: AccountInfo,
-        folders: [FolderSummary]
+        folders: [FolderSummary],
+        onCreateFolder: ((String) async -> Void)? = nil,
+        onRenameFolder: ((String, String) async -> Void)? = nil,
+        onDeleteFolder: ((String) async -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
@@ -38,32 +49,37 @@ public struct SettingsScreen: View {
         self.sessionModel = sessionModel
         self.account = account
         self.folders = folders
+        self.onCreateFolder = onCreateFolder
+        self.onRenameFolder = onRenameFolder
+        self.onDeleteFolder = onDeleteFolder
+    }
+
+    private enum PadSettingsCategory: String, CaseIterable, Identifiable {
+        case account
+        case security
+        case autoFill
+        case display
+        case folders
+        case transfer
+        case about
+
+        var id: String { rawValue }
     }
 
     public var body: some View {
         @Bindable var settingsModel = settingsModel
 
-        Form {
-            if let error = settingsModel.errorMessage ?? sessionModel.lastError {
-                Section {
-                    ErrorBannerView(message: error)
-                }
+        Group {
+            #if os(iOS)
+            if horizontalSizeClass == .regular {
+                padSplitSettings(settingsModel: settingsModel)
+            } else {
+                compactSettingsForm(settingsModel: settingsModel)
             }
-
-            accountSection
-            if sessionModel.accounts.count > 1 {
-                multiAccountSection
-            }
-            securitySection(settingsModel: settingsModel)
-            autoFillSection
-            if platformBridge.supportsSSHAgent {
-                sshAgentSection(settingsModel: settingsModel)
-            }
-            appearanceAndLanguageSection(settingsModel: settingsModel)
-            toolsSection
-            sessionSection
+            #else
+            compactSettingsForm(settingsModel: settingsModel)
+            #endif
         }
-        .formStyle(.grouped)
         .navigationTitle(Text("Settings", bundle: .module))
         .task(id: account.id) {
             await settingsModel.loadStatus(for: account)
@@ -92,41 +108,165 @@ public struct SettingsScreen: View {
         }
     }
 
-    // MARK: - Account & KDF Section
+    private func compactSettingsForm(settingsModel: SettingsViewModel) -> some View {
+        Form {
+            if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+                Section {
+                    ErrorBannerView(message: error)
+                }
+            }
+
+            accountSection
+            securitySection(settingsModel: settingsModel)
+            autoFillSection
+            if platformBridge.supportsSSHAgent {
+                sshAgentSection(settingsModel: settingsModel)
+            }
+            appearanceAndLanguageSection(settingsModel: settingsModel)
+            toolsSection
+            sessionSection
+            aboutSection
+        }
+        .formStyle(.grouped)
+    }
+
+    #if os(iOS)
+    private func padSplitSettings(settingsModel: SettingsViewModel) -> some View {
+        HStack(spacing: 0) {
+            List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
+                padCategoryLabel(category)
+                    .tag(category)
+            }
+            .listStyle(.sidebar)
+            .frame(width: 240)
+
+            Divider()
+
+            Group {
+                switch selectedPadCategory ?? .account {
+                case .account:
+                    Form {
+                        if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+                            Section { ErrorBannerView(message: error) }
+                        }
+                        accountSection
+                        sessionSection
+                    }
+                    .formStyle(.grouped)
+                case .security:
+                    Form {
+                        securitySection(settingsModel: settingsModel)
+                    }
+                    .formStyle(.grouped)
+                case .autoFill:
+                    Form {
+                        autoFillSection
+                    }
+                    .formStyle(.grouped)
+                case .display:
+                    Form {
+                        appearanceAndLanguageSection(settingsModel: settingsModel)
+                    }
+                    .formStyle(.grouped)
+                case .folders:
+                    SettingsFoldersScreen(
+                        folders: folders,
+                        onCreateFolder: onCreateFolder,
+                        onRenameFolder: onRenameFolder,
+                        onDeleteFolder: onDeleteFolder
+                    )
+                case .transfer:
+                    TransferScreen(
+                        viewModel: transferModel,
+                        accountID: account.id,
+                        folders: folders,
+                        accountEmail: account.email
+                    )
+                case .about:
+                    Form {
+                        toolsSection
+                        aboutSection
+                    }
+                    .formStyle(.grouped)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func padCategoryLabel(_ category: PadSettingsCategory) -> some View {
+        switch category {
+        case .account:
+            Label { Text("Account", bundle: .module) } icon: { Image(systemName: "person.crop.circle") }
+        case .security:
+            Label { Text("Security", bundle: .module) } icon: { Image(systemName: "lock.shield") }
+        case .autoFill:
+            Label { Text("AutoFill", bundle: .module) } icon: { Image(systemName: "key.viewfinder") }
+        case .display:
+            Label { Text("Display", bundle: .module) } icon: { Image(systemName: "paintbrush") }
+        case .folders:
+            Label { Text("Folders", bundle: .module) } icon: { Image(systemName: "folder") }
+        case .transfer:
+            Label { Text("Import & Export", bundle: .module) } icon: { Image(systemName: "arrow.up.arrow.down") }
+        case .about:
+            Label { Text("About", bundle: .module) } icon: { Image(systemName: "info.circle") }
+        }
+    }
+    #endif
+
+    // MARK: - Account Section
 
     private var accountSection: some View {
         Section {
-            LabeledContent {
-                Text(account.email)
-                    .foregroundStyle(.primary)
-            } label: {
-                Text("Email", bundle: .module)
-            }
-
-            LabeledContent {
-                Text(account.serverURL)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            } label: {
-                Text("Server", bundle: .module)
-            }
-
-            LabeledContent {
-                Text(kdfSummary)
-                    .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(.secondary)
-            } label: {
-                Text("Key Derivation", bundle: .module)
-            }
-
-            if let syncedAt = account.lastSyncedAt {
-                LabeledContent {
-                    Text(syncedAt, format: .dateTime.month().day().hour().minute())
+            HStack(spacing: VaultTokens.Spacing.md) {
+                AccountInitialsAvatar(email: account.email, size: 42)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(account.email)
+                        .font(VaultTokens.Typography.headline)
+                        .lineLimit(1)
+                    Text(displayHost(account.serverURL))
+                        .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
-                } label: {
-                    Text("Last Synced", bundle: .module)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
+                Spacer()
+            }
+            .padding(.vertical, 2)
+
+            HStack {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(VaultTokens.Colors.strong)
+                        .frame(width: 7, height: 7)
+                    if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
+                        Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Synced", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button {
+                    Task {
+                        _ = try? await syncModel.sync(accountID: account.id)
+                    }
+                } label: {
+                    if syncModel.isSyncing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Sync Now", bundle: .module)
+                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(syncModel.isSyncing)
             }
 
             if account.isKdfBelowRecommendation {
@@ -151,57 +291,11 @@ public struct SettingsScreen: View {
         }
     }
 
-    private var kdfSummary: String {
-        switch account.kdfType {
-        case .pbkdf2:
-            return "\(account.kdfType.displayName) (\(account.kdfIterations))"
-        case .argon2id:
-            let mem = account.kdfMemory ?? 64
-            let par = account.kdfParallelism ?? 4
-            return "\(account.kdfType.displayName) (\(account.kdfIterations), \(mem) MB, p=\(par))"
+    private func displayHost(_ rawURL: String) -> String {
+        if let host = URL(string: rawURL)?.host, !host.isEmpty {
+            return host
         }
-    }
-
-    // MARK: - Multi-Account Switcher
-
-    private var multiAccountSection: some View {
-        Section {
-            ForEach(sessionModel.accounts) { item in
-                Button {
-                    if item.id != account.id {
-                        Task {
-                            await sessionModel.switchAccount(item.id)
-                        }
-                    }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.email)
-                                .font(VaultTokens.Typography.body)
-                                .foregroundStyle(.primary)
-                            Text(item.serverURL)
-                                .font(VaultTokens.Typography.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer()
-
-                        if item.id == account.id {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(Color.accentColor)
-                        } else if !item.isUnlocked {
-                            Image(systemName: "lock.fill")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-        } header: {
-            Text("Accounts", bundle: .module)
-        }
+        return rawURL
     }
 
     // MARK: - Security Section
@@ -231,7 +325,11 @@ public struct SettingsScreen: View {
                     }
                 )
             ) {
-                Text("Unlock with Biometrics", bundle: .module)
+                #if os(macOS)
+                Text("Unlock with Touch ID", bundle: .module)
+                #else
+                Text("Unlock with Face ID", bundle: .module)
+                #endif
             }
             .disabled(settingsModel.isUpdatingBiometrics)
 
@@ -288,6 +386,21 @@ public struct SettingsScreen: View {
             } label: {
                 Text("System AutoFill & Passkeys", bundle: .module)
             }
+
+            #if os(iOS)
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            } label: {
+                LabeledContent {
+                    Text("System Settings", bundle: .module)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Text("Passwords & Passkeys AutoFill", bundle: .module)
+                }
+            }
+            #endif
 
             LabeledContent {
                 StatusPillBadge(
@@ -390,20 +503,26 @@ public struct SettingsScreen: View {
         }
     }
 
-    // MARK: - Appearance & Language Section
+    // MARK: - Appearance & Language Section (Appearance follows System per §1.1 #12)
 
     @ViewBuilder
     private func appearanceAndLanguageSection(settingsModel: SettingsViewModel) -> some View {
         @Bindable var settingsModel = settingsModel
 
         Section {
-            Picker(selection: $settingsModel.appearance) {
-                ForEach(AppAppearance.allCases, id: \.self) { mode in
-                    mode.labelText.tag(mode)
-                }
-            } label: {
-                Text("Appearance", bundle: .module)
+            Toggle(isOn: $settingsModel.showWebsiteIcons) {
+                Text("Show Website Icons", bundle: .module)
             }
+
+            Toggle(isOn: $settingsModel.showUsernamesInList) {
+                Text("Show Usernames in List", bundle: .module)
+            }
+
+            #if os(macOS)
+            Toggle(isOn: $settingsModel.showInMenuBar) {
+                Text("Show OpenVault in Menu Bar", bundle: .module)
+            }
+            #endif
 
             Picker(selection: $settingsModel.language) {
                 ForEach(AppLanguage.allCases, id: \.self) { lang in
@@ -412,12 +531,8 @@ public struct SettingsScreen: View {
             } label: {
                 Text("Language", bundle: .module)
             }
-
-            Toggle(isOn: $settingsModel.showWebsiteIcons) {
-                Text("Show Website Icons", bundle: .module)
-            }
         } header: {
-            Text("Appearance & Language", bundle: .module)
+            Text("Display", bundle: .module)
         }
     }
 
@@ -425,6 +540,42 @@ public struct SettingsScreen: View {
 
     private var toolsSection: some View {
         Section {
+            NavigationLink {
+                SettingsFoldersScreen(
+                    folders: folders,
+                    onCreateFolder: onCreateFolder,
+                    onRenameFolder: onRenameFolder,
+                    onDeleteFolder: onDeleteFolder
+                )
+            } label: {
+                LabeledContent {
+                    Text("\(folders.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Label {
+                        Text("Folders", bundle: .module)
+                    } icon: {
+                        Image(systemName: "folder")
+                    }
+                }
+            }
+
+            NavigationLink {
+                TransferScreen(
+                    viewModel: transferModel,
+                    accountID: account.id,
+                    folders: folders,
+                    accountEmail: account.email
+                )
+            } label: {
+                Label {
+                    Text("Import & Export", bundle: .module)
+                } icon: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+            }
+
             NavigationLink {
                 SyncStatusScreen(viewModel: syncModel, accountID: account.id)
             } label: {
@@ -458,22 +609,8 @@ public struct SettingsScreen: View {
                     Image(systemName: "shield.lefthalf.filled")
                 }
             }
-
-            NavigationLink {
-                TransferScreen(
-                    viewModel: transferModel,
-                    accountID: account.id,
-                    folders: folders
-                )
-            } label: {
-                Label {
-                    Text("Import & Export", bundle: .module)
-                } icon: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-            }
         } header: {
-            Text("Vault Tools", bundle: .module)
+            Text("Vault", bundle: .module)
         }
     }
 
@@ -504,6 +641,183 @@ public struct SettingsScreen: View {
             }
         } header: {
             Text("Session", bundle: .module)
+        }
+    }
+
+    private var aboutSection: some View {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return Section {
+            LabeledContent {
+                Text("\(appVersion) (\(buildNumber))")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            } label: {
+                Text("Version", bundle: .module)
+            }
+        } header: {
+            Text("About", bundle: .module)
+        }
+    }
+}
+
+// MARK: - Settings Folders Management Screen (§5.7, §5.11, §6.9)
+
+private struct SettingsFoldersScreen: View {
+    let folders: [FolderSummary]
+    let onCreateFolder: ((String) async -> Void)?
+    let onRenameFolder: ((String, String) async -> Void)?
+    let onDeleteFolder: ((String) async -> Void)?
+
+    @State private var showCreateAlert = false
+    @State private var newFolderName = ""
+    @State private var renamingFolder: FolderSummary?
+    @State private var renameDraft = ""
+    @State private var pendingDeleteFolder: FolderSummary?
+
+    var body: some View {
+        List {
+            if folders.isEmpty {
+                ContentUnavailableView {
+                    Label {
+                        Text("No Folders", bundle: .module)
+                    } icon: {
+                        Image(systemName: "folder")
+                    }
+                } description: {
+                    Text("Create a folder to organize your vault items.", bundle: .module)
+                }
+            } else {
+                ForEach(folders) { folder in
+                    HStack {
+                        Label(folder.name, systemImage: "folder")
+                        Spacer()
+                        Text("\(folder.itemCount)")
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if onDeleteFolder != nil {
+                            Button(role: .destructive) {
+                                if folder.itemCount == 0 {
+                                    Task { await onDeleteFolder?(folder.id) }
+                                } else {
+                                    pendingDeleteFolder = folder
+                                }
+                            } label: {
+                                Label { Text("Delete", bundle: .module) } icon: { Image(systemName: "trash") }
+                            }
+                        }
+                        if onRenameFolder != nil {
+                            Button {
+                                renamingFolder = folder
+                                renameDraft = folder.name
+                            } label: {
+                                Label { Text("Rename", bundle: .module) } icon: { Image(systemName: "pencil") }
+                            }
+                            .tint(.accentColor)
+                        }
+                    }
+                    .contextMenu {
+                        if onRenameFolder != nil {
+                            Button {
+                                renamingFolder = folder
+                                renameDraft = folder.name
+                            } label: {
+                                Label { Text("Rename", bundle: .module) } icon: { Image(systemName: "pencil") }
+                            }
+                        }
+                        if onDeleteFolder != nil {
+                            Button(role: .destructive) {
+                                if folder.itemCount == 0 {
+                                    Task { await onDeleteFolder?(folder.id) }
+                                } else {
+                                    pendingDeleteFolder = folder
+                                }
+                            } label: {
+                                Label { Text("Delete", bundle: .module) } icon: { Image(systemName: "trash") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #if os(iOS)
+        .listStyle(.insetGrouped)
+        #else
+        .listStyle(.inset)
+        #endif
+        .navigationTitle(Text("Folders", bundle: .module))
+        .toolbar {
+            if onCreateFolder != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        newFolderName = ""
+                        showCreateAlert = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel(Text("New Folder", bundle: .module))
+                }
+            }
+        }
+        .alert(Text("New Folder", bundle: .module), isPresented: $showCreateAlert) {
+            TextField(text: $newFolderName) {
+                Text("Folder name", bundle: .module)
+            }
+            Button(role: .cancel) { newFolderName = "" } label: { Text("Cancel", bundle: .module) }
+            Button {
+                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                newFolderName = ""
+                Task { await onCreateFolder?(trimmed) }
+            } label: {
+                Text("Save", bundle: .module)
+            }
+            .disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert(
+            Text("Rename Folder", bundle: .module),
+            isPresented: Binding(
+                get: { renamingFolder != nil },
+                set: { if !$0 { renamingFolder = nil } }
+            )
+        ) {
+            TextField(text: $renameDraft) {
+                Text("Folder name", bundle: .module)
+            }
+            Button(role: .cancel) { renamingFolder = nil } label: { Text("Cancel", bundle: .module) }
+            Button {
+                let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let folder = renamingFolder, !trimmed.isEmpty else { return }
+                renamingFolder = nil
+                Task { await onRenameFolder?(folder.id, trimmed) }
+            } label: {
+                Text("Save", bundle: .module)
+            }
+            .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .alert(
+            Text("Delete \"\(pendingDeleteFolder?.name ?? "")\"?", bundle: .module),
+            isPresented: Binding(
+                get: { pendingDeleteFolder != nil },
+                set: { if !$0 { pendingDeleteFolder = nil } }
+            )
+        ) {
+            Button(role: .cancel) { pendingDeleteFolder = nil } label: { Text("Cancel", bundle: .module) }
+            Button(role: .destructive) {
+                guard let folder = pendingDeleteFolder else { return }
+                pendingDeleteFolder = nil
+                Task { await onDeleteFolder?(folder.id) }
+            } label: {
+                Text("Delete", bundle: .module)
+            }
+        } message: {
+            Text(
+                "The \(pendingDeleteFolder?.itemCount ?? 0) items in this folder will not be deleted and will move to Unfiled.",
+                bundle: .module
+            )
         }
     }
 }

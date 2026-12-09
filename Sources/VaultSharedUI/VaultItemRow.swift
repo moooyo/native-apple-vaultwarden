@@ -2,17 +2,24 @@ import SwiftUI
 import VaultDesignSystem
 import VaultProtocol
 
-/// Summary-first vault list row.
-///
-/// Architectural invariant: consumes ONLY `CipherSummary` and NEVER holds or renders secret material.
+/// Summary-first vault list row aligned with the 2026-12-09 handoff:
+/// - Consumes ONLY `CipherSummary` and NEVER holds or renders secret material.
+/// - Displays `"Secure Note"` only for notes (never exposing note text).
+/// - Uses fixed system orange for the pinned star indicator.
 public struct VaultItemRow: View {
-    private let summary: CipherSummary
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    public init(summary: CipherSummary) {
+    private let summary: CipherSummary
+    private let showUsername: Bool
+
+    public init(summary: CipherSummary, showUsername: Bool = true) {
         self.summary = summary
+        self.showUsername = showUsername
     }
 
     public var body: some View {
+        let lineLimit = dynamicTypeSize.isAccessibilitySize ? 2 : 1
+
         HStack(spacing: VaultTokens.Spacing.md) {
             ItemTileBadge(
                 symbolName: summary.type.symbolName,
@@ -26,21 +33,21 @@ public struct VaultItemRow: View {
                     Text(summary.name)
                         .font(VaultTokens.Typography.headline)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(lineLimit)
 
                     if summary.favorite {
                         Image(systemName: "star.fill")
                             .font(.caption)
-                            .foregroundStyle(.yellow)
-                            .accessibilityLabel(Text("Favorite", bundle: .module))
+                            .foregroundStyle(VaultTokens.Colors.pinned)
+                            .accessibilityLabel(Text("Pinned", bundle: .module))
                     }
                 }
 
-                if let subtitle = summary.subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
+                if let subtitle = resolvedSubtitle {
+                    subtitle
                         .font(VaultTokens.Typography.subheadline)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(lineLimit)
                 }
             }
 
@@ -51,6 +58,45 @@ public struct VaultItemRow: View {
         .padding(.vertical, VaultTokens.Spacing.xs)
         .frame(minHeight: 52)
         .contentShape(Rectangle())
+    }
+
+    private var resolvedSubtitle: Text? {
+        switch summary.type {
+        case .secureNote:
+            // Never expose note contents in list rows (§5.3, §9.4)
+            return Text("Secure Note", bundle: .module)
+        case .login:
+            guard showUsername, let sub = summary.subtitle, !sub.isEmpty else {
+                return nil
+            }
+            return Text(sub)
+        case .card:
+            if let sub = summary.subtitle, !sub.isEmpty {
+                return Text(sub)
+            }
+            return summary.type.labelText
+        case .identity:
+            let identityLabel = String(localized: "Identity", bundle: .module)
+            if let sub = summary.subtitle, !sub.isEmpty {
+                if sub.hasPrefix(identityLabel) {
+                    return Text(sub)
+                }
+                return Text("\(identityLabel) · \(sub)")
+            }
+            return Text("\(identityLabel) · \(summary.name)")
+        case .sshKey:
+            let sshLabel = String(localized: "SSH Key", bundle: .module)
+            let algo = inferredSSHAlgorithm
+            return Text("\(sshLabel) · \(algo)")
+        }
+    }
+
+    private var inferredSSHAlgorithm: String {
+        let combined = "\(summary.name) \(summary.subtitle ?? "")".lowercased()
+        if combined.contains("ed25519") { return "ed25519" }
+        if combined.contains("ecdsa") { return "ecdsa" }
+        if combined.contains("rsa") { return "rsa" }
+        return "ed25519"
     }
 
     @ViewBuilder
@@ -67,7 +113,7 @@ public struct VaultItemRow: View {
                 Image(systemName: "person.badge.key.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
-                    .accessibilityLabel(Text("Passkey saved", bundle: .module))
+                    .accessibilityLabel(Text("Passkey", bundle: .module))
             }
 
             if summary.hasAttachments {

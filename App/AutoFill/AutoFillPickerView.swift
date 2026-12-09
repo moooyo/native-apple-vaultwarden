@@ -2,9 +2,14 @@ import SwiftUI
 import VaultDesignSystem
 import VaultReader
 
-/// Compact, privacy-preserving AutoFill credential picker shared by iOS and signed macOS.
-/// Displays only domain/username/passkey metadata — never plaintext secrets.
+/// Compact, privacy-preserving AutoFill credential picker aligned with the 2026-12-09 handoff (§5.12):
+/// - Displays only domain/username/passkey metadata — never plaintext secrets.
+/// - Shows OpenVault brand mark + requesting domain header + Close control.
+/// - "Search Other Credentials" expands an inline auto-focused search field inside the sheet
+///   (up to 4 filtered results, Esc clears then exits search, never jumps into the main app).
 struct AutoFillPickerView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     let requestingDomain: String
     let candidates: [CredentialCandidate]
     let statusMessage: String?
@@ -12,85 +17,233 @@ struct AutoFillPickerView: View {
     let onSelect: (CredentialCandidate) -> Void
     let onCancel: () -> Void
 
+    @State private var isSearchingOther = false
     @State private var searchText = ""
+    @FocusState private var isSearchFieldFocused: Bool
+
+    private var displayedCandidates: [CredentialCandidate] {
+        if isSearchingOther {
+            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return []
+            }
+            return Array(candidates.prefix(4))
+        }
+        return candidates
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                if let statusMessage {
-                    Section {
-                        Label(statusMessage, systemImage: "lock.shield")
-                            .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
+            VStack(spacing: 0) {
+                if isSearchingOther {
+                    inlineSearchBar
+                        .padding(.horizontal, VaultTokens.Spacing.lg)
+                        .padding(.vertical, VaultTokens.Spacing.sm)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
 
-                if candidates.isEmpty {
-                    ContentUnavailableView(
-                        "No Matching Credentials",
-                        systemImage: "key.slash",
-                        description: Text(
-                            requestingDomain.isEmpty
-                                ? "Search your vault or unlock OpenVault."
-                                : "No saved credentials matched \(requestingDomain)."
-                        )
-                    )
-                } else {
-                    Section(requestingDomain.isEmpty ? "Credentials" : requestingDomain) {
-                        ForEach(candidates) { candidate in
-                            Button {
-                                onSelect(candidate)
-                            } label: {
-                                HStack(spacing: VaultTokens.Spacing.md) {
-                                    ItemTileBadge(
-                                        symbolName: symbolName(for: candidate.kind),
-                                        accentColor: accentColor(for: candidate.kind)
+                List {
+                    if displayedCandidates.isEmpty {
+                        if isSearchingOther {
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                ContentUnavailableView(
+                                    "Search Other Credentials",
+                                    systemImage: "magnifyingglass",
+                                    description: Text("Type a name, username, or website to search your vault.")
+                                )
+                            } else {
+                                ContentUnavailableView(
+                                    "No Results",
+                                    systemImage: "magnifyingglass",
+                                    description: Text(
+                                        "No login items match \"\(searchText)\" by name, username, or website."
                                     )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: VaultTokens.Spacing.xs) {
-                                            Text(candidate.title)
-                                                .font(VaultTokens.Typography.headline)
-                                                .foregroundStyle(.primary)
-                                            if candidate.recentlyUsed {
-                                                Text("Recent")
-                                                    .font(VaultTokens.Typography.caption)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
-                                            }
-                                        }
-                                        if let username = candidate.username, !username.isEmpty {
-                                            Text(username)
-                                                .font(VaultTokens.Typography.subheadline)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if candidate.kind == .passkey {
-                                        Image(systemName: "person.badge.key.fill")
-                                            .foregroundStyle(.secondary)
-                                    } else if candidate.hasTOTP {
-                                        Image(systemName: "timer")
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .contentShape(Rectangle())
+                                )
                             }
-                            .buttonStyle(.plain)
+                        } else {
+                            ContentUnavailableView(
+                                "No Matching Credentials",
+                                systemImage: "key.slash",
+                                description: Text(
+                                    requestingDomain.isEmpty
+                                        ? "Search your vault or unlock OpenVault."
+                                        : "No saved credentials matched \(requestingDomain)."
+                                )
+                            )
+                        }
+                    } else {
+                        Section(
+                            isSearchingOther
+                                ? "Search Results"
+                                : (requestingDomain.isEmpty
+                                    ? "Credentials"
+                                    : "Choose credential for \(requestingDomain)")
+                        ) {
+                            ForEach(displayedCandidates) { candidate in
+                                candidateRow(candidate)
+                            }
+                        }
+                    }
+
+                    if !isSearchingOther {
+                        Section {
+                            Button {
+                                enterInlineSearch()
+                            } label: {
+                                Label("Search Other Credentials", systemImage: "magnifyingglass")
+                                    .font(VaultTokens.Typography.body.weight(.medium))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
+                            }
+                            .accessibilityIdentifier("autofill-search-other-button")
                         }
                     }
                 }
             }
-            .searchable(text: $searchText, prompt: "Search Vault")
-            .onChange(of: searchText) { _, newValue in
-                onSearch(newValue)
-            }
+            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.26), value: isSearchingOther)
             .navigationTitle("OpenVault")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 8) {
+                        OpenVaultAppIconTile(size: 24)
+                        Text("OpenVault")
+                            .font(.headline)
+                    }
+                }
+
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        onCancel()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
+                    }
+                    .accessibilityLabel("Close")
+                }
+                #else
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onCancel)
+                    Button("Close", action: onCancel)
+                }
+                #endif
+            }
+        }
+    }
+
+    private var inlineSearchBar: some View {
+        HStack(spacing: VaultTokens.Spacing.sm) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+
+                TextField("Search credentials", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .focused($isSearchFieldFocused)
+                    .onChange(of: searchText) { _, newValue in
+                        onSearch(newValue)
+                    }
+                    .onKeyPress(.escape) {
+                        if !searchText.isEmpty {
+                            searchText = ""
+                            onSearch("")
+                        } else {
+                            exitInlineSearch()
+                        }
+                        return .handled
+                    }
+
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                        onSearch("")
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
                 }
             }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+
+            Button("Cancel") {
+                exitInlineSearch()
+            }
+            .font(VaultTokens.Typography.subheadline.weight(.medium))
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .glassEffect(.regular.interactive(), in: Capsule())
+        }
+    }
+
+    private func candidateRow(_ candidate: CredentialCandidate) -> some View {
+        Button {
+            onSelect(candidate)
+        } label: {
+            HStack(spacing: VaultTokens.Spacing.md) {
+                ItemTileBadge(
+                    symbolName: symbolName(for: candidate.kind),
+                    accentColor: accentColor(for: candidate.kind)
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Text(candidate.title)
+                            .font(VaultTokens.Typography.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if candidate.recentlyUsed {
+                            Text("Recently Used")
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                        }
+                    }
+                    if let username = candidate.username, !username.isEmpty {
+                        Text(username)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if candidate.kind == .passkey {
+                    Image(systemName: "person.badge.key.fill")
+                        .foregroundStyle(Color.accentColor)
+                } else if candidate.hasTOTP {
+                    Image(systemName: "timer")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func enterInlineSearch() {
+        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.26)) {
+            isSearchingOther = true
+        }
+        Task { @MainActor in
+            isSearchFieldFocused = true
+        }
+    }
+
+    private func exitInlineSearch() {
+        searchText = ""
+        onSearch("")
+        isSearchFieldFocused = false
+        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+            isSearchingOther = false
         }
     }
 

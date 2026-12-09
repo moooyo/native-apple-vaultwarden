@@ -35,8 +35,17 @@ final class PadRegressionTests: XCTestCase {
     func testPadUnlockFlowAndBoard() {
         let app = launchFixtureApp(mode: .locked, appearance: .light)
 
-        let lockedTitle = app.staticTexts["Vault Locked"].firstMatch
-        XCTAssertTrue(lockedTitle.waitForExistence(timeout: 10), "Expected UnlockScreen on iPad.")
+        // Per 2026-12-09 handoff §0, lock screen shows logo + account email without "Vault Locked" text.
+        let emailText = app.staticTexts["alex@example.test"].firstMatch
+        let lockedEmailA11y = app.staticTexts["Vault Locked: alex@example.test"].firstMatch
+        XCTAssertTrue(
+            emailText.waitForExistence(timeout: 10) || lockedEmailA11y.waitForExistence(timeout: 2),
+            "Expected UnlockScreen account email on iPad."
+        )
+        XCTAssertFalse(
+            app.staticTexts["Vault Locked"].exists,
+            "UnlockScreen must not display redundant 'Vault Locked' title."
+        )
         captureBoard("iPad-Unlock", from: app)
 
         let usePasswordButton = app.buttons["Use Master Password"].firstMatch
