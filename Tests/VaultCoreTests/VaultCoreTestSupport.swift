@@ -504,6 +504,13 @@ final class MockBitwardenServer: Sendable {
             if path == "/api/two-factor/send-email-login", method == "POST" {
                 return try handleSendTwoFactorEmail(body: body)
             }
+            if path == "/api/accounts/password-hint", method == "POST" {
+                let payload = (try? JSONSerialization.jsonObject(with: body ?? Data())) as? [String: Any]
+                guard let email = payload?["email"] as? String, !email.isEmpty else {
+                    return .success((400, jsonData(["message": "Email is required"])))
+                }
+                return .success((200, Data()))
+            }
 
             // Authenticated endpoints
             guard let authHeader = request.value(forHTTPHeaderField: "Authorization"),

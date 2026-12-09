@@ -393,6 +393,13 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
 
     public func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {}
 
+    public func requestPasswordHint(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws {}
+
     public func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
         guard password != "wrong" else {
             throw VaultCoreError.invalidCredentials

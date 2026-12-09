@@ -386,6 +386,31 @@ extension VaultContainer {
         }
     }
 
+    public func requestPasswordHint(
+        serverURL: String,
+        identityURL: String? = nil,
+        apiURL: String? = nil,
+        email: String
+    ) async throws {
+        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedEmail.isEmpty, normalizedEmail.contains("@") else {
+            throw VaultCoreError.invalidInput("A valid email address is required.")
+        }
+
+        let environment = try makeServerEnvironment(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL
+        )
+        let client = apiClientFactory(environment, authMiddleware)
+
+        do {
+            try await client.passwordHint(email: normalizedEmail)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
     // MARK: - Unlock / Biometrics / Lock / Sign Out
 
     public func unlockWithMasterPassword(

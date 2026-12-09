@@ -2305,6 +2305,22 @@
         }
       }
     },
+    "Enter your account email to receive your master password hint from the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter your account email to receive your master password hint from the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入账户邮箱，服务器会将主密码提示发送到你的邮箱。"
+          }
+        }
+      }
+    },
     "Exact": {
       "localizations": {
         "en": {
@@ -2893,6 +2909,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "生成模式"
+          }
+        }
+      }
+    },
+    "Get Master Password Hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get Master Password Hint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "获取主密码提示"
           }
         }
       }
@@ -4013,6 +4045,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "主密码"
+          }
+        }
+      }
+    },
+    "Master Password Hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Master Password Hint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主密码提示"
           }
         }
       }

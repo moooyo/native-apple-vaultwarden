@@ -38,8 +38,10 @@ public final class LoginViewModel {
     public var rememberTwoFactor: Bool = false
     public private(set) var isSubmitting: Bool = false
     public private(set) var isRequestingEmailCode: Bool = false
+    public private(set) var isRequestingPasswordHint: Bool = false
     public var errorMessage: String?
     public private(set) var emailCodeSentMessage: String?
+    public private(set) var passwordHintMessage: String?
     public private(set) var authenticatedAccount: AccountInfo?
 
     /// True when the form has the minimum non-empty fields needed to attempt sign-in.
@@ -102,6 +104,7 @@ public final class LoginViewModel {
         password = ""
         errorMessage = nil
         emailCodeSentMessage = nil
+        passwordHintMessage = nil
 
         guard !trimmedServer.isEmpty else {
             errorMessage = VaultCoreError.invalidInput("Server URL is required.").localizedDescription
@@ -210,6 +213,49 @@ public final class LoginViewModel {
         }
     }
 
+    /// Requests the server to email the account's master password hint (§5.1, §6.1, §7.1).
+    @discardableResult
+    public func requestPasswordHint(email overrideEmail: String? = nil) async -> Bool {
+        guard !isRequestingPasswordHint else { return false }
+
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = (overrideEmail ?? email).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        errorMessage = nil
+        passwordHintMessage = nil
+
+        guard !trimmedServer.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Server URL is required.").localizedDescription
+            return false
+        }
+        guard !trimmedEmail.isEmpty, trimmedEmail.contains("@") else {
+            errorMessage = VaultCoreError.invalidInput("A valid email address is required.").localizedDescription
+            return false
+        }
+
+        isRequestingPasswordHint = true
+        defer { isRequestingPasswordHint = false }
+
+        do {
+            try await core.requestPasswordHint(
+                serverURL: trimmedServer,
+                identityURL: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
+                apiURL: trimmedAPI.isEmpty ? nil : trimmedAPI,
+                email: trimmedEmail
+            )
+            if email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                email = trimmedEmail
+            }
+            passwordHintMessage = "If an account exists for \(trimmedEmail) with a hint configured, it has been sent to your email."
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     /// Exits the two-factor step and wipes any ephemeral password state.
     public func cancelTwoFactor() {
         pendingTwoFactorPassword = nil
@@ -217,6 +263,7 @@ public final class LoginViewModel {
         twoFactorProvider = nil
         twoFactorCode = ""
         emailCodeSentMessage = nil
+        passwordHintMessage = nil
         errorMessage = nil
     }
 
@@ -241,6 +288,7 @@ public final class LoginViewModel {
         rememberTwoFactor = false
         errorMessage = nil
         emailCodeSentMessage = nil
+        passwordHintMessage = nil
         authenticatedAccount = nil
     }
 

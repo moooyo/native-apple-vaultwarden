@@ -16,6 +16,12 @@ public protocol VaultCoreServicing: Sendable {
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
     func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws
+    func requestPasswordHint(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
     func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo
     func enableBiometricUnlock(accountID: String) async throws

@@ -218,6 +218,14 @@ struct VaultCoreTests {
             password: account.password
         )
 
+        // Request master password hint hits POST /api/accounts/password-hint.
+        try await harness.container.requestPasswordHint(
+            serverURL: harness.server.baseURLString,
+            identityURL: nil,
+            apiURL: nil,
+            email: account.email
+        )
+
         // Step 2: Retry with 2FA code succeeds.
         let authed = try await harness.container.signIn(
             LoginRequest(

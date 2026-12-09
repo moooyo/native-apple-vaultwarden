@@ -94,6 +94,7 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     var signInRequests: [LoginRequest] = []
     var emailCodeRequests: [(serverURL: String, email: String, password: String)] = []
+    var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
     var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
     var createdCiphers: [PlaintextCipher] = []
     var updatedCiphers: [PlaintextCipher] = []
@@ -120,6 +121,7 @@ actor MockVaultCoreService: VaultCoreServicing {
     var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportResult)?
     var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?
     var emailCodeError: (any Error)?
+    var passwordHintError: (any Error)?
     var biometricToggleError: (any Error)?
     var sshToggleError: (any Error)?
 
@@ -284,6 +286,18 @@ actor MockVaultCoreService: VaultCoreServicing {
         emailCodeRequests.append((serverURL: serverURL, email: email, password: password))
         if let emailCodeError {
             throw emailCodeError
+        }
+    }
+
+    func requestPasswordHint(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws {
+        passwordHintRequests.append((serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email))
+        if let passwordHintError {
+            throw passwordHintError
         }
     }
 

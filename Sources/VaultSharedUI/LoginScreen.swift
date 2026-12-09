@@ -19,6 +19,8 @@ public struct LoginScreen: View {
     @State private var showPassword = false
     @State private var isPresentingOtherServerAlert = false
     @State private var otherServerDraft = ""
+    @State private var isPresentingPasswordHintAlert = false
+    @State private var passwordHintEmailDraft = ""
     @State private var showHelpPopover = false
     @State private var emailResentBanner = false
     @FocusState private var focusedField: LoginField?
@@ -97,6 +99,40 @@ public struct LoginScreen: View {
                 Text("Cancel", bundle: .module)
             }
         }
+        .alert(
+            Text("Master Password Hint", bundle: .module),
+            isPresented: $isPresentingPasswordHintAlert
+        ) {
+            TextField(
+                text: $passwordHintEmailDraft,
+                prompt: Text("you@example.com", bundle: .module)
+            ) {
+                Text("Email Address", bundle: .module)
+            }
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.emailAddress)
+            #endif
+            .onSubmit {
+                submitPasswordHint()
+            }
+
+            Button {
+                submitPasswordHint()
+            } label: {
+                Text("Send", bundle: .module)
+            }
+            .disabled(!isPasswordHintDraftValid)
+
+            Button(role: .cancel) {
+                passwordHintEmailDraft = ""
+            } label: {
+                Text("Cancel", bundle: .module)
+            }
+        } message: {
+            Text("Enter your account email to receive your master password hint from the server.", bundle: .module)
+        }
     }
 
     // MARK: - iOS / iPadOS Layout (§5.1, §6.1)
@@ -126,7 +162,7 @@ public struct LoginScreen: View {
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
                 }
 
-                if let info = viewModel.emailCodeSentMessage {
+                if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
                     HStack(spacing: VaultTokens.Spacing.sm) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(VaultTokens.Colors.strong)
@@ -256,10 +292,12 @@ public struct LoginScreen: View {
                 .frame(width: 340)
                 .padding(.top, 24)
 
-                if let info = viewModel.emailCodeSentMessage {
+                if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
                     Text(info)
                         .font(.system(size: 12))
                         .foregroundStyle(VaultTokens.Colors.strong)
+                        .multilineTextAlignment(.center)
+                        .frame(width: 340)
                         .padding(.top, 10)
                 }
 
@@ -445,6 +483,28 @@ public struct LoginScreen: View {
                         : Text("Show password", bundle: .module)
                 )
             }
+
+            HStack {
+                Button {
+                    openPasswordHintAlert()
+                } label: {
+                    HStack(spacing: 5) {
+                        if viewModel.isRequestingPasswordHint {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text("Get Master Password Hint", bundle: .module)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isRequestingPasswordHint)
+                .accessibilityIdentifier("login-password-hint-button")
+
+                Spacer()
+            }
+            .padding(.top, 2)
 
             DisclosureGroup(isExpanded: $showAdvancedEndpoints) {
                 VStack(spacing: 8) {
@@ -679,6 +739,25 @@ public struct LoginScreen: View {
                 submitLogin()
             }
             .disabled(!viewModel.canSubmit)
+
+            // Secondary text button below Sign In satisfies §5.1 / §1.3 contrast on grouped background.
+            Button {
+                openPasswordHintAlert()
+            } label: {
+                HStack(spacing: VaultTokens.Spacing.xs) {
+                    if viewModel.isRequestingPasswordHint {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text("Get Master Password Hint", bundle: .module)
+                        .font(VaultTokens.Typography.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 36)
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isRequestingPasswordHint)
+            .accessibilityIdentifier("login-password-hint-button")
         }
     }
 
@@ -810,6 +889,26 @@ public struct LoginScreen: View {
     }
 
     // MARK: - Actions & Helpers
+
+    private var isPasswordHintDraftValid: Bool {
+        let trimmed = passwordHintEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.contains("@")
+    }
+
+    private func openPasswordHintAlert() {
+        passwordHintEmailDraft = viewModel.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        isPresentingPasswordHintAlert = true
+    }
+
+    private func submitPasswordHint() {
+        let email = passwordHintEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.isEmpty, email.contains("@") else { return }
+        isPresentingPasswordHintAlert = false
+        passwordHintEmailDraft = ""
+        Task {
+            _ = await viewModel.requestPasswordHint(email: email)
+        }
+    }
 
     private func submitLogin() {
         guard viewModel.canSubmit else { return }

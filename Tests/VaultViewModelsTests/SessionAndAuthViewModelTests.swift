@@ -266,6 +266,34 @@ struct LoginViewModelTests {
         #expect(vm.twoFactorProvider == nil)
         #expect(vm.canSubmit == false)
     }
+
+    @Test("requestPasswordHint validates email, forwards custom endpoints, and reports status")
+    func requestPasswordHintFlow() async {
+        let mock = MockVaultCoreService()
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.apiURL = "https://api.example.com"
+
+        // Invalid email fails locally without calling core.
+        let invalidResult = await vm.requestPasswordHint(email: "not-an-email")
+        #expect(invalidResult == false)
+        #expect(vm.errorMessage != nil)
+        #expect(vm.passwordHintMessage == nil)
+        #expect(await mock.passwordHintRequests.isEmpty)
+
+        // Valid email sends hint request and populates confirmation message + backfills empty email.
+        let okResult = await vm.requestPasswordHint(email: "alice@example.com")
+        #expect(okResult == true)
+        #expect(vm.errorMessage == nil)
+        #expect(vm.email == "alice@example.com")
+        #expect(vm.passwordHintMessage?.contains("alice@example.com") == true)
+
+        let requests = await mock.passwordHintRequests
+        #expect(requests.count == 1)
+        #expect(requests[0].serverURL == "https://vault.example.com")
+        #expect(requests[0].apiURL == "https://api.example.com")
+        #expect(requests[0].email == "alice@example.com")
+    }
 }
 
 @Suite("UnlockViewModel Tests")

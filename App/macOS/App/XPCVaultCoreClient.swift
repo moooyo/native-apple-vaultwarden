@@ -222,6 +222,22 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         )
     }
 
+    func requestPasswordHint(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws {
+        _ = try await send(
+            .requestPasswordHint(
+                serverURL: serverURL,
+                identityURL: identityURL,
+                apiURL: apiURL,
+                email: email
+            )
+        )
+    }
+
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
         switch try await send(.unlockWithMasterPassword(accountID: accountID, password: password)) {
         case .account(let value):
