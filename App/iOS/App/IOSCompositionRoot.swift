@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import os
+import SwiftUI
 import UIKit
 import VaultCore
 import VaultCrypto
@@ -35,21 +36,15 @@ final class IOSCompositionRoot {
     private(set) var container: VaultContainer?
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var settingsModel: SettingsViewModel?
-    private(set) var vaultListModel: VaultListViewModel?
-    private(set) var searchListModel: VaultListViewModel?
-    private(set) var codesModel: CodesViewModel?
-    private(set) var sendModel: SendWorkspaceViewModel?
     private(set) var generatorModel: GeneratorViewModel?
     private(set) var transferModel: TransferViewModel?
     private(set) var auditModel: AuditViewModel?
     private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
-    /// Remains `false` while the app is inactive/backgrounded or while SQLCipher reopen
+    /// Remains `false` while no app scene is active or while SQLCipher reopen
     /// and monotonic auto-lock evaluation are still running on foreground return.
     private(set) var foregroundReady: Bool = false
-
-    let platformBridge: IOSPlatformBridge
 
     // MARK: - Private Lifecycle State
 
@@ -60,12 +55,26 @@ final class IOSCompositionRoot {
     private var databaseURL: URL?
     private var backgroundEnteredAt: ContinuousClock.Instant?
     private var isDatabaseSuspended: Bool = false
-    private var isSceneActive: Bool = false
+    /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
+    /// raise the shared foreground gate when ALL windows leave active/foreground state.
+    private var scenePhases: [UUID: ScenePhase] = [:]
     private var bootstrapTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
 
-    init() {
-        self.platformBridge = IOSPlatformBridge(runtimeProfile: Self.runtimeProfile)
+    init() {}
+
+    /// Creates an isolated `IOSPlatformBridge` for an individual `WindowGroup` scene so
+    /// file importers and exporters present only in the window that initiated them.
+    func makeScenePlatformBridge() -> IOSPlatformBridge {
+        IOSPlatformBridge(runtimeProfile: Self.runtimeProfile)
+    }
+
+    private var hasActiveScene: Bool {
+        scenePhases.values.contains(.active)
+    }
+
+    private var hasForegroundScene: Bool {
+        scenePhases.values.contains { $0 == .active || $0 == .inactive }
     }
 
     // MARK: - Bootstrap
@@ -94,31 +103,69 @@ final class IOSCompositionRoot {
     func retryBootstrap() async {
         bootstrapError = nil
         await bootstrapIfNeeded()
-        if container != nil, isSceneActive {
+        if container != nil, hasActiveScene {
             await prepareForeground()
         }
     }
 
-    // MARK: - Scene Phase Coordination
+    // MARK: - Scene Phase Coordination (Multi-Window Safe)
 
-    /// Immediately covers the UI with the privacy shield when the scene becomes inactive
-    /// (app switcher, Control Center, Face ID sheet, or transition to background).
-    func handleSceneInactive() {
-        isSceneActive = false
-        foregroundReady = false
-        if backgroundEnteredAt == nil {
-            backgroundEnteredAt = clock.now
+    /// Tracks scene phase transitions per iPad/iOS window scene.
+    ///
+    /// When multiple windows are open side-by-side on iPad, closing or backgrounding one
+    /// window must not lock out or suspend SQLCipher underneath another active window.
+    func updateScenePhase(_ phase: ScenePhase, for sceneID: UUID) {
+        scenePhases[sceneID] = phase
+
+        switch phase {
+        case .active:
+            if !foregroundReady || isDatabaseSuspended || container == nil {
+                enqueuePrepareForeground()
+            }
+        case .inactive:
+            if !hasActiveScene {
+                foregroundReady = false
+                if backgroundEnteredAt == nil {
+                    backgroundEnteredAt = clock.now
+                }
+            }
+        case .background:
+            if !hasActiveScene {
+                foregroundReady = false
+                if backgroundEnteredAt == nil {
+                    backgroundEnteredAt = clock.now
+                }
+            }
+            if !hasForegroundScene {
+                enqueueEnterBackground()
+            }
+        @unknown default:
+            if !hasActiveScene {
+                foregroundReady = false
+                if backgroundEnteredAt == nil {
+                    backgroundEnteredAt = clock.now
+                }
+            }
+        }
+    }
+
+    /// Removes a discarded/closed window scene from lifecycle tracking and suspends
+    /// SQLCipher if no foreground scenes remain.
+    func removeScene(_ sceneID: UUID) {
+        scenePhases.removeValue(forKey: sceneID)
+        if !hasActiveScene {
+            foregroundReady = false
+            if backgroundEnteredAt == nil {
+                backgroundEnteredAt = clock.now
+            }
+        }
+        if !hasForegroundScene {
+            enqueueEnterBackground()
         }
     }
 
     /// Serializes a background transition onto the lifecycle queue.
-    func enqueueEnterBackground() {
-        isSceneActive = false
-        foregroundReady = false
-        if backgroundEnteredAt == nil {
-            backgroundEnteredAt = clock.now
-        }
-
+    private func enqueueEnterBackground() {
         let previous = lifecycleTask
         lifecycleTask = Task { @MainActor [weak self] in
             await previous?.value
@@ -127,8 +174,7 @@ final class IOSCompositionRoot {
     }
 
     /// Serializes a foreground transition onto the lifecycle queue.
-    func enqueuePrepareForeground() {
-        isSceneActive = true
+    private func enqueuePrepareForeground() {
         let previous = lifecycleTask
         lifecycleTask = Task { @MainActor [weak self] in
             await previous?.value
@@ -140,6 +186,11 @@ final class IOSCompositionRoot {
     /// SQLCipher inside a bounded UIKit background task so iOS never terminates the process
     /// with `0xdead10cc`.
     func handleEnterBackground() async {
+        // Guard against a window returning to foreground before this queued task ran.
+        guard !hasForegroundScene else {
+            return
+        }
+
         foregroundReady = false
         if backgroundEnteredAt == nil {
             backgroundEnteredAt = clock.now
@@ -173,7 +224,7 @@ final class IOSCompositionRoot {
         guard let container,
               let sessionModel,
               let settingsModel else {
-            if isSceneActive {
+            if hasActiveScene {
                 foregroundReady = true
             }
             return
@@ -183,7 +234,7 @@ final class IOSCompositionRoot {
         if isDatabaseSuspended {
             guard let databaseKeyProvider, let databaseURL else {
                 bootstrapError = "Vault database configuration is unavailable."
-                if isSceneActive {
+                if hasActiveScene {
                     foregroundReady = true
                 }
                 return
@@ -205,7 +256,7 @@ final class IOSCompositionRoot {
                     "Failed to reopen SQLCipher on foreground return: \(LogRedaction.redact(error.localizedDescription), privacy: .public)"
                 )
                 bootstrapError = error.localizedDescription
-                if isSceneActive {
+                if hasActiveScene {
                     foregroundReady = true
                 }
                 return
@@ -232,8 +283,8 @@ final class IOSCompositionRoot {
             }
         }
 
-        // 3. Lift the privacy shield only if the scene is still active after lock evaluation.
-        guard isSceneActive else {
+        // 3. Lift the privacy shield only if at least one scene is still active after lock evaluation.
+        guard hasActiveScene else {
             return
         }
         foregroundReady = true
@@ -246,13 +297,8 @@ final class IOSCompositionRoot {
 
     // MARK: - Unlocked Session Housekeeping
 
-    /// Clears all decrypted/cached UI state across ViewModels on lock, sign-out, or account switch.
+    /// Clears all decrypted/cached shared UI state across ViewModels on lock, sign-out, or account switch.
     func clearUnlockedViewModels() {
-        platformBridge.cancelPendingDocumentOperations()
-        vaultListModel?.clear()
-        searchListModel?.clear()
-        codesModel?.clear()
-        sendModel?.clear()
         generatorModel?.clear()
         transferModel?.clear()
         auditModel?.clear()
@@ -353,10 +399,6 @@ final class IOSCompositionRoot {
             let settings = SettingsViewModel(core: builtContainer)
             self.sessionModel = session
             self.settingsModel = settings
-            self.vaultListModel = VaultListViewModel(core: builtContainer)
-            self.searchListModel = VaultListViewModel(core: builtContainer)
-            self.codesModel = CodesViewModel(core: builtContainer)
-            self.sendModel = SendWorkspaceViewModel(core: builtContainer)
             self.generatorModel = GeneratorViewModel(core: builtContainer)
             self.transferModel = TransferViewModel(core: builtContainer)
             self.auditModel = AuditViewModel(core: builtContainer)

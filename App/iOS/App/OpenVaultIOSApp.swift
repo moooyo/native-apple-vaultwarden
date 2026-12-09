@@ -14,9 +14,19 @@ struct OpenVaultIOSApp: App {
     var body: some Scene {
         WindowGroup {
             IOSRootView(root: root)
-                .environment(\.platformBridge, root.platformBridge)
-                .iosDocumentCoordinator(root.platformBridge)
+                .preferredColorScheme(preferredColorScheme)
                 .modifier(OptionalLocaleModifier(locale: resolvedLocale))
+        }
+    }
+
+    private var preferredColorScheme: ColorScheme? {
+        switch root.settingsModel?.appearance ?? .system {
+        case .system:
+            return nil
+        case .light:
+            return .light
+        case .dark:
+            return .dark
         }
     }
 
@@ -50,6 +60,13 @@ private struct IOSRootView: View {
     let root: IOSCompositionRoot
 
     @Environment(\.scenePhase) private var scenePhase
+    @State private var sceneID = UUID()
+    @State private var platformBridge: IOSPlatformBridge
+
+    init(root: IOSCompositionRoot) {
+        self.root = root
+        self._platformBridge = State(initialValue: root.makeScenePlatformBridge())
+    }
 
     private var showPrivacyShield: Bool {
         scenePhase != .active || !root.foregroundReady
@@ -63,17 +80,14 @@ private struct IOSRootView: View {
 
             IOSPrivacyShield(isVisible: showPrivacyShield)
         }
+        .environment(\.platformBridge, platformBridge)
+        .iosDocumentCoordinator(platformBridge)
         .onChange(of: scenePhase, initial: true) { _, newPhase in
-            switch newPhase {
-            case .active:
-                root.enqueuePrepareForeground()
-            case .inactive:
-                root.handleSceneInactive()
-            case .background:
-                root.enqueueEnterBackground()
-            @unknown default:
-                root.handleSceneInactive()
-            }
+            root.updateScenePhase(newPhase, for: sceneID)
+        }
+        .onDisappear {
+            platformBridge.cancelPendingDocumentOperations()
+            root.removeScene(sceneID)
         }
     }
 
@@ -88,10 +102,6 @@ private struct IOSRootView: View {
         } else if let container = root.container,
                   let sessionModel = root.sessionModel,
                   let settingsModel = root.settingsModel,
-                  let vaultListModel = root.vaultListModel,
-                  let searchListModel = root.searchListModel,
-                  let codesModel = root.codesModel,
-                  let sendModel = root.sendModel,
                   let generatorModel = root.generatorModel,
                   let transferModel = root.transferModel,
                   let auditModel = root.auditModel,
@@ -99,12 +109,9 @@ private struct IOSRootView: View {
             IOSSessionRouterView(
                 root: root,
                 core: container,
+                scenePlatformBridge: platformBridge,
                 sessionModel: sessionModel,
                 settingsModel: settingsModel,
-                vaultListModel: vaultListModel,
-                searchListModel: searchListModel,
-                codesModel: codesModel,
-                sendModel: sendModel,
                 generatorModel: generatorModel,
                 transferModel: transferModel,
                 auditModel: auditModel,
@@ -160,12 +167,9 @@ private struct IOSBootstrapErrorView: View {
 private struct IOSSessionRouterView: View {
     let root: IOSCompositionRoot
     let core: any VaultCoreServicing
+    let scenePlatformBridge: IOSPlatformBridge
     let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
-    let vaultListModel: VaultListViewModel
-    let searchListModel: VaultListViewModel
-    let codesModel: CodesViewModel
-    let sendModel: SendWorkspaceViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
     let auditModel: AuditViewModel
@@ -212,10 +216,6 @@ private struct IOSSessionRouterView: View {
                     account: account,
                     sessionModel: sessionModel,
                     settingsModel: settingsModel,
-                    vaultListModel: vaultListModel,
-                    searchListModel: searchListModel,
-                    codesModel: codesModel,
-                    sendModel: sendModel,
                     generatorModel: generatorModel,
                     transferModel: transferModel,
                     auditModel: auditModel,
@@ -258,6 +258,7 @@ private struct IOSSessionRouterView: View {
                     await root.drainPasskeyHandoffsIfUnlocked(accountID: account.id)
                 }
             case .locked, .signedOut:
+                scenePlatformBridge.cancelPendingDocumentOperations()
                 root.clearUnlockedViewModels()
             case .loading:
                 break
@@ -333,23 +334,53 @@ private struct IOSUnlockedWorkspace: View {
     let account: AccountInfo
     let sessionModel: AppSessionViewModel
     let settingsModel: SettingsViewModel
-    let vaultListModel: VaultListViewModel
-    let searchListModel: VaultListViewModel
-    let codesModel: CodesViewModel
-    let sendModel: SendWorkspaceViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
     let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    // Per-window navigation, filter, search, and selection models so side-by-side
+    // iPad windows stay completely independent while sharing session & VaultCore.
+    @State private var vaultListModel: VaultListViewModel
+    @State private var searchListModel: VaultListViewModel
+    @State private var codesModel: CodesViewModel
+    @State private var sendModel: SendWorkspaceViewModel
     @State private var selectedTab: IOSDestination = .vault
+    @State private var preserveFiltersOnNextVaultSwitch: Bool = false
+    @State private var pendingCompactHiddenRoute: VaultScope?
     @State private var isShowingSettings: Bool = false
     @State private var codesEditPresentation: IOSEditPresentation?
     @State private var isCreatingSidebarFolder: Bool = false
     @State private var sidebarNewFolderName: String = ""
     @State private var sidebarArchivedCount: Int = 0
     @State private var sidebarTrashedCount: Int = 0
+
+    init(
+        root: IOSCompositionRoot,
+        core: any VaultCoreServicing,
+        account: AccountInfo,
+        sessionModel: AppSessionViewModel,
+        settingsModel: SettingsViewModel,
+        generatorModel: GeneratorViewModel,
+        transferModel: TransferViewModel,
+        auditModel: AuditViewModel,
+        syncModel: SyncStatusViewModel
+    ) {
+        self.root = root
+        self.core = core
+        self.account = account
+        self.sessionModel = sessionModel
+        self.settingsModel = settingsModel
+        self.generatorModel = generatorModel
+        self.transferModel = transferModel
+        self.auditModel = auditModel
+        self.syncModel = syncModel
+        self._vaultListModel = State(initialValue: VaultListViewModel(core: core))
+        self._searchListModel = State(initialValue: VaultListViewModel(core: core))
+        self._codesModel = State(initialValue: CodesViewModel(core: core))
+        self._sendModel = State(initialValue: SendWorkspaceViewModel(core: core))
+    }
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -361,6 +392,7 @@ private struct IOSUnlockedWorkspace: View {
                     settingsModel: settingsModel,
                     vaultListModel: vaultListModel,
                     syncModel: syncModel,
+                    pendingCompactHiddenRoute: $pendingCompactHiddenRoute,
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
@@ -376,6 +408,9 @@ private struct IOSUnlockedWorkspace: View {
                             codesEditPresentation = .create(type: .login, folderID: nil)
                         }
                     )
+                    .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
+                        await codesModel.load(accountID: account.id, at: Date())
+                    }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             IOSSettingsGearButton {
@@ -393,6 +428,9 @@ private struct IOSUnlockedWorkspace: View {
                         accountID: account.id,
                         serverBaseURL: account.serverURL
                     )
+                    .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
+                        await sendModel.load(accountID: account.id)
+                    }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
                             IOSSettingsGearButton {
@@ -552,6 +590,25 @@ private struct IOSUnlockedWorkspace: View {
             root.recordUserActivity()
             applySidebarDestination(destination)
         }
+        .onChange(of: horizontalSizeClass) { oldSize, newSize in
+            // When resizing an iPad window into compact Split View, sidebar-only destinations
+            // disappear from the tab bar; migrate smoothly into the Vault tab so the user is
+            // never stranded on a hidden tab without filter chips or back navigation.
+            guard oldSize == .regular, newSize == .compact else { return }
+            switch selectedTab {
+            case .type, .folder:
+                preserveFiltersOnNextVaultSwitch = true
+                selectedTab = .vault
+            case .archived:
+                pendingCompactHiddenRoute = .archived
+                selectedTab = .vault
+            case .trashed:
+                pendingCompactHiddenRoute = .trashed
+                selectedTab = .vault
+            case .vault, .codes, .send, .generator, .search:
+                break
+            }
+        }
         .sheet(item: $codesEditPresentation) { presentation in
             IOSItemEditHost(
                 core: core,
@@ -621,6 +678,10 @@ private struct IOSUnlockedWorkspace: View {
     private func applySidebarDestination(_ destination: IOSDestination) {
         switch destination {
         case .vault:
+            if preserveFiltersOnNextVaultSwitch {
+                preserveFiltersOnNextVaultSwitch = false
+                return
+            }
             vaultListModel.scope = .active
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = nil
@@ -730,6 +791,7 @@ private struct IOSVaultTab: View {
     let syncModel: SyncStatusViewModel
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
+    var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -739,6 +801,7 @@ private struct IOSVaultTab: View {
 
     @Namespace private var pinnedZoomNamespace
     @State private var navigationPath: [IOSVaultRoute] = []
+    @State private var hasExplicitSelection: Bool = false
     @State private var editPresentation: IOSEditPresentation?
     @State private var archivedCount: Int = 0
     @State private var trashedCount: Int = 0
@@ -773,6 +836,7 @@ private struct IOSVaultTab: View {
             if horizontalSizeClass == .regular {
                 NavigationSplitView {
                     vaultListContent(isSplitView: true)
+                        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 360)
                         .navigationDestination(for: IOSVaultRoute.self) { route in
                             routeDestination(route, popOnMutate: false)
                         }
@@ -837,8 +901,48 @@ private struct IOSVaultTab: View {
             vaultListModel.sortPinnedFirst = (horizontalSizeClass == .regular)
             await reloadVaultAndCounts()
         }
-        .onChange(of: horizontalSizeClass) { _, newSize in
+        .onChange(of: horizontalSizeClass) { oldSize, newSize in
             vaultListModel.sortPinnedFirst = (newSize == .regular)
+
+            if oldSize == .compact, newSize == .regular {
+                // Promote active compact navigation target into the split-view selection/filter.
+                if let topRoute = navigationPath.last {
+                    switch topRoute {
+                    case .item(let id), .pinnedItem(let id):
+                        vaultListModel.selectedCipherID = id
+                        hasExplicitSelection = true
+                    case .folder(let folderID):
+                        vaultListModel.folderFilter = folderID
+                    case .hidden, .combinedHidden:
+                        break
+                    }
+                    navigationPath.removeAll()
+                }
+            } else if oldSize == .regular, newSize == .compact {
+                // Preserve an explicitly opened item when collapsing from Split View into compact width.
+                if let pendingScope = pendingCompactHiddenRoute.wrappedValue {
+                    navigationPath = [.hidden(pendingScope)]
+                    pendingCompactHiddenRoute.wrappedValue = nil
+                } else if hasExplicitSelection,
+                          let selectedID = vaultListModel.selectedCipherID,
+                          navigationPath.isEmpty {
+                    navigationPath = [.item(selectedID)]
+                }
+            }
+        }
+        .onChange(of: pendingCompactHiddenRoute.wrappedValue) { _, newScope in
+            guard let scope = newScope, horizontalSizeClass == .compact else { return }
+            navigationPath = [.hidden(scope)]
+            pendingCompactHiddenRoute.wrappedValue = nil
+        }
+        .onChange(of: navigationPath) { _, newPath in
+            if case .item(let id) = newPath.last {
+                vaultListModel.selectedCipherID = id
+                hasExplicitSelection = true
+            } else if case .pinnedItem(let id) = newPath.last {
+                vaultListModel.selectedCipherID = id
+                hasExplicitSelection = true
+            }
         }
         .overlay(alignment: .bottom) {
             if let resultToastMessage {
@@ -1443,6 +1547,7 @@ private struct IOSVaultTab: View {
         if isSplitView {
             Button {
                 vaultListModel.selectedCipherID = summary.id
+                hasExplicitSelection = true
                 onActivity()
             } label: {
                 VaultItemRow(

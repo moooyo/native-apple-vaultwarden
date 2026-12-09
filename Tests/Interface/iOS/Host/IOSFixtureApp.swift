@@ -544,6 +544,7 @@ private struct IOSFixtureUnlockedWorkspace: View {
                     }
                 }
             }
+            .presentationSizing(.page)
         }
     }
 }
@@ -609,6 +610,7 @@ private struct IOSFixtureVaultTab: View {
             if horizontalSizeClass == .regular {
                 NavigationSplitView {
                     vaultListContent(isSplitView: true)
+                        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 360)
                         .navigationDestination(for: IOSFixtureVaultRoute.self) { route in
                             routeDestination(route, popOnMutate: false)
                         }

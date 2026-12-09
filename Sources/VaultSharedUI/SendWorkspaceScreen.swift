@@ -20,6 +20,7 @@ public struct SendWorkspaceScreen: View {
 
     @State private var selectedSend: PlaintextSend?
     @State private var activeSplitSendID: String?
+    @State private var availableWidth: CGFloat = 0
     @State private var isPresentingCreateSheet = false
     @State private var editingSend: PlaintextSend?
     @State private var pendingDeleteSend: PlaintextSend?
@@ -47,7 +48,7 @@ public struct SendWorkspaceScreen: View {
         #if os(macOS)
         return true
         #else
-        return horizontalSizeClass == .regular
+        return horizontalSizeClass == .regular && (availableWidth == 0 || availableWidth >= 680)
         #endif
     }
 
@@ -58,7 +59,11 @@ public struct SendWorkspaceScreen: View {
             if usesSplitLayout {
                 HStack(spacing: 0) {
                     sendListColumn(viewModel: viewModel)
+                        #if os(macOS)
                         .frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
+                        #else
+                        .frame(minWidth: 260, idealWidth: 300, maxWidth: 340)
+                        #endif
 
                     Divider()
 
@@ -108,6 +113,19 @@ public struct SendWorkspaceScreen: View {
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        #if !os(macOS)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            availableWidth = newWidth
+        }
+        .onChange(of: usesSplitLayout) { _, isSplit in
+            if isSplit, let openSend = selectedSend {
+                activeSplitSendID = openSend.id
+                selectedSend = nil
+            }
+        }
+        #endif
         .searchable(
             text: $viewModel.searchQuery,
             prompt: Text("Search Sends", bundle: .module)

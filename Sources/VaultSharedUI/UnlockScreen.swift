@@ -205,105 +205,110 @@ public struct UnlockScreen: View {
             VaultTokens.Colors.groupedBackground
                 .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                // Top trailing More glass menu containing Sign Out
-                HStack {
-                    Spacer()
-                    Menu {
-                        Button(role: .destructive) {
-                            showSignOutConfirmation = true
-                        } label: {
-                            Label {
-                                Text("Sign Out", bundle: .module)
-                            } icon: {
-                                Image(systemName: "rectangle.portrait.and.arrow.right")
+            GeometryReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        // Top trailing More glass menu containing Sign Out
+                        HStack {
+                            Spacer()
+                            Menu {
+                                Button(role: .destructive) {
+                                    showSignOutConfirmation = true
+                                } label: {
+                                    Label {
+                                        Text("Sign Out", bundle: .module)
+                                    } icon: {
+                                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Circle())
                             }
+                            .glassEffect(.regular.interactive(), in: Circle())
+                            .accessibilityLabel(Text("More", bundle: .module))
+                            .accessibilityIdentifier("unlock-more-menu")
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Circle())
-                    }
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .accessibilityLabel(Text("More", bundle: .module))
-                    .accessibilityIdentifier("unlock-more-menu")
-                }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.top, VaultTokens.Spacing.sm)
+                        .padding(.horizontal, VaultTokens.Spacing.lg)
+                        .padding(.top, VaultTokens.Spacing.sm)
 
-                Spacer(minLength: VaultTokens.Spacing.xl)
+                        Spacer(minLength: VaultTokens.Spacing.xl)
 
-                // Centered hero: app icon tile + animated lock badge + email only (no "Vault Locked" text)
-                VStack(spacing: 0) {
-                    OpenVaultLockBadgeIcon(
-                        size: 96,
-                        isUnlocked: viewModel.didUnlock,
-                        unlockTrigger: viewModel.unlockSuccessCount
-                    )
-                    .vaultShake(trigger: activeBiometricFailTrigger)
+                        // Centered hero: app icon tile + animated lock badge + email only (no "Vault Locked" text)
+                        VStack(spacing: 0) {
+                            OpenVaultLockBadgeIcon(
+                                size: 96,
+                                isUnlocked: viewModel.didUnlock,
+                                unlockTrigger: viewModel.unlockSuccessCount
+                            )
+                            .vaultShake(trigger: activeBiometricFailTrigger)
 
-                    Text(viewModel.account.email)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 18)
-                        .accessibilityLabel(
-                            Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
-                        )
-
-                    // Fixed-height slot under email for biometric failure message (no layout jump)
-                    Group {
-                        if let bioError = biometricErrorText, !viewModel.showPasswordInput {
-                            Label(bioError, systemImage: "exclamationmark.circle")
-                                .font(VaultTokens.Typography.subheadline)
+                            Text(viewModel.account.email)
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.center)
-                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
+                                .padding(.top, 18)
+                                .accessibilityLabel(
+                                    Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
+                                )
+
+                            // Fixed-height slot under email for biometric failure message (no layout jump)
+                            Group {
+                                if let bioError = biometricErrorText, !viewModel.showPasswordInput {
+                                    Label(bioError, systemImage: "exclamationmark.circle")
+                                        .font(VaultTokens.Typography.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.center)
+                                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
+                                }
+                            }
+                            .frame(minHeight: 28)
+                            .padding(.top, 12)
+                            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: biometricErrorText)
+                        }
+                        .padding(.horizontal, VaultTokens.Spacing.xxl)
+
+                        if horizontalSizeClass == .regular {
+                            // iPad centered column: buttons sit 44pt below email instead of pinned to bottom (§6.2)
+                            Spacer().frame(height: 44)
+                        } else {
+                            Spacer(minLength: VaultTokens.Spacing.xl)
+                        }
+
+                        // Action stack
+                        Group {
+                            if viewModel.account.biometricEnabled && !viewModel.showPasswordInput {
+                                iosBiometricActions
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .opacity.combined(with: .offset(y: 12))
+                                    )
+                            } else {
+                                iosPasswordActions
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .opacity.combined(with: .offset(y: 12))
+                                    )
+                            }
+                        }
+                        .frame(maxWidth: 400)
+                        .padding(.horizontal, VaultTokens.Spacing.lg)
+                        .padding(.bottom, horizontalSizeClass == .regular ? VaultTokens.Spacing.lg : 42)
+                        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34), value: viewModel.showPasswordInput)
+
+                        if horizontalSizeClass == .regular {
+                            Spacer(minLength: VaultTokens.Spacing.xl)
                         }
                     }
-                    .frame(minHeight: 28)
-                    .padding(.top, 12)
-                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: biometricErrorText)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                 }
-                .padding(.horizontal, VaultTokens.Spacing.xxl)
-
-                if horizontalSizeClass == .regular {
-                    // iPad centered column: buttons sit 44pt below email instead of pinned to bottom (§6.2)
-                    Spacer().frame(height: 44)
-                } else {
-                    Spacer(minLength: VaultTokens.Spacing.xl)
-                }
-
-                // Action stack
-                Group {
-                    if viewModel.account.biometricEnabled && !viewModel.showPasswordInput {
-                        iosBiometricActions
-                            .transition(
-                                reduceMotion
-                                    ? .opacity
-                                    : .opacity.combined(with: .offset(y: 12))
-                            )
-                    } else {
-                        iosPasswordActions
-                            .transition(
-                                reduceMotion
-                                    ? .opacity
-                                    : .opacity.combined(with: .offset(y: 12))
-                            )
-                    }
-                }
-                .frame(maxWidth: 400)
-                .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.bottom, horizontalSizeClass == .regular ? 0 : 42)
-                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34), value: viewModel.showPasswordInput)
-
-                if horizontalSizeClass == .regular {
-                    Spacer(minLength: VaultTokens.Spacing.xl)
-                }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

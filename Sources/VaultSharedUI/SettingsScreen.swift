@@ -31,6 +31,9 @@ public struct SettingsScreen: View {
     @State private var showSignOutConfirmation = false
     @State private var copiedSocketPath = false
     @State private var selectedPadCategory: PadSettingsCategory? = .account
+    #if os(iOS)
+    @State private var availableWidth: CGFloat = 0
+    #endif
 
     public init(
         settingsModel: SettingsViewModel,
@@ -65,17 +68,25 @@ public struct SettingsScreen: View {
         case display
         case folders
         case transfer
+        case syncStatus
+        case passwordHealth
         case about
 
         var id: String { rawValue }
     }
+
+    #if os(iOS)
+    private var usesPadSplitLayout: Bool {
+        horizontalSizeClass == .regular && (availableWidth == 0 || availableWidth >= 680)
+    }
+    #endif
 
     public var body: some View {
         @Bindable var settingsModel = settingsModel
 
         Group {
             #if os(iOS)
-            if horizontalSizeClass == .regular {
+            if usesPadSplitLayout {
                 padSplitSettings(settingsModel: settingsModel)
             } else {
                 compactSettingsForm(settingsModel: settingsModel)
@@ -84,6 +95,13 @@ public struct SettingsScreen: View {
             compactSettingsForm(settingsModel: settingsModel)
             #endif
         }
+        #if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            availableWidth = newWidth
+        }
+        #endif
         .navigationTitle(Text("Settings", bundle: .module))
         .task(id: account.id) {
             await settingsModel.loadStatus(for: account)
@@ -136,13 +154,14 @@ public struct SettingsScreen: View {
 
     #if os(iOS)
     private func padSplitSettings(settingsModel: SettingsViewModel) -> some View {
-        HStack(spacing: 0) {
+        let sidebarWidth: CGFloat = availableWidth > 0 ? min(260, max(242, availableWidth * 0.32)) : 248
+        return HStack(spacing: 0) {
             List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
                 padCategoryLabel(category)
                     .tag(category)
             }
             .listStyle(.sidebar)
-            .frame(width: 240)
+            .frame(width: sidebarWidth)
 
             Divider()
 
@@ -191,6 +210,14 @@ public struct SettingsScreen: View {
                             itemCount: itemCount
                         )
                     }
+                case .syncStatus:
+                    NavigationStack {
+                        SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+                    }
+                case .passwordHealth:
+                    NavigationStack {
+                        AuditScreen(viewModel: auditModel, accountID: account.id)
+                    }
                 case .about:
                     Form {
                         aboutSection
@@ -217,6 +244,10 @@ public struct SettingsScreen: View {
             Label { Text("Folders", bundle: .module) } icon: { Image(systemName: "folder") }
         case .transfer:
             Label { Text("Import & Export", bundle: .module) } icon: { Image(systemName: "arrow.up.arrow.down") }
+        case .syncStatus:
+            Label { Text("Sync Status", bundle: .module) } icon: { Image(systemName: "arrow.triangle.2.circlepath") }
+        case .passwordHealth:
+            Label { Text("Password Health", bundle: .module) } icon: { Image(systemName: "shield.lefthalf.filled") }
         case .about:
             Label { Text("About", bundle: .module) } icon: { Image(systemName: "info.circle") }
         }
