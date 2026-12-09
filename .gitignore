@@ -16,3 +16,11 @@ Tests/Interface/Generated/
 
 # xcodebuild output
 build/
+
+# Local developer signing config & Apple signing material (never commit)
+.openvault.signing.local
+*.cer
+*.p12
+*.mobileprovision
+*.provisionprofile
+*.certSigningRequest

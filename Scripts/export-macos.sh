@@ -5,7 +5,29 @@ set -euo pipefail
 #
 # Usage:
 #   ./Scripts/export-macos.sh --profile local [--self-signed] [--signing-dir DIR] [--output-dir DIR] [--skip-tests]
-#   ./Scripts/export-macos.sh --profile signed --team TEAM_ID [--sign-identity ID] [--notarize-profile PROFILE] [--output-dir DIR] [--skip-tests]
+#   ./Scripts/export-macos.sh --profile signed [--team TEAM_ID] [--bundle-id ID] [--sign-identity ID] [--notarize-profile PROFILE] [--install] [--output-dir DIR] [--skip-tests]
+#
+# Optional local defaults (gitignored): .openvault.signing.local at repository root
+#   OPENVAULT_DEVELOPMENT_TEAM=YOUR_TEAM_ID
+#   OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
+#   OPENVAULT_SIGN_IDENTITY=...
+#   OPENVAULT_NOTARIZE_PROFILE=...
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+LOCAL_SIGNING_CONFIG="$REPO_ROOT/.openvault.signing.local"
+if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
+  while IFS='=' read -r raw_key raw_val; do
+    key="$(printf '%s' "$raw_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$key" || "$key" == \#* ]] && continue
+    val="$(printf '%s' "$raw_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^"//;s/"$//;s/^'\''//;s/'\''$//')"
+    case "$key" in
+      OPENVAULT_DEVELOPMENT_TEAM) : "${OPENVAULT_DEVELOPMENT_TEAM:=$val}" ;;
+      OPENVAULT_BUNDLE_ID) : "${OPENVAULT_BUNDLE_ID:=$val}" ;;
+      OPENVAULT_SIGN_IDENTITY) : "${OPENVAULT_SIGN_IDENTITY:=$val}" ;;
+      OPENVAULT_NOTARIZE_PROFILE) : "${OPENVAULT_NOTARIZE_PROFILE:=$val}" ;;
+    esac
+  done < "$LOCAL_SIGNING_CONFIG"
+fi
 
 PROFILE="local"
 SELF_SIGNED=0
@@ -13,8 +35,11 @@ SIGNING_DIR="${HOME}/Library/Application Support/OpenVault Signing"
 OUTPUT_DIR="build/releases"
 TEAM_ID="${OPENVAULT_DEVELOPMENT_TEAM:-}"
 BUNDLE_ID="${OPENVAULT_BUNDLE_ID:-dev.moooyo.openvault}"
-SIGN_IDENTITY=""
-NOTARIZE_PROFILE=""
+SIGN_IDENTITY="${OPENVAULT_SIGN_IDENTITY:-}"
+NOTARIZE_PROFILE="${OPENVAULT_NOTARIZE_PROFILE:-}"
+ALLOW_PROVISIONING_UPDATES=1
+INSTALL_APP=0
+INSTALL_DIR="/Applications"
 ARCHS="arm64"
 SKIP_TESTS=0
 
@@ -24,10 +49,13 @@ Usage: export-macos.sh [options]
   --profile local|signed     Build profile (default: local)
   --self-signed              (local) Sign with local self-signed identity in --signing-dir
   --signing-dir DIR          Directory holding local signing keychain and requirement
-  --team TEAM_ID             (signed) Apple Developer Team ID
+  --team TEAM_ID             (signed) Apple Developer Team ID (or OPENVAULT_DEVELOPMENT_TEAM / .openvault.signing.local)
   --bundle-id ID             (signed) Base Bundle ID prefix (default: dev.moooyo.openvault)
-  --sign-identity ID         (signed) Developer ID Application identity override
+  --sign-identity ID         (signed) Developer ID Application identity override (switches to Manual signing)
   --notarize-profile NAME    (signed) notarytool keychain profile for notarization + stapling
+  --no-provisioning-updates  (signed) Disable xcodebuild -allowProvisioningUpdates (for offline/manual profiles)
+  --install                  Install verified OpenVault.app into --install-dir (default: /Applications)
+  --install-dir DIR          Destination folder for --install (default: /Applications)
   --archs "arm64"|"arm64 x86_64"  Target architectures (default: arm64)
   --output-dir DIR           Destination directory for verified release ZIP (default: build/releases)
   --skip-tests               Skip pre-package swift test gate
@@ -43,6 +71,9 @@ while [[ $# -gt 0 ]]; do
     --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --notarize-profile) NOTARIZE_PROFILE="$2"; shift 2 ;;
+    --no-provisioning-updates) ALLOW_PROVISIONING_UPDATES=0; shift ;;
+    --install) INSTALL_APP=1; shift ;;
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --archs) ARCHS="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
@@ -57,7 +88,7 @@ if [[ "$PROFILE" != "local" && "$PROFILE" != "signed" ]]; then
 fi
 
 if [[ "$PROFILE" == "signed" && -z "$TEAM_ID" ]]; then
-  echo "--profile signed requires --team TEAM_ID (or OPENVAULT_DEVELOPMENT_TEAM)." >&2
+  echo "--profile signed requires --team TEAM_ID, OPENVAULT_DEVELOPMENT_TEAM, or .openvault.signing.local." >&2
   exit 1
 fi
 
@@ -69,7 +100,6 @@ fi
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 unset XCODE_XCCONFIG_FILE
 
-REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
@@ -134,6 +164,8 @@ if [[ "$PROFILE" == "signed" ]]; then
   BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID" "OPENVAULT_BUNDLE_ID=$BUNDLE_ID")
   if [[ -n "$SIGN_IDENTITY" ]]; then
     BUILD_ARGS+=("CODE_SIGN_STYLE=Manual" "CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+  elif [[ "$ALLOW_PROVISIONING_UPDATES" -eq 1 ]]; then
+    BUILD_ARGS+=(-allowProvisioningUpdates)
   fi
 fi
 
@@ -209,7 +241,16 @@ ditto -x -k "$STAGED_ZIP" "$VERIFY_DIR"
 codesign --verify --deep --strict "$VERIFY_DIR/OpenVault.app"
 
 cp "$STAGED_ZIP" "$FINAL_ZIP.tmp.$$"
-ln -h "$FINAL_ZIP.tmp.$$" "$FINAL_ZIP"
-rm -f "$FINAL_ZIP.tmp.$$"
+mv -f "$FINAL_ZIP.tmp.$$" "$FINAL_ZIP"
 
 echo "==> Exported verified release archive: $FINAL_ZIP"
+
+if [[ "$INSTALL_APP" -eq 1 ]]; then
+  mkdir -p "$INSTALL_DIR"
+  DEST_APP="$INSTALL_DIR/OpenVault.app"
+  echo "==> Installing verified OpenVault.app to $DEST_APP..."
+  rm -rf "$DEST_APP"
+  ditto "$VERIFY_DIR/OpenVault.app" "$DEST_APP"
+  codesign --verify --deep --strict "$DEST_APP"
+  echo "==> Installed verified app: $DEST_APP"
+fi

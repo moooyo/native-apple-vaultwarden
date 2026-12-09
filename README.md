@@ -40,17 +40,26 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -configuration Release
   -destination 'platform=macOS' -derivedDataPath build/mac build
 ```
 
-### Export Verified macOS Release Archives
+### Export Verified macOS & iOS Builds
+
+You can place local defaults in a gitignored `.openvault.signing.local` file at the repository root (`OPENVAULT_DEVELOPMENT_TEAM=...` and optional `OPENVAULT_BUNDLE_ID=...`) so signed build commands do not require repeating flags.
 
 ```sh
-# Local unsigned / ad-hoc archive (runs swift test gate automatically)
+# Local unsigned / ad-hoc macOS archive (runs swift test gate automatically)
 ./Scripts/export-macos.sh --profile local
 
-# Local self-signed archive reusing your local signing keychain
+# Local self-signed macOS archive reusing your local signing keychain
 ./Scripts/export-macos.sh --profile local --self-signed
 
-# Signed Developer ID archive with optional notarization
+# Signed macOS archive with optional install to /Applications and notarization
+./Scripts/export-macos.sh --profile signed --team <YOUR_TEAM_ID> --install
 ./Scripts/export-macos.sh --profile signed --team <YOUR_TEAM_ID> --notarize-profile <PROFILE>
+
+# Build signed iOS/iPadOS app (including AutoFill extension) and install to a connected device
+./Scripts/build-ios.sh --profile signed --team <YOUR_TEAM_ID> --install
+
+# Build unsigned iOS Simulator app
+./Scripts/build-ios.sh --profile local --destination simulator
 ```
 
 ### Local Vaultwarden Integration Tests

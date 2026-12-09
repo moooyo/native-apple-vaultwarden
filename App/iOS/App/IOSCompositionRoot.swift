@@ -26,7 +26,6 @@ final class IOSCompositionRoot {
     static let runtimeProfile: CoreRuntimeProfile = .local
     #endif
 
-    private static let keychainService = "dev.moooyo.openvault"
     private static let databaseFileName = "openvault.sqlite"
     private static let passkeyHandoffDirectoryName = "passkey-handoff"
     private static let deviceIdentifierDefaultsKey = "dev.moooyo.openvault.ios.device-identifier"
