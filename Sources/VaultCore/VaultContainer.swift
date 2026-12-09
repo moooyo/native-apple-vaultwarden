@@ -30,6 +30,7 @@ public struct VaultContainerConfiguration: Sendable {
     public let autoFillLeaseLifetime: TimeInterval?
     public let maximumSendFileBytes: Int
     public let generatorHistoryLimit: Int
+    public let enableRealtimePush: Bool
 
     public init(
         runtimeProfile: CoreRuntimeProfile = .local,
@@ -41,7 +42,8 @@ public struct VaultContainerConfiguration: Sendable {
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillLeaseLifetime: TimeInterval? = 3600,
         maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
-        generatorHistoryLimit: Int = 100
+        generatorHistoryLimit: Int = 100,
+        enableRealtimePush: Bool = true
     ) {
         self.runtimeProfile = runtimeProfile
         self.deviceMetadata = deviceMetadata
@@ -53,6 +55,7 @@ public struct VaultContainerConfiguration: Sendable {
         self.autoFillLeaseLifetime = autoFillLeaseLifetime
         self.maximumSendFileBytes = maximumSendFileBytes
         self.generatorHistoryLimit = max(1, generatorHistoryLimit)
+        self.enableRealtimePush = enableRealtimePush
     }
 
     public static func defaultDeviceMetadata() -> DeviceMetadata {
@@ -123,6 +126,10 @@ public actor VaultContainer: VaultCoreServicing {
     var sshAgentEnabled: Bool = false
     var sshAgentUseBitwardenCompatPath: Bool = false
 
+    /// Active SignalR push listeners per unlocked account.
+    var pushTasks: [String: Task<Void, Never>] = [:]
+    var signalRClients: [String: SignalRClient] = [:]
+
     // MARK: - Initialization
 
     public init(
@@ -162,6 +169,9 @@ public actor VaultContainer: VaultCoreServicing {
     }
 
     deinit {
+        for task in pushTasks.values {
+            task.cancel()
+        }
         for continuation in eventContinuations.values {
             continuation.finish()
         }
@@ -214,6 +224,7 @@ public actor VaultContainer: VaultCoreServicing {
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
+        stopAllRealtimePush()
         do {
             try await database.suspendAndClose()
         } catch {

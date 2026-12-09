@@ -273,6 +273,90 @@ struct LiveVaultwardenIntegrationTests {
         #expect(secret == "Argon2id-Secret-Password!")
     }
 
+    @Test("SignalR MessagePack real-time push: remote cipher create auto-syncs another signed-in client")
+    func signalRRealtimePushAutoSyncsSecondClient() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+        let email = "ov-signalr-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let masterPassword = "OpenVault-SignalR-\(UUID().uuidString.prefix(8))!"
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: masterPassword,
+            kdf: .pbkdf2(iterations: 100_000)
+        )
+
+        let clientA = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: true)
+        defer { clientA.cleanup() }
+        let clientB = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { clientB.cleanup() }
+
+        let outcomeA = try await clientA.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        ))
+        guard case .authenticated(let accountA) = outcomeA else {
+            Issue.record("Client A failed to authenticate")
+            return
+        }
+        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
+
+        let outcomeB = try await clientB.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        ))
+        guard case .authenticated(let accountB) = outcomeB else {
+            Issue.record("Client B failed to authenticate")
+            return
+        }
+
+        // Allow Client A's background SignalR WebSocket handshake to settle before Client B writes.
+        try await Task.sleep(for: .milliseconds(800))
+
+        let eventsA = await clientA.container.events()
+        let waitForPushSync = Task<Bool, Never> {
+            for await event in eventsA {
+                if case .syncCompleted(let accID, _) = event, accID == accountA.id {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Client B creates a new cipher on Vaultwarden; server pushes SyncCipherCreate via SignalR MessagePack.
+        let remoteCreated = try await clientB.container.createCipher(
+            accountID: accountB.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Pushed Over SignalR!",
+                login: PlaintextLogin(
+                    username: "signalr-user",
+                    password: "SignalR-Push-Password!"
+                )
+            )
+        )
+
+        // Wait up to 10 seconds for Client A to auto-sync via push without manual sync().
+        let deadline = ContinuousClock.now + .seconds(10)
+        var syncedViaPush = false
+        while ContinuousClock.now < deadline {
+            let snap = try await clientA.container.vaultSnapshot(accountID: accountA.id, scope: .active)
+            if snap.summaries.contains(where: { $0.id == remoteCreated.id && $0.name == "Pushed Over SignalR!" }) {
+                syncedViaPush = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+
+        waitForPushSync.cancel()
+        await clientA.container.lockAll()
+        await clientB.container.lockAll()
+
+        #expect(syncedViaPush, "Client A did not receive real-time SignalR push and auto-sync remote cipher")
+    }
+
     // MARK: - Helpers
 
     private struct LiveHarness {
@@ -283,7 +367,7 @@ struct LiveVaultwardenIntegrationTests {
         }
     }
 
-    private func makeLiveContainer(baseURL: URL) throws -> LiveHarness {
+    private func makeLiveContainer(baseURL: URL, enableRealtimePush: Bool = false) throws -> LiveHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -302,7 +386,8 @@ struct LiveVaultwardenIntegrationTests {
         let config = VaultContainerConfiguration(
             runtimeProfile: .local,
             allowLoopbackHTTPPort: allowPort,
-            sshAgentSocketPath: tempDir.appendingPathComponent("ssh.sock").path
+            sshAgentSocketPath: tempDir.appendingPathComponent("ssh.sock").path,
+            enableRealtimePush: enableRealtimePush
         )
         let container = VaultContainer(
             database: database,

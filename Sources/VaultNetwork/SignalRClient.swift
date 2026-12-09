@@ -17,12 +17,21 @@ public enum PushNotification: Sendable, Equatable {
     case syncSendDelete(id: String)
 }
 
-/// SignalR JSON hub client (`wss://.../notifications/hub?access_token=...`) that negotiates
-/// the SignalR JSON protocol handshake, responds to server pings, and yields `PushNotification`
-/// events over an `AsyncStream`.
+/// SignalR hub client (`wss://.../notifications/hub?access_token=...`) supporting both the
+/// native Bitwarden/Vaultwarden **MessagePack** binary protocol (default) and JSON fallback.
+/// Negotiates the handshake, answers server pings, and yields `PushNotification` values over
+/// an `AsyncStream`.
 public actor SignalRClient {
+    public enum ProtocolMode: Sendable, Equatable {
+        case messagePack
+        case json
+    }
+
     public static let recordSeparator = "\u{1E}"
-    public static let handshakePayload = "{\"protocol\":\"json\",\"version\":1}\u{1E}"
+    public static let recordSeparatorByte: UInt8 = 0x1E
+    public static let jsonHandshakePayload = "{\"protocol\":\"json\",\"version\":1}\u{1E}"
+    public static let messagePackHandshakePayload = "{\"protocol\":\"messagepack\",\"version\":1}\u{1E}"
+    public static let handshakePayload = jsonHandshakePayload
     public static let pingPayload = "{\"type\":6}\u{1E}"
 
     private enum ParsedFrame: Equatable {
@@ -34,6 +43,7 @@ public actor SignalRClient {
     }
 
     public let environment: ServerEnvironment
+    public let protocolMode: ProtocolMode
     private let session: URLSession
     private let sessionDelegate: DirectHTTPDelegate
     private var webSocketTask: URLSessionWebSocketTask?
@@ -42,9 +52,11 @@ public actor SignalRClient {
 
     public init(
         environment: ServerEnvironment,
+        protocolMode: ProtocolMode = .messagePack,
         baseConfiguration: URLSessionConfiguration? = nil
     ) {
         self.environment = environment
+        self.protocolMode = protocolMode
         let delegate = DirectHTTPDelegate(pinnedSPKISHA256: environment.pinnedSPKISHA256)
         self.sessionDelegate = delegate
         let config = HTTPTransport.makeEphemeralConfiguration(basedOn: baseConfiguration)
@@ -81,9 +93,10 @@ public actor SignalRClient {
 
         task.resume()
 
+        let mode = self.protocolMode
         let loopTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.runReceiveLoop(task: task, continuation: streamContinuation)
+            await self.runReceiveLoop(task: task, mode: mode, continuation: streamContinuation)
         }
         self.receiveTask = loopTask
 
@@ -109,7 +122,20 @@ public actor SignalRClient {
         var results: [PushNotification] = []
         let rawFrames = text.split(separator: "\u{1E}", omittingEmptySubsequences: true)
         for frame in rawFrames {
-            if case .notifications(let parsed) = parseSingleFrame(String(frame)) {
+            if case .notifications(let parsed) = parseSingleJSONFrame(String(frame)) {
+                results.append(contentsOf: parsed)
+            }
+        }
+        return results
+    }
+
+    /// Parses one or more LEB128-prefixed SignalR MessagePack binary frames into `PushNotification` values.
+    public static func parseMessagePackFrames(_ data: Data) -> [PushNotification] {
+        var buffer = data
+        let values = SignalRMessagePack.drainFrames(from: &buffer)
+        var results: [PushNotification] = []
+        for value in values {
+            if case .notifications(let parsed) = parseSingleMessagePackFrame(value) {
                 results.append(contentsOf: parsed)
             }
         }
@@ -118,6 +144,7 @@ public actor SignalRClient {
 
     private func runReceiveLoop(
         task: URLSessionWebSocketTask,
+        mode: ProtocolMode,
         continuation: AsyncStream<PushNotification>.Continuation
     ) async {
         defer {
@@ -125,13 +152,19 @@ public actor SignalRClient {
             continuation.finish()
         }
 
+        let handshake = (mode == .messagePack)
+            ? Self.messagePackHandshakePayload
+            : Self.jsonHandshakePayload
+
         do {
-            try await task.send(.string(Self.handshakePayload))
+            try await task.send(.string(handshake))
         } catch {
             return
         }
 
-        var buffer = ""
+        var handshakeCompleted = false
+        var textBuffer = ""
+        var binaryBuffer = Data()
 
         while !Task.isCancelled {
             let message: URLSessionWebSocketTask.Message
@@ -141,40 +174,92 @@ public actor SignalRClient {
                 break
             }
 
-            let chunk: String
-            switch message {
-            case .string(let text):
-                chunk = text
-            case .data(let data):
-                chunk = String(decoding: data, as: UTF8.self)
-            @unknown default:
-                continue
-            }
+            switch mode {
+            case .json:
+                let chunk: String
+                switch message {
+                case .string(let text):
+                    chunk = text
+                case .data(let data):
+                    chunk = String(decoding: data, as: UTF8.self)
+                @unknown default:
+                    continue
+                }
+                textBuffer.append(chunk)
+                while let separatorIndex = textBuffer.firstIndex(of: "\u{1E}") {
+                    let frameText = String(textBuffer[..<separatorIndex])
+                    textBuffer.removeSubrange(...separatorIndex)
+                    let trimmed = frameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
 
-            buffer.append(chunk)
+                    switch Self.parseSingleJSONFrame(trimmed) {
+                    case .handshake(let error):
+                        if error != nil { return }
+                        handshakeCompleted = true
+                    case .notifications(let notifications):
+                        for notification in notifications {
+                            continuation.yield(notification)
+                        }
+                    case .ping:
+                        try? await task.send(.string(Self.pingPayload))
+                    case .close:
+                        return
+                    case .ignored:
+                        break
+                    }
+                }
 
-            while let separatorIndex = buffer.firstIndex(of: "\u{1E}") {
-                let frameText = String(buffer[..<separatorIndex])
-                buffer.removeSubrange(...separatorIndex)
+            case .messagePack:
+                let rawBytes: Data
+                switch message {
+                case .data(let data):
+                    rawBytes = data
+                case .string(let text):
+                    rawBytes = Data(text.utf8)
+                @unknown default:
+                    continue
+                }
 
-                let trimmed = frameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
+                binaryBuffer.append(rawBytes)
 
-                switch Self.parseSingleFrame(trimmed) {
-                case .handshake(let error):
-                    if error != nil {
+                // SignalR always sends the handshake reply as JSON terminated by 0x1E (`{}\x1E`)
+                // before switching the stream to LEB128-prefixed MessagePack frames.
+                if !handshakeCompleted {
+                    guard let sepIdx = binaryBuffer.firstIndex(of: Self.recordSeparatorByte) else {
+                        if binaryBuffer.count > 4096 { return }
+                        continue
+                    }
+                    let handshakeData = binaryBuffer.subdata(in: 0..<sepIdx)
+                    let nextStart = binaryBuffer.index(after: sepIdx)
+                    if nextStart < binaryBuffer.endIndex {
+                        binaryBuffer = Data(binaryBuffer[nextStart...])
+                    } else {
+                        binaryBuffer.removeAll(keepingCapacity: true)
+                    }
+                    let handshakeText = String(decoding: handshakeData, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if case .handshake(let error) = Self.parseSingleJSONFrame(handshakeText), error != nil {
                         return
                     }
-                case .notifications(let notifications):
-                    for notification in notifications {
-                        continuation.yield(notification)
+                    handshakeCompleted = true
+                }
+
+                guard handshakeCompleted, !binaryBuffer.isEmpty else { continue }
+
+                let frames = SignalRMessagePack.drainFrames(from: &binaryBuffer)
+                for value in frames {
+                    switch Self.parseSingleMessagePackFrame(value) {
+                    case .notifications(let notifications):
+                        for notification in notifications {
+                            continuation.yield(notification)
+                        }
+                    case .ping:
+                        try? await task.send(.data(SignalRMessagePack.pingFrame))
+                    case .close:
+                        return
+                    case .handshake, .ignored:
+                        break
                     }
-                case .ping:
-                    try? await task.send(.string(Self.pingPayload))
-                case .close:
-                    return
-                case .ignored:
-                    break
                 }
             }
         }
@@ -189,7 +274,94 @@ public actor SignalRClient {
         }
     }
 
-    private static func parseSingleFrame(_ frame: String) -> ParsedFrame {
+    // MARK: - MessagePack Frame Decoding
+
+    private static func parseSingleMessagePackFrame(_ value: MessagePackValue) -> ParsedFrame {
+        // SignalR MessagePack protocol encodes every frame as an array whose first element is the message type:
+        // - Invocation: [1, Headers(map), InvocationId(str|nil), Target(str), Arguments(array)]
+        // - Ping:       [6]
+        // - Close:      [7, Error(str|nil), AllowReconnect(bool)?]
+        guard let elements = value.arrayValue,
+              let messageType = elements.first?.intValue else {
+            return .ignored
+        }
+
+        switch messageType {
+        case 1:
+            guard elements.count >= 5,
+                  let target = elements[3].stringValue,
+                  target.lowercased() == "receivemessage",
+                  let arguments = elements[4].arrayValue else {
+                return .ignored
+            }
+            var notifications: [PushNotification] = []
+            for argument in arguments {
+                if let parsed = parseMessagePackNotification(argument) {
+                    notifications.append(parsed)
+                }
+            }
+            return .notifications(notifications)
+
+        case 6:
+            return .ping
+
+        case 7:
+            return .close
+
+        default:
+            return .ignored
+        }
+    }
+
+    private static func parseMessagePackNotification(_ argument: MessagePackValue) -> PushNotification? {
+        // Vaultwarden sends `{ "ContextId": str|nil, "Type": int, "Payload": map|str|bin }`
+        // (or positional array in some Bitwarden builds).
+        let rawType: Int
+        let payloadValue: MessagePackValue?
+
+        if let t = argument.mapValue(forKeyCaseInsensitive: "type")?.intValue {
+            rawType = t
+            payloadValue = argument.mapValue(forKeyCaseInsensitive: "payload")
+        } else if let arr = argument.arrayValue, arr.count >= 3, let t = arr[1].intValue {
+            rawType = t
+            payloadValue = arr[2]
+        } else {
+            return nil
+        }
+
+        let entityID = extractEntityID(from: payloadValue)
+        return mapNotification(rawType: rawType, entityID: entityID)
+    }
+
+    private static func extractEntityID(from payload: MessagePackValue?) -> String? {
+        guard let payload else { return nil }
+        switch payload {
+        case .map:
+            if let id = payload.mapValue(forKeyCaseInsensitive: "id")?.identifierString {
+                return id
+            }
+            if let userID = payload.mapValue(forKeyCaseInsensitive: "userid")?.identifierString {
+                return userID
+            }
+            return nil
+        case .string(let jsonString):
+            if let dict = extractPayloadDictionary(from: jsonString) {
+                return extractEntityID(from: dict)
+            }
+            return jsonString.isEmpty ? nil : jsonString
+        case .binary(let data):
+            if let nested = SignalRMessagePack.decode(data) {
+                return extractEntityID(from: nested)
+            }
+            return payload.identifierString
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - JSON Frame Decoding
+
+    private static func parseSingleJSONFrame(_ frame: String) -> ParsedFrame {
         guard let data = frame.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return .ignored
@@ -207,7 +379,6 @@ public actor SignalRClient {
 
         switch frameType {
         case 1:
-            // Invocation frame: check target == "ReceiveMessage" (case-insensitive).
             guard let target = folded["target"] as? String,
                   target.lowercased() == "receivemessage",
                   let arguments = folded["arguments"] as? [Any] else {
@@ -215,7 +386,7 @@ public actor SignalRClient {
             }
             var notifications: [PushNotification] = []
             for argument in arguments {
-                if let parsed = parseNotificationArgument(argument) {
+                if let parsed = parseJSONNotificationArgument(argument) {
                     notifications.append(parsed)
                 }
             }
@@ -232,7 +403,7 @@ public actor SignalRClient {
         }
     }
 
-    private static func parseNotificationArgument(_ argument: Any) -> PushNotification? {
+    private static func parseJSONNotificationArgument(_ argument: Any) -> PushNotification? {
         guard let dict = argument as? [String: Any] else {
             return nil
         }
@@ -243,7 +414,10 @@ public actor SignalRClient {
 
         let payloadDict = extractPayloadDictionary(from: folded["payload"])
         let entityID = extractEntityID(from: payloadDict)
+        return mapNotification(rawType: rawType, entityID: entityID)
+    }
 
+    private static func mapNotification(rawType: Int, entityID: String?) -> PushNotification? {
         switch rawType {
         case 0: // SyncCipherUpdate
             guard let entityID else { return nil }
@@ -299,10 +473,12 @@ public actor SignalRClient {
 
     private static func extractEntityID(from payload: [String: Any]?) -> String? {
         guard let payload else { return nil }
-        for (key, value) in payload where key.lowercased() == "id" {
-            if let str = value as? String, !str.isEmpty {
-                return str
-            }
+        let folded = Dictionary(uniqueKeysWithValues: payload.map { ($0.key.lowercased(), $0.value) })
+        if let id = folded["id"] as? String, !id.isEmpty {
+            return id
+        }
+        if let userID = folded["userid"] as? String, !userID.isEmpty {
+            return userID
         }
         return nil
     }

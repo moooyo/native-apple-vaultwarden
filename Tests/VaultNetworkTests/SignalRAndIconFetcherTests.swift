@@ -7,6 +7,74 @@ import Testing
 @Suite("SignalRClient and WebsiteIconFetcher")
 struct SignalRAndIconFetcherTests {
 
+    // MARK: - SignalRClient MessagePack Tests
+
+    @Test("SignalRClient.parseMessagePackFrames decodes LEB128-framed MessagePack Bitwarden notifications")
+    func signalRParseMessagePackNotifications() {
+        let pingFrame = SignalRMessagePack.pingFrame
+
+        let createPayload = SignalRMessagePack.encode(.array([
+            .uint(1),
+            .map([]),
+            .nil,
+            .string("ReceiveMessage"),
+            .array([
+                .map([
+                    (.string("ContextId"), .string("ctx-1")),
+                    (.string("Type"), .uint(1)),
+                    (.string("Payload"), .map([
+                        (.string("Id"), .string("cipher-mp-1")),
+                        (.string("UserId"), .string("user-1")),
+                    ])),
+                ]),
+            ]),
+        ]))
+
+        let uuidBytes = Data([
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0,
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        ])
+        let updatePayload = SignalRMessagePack.encode(.array([
+            .uint(1),
+            .map([]),
+            .nil,
+            .string("ReceiveMessage"),
+            .array([
+                .map([
+                    (.string("Type"), .uint(0)),
+                    (.string("Payload"), .map([
+                        (.string("Id"), .binary(uuidBytes)),
+                    ])),
+                ]),
+            ]),
+        ]))
+
+        let logoutPayload = SignalRMessagePack.encode(.array([
+            .uint(1),
+            .map([]),
+            .nil,
+            .string("ReceiveMessage"),
+            .array([
+                .map([
+                    (.string("Type"), .uint(11)),
+                    (.string("Payload"), .nil),
+                ]),
+            ]),
+        ]))
+
+        let wire = pingFrame
+            + SignalRMessagePack.frame(createPayload)
+            + SignalRMessagePack.frame(updatePayload)
+            + SignalRMessagePack.frame(logoutPayload)
+
+        let parsed = SignalRClient.parseMessagePackFrames(wire)
+        #expect(parsed == [
+            .syncCipherCreate(id: "cipher-mp-1"),
+            .syncCipherUpdate(id: "12345678-9abc-def0-1122-334455667788"),
+            .logOut,
+        ])
+    }
+
     // MARK: - SignalRClient.parseFrames Tests
 
     @Test("SignalRClient.parseFrames decodes all Bitwarden notification types and ignores non-notification frames")

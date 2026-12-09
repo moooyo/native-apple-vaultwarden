@@ -324,6 +324,7 @@ extension VaultContainer {
         invalidateSummaryCache(accountID: accountID)
 
         try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: sessionID)
+        startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
 
         let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: sessionRow)
         emit(.signedIn(info))
@@ -538,6 +539,7 @@ extension VaultContainer {
     }
 
     public func lock(accountID: String) async {
+        stopRealtimePush(accountID: accountID)
         await keyring.lock(accountID: accountID)
         invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
@@ -547,6 +549,7 @@ extension VaultContainer {
     }
 
     public func lockAll() async {
+        stopAllRealtimePush()
         let unlockedIDs = await keyring.unlockedAccountIDs()
         await keyring.lockAll()
         clearAllSummaryCaches()
@@ -559,6 +562,7 @@ extension VaultContainer {
     }
 
     public func signOut(accountID: String) async throws {
+        stopRealtimePush(accountID: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
         await keyring.lock(accountID: accountID)
@@ -766,6 +770,8 @@ extension VaultContainer {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountRow.id)
             }
         }
+
+        startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
 
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
