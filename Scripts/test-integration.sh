@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Disposable Vaultwarden live integration test runner.
+# Supports Docker or Podman locally or on a remote SSH host via loopback tunnel.
 #
 # Usage:
-#   ./Scripts/test-integration.sh                          # local Docker or OPENVAULT_INTEGRATION_URL
+#   ./Scripts/test-integration.sh                          # local Docker/Podman or OPENVAULT_INTEGRATION_URL
 #   ./Scripts/test-integration.sh --ssh-host test-env      # disposable container on remote SSH host via loopback tunnel
 #   ./Scripts/test-integration.sh --url http://127.0.0.1:18080
 
@@ -13,8 +14,10 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 SSH_HOST=""
 PORT="${OPENVAULT_INTEGRATION_PORT:-18080}"
 URL_OVERRIDE="${OPENVAULT_INTEGRATION_URL:-}"
-IMAGE="${OPENVAULT_VAULTWARDEN_IMAGE:-vaultwarden/server:latest}"
+IMAGE="${OPENVAULT_VAULTWARDEN_IMAGE:-docker.io/vaultwarden/server:latest}"
 CONTAINER_NAME="openvault-vw-integration-$$"
+LOCAL_RUNTIME=""
+REMOTE_RUNTIME=""
 STARTED_LOCAL=0
 STARTED_REMOTE=0
 TUNNEL_PID=""
@@ -38,11 +41,11 @@ cleanup() {
     kill "$TUNNEL_PID" >/dev/null 2>&1 || true
     wait "$TUNNEL_PID" >/dev/null 2>&1 || true
   fi
-  if [[ "$STARTED_REMOTE" -eq 1 && -n "$SSH_HOST" ]]; then
-    ssh -o BatchMode=yes "$SSH_HOST" "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true" || true
+  if [[ "$STARTED_REMOTE" -eq 1 && -n "$SSH_HOST" && -n "$REMOTE_RUNTIME" ]]; then
+    ssh -o BatchMode=yes "$SSH_HOST" "$REMOTE_RUNTIME rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true" || true
   fi
-  if [[ "$STARTED_LOCAL" -eq 1 ]]; then
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  if [[ "$STARTED_LOCAL" -eq 1 && -n "$LOCAL_RUNTIME" ]]; then
+    "$LOCAL_RUNTIME" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -62,12 +65,18 @@ wait_for_alive() {
 if [[ -n "$URL_OVERRIDE" ]]; then
   export OPENVAULT_INTEGRATION_URL="$URL_OVERRIDE"
 elif [[ -n "$SSH_HOST" ]]; then
-  echo "==> Starting disposable Vaultwarden container ($IMAGE) on $SSH_HOST (127.0.0.1:${PORT})..."
+  REMOTE_RUNTIME="$(ssh -o BatchMode=yes "$SSH_HOST" 'command -v docker || command -v podman || true')"
+  if [[ -z "$REMOTE_RUNTIME" ]]; then
+    echo "Neither docker nor podman found on $SSH_HOST." >&2
+    exit 1
+  fi
+  echo "==> Starting disposable Vaultwarden container ($IMAGE) on $SSH_HOST via $(basename "$REMOTE_RUNTIME") (127.0.0.1:${PORT})..."
   ssh -o BatchMode=yes "$SSH_HOST" \
-    "docker run -d --name '$CONTAINER_NAME' \
+    "$REMOTE_RUNTIME run -d --name '$CONTAINER_NAME' \
       -p '127.0.0.1:${PORT}:80' \
       -e SIGNUPS_ALLOWED=true \
       -e SIGNUPS_VERIFY=false \
+      -e I_REALLY_WANT_VOLATILE_STORAGE=true \
       -e WEBSOCKET_ENABLED=true \
       -e DOMAIN='http://127.0.0.1:${PORT}' \
       '$IMAGE' >/dev/null"
@@ -79,9 +88,14 @@ elif [[ -n "$SSH_HOST" ]]; then
 
   export OPENVAULT_INTEGRATION_URL="http://127.0.0.1:${PORT}"
   wait_for_alive "$OPENVAULT_INTEGRATION_URL"
-elif command -v docker >/dev/null 2>&1; then
-  echo "==> Starting local disposable Vaultwarden container ($IMAGE) on 127.0.0.1:${PORT}..."
-  docker run -d --name "$CONTAINER_NAME" \
+else
+  LOCAL_RUNTIME="$(command -v docker || command -v podman || true)"
+  if [[ -z "$LOCAL_RUNTIME" ]]; then
+    echo "No --url, --ssh-host, or local docker/podman available." >&2
+    exit 1
+  fi
+  echo "==> Starting local disposable Vaultwarden container ($IMAGE) via $(basename "$LOCAL_RUNTIME") (127.0.0.1:${PORT})..."
+  "$LOCAL_RUNTIME" run -d --name "$CONTAINER_NAME" \
     -p "127.0.0.1:${PORT}:80" \
     -e SIGNUPS_ALLOWED=true \
     -e SIGNUPS_VERIFY=false \
@@ -91,10 +105,7 @@ elif command -v docker >/dev/null 2>&1; then
   STARTED_LOCAL=1
   export OPENVAULT_INTEGRATION_URL="http://127.0.0.1:${PORT}"
   wait_for_alive "$OPENVAULT_INTEGRATION_URL"
-else
-  echo "No --url, --ssh-host, or local docker available." >&2
-  exit 1
 fi
 
 echo "==> Running LiveVaultwardenIntegrationTests against $OPENVAULT_INTEGRATION_URL..."
-swift test --filter LiveVaultwardenIntegrationTests
+swift test --test-product VaultCoreTests --filter LiveVaultwardenIntegrationTests

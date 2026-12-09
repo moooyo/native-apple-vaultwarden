@@ -328,7 +328,8 @@ extension VaultContainer {
             reprompt: draft.reprompt,
             key: encrypted.encCipherKey,
             payload: encrypted.payload,
-            lastKnownRevisionDate: nil
+            lastKnownRevisionDate: nil,
+            encryptedFor: accountID
         )
 
         // Attempt online creation outside VaultMutationCoordinator.
@@ -458,7 +459,8 @@ extension VaultContainer {
                 reprompt: cipher.reprompt,
                 key: encrypted.encCipherKey,
                 payload: encrypted.payload,
-                lastKnownRevisionDate: lastKnownRevision
+                lastKnownRevisionDate: lastKnownRevision,
+                encryptedFor: accountID
             )
 
             do {
@@ -1421,7 +1423,8 @@ extension VaultContainer {
                 reprompt: detail.reprompt,
                 key: encrypted.encCipherKey,
                 payload: encrypted.payload,
-                lastKnownRevisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate)
+                lastKnownRevisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate),
+                encryptedFor: accountID
             )
 
             do {

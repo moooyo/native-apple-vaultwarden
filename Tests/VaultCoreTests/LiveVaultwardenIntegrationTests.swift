@@ -373,8 +373,13 @@ struct LiveVaultwardenIntegrationTests {
         let (sendData, sendResp) = try await session.data(for: sendReq)
         let sendStatus = (sendResp as? HTTPURLResponse)?.statusCode ?? 0
 
+        let rawToken = (try? JSONDecoder().decode(String.self, from: sendData))
+            ?? String(data: sendData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+
         if (200..<300).contains(sendStatus),
-           let token = try? JSONDecoder().decode(String.self, from: sendData),
+           let token = rawToken,
            !token.isEmpty {
             let finishURL = baseURL.appendingPathComponent("identity/accounts/register/finish")
             var finishPayload: [String: Any] = [

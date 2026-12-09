@@ -661,7 +661,10 @@ public actor SyncEngine {
         var effectivePayload = decodedPayload
         effectivePayload.folderId = authoritativeFolderID
 
-        let request = effectivePayload.toCipherRequest(lastKnownRevisionDate: nil)
+        let request = effectivePayload.toCipherRequest(
+            lastKnownRevisionDate: nil,
+            encryptedFor: accountID
+        )
         let collectionIDs = effectivePayload.payload.collectionIds ?? []
 
         // Claim-before-POST: mark `.unconfirmedCreate` atomically before any network I/O.
@@ -777,7 +780,10 @@ public actor SyncEngine {
         effectivePayload.folderId = authoritativeFolderID
 
         let lastKnownRevisionDate = row.lastKnownRevisionDate.flatMap(BitwardenJSON.parseISO8601Date)
-        let request = effectivePayload.toCipherRequest(lastKnownRevisionDate: lastKnownRevisionDate)
+        let request = effectivePayload.toCipherRequest(
+            lastKnownRevisionDate: lastKnownRevisionDate,
+            encryptedFor: accountID
+        )
         let resolvedID = try await database.resolveCipherID(row.entityID, accountID: accountID)
 
         let response: CipherResponse

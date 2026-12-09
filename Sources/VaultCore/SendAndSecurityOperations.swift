@@ -201,6 +201,8 @@ extension VaultContainer {
                     sendID: uploadResponse.sendResponse.id,
                     fileID: fileID,
                     fileURL: encryptedTempURL,
+                    encryptedFileName: uploadResponse.sendResponse.file?.fileName.stringValue
+                        ?? encrypted.request.file?.fileName.stringValue,
                     uploadURL: uploadResponse.url,
                     uploadType: uploadType,
                     accountID: accountID,

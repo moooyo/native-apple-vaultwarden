@@ -759,6 +759,7 @@ public actor BitwardenAPIClient {
         sendID: String,
         fileID: String,
         fileURL: URL,
+        encryptedFileName: String? = nil,
         uploadURL: URL? = nil,
         uploadType: FileUploadType = .direct,
         accountID: String,
@@ -770,6 +771,7 @@ public actor BitwardenAPIClient {
             try await performAuthenticatedMultipartUpload(
                 url: url,
                 fileURL: fileURL,
+                fileName: encryptedFileName ?? "data",
                 accountID: accountID,
                 lease: lease
             )
@@ -1152,11 +1154,16 @@ public actor BitwardenAPIClient {
     private func performAuthenticatedMultipartUpload(
         url: URL,
         fileURL: URL,
+        fileName: String = "data",
         accountID: String,
         lease: AccountSessionLease
     ) async throws {
         let boundary = "OpenVault-\(UUID().uuidString)"
-        let multipartURL = try Self.writeMultipartTempFile(from: fileURL, boundary: boundary)
+        let multipartURL = try Self.writeMultipartTempFile(
+            from: fileURL,
+            boundary: boundary,
+            fileName: fileName
+        )
         defer {
             try? FileManager.default.removeItem(at: multipartURL)
         }
@@ -1383,7 +1390,11 @@ public actor BitwardenAPIClient {
         return Data(encoded.utf8)
     }
 
-    private static func writeMultipartTempFile(from fileURL: URL, boundary: String) throws -> URL {
+    private static func writeMultipartTempFile(
+        from fileURL: URL,
+        boundary: String,
+        fileName: String = "data"
+    ) throws -> URL {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-upload-\(UUID().uuidString).multipart")
         guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
@@ -1397,7 +1408,12 @@ public actor BitwardenAPIClient {
             let input = try FileHandle(forReadingFrom: fileURL)
             defer { try? input.close() }
 
-            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"data\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            let safeFileName = fileName
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+            let header = "--\(boundary)\r\nContent-Disposition: form-data; name=\"data\"; filename=\"\(safeFileName)\"\r\nContent-Type: application/octet-stream\r\n\r\n"
             try output.write(contentsOf: Data(header.utf8))
 
             let chunkSize = 64 * 1024
