@@ -1,46 +1,100 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Local Vaultwarden integration test harness.
-# Spins up a disposable Vaultwarden container (when Docker is available) or targets
-# OPENVAULT_INTEGRATION_URL and runs the SwiftPM integration checks.
+# Disposable Vaultwarden live integration test runner.
+#
+# Usage:
+#   ./Scripts/test-integration.sh                          # local Docker or OPENVAULT_INTEGRATION_URL
+#   ./Scripts/test-integration.sh --ssh-host test-env      # disposable container on remote SSH host via loopback tunnel
+#   ./Scripts/test-integration.sh --url http://127.0.0.1:18080
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
+SSH_HOST=""
 PORT="${OPENVAULT_INTEGRATION_PORT:-18080}"
+URL_OVERRIDE="${OPENVAULT_INTEGRATION_URL:-}"
+IMAGE="${OPENVAULT_VAULTWARDEN_IMAGE:-vaultwarden/server:latest}"
 CONTAINER_NAME="openvault-vw-integration-$$"
-STARTED_CONTAINER=0
+STARTED_LOCAL=0
+STARTED_REMOTE=0
+TUNNEL_PID=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ssh-host) SSH_HOST="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --url) URL_OVERRIDE="$2"; shift 2 ;;
+    --image) IMAGE="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 [--ssh-host HOST] [--port PORT] [--url URL] [--image IMAGE]"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 
 cleanup() {
-  if [[ "$STARTED_CONTAINER" -eq 1 ]]; then
+  if [[ -n "$TUNNEL_PID" ]]; then
+    kill "$TUNNEL_PID" >/dev/null 2>&1 || true
+    wait "$TUNNEL_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ "$STARTED_REMOTE" -eq 1 && -n "$SSH_HOST" ]]; then
+    ssh -o BatchMode=yes "$SSH_HOST" "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1 || true" || true
+  fi
+  if [[ "$STARTED_LOCAL" -eq 1 ]]; then
     docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT INT TERM
 
-if [[ -z "${OPENVAULT_INTEGRATION_URL:-}" ]]; then
-  if command -v docker >/dev/null 2>&1; then
-    echo "==> Starting disposable Vaultwarden container on 127.0.0.1:${PORT}..."
-    docker run -d --name "$CONTAINER_NAME" \
-      -p "127.0.0.1:${PORT}:80" \
+wait_for_alive() {
+  local target_url="$1"
+  for _ in $(seq 1 40); do
+    if curl -fsS "${target_url}/alive" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Timed out waiting for Vaultwarden at ${target_url}/alive" >&2
+  return 1
+}
+
+if [[ -n "$URL_OVERRIDE" ]]; then
+  export OPENVAULT_INTEGRATION_URL="$URL_OVERRIDE"
+elif [[ -n "$SSH_HOST" ]]; then
+  echo "==> Starting disposable Vaultwarden container ($IMAGE) on $SSH_HOST (127.0.0.1:${PORT})..."
+  ssh -o BatchMode=yes "$SSH_HOST" \
+    "docker run -d --name '$CONTAINER_NAME' \
+      -p '127.0.0.1:${PORT}:80' \
       -e SIGNUPS_ALLOWED=true \
+      -e SIGNUPS_VERIFY=false \
       -e WEBSOCKET_ENABLED=true \
-      -e DOMAIN="http://127.0.0.1:${PORT}" \
-      vaultwarden/server:latest >/dev/null
-    STARTED_CONTAINER=1
-    for _ in $(seq 1 30); do
-      if curl -fsS "http://127.0.0.1:${PORT}/alive" >/dev/null 2>&1; then
-        break
-      fi
-      sleep 1
-    done
-    export OPENVAULT_INTEGRATION_URL="http://127.0.0.1:${PORT}"
-  else
-    echo "OPENVAULT_INTEGRATION_URL not set and docker not available; running offline SwiftPM suite only."
-    swift test
-    exit 0
-  fi
+      -e DOMAIN='http://127.0.0.1:${PORT}' \
+      '$IMAGE' >/dev/null"
+  STARTED_REMOTE=1
+
+  echo "==> Opening loopback SSH tunnel 127.0.0.1:${PORT} -> ${SSH_HOST}:127.0.0.1:${PORT}..."
+  ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -N -L "127.0.0.1:${PORT}:127.0.0.1:${PORT}" "$SSH_HOST" &
+  TUNNEL_PID=$!
+
+  export OPENVAULT_INTEGRATION_URL="http://127.0.0.1:${PORT}"
+  wait_for_alive "$OPENVAULT_INTEGRATION_URL"
+elif command -v docker >/dev/null 2>&1; then
+  echo "==> Starting local disposable Vaultwarden container ($IMAGE) on 127.0.0.1:${PORT}..."
+  docker run -d --name "$CONTAINER_NAME" \
+    -p "127.0.0.1:${PORT}:80" \
+    -e SIGNUPS_ALLOWED=true \
+    -e SIGNUPS_VERIFY=false \
+    -e WEBSOCKET_ENABLED=true \
+    -e DOMAIN="http://127.0.0.1:${PORT}" \
+    "$IMAGE" >/dev/null
+  STARTED_LOCAL=1
+  export OPENVAULT_INTEGRATION_URL="http://127.0.0.1:${PORT}"
+  wait_for_alive "$OPENVAULT_INTEGRATION_URL"
+else
+  echo "No --url, --ssh-host, or local docker available." >&2
+  exit 1
 fi
 
-echo "==> Running full SwiftPM suite against $OPENVAULT_INTEGRATION_URL..."
-swift test
+echo "==> Running LiveVaultwardenIntegrationTests against $OPENVAULT_INTEGRATION_URL..."
+swift test --filter LiveVaultwardenIntegrationTests
