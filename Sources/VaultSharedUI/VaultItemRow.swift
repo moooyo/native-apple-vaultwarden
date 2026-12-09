@@ -27,10 +27,12 @@ public struct VaultItemRow: View {
     }
 
     public var body: some View {
-        let lineLimit = dynamicTypeSize.isAccessibilitySize ? 2 : 1
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let lineLimit = isAccessibility ? 2 : 1
         let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
+        let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
 
-        HStack(spacing: VaultTokens.Spacing.md) {
+        HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
             ItemTileBadge(
                 symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                 monogram: summary.name,
@@ -59,11 +61,18 @@ public struct VaultItemRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(lineLimit)
                 }
+
+                if isAccessibility && hasIndicators {
+                    indicatorBadges
+                        .padding(.top, 2)
+                }
             }
 
             Spacer(minLength: VaultTokens.Spacing.sm)
 
-            indicatorBadges
+            if !isAccessibility {
+                indicatorBadges
+            }
         }
         .padding(.vertical, VaultTokens.Spacing.xs)
         .frame(minHeight: 52)

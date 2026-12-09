@@ -10,6 +10,7 @@ import VaultViewModels
 /// confirmed sign-out.
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if os(iOS)
     @Environment(\.openURL) private var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -225,24 +226,29 @@ public struct SettingsScreen: View {
     // MARK: - Account Section
 
     private var accountSection: some View {
-        Section {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        return Section {
             HStack(spacing: VaultTokens.Spacing.md) {
                 AccountInitialsAvatar(email: account.email, size: 42)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(account.email)
                         .font(VaultTokens.Typography.headline)
-                        .lineLimit(1)
+                        .lineLimit(isAccessibility ? 2 : 1)
                     Text(displayHost(account.serverURL))
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(isAccessibility ? 2 : 1)
                         .truncationMode(.middle)
                 }
                 Spacer()
             }
             .padding(.vertical, 2)
 
-            HStack {
+            let syncLayout = isAccessibility
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.sm))
+                : AnyLayout(HStackLayout())
+
+            syncLayout {
                 HStack(spacing: 6) {
                     Circle()
                         .fill(VaultTokens.Colors.strong)
@@ -257,7 +263,9 @@ public struct SettingsScreen: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
+                if !isAccessibility {
+                    Spacer()
+                }
                 Button {
                     Task {
                         _ = try? await syncModel.sync(accountID: account.id)

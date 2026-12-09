@@ -9,6 +9,7 @@ import VaultReader
 ///   (up to 4 filtered results, Esc clears then exits search, never jumps into the main app).
 struct AutoFillPickerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let requestingDomain: String
     let candidates: [CredentialCandidate]
@@ -248,34 +249,56 @@ struct AutoFillPickerView: View {
     }
 
     private func candidateRow(_ candidate: CredentialCandidate) -> some View {
-        Button {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let lineLimit = isAccessibility ? 2 : 1
+
+        return Button {
             onSelect(candidate)
         } label: {
-            HStack(spacing: VaultTokens.Spacing.md) {
+            HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
                 ItemTileBadge(
                     symbolName: symbolName(for: candidate.kind),
                     accentColor: accentColor(for: candidate.kind)
                 )
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: VaultTokens.Spacing.xs) {
+                VStack(alignment: .leading, spacing: isAccessibility ? 4 : 2) {
+                    if isAccessibility {
                         Text(candidate.title)
                             .font(VaultTokens.Typography.headline)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .lineLimit(lineLimit)
                         if candidate.recentlyUsed {
                             Text("Recently Used")
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                        }
+                    } else {
+                        HStack(spacing: VaultTokens.Spacing.xs) {
+                            Text(candidate.title)
+                                .font(VaultTokens.Typography.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if candidate.recentlyUsed {
+                                Text("Recently Used")
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                            }
                         }
                     }
                     if let username = candidate.username, !username.isEmpty {
                         Text(username)
                             .font(VaultTokens.Typography.subheadline)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(lineLimit)
                     }
                 }
                 Spacer()

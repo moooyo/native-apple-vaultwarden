@@ -34,6 +34,7 @@ extension XCTestCase {
     ) -> XCUIApplication {
         let app = XCUIApplication()
         var args = [
+            "-AppleLanguages", "(\(locale))",
             "--mode", mode.rawValue,
             "--appearance", appearance.rawValue,
             "--locale", locale,

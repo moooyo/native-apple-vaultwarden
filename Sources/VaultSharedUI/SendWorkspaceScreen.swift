@@ -29,6 +29,7 @@ public struct SendWorkspaceScreen: View {
     @State private var deleteWarningHapticTrigger = 0
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         viewModel: SendWorkspaceViewModel,
@@ -397,16 +398,24 @@ public struct SendWorkspaceScreen: View {
                         Text(send.name)
                             .font(VaultTokens.Typography.headline)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
 
-                        HStack(spacing: VaultTokens.Spacing.xs) {
+                        let subtitleLayout = dynamicTypeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
+
+                        subtitleLayout {
                             if isExpired {
                                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                                Text("·")
+                                if !dynamicTypeSize.isAccessibilitySize {
+                                    Text("·")
+                                }
                                 Text("Link expired", bundle: .module)
                             } else {
                                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                                Text("·")
+                                if !dynamicTypeSize.isAccessibilitySize {
+                                    Text("·")
+                                }
                                 if let maxAccess = send.maxAccessCount {
                                     Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
                                 } else {

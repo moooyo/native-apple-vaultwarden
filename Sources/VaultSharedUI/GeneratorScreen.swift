@@ -12,6 +12,7 @@ import VaultViewModels
 public struct GeneratorScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private let viewModel: GeneratorViewModel
     private let accountID: String
@@ -24,6 +25,7 @@ public struct GeneratorScreen: View {
     @State private var showHistorySheet = false
     @State private var copyTrigger = 0
     @State private var modeSwitchTrigger = 0
+    @ScaledMetric(relativeTo: .title3) private var outputBoxHeight: CGFloat = 76
     @ScaledMetric(relativeTo: .caption) private var strengthRowHeight: CGFloat = 28
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -241,7 +243,7 @@ public struct GeneratorScreen: View {
 
                     InlineCopyBadge(isPresented: $showCopiedBadge, trigger: copyTrigger)
                 }
-                .frame(height: 76)
+                .frame(minHeight: outputBoxHeight)
 
                 // Reserve identical height for strength meter across all 3 modes (§9.6 #10)
                 Group {
@@ -256,7 +258,11 @@ public struct GeneratorScreen: View {
                 }
                 .frame(minHeight: strengthRowHeight)
 
-                HStack(spacing: VaultTokens.Spacing.sm) {
+                let actionLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing: VaultTokens.Spacing.sm))
+                    : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.sm))
+
+                actionLayout {
                     Button {
                         withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                             _ = viewModel.generate()
