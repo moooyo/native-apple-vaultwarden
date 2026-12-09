@@ -31,6 +31,7 @@ targetTemplates:
     sources:
       - path: ../App/macOS/CoreService
         excludes: [Info-CoreService.plist]
+      - path: ../App/Resources/PrivacyInfo.xcprivacy
     dependencies:
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCrypto}
@@ -126,6 +127,7 @@ targetTemplates:
     sources:
       - path: ../App/AutoFill
         excludes: [Info-AutoFill-iOS.plist, Info-AutoFill-macOS.plist]
+      - path: ../App/Resources/PrivacyInfo.xcprivacy
     dependencies:
       - {package: OpenVault, product: VaultReader}
       - {package: OpenVault, product: VaultSecurityBridge}
