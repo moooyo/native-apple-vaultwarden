@@ -15,10 +15,12 @@ import VaultViewModels
 final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var clipboard: MacClipboard?
     weak var timeoutMonitor: MacSessionTimeoutMonitor?
+    weak var globalHotKeyManager: MacGlobalHotKeyManager?
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboard?.clearIfOwned()
         timeoutMonitor?.stop()
+        globalHotKeyManager?.unregister()
     }
 }
 
@@ -46,7 +48,7 @@ enum MacSidebarDestination: Hashable {
         }
     }
 
-    var title: String {
+    var title: LocalizedStringKey {
         switch self {
         case .allItems:
             return "All Items"
@@ -75,7 +77,7 @@ enum MacSidebarDestination: Hashable {
 }
 
 private extension CipherType {
-    var macDisplayTitle: String {
+    var macDisplayTitle: LocalizedStringKey {
         switch self {
         case .login:
             return "Logins"
@@ -107,7 +109,7 @@ private extension CipherType {
 }
 
 private extension VaultSortOrder {
-    var macDisplayTitle: String {
+    var macDisplayTitle: LocalizedStringKey {
         switch self {
         case .name:
             return "Name"
@@ -150,6 +152,7 @@ final class MacAppState {
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
     let timeoutMonitor: MacSessionTimeoutMonitor
+    let globalHotKeyManager = MacGlobalHotKeyManager()
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
@@ -159,7 +162,6 @@ final class MacAppState {
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
     var transferSheetMode: MacTransferSheetMode?
-    var isPresentingAddAccountSheet: Bool = false
     var isPresentingNewFolderAlert: Bool = false
     var newFolderName: String = ""
     var renamingFolder: FolderSummary?
@@ -234,14 +236,28 @@ final class MacAppState {
         }
     }
 
+    func localized(_ key: String.LocalizationValue) -> String {
+        if let localeOverride {
+            var resource = LocalizedStringResource(key, bundle: .main)
+            resource.locale = localeOverride
+            return String(localized: resource)
+        }
+        return String(localized: key, bundle: .main)
+    }
+
     func startIfNeeded(appDelegate: OpenVaultAppDelegate) async {
         appDelegate.clipboard = clipboard
         appDelegate.timeoutMonitor = timeoutMonitor
+        appDelegate.globalHotKeyManager = globalHotKeyManager
 
         guard !hasStarted else { return }
         hasStarted = true
 
         timeoutMonitor.start()
+        globalHotKeyManager.registerLockVaultHotKey { [weak self] in
+            guard let self, self.sessionModel.phase.isUnlocked else { return }
+            self.lockVault()
+        }
         await sessionModel.start()
         await settingsModel.loadStatus(for: sessionModel.activeAccount)
     }
@@ -437,7 +453,7 @@ final class MacAppState {
             _ = try? await syncModel.sync(accountID: account.id, forceFullSync: false)
             await vaultListModel.load(accountID: account.id)
             await refreshHiddenCounts(accountID: account.id)
-            showResultToast("Synced")
+            showResultToast(localized("Synced"))
         }
     }
 
@@ -449,7 +465,7 @@ final class MacAppState {
                let username = detail.login?.username, !username.isEmpty {
                 platformBridge.copyPlaintext(username)
                 try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.username")
-                showResultToast("Copied username")
+                showResultToast(localized("Copied username"))
             }
         }
     }
@@ -465,7 +481,7 @@ final class MacAppState {
             ) {
                 platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.password")
-                showResultToast("Copied password")
+                showResultToast(localized("Copied password"))
             }
         }
     }
@@ -477,7 +493,7 @@ final class MacAppState {
             if let snapshot = try? await core.totpCode(accountID: account.id, cipherID: cipherID, at: Date()) {
                 platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.totp")
-                showResultToast("Copied verification code")
+                showResultToast(localized("Copied verification code"))
             }
         }
     }
@@ -643,6 +659,11 @@ private struct OpenVaultCommands: Commands {
             .keyboardShortcut("k", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
+            Button("Vault Audit") {
+                appState.sidebarSelection = .audit
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
             Divider()
 
             Button("Edit") {
@@ -709,6 +730,7 @@ private struct MacRootSceneView: View {
 
     @State private var displayedPhase: SessionPhase?
     @State private var unlockDelayTask: Task<Void, Never>?
+    @State private var isFrostingForLock: Bool = false
 
     private var activePhase: SessionPhase {
         displayedPhase ?? appState.sessionModel.phase
@@ -762,7 +784,11 @@ private struct MacRootSceneView: View {
                 .transition(VaultMotion.macLockOverlayTransition(reduceMotion: reduceMotion))
 
             case .unlocked(let account):
-                MacMainWorkspaceView(appState: appState, account: account)
+                MacMainWorkspaceView(
+                    appState: appState,
+                    account: account,
+                    isFrostingForLock: isFrostingForLock
+                )
                     .id(appState.sessionModel.contentGeneration)
                     .zIndex(1)
                     .transition(.opacity)
@@ -785,6 +811,7 @@ private struct MacRootSceneView: View {
             let animateTransition = (controlActiveState == .key)
             switch (oldPhase, newPhase) {
             case (.locked, .unlocked):
+                isFrostingForLock = false
                 if reduceMotion || !animateTransition {
                     displayedPhase = newPhase
                 } else {
@@ -797,13 +824,32 @@ private struct MacRootSceneView: View {
                         }
                     }
                 }
+            case (.unlocked, .locked):
+                if reduceMotion || !animateTransition {
+                    // Background auto-lock swaps directly without animation (§3.5).
+                    isFrostingForLock = false
+                    displayedPhase = newPhase
+                } else {
+                    // Foreground lock: frost workspace blur 0 -> 12 over 0.22s before revealing UnlockScreen (§3.5).
+                    withAnimation(.easeIn(duration: 0.22)) {
+                        isFrostingForLock = true
+                    }
+                    unlockDelayTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
+                            displayedPhase = newPhase
+                        }
+                        isFrostingForLock = false
+                    }
+                }
             default:
+                isFrostingForLock = false
                 if animateTransition {
                     withAnimation(VaultMotion.macFrost(isLocked: !newPhase.isUnlocked, reduceMotion: reduceMotion)) {
                         displayedPhase = newPhase
                     }
                 } else {
-                    // Background auto-lock swaps directly without animation (§3.5).
                     displayedPhase = newPhase
                 }
             }
@@ -822,18 +868,6 @@ private struct MacRootSceneView: View {
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
         }
-        .sheet(isPresented: $appState.isPresentingAddAccountSheet) {
-            LoginScreen(
-                viewModel: LoginViewModel(core: appState.core),
-                onAuthenticated: {
-                    appState.isPresentingAddAccountSheet = false
-                    Task {
-                        await appState.sessionModel.refreshAccounts()
-                    }
-                }
-            )
-            .frame(width: 560, height: 500)
-        }
     }
 }
 
@@ -844,6 +878,7 @@ private struct MacMainWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var appState: MacAppState
     let account: AccountInfo
+    var isFrostingForLock: Bool = false
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var hasEntered: Bool = false
@@ -852,12 +887,13 @@ private struct MacMainWorkspaceView: View {
 
     var body: some View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
+        @Bindable var vaultListModel = appState.vaultListModel
 
         Group {
             if isWorkspaceOnly {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 280)
+                        .navigationSplitViewColumnWidth(min: 216, ideal: 244, max: 290)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
@@ -878,7 +914,7 @@ private struct MacMainWorkspaceView: View {
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 280)
+                        .navigationSplitViewColumnWidth(min: 216, ideal: 244, max: 290)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
@@ -898,6 +934,12 @@ private struct MacMainWorkspaceView: View {
                 } detail: {
                     detailColumn
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
+                        .searchable(
+                            text: $vaultListModel.searchQuery,
+                            isPresented: $appState.isSearchPresented,
+                            placement: .toolbar,
+                            prompt: Text("Search")
+                        )
                         .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
@@ -908,8 +950,9 @@ private struct MacMainWorkspaceView: View {
                 }
             }
         }
-        .blur(radius: (hasEntered || reduceMotion) ? 0 : 12)
-        .animation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion), value: hasEntered)
+        .blur(radius: ((!hasEntered || isFrostingForLock) && !reduceMotion) ? 12 : 0)
+        .animation(VaultMotion.macFrost(isLocked: isFrostingForLock, reduceMotion: reduceMotion), value: hasEntered)
+        .animation(.easeIn(duration: 0.22), value: isFrostingForLock)
         .onAppear {
             hasEntered = true
         }
@@ -924,7 +967,7 @@ private struct MacMainWorkspaceView: View {
             } else if let banner = appState.vaultListModel.undoBanner {
                 VaultToastBanner(
                     message: banner.message,
-                    undoTitle: "Undo",
+                    undoTitle: appState.localized("Undo"),
                     onUndo: {
                         Task {
                             try? await appState.vaultListModel.performUndo(accountID: account.id)
@@ -1085,7 +1128,7 @@ private struct MacMainWorkspaceView: View {
                 Task {
                     _ = try? await appState.vaultListModel.emptyTrash(accountID: account.id)
                     await appState.refreshHiddenCounts(accountID: account.id)
-                    appState.showResultToast("Trash emptied")
+                    appState.showResultToast(appState.localized("Trash emptied"))
                 }
             }
         } message: {
@@ -1108,7 +1151,7 @@ private struct MacMainWorkspaceView: View {
                     try? await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
                     await appState.refreshHiddenCounts(accountID: account.id)
                     appState.itemDetailModel.clear()
-                    appState.showResultToast("Deleted permanently")
+                    appState.showResultToast(appState.localized("Deleted permanently"))
                 }
             }
         } message: {
@@ -1211,13 +1254,6 @@ private struct MacMainWorkspaceView: View {
 
                 Label("Generator", systemImage: "wand.and.stars")
                     .tag(MacSidebarDestination.generator)
-
-                Label("Audit", systemImage: "shield.lefthalf.filled")
-                    .tag(MacSidebarDestination.audit)
-
-                Label("Sync", systemImage: "arrow.triangle.2.circlepath")
-                    .badge(appState.vaultListModel.outboxIssuesCount)
-                    .tag(MacSidebarDestination.sync)
             }
 
             Section("Hidden Items") {
@@ -1262,37 +1298,12 @@ private struct MacMainWorkspaceView: View {
 
                 Divider()
 
-                if appState.sessionModel.accounts.count > 1 {
-                    Menu("Switch Account") {
-                        ForEach(appState.sessionModel.accounts) { candidate in
-                            Button {
-                                guard candidate.id != account.id else { return }
-                                Task {
-                                    await appState.sessionModel.switchAccount(candidate.id)
-                                }
-                            } label: {
-                                if candidate.id == account.id {
-                                    Label(candidate.email, systemImage: "checkmark")
-                                } else {
-                                    Text(candidate.email)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Button("Add Account…") {
-                    appState.isPresentingAddAccountSheet = true
-                }
-
-                Divider()
-
                 Button("Lock Vault") {
                     appState.lockVault()
                 }
                 .keyboardShortcut("l", modifiers: .command)
             } label: {
-                HStack(spacing: 9) {
+                HStack(spacing: 8) {
                     AccountInitialsAvatar(email: account.email, size: 26)
                     Text(account.email)
                         .font(.system(size: 13, weight: .medium))
@@ -1301,7 +1312,7 @@ private struct MacMainWorkspaceView: View {
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
                 .frame(height: 34)
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
@@ -1315,14 +1326,14 @@ private struct MacMainWorkspaceView: View {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Lock Vault (⌘L)")
             .accessibilityLabel("Lock Vault")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 8)
     }
 
@@ -1341,7 +1352,12 @@ private struct MacMainWorkspaceView: View {
             }
         )) {
             ForEach(vaultListModel.summaries) { summary in
-                VaultItemRow(summary: summary, showUsername: appState.settingsModel.showUsernamesInList)
+                VaultItemRow(
+                    summary: summary,
+                    showUsername: appState.settingsModel.showUsernamesInList,
+                    showWebsiteIcons: appState.settingsModel.showWebsiteIcons,
+                    subtitleOverride: trashSubtitle(for: summary)
+                )
                     .tag(summary.id)
                     .contextMenu {
                         rowContextMenu(for: summary)
@@ -1354,64 +1370,91 @@ private struct MacMainWorkspaceView: View {
                 ProgressView("Loading items…")
             } else if vaultListModel.summaries.isEmpty {
                 ContentUnavailableView(
-                    vaultListModel.searchQuery.isEmpty ? "No Items" : "No Matching Items",
+                    vaultListModel.searchQuery.isEmpty ? LocalizedStringKey("No Items") : LocalizedStringKey("No Matching Items"),
                     systemImage: vaultListModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
                     description: Text(
                         vaultListModel.searchQuery.isEmpty
-                            ? "Create a new item or sync your vault to see items here."
-                            : "Try a different search term or clear your filter."
+                            ? LocalizedStringKey("Create a new item or sync your vault to see items here.")
+                            : LocalizedStringKey("Try a different search term or clear your filter.")
                     )
                 )
             }
         }
         .navigationTitle(listColumnTitle)
-        .searchable(
-            text: $vaultListModel.searchQuery,
-            isPresented: $appState.isSearchPresented,
-            placement: .toolbar,
-            prompt: "Search"
-        )
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    Picker("Sort By", selection: $vaultListModel.sortOrder) {
-                        ForEach(VaultSortOrder.allCases, id: \.self) { order in
-                            Text(order.macDisplayTitle).tag(order)
-                        }
-                    }
-                } label: {
-                    Label("Sort", systemImage: "arrow.up.arrow.down")
-                }
-                .help("Sort Items")
+            if appState.sidebarSelection == .trash {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Text("\(vaultListModel.summaries.count) items")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
 
-                if appState.sidebarSelection == .trash {
                     Button(role: .destructive) {
                         isConfirmingEmptyTrash = true
                     } label: {
-                        Label("Empty Trash…", systemImage: "trash.slash")
+                        Text("Empty Trash…")
                     }
                     .disabled(vaultListModel.summaries.isEmpty)
                     .help("Empty Trash")
                 }
+            } else {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Menu {
+                        Picker("Sort By", selection: $vaultListModel.sortOrder) {
+                            ForEach(VaultSortOrder.allCases, id: \.self) { order in
+                                Text(order.macDisplayTitle).tag(order)
+                            }
+                        }
+                    } label: {
+                        Label("Sort", systemImage: "arrow.up.arrow.down")
+                    }
+                    .help("Sort Items")
 
-                Button {
-                    appState.beginCreatingNewItem()
-                } label: {
-                    Label("New Item", systemImage: "plus")
+                    Button {
+                        appState.beginCreatingNewItem()
+                    } label: {
+                        Label("New Item", systemImage: "plus")
+                    }
+                    .help("New Item (⌘N)")
                 }
-                .help("New Item (⌘N)")
             }
         }
     }
 
-    private var listColumnTitle: String {
+    private func trashSubtitle(for summary: CipherSummary) -> String? {
+        guard summary.isTrashed else { return nil }
+        let deletedLabel = appState.localized("Deleted")
+        let dateText = summary.revisionDate.formatted(.dateTime.month(.abbreviated).day())
+        if let folderID = summary.folderID,
+           let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
+            let wasIn = appState.localized("Was in \(folderName)")
+            return "\(deletedLabel) \(dateText) · \(wasIn)"
+        }
+        return "\(deletedLabel) \(dateText)"
+    }
+
+    private func restoreToastMessage(for summary: CipherSummary?) -> String {
+        if let folderID = summary?.folderID,
+           let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
+            return appState.localized("Restored to \"\(folderName)\"")
+        }
+        if let name = summary?.name, !name.isEmpty {
+            return appState.localized("Restored \"\(name)\"")
+        }
+        return appState.localized("Restored item")
+    }
+
+    private var listColumnTitle: Text {
         switch appState.sidebarSelection {
         case .folder(let folderID):
-            return appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name ?? "Folder"
+            if let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
+                return Text(folderName)
+            }
+            return Text("Folder")
         case .some(let destination):
-            return destination.isWorkspaceOnly ? "Vault" : destination.title
+            return destination.isWorkspaceOnly ? Text("Vault") : Text(destination.title)
         case .none:
-            return "All Items"
+            return Text("All Items")
         }
     }
 
@@ -1425,7 +1468,7 @@ private struct MacMainWorkspaceView: View {
                         cipherID: summary.id
                     )
                     await appState.refreshHiddenCounts(accountID: account.id)
-                    appState.showResultToast("Restored \"\(summary.name)\"")
+                    appState.showResultToast(restoreToastMessage(for: summary))
                 }
             }
             Button("Delete Permanently…", role: .destructive) {
@@ -1444,7 +1487,7 @@ private struct MacMainWorkspaceView: View {
                                 secret,
                                 lifetime: appState.settingsModel.clipboardLifetime.timeInterval
                             )
-                            appState.showResultToast("Copied password")
+                            appState.showResultToast(appState.localized("Copied password"))
                         }
                     }
                 }
@@ -1545,18 +1588,12 @@ private struct MacMainWorkspaceView: View {
                         appState.beginEditing(cipher: cipher)
                     },
                     onTrash: {
+                        guard selectedSummary?.isTrashed != true else { return }
                         Task {
-                            if selectedSummary?.isTrashed == true {
-                                try? await appState.vaultListModel.restoreCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
-                            } else {
-                                try? await appState.vaultListModel.trashCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
-                            }
+                            try? await appState.vaultListModel.trashCipher(
+                                accountID: account.id,
+                                cipherID: selectedID
+                            )
                             await appState.refreshHiddenCounts(accountID: account.id)
                             appState.itemDetailModel.clear()
                         }
@@ -1601,7 +1638,7 @@ private struct MacMainWorkspaceView: View {
                             )
                             await appState.refreshHiddenCounts(accountID: account.id)
                             appState.itemDetailModel.clear()
-                            appState.showResultToast("Restored item")
+                            appState.showResultToast(restoreToastMessage(for: selectedSummary))
                         }
                     },
                     onDeletePermanently: {
@@ -1830,7 +1867,8 @@ private struct MacSettingsSceneView: View {
     }
 
     private var sshPane: some View {
-        let status = appState.settingsModel.sshAgentStatus
+        @Bindable var settings = appState.settingsModel
+        let status = settings.sshAgentStatus
         return Form {
             Section {
                 Toggle(
@@ -1839,12 +1877,18 @@ private struct MacSettingsSceneView: View {
                         get: { status?.isEnabled ?? false },
                         set: { enabled in
                             Task {
-                                _ = try? await appState.settingsModel.setSSHAgentEnabled(enabled)
+                                _ = try? await settings.setSSHAgentEnabled(enabled)
                             }
                         }
                     )
                 )
-                .disabled(appState.settingsModel.isUpdatingSSHAgent)
+                .disabled(settings.isUpdatingSSHAgent)
+
+                Picker("Before using key", selection: $settings.sshApprovalPolicy) {
+                    Text("Ask every time").tag(SSHApprovalPolicy.askEveryTime)
+                    Text("Cache for 15 minutes").tag(SSHApprovalPolicy.cache15Minutes)
+                    Text("Until vault locks").tag(SSHApprovalPolicy.untilVaultLocks)
+                }
 
                 if let status {
                     Toggle(
@@ -1853,7 +1897,7 @@ private struct MacSettingsSceneView: View {
                             get: { status.useBitwardenCompatPath },
                             set: { compat in
                                 Task {
-                                    _ = try? await appState.settingsModel.setSSHAgentEnabled(
+                                    _ = try? await settings.setSSHAgentEnabled(
                                         status.isEnabled,
                                         useBitwardenCompatPath: compat
                                     )
@@ -1861,7 +1905,7 @@ private struct MacSettingsSceneView: View {
                             }
                         )
                     )
-                    .disabled(appState.settingsModel.isUpdatingSSHAgent)
+                    .disabled(settings.isUpdatingSSHAgent)
 
                     if !status.socketPath.isEmpty {
                         HStack {
@@ -1896,12 +1940,12 @@ private struct MacSettingsSceneView: View {
         Form {
             Section {
                 LabeledContent("Passwords & Passkeys AutoFill") {
-                    Text(appState.platformBridge.supportsSystemAutoFill ? "Enabled" : "Local Build")
+                    Text(appState.platformBridge.supportsSystemAutoFill ? LocalizedStringKey("Enabled") : LocalizedStringKey("Local Build"))
                         .foregroundStyle(.secondary)
                 }
 
                 LabeledContent("Build Profile") {
-                    Text(appState.platformBridge.runtimeProfile == .signed ? "Signed" : "Local")
+                    Text(appState.platformBridge.runtimeProfile == .signed ? LocalizedStringKey("Signed") : LocalizedStringKey("Local"))
                         .foregroundStyle(.secondary)
                 }
             } footer: {
@@ -1911,7 +1955,7 @@ private struct MacSettingsSceneView: View {
         .formStyle(.grouped)
     }
 
-    private func clipboardLabel(_ lifetime: ClipboardLifetime) -> String {
+    private func clipboardLabel(_ lifetime: ClipboardLifetime) -> LocalizedStringKey {
         switch lifetime {
         case .tenSeconds: "10 seconds"
         case .twentySeconds: "20 seconds"
@@ -1923,9 +1967,11 @@ private struct MacSettingsSceneView: View {
         }
     }
 
-    private func autoLockLabel(_ policy: AutoLockPolicy) -> String {
+    private func autoLockLabel(_ policy: AutoLockPolicy) -> LocalizedStringKey {
         switch policy {
         case .immediately: "Immediately"
+        case .minutes(1): "1 minute"
+        case .minutes(60): "1 hour"
         case .minutes(let m): "\(m) minutes"
         case .onSystemIdle(let m): "Idle (\(m) min)"
         case .onSleep: "On System Sleep"
@@ -1960,7 +2006,7 @@ private struct MacMenuBarPopoverView: View {
                     Circle()
                         .fill(appState.sessionModel.phase.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
                         .frame(width: 6, height: 6)
-                    Text(appState.sessionModel.phase.isUnlocked ? "Unlocked" : "Locked")
+                    Text(appState.sessionModel.phase.isUnlocked ? LocalizedStringKey("Unlocked") : LocalizedStringKey("Locked"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -1981,7 +2027,7 @@ private struct MacMenuBarPopoverView: View {
 
                     if account.biometricEnabled {
                         ProminentActionButton(
-                            title: "Unlock with Touch ID",
+                            title: appState.localized("Unlock with Touch ID"),
                             systemImage: "touchid",
                             fullWidth: true
                         ) {
@@ -2046,7 +2092,7 @@ private struct MacMenuBarPopoverView: View {
             await refreshQuickResults(accountID: account.id)
         }
 
-        Text(quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Recent" : "Results")
+        Text(quickQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? LocalizedStringKey("Recent") : LocalizedStringKey("Results"))
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 16)
@@ -2057,7 +2103,7 @@ private struct MacMenuBarPopoverView: View {
             LazyVStack(alignment: .leading, spacing: 2) {
                 let items = displayedQuickItems
                 if items.isEmpty {
-                    Text(quickQuery.isEmpty ? "No recent items" : "No matching items")
+                    Text(quickQuery.isEmpty ? LocalizedStringKey("No recent items") : LocalizedStringKey("No matching items"))
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -2108,7 +2154,7 @@ private struct MacMenuBarPopoverView: View {
     }
 
     private func menuFooterButton(
-        title: String,
+        title: LocalizedStringKey,
         systemImage: String,
         shortcutHint: String?,
         action: @escaping () -> Void
@@ -2215,7 +2261,7 @@ private struct MacMenuBarPopoverView: View {
                     Button {
                         copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
                     } label: {
-                        Text(isCopied ? "Copied" : "Code")
+                        Text(isCopied ? LocalizedStringKey("Copied") : LocalizedStringKey("Code"))
                             .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
                             .frame(width: 68, height: 30)
                             .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))

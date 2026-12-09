@@ -54,8 +54,14 @@ public final class LoginViewModel {
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty || pendingTwoFactorPassword != nil
             let hasProvider = twoFactorProvider != nil
-            let hasCode = !twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return hasPassword && hasProvider && hasCode
+            let trimmedCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasValidCode: Bool
+            if twoFactorProvider == .authenticator || twoFactorProvider == .email {
+                hasValidCode = trimmedCode.count == 6 && trimmedCode.allSatisfy(\.isASCII) && trimmedCode.allSatisfy(\.isNumber)
+            } else {
+                hasValidCode = !trimmedCode.isEmpty
+            }
+            return hasPassword && hasProvider && hasValidCode
         }
         return !password.isEmpty
     }
@@ -127,6 +133,11 @@ public final class LoginViewModel {
             }
             guard !trimmedCode.isEmpty else {
                 errorMessage = VaultCoreError.invalidInput("Verification code is required.").localizedDescription
+                return nil
+            }
+            if (twoFactorProvider == .authenticator || twoFactorProvider == .email)
+                && (trimmedCode.count != 6 || !trimmedCode.allSatisfy(\.isNumber)) {
+                errorMessage = VaultCoreError.invalidInput("Enter a 6-digit verification code.").localizedDescription
                 return nil
             }
         }

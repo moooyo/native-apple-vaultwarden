@@ -21,7 +21,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var activeTask: Task<Void, Never>?
     private var currentDomain: String = ""
     private var currentPasskeyRequest: ASPasskeyCredentialRequest?
+    private var currentPasskeyRequestParameters: ASPasskeyCredentialRequestParameters?
     private var currentKindFilter: CredentialCandidateKind?
+    private var currentCandidates: [CredentialCandidate] = []
     private var hostingController: PlatformHostingController<AutoFillPickerView>?
 
     deinit {
@@ -176,6 +178,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         for serviceIdentifiers: [ASCredentialServiceIdentifier]
     ) {
         currentPasskeyRequest = nil
+        currentPasskeyRequestParameters = nil
         currentKindFilter = .password
         currentDomain = serviceIdentifiers.first?.identifier ?? ""
         loadPickerCandidates(domain: currentDomain, kind: .password)
@@ -188,6 +191,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         currentKindFilter = .passkey
         currentDomain = requestParameters.relyingPartyIdentifier
         currentPasskeyRequest = nil
+        currentPasskeyRequestParameters = requestParameters
         loadPickerCandidates(domain: requestParameters.relyingPartyIdentifier, kind: .passkey)
     }
 
@@ -223,7 +227,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     let allMatches = try await reader.searchCandidates(query: trimmed, limit: 100)
                     if let currentKindFilter {
                         list = allMatches.filter { $0.kind == currentKindFilter }
-                    } else if currentPasskeyRequest == nil {
+                    } else if currentPasskeyRequest == nil && currentPasskeyRequestParameters == nil {
                         // In credential-list mode without a passkey assertion request, only password/TOTP logins can be returned (§5.12).
                         list = allMatches.filter { $0.kind != .passkey }
                     } else {
@@ -263,21 +267,33 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     extensionContext.completeOneTimeCodeRequest(using: cred, completionHandler: nil)
 
                 case .passkey:
-                    guard let passkeyReq = currentPasskeyRequest else {
+                    let clientDataHash: Data
+                    let relyingParty: String
+                    if let passkeyReq = currentPasskeyRequest {
+                        clientDataHash = passkeyReq.clientDataHash
+                        relyingParty = candidate.rpID ?? currentDomain
+                    } else if let passkeyParams = currentPasskeyRequestParameters {
+                        clientDataHash = passkeyParams.clientDataHash
+                        relyingParty = candidate.rpID ?? passkeyParams.relyingPartyIdentifier
+                    } else {
                         throw VaultReaderError.invalidCredentialMaterial
                     }
+                    presentPicker(
+                        candidates: currentCandidates,
+                        status: "Signing in with passkey…"
+                    )
                     let assertion = try await reader.assertPasskey(
                         recordIdentifier: candidate.id,
-                        rpID: candidate.rpID ?? currentDomain,
+                        rpID: relyingParty,
                         credentialID: candidate.credentialID,
-                        clientDataHash: passkeyReq.clientDataHash,
+                        clientDataHash: clientDataHash,
                         userVerified: true
                     )
                     let cred = ASPasskeyAssertionCredential(
                         userHandle: assertion.userHandle,
-                        relyingParty: candidate.rpID ?? currentDomain,
+                        relyingParty: relyingParty,
                         signature: assertion.signature,
-                        clientDataHash: passkeyReq.clientDataHash,
+                        clientDataHash: clientDataHash,
                         authenticatorData: assertion.authenticatorData,
                         credentialID: assertion.credentialID
                     )
@@ -292,6 +308,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     private func presentPicker(candidates: [CredentialCandidate], status: String?) {
+        currentCandidates = candidates
         let rootView = AutoFillPickerView(
             requestingDomain: currentDomain,
             candidates: candidates,

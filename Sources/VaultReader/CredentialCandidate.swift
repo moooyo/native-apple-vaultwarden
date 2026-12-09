@@ -48,6 +48,8 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable {
     public let isPendingHandoff: Bool
     /// Indicates whether the backing cipher appears in the account's recent usage list.
     public let recentlyUsed: Bool
+    /// Indicates whether the candidate matched the exact requesting host/RP ID rather than a parent/sibling domain.
+    public let isExactDomainMatch: Bool
 
     public init(
         id: String,
@@ -61,7 +63,8 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable {
         credentialID: Data? = nil,
         hasTOTP: Bool = false,
         isPendingHandoff: Bool = false,
-        recentlyUsed: Bool = false
+        recentlyUsed: Bool = false,
+        isExactDomainMatch: Bool = true
     ) {
         self.id = id
         self.cipherID = cipherID
@@ -75,6 +78,7 @@ public struct CredentialCandidate: Identifiable, Sendable, Equatable {
         self.hasTOTP = hasTOTP
         self.isPendingHandoff = isPendingHandoff
         self.recentlyUsed = recentlyUsed
+        self.isExactDomainMatch = isExactDomainMatch
     }
 }
 

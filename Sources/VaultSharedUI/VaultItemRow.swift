@@ -11,18 +11,28 @@ public struct VaultItemRow: View {
 
     private let summary: CipherSummary
     private let showUsername: Bool
+    private let showWebsiteIcons: Bool
+    private let subtitleOverride: String?
 
-    public init(summary: CipherSummary, showUsername: Bool = true) {
+    public init(
+        summary: CipherSummary,
+        showUsername: Bool = true,
+        showWebsiteIcons: Bool = true,
+        subtitleOverride: String? = nil
+    ) {
         self.summary = summary
         self.showUsername = showUsername
+        self.showWebsiteIcons = showWebsiteIcons
+        self.subtitleOverride = subtitleOverride
     }
 
     public var body: some View {
         let lineLimit = dynamicTypeSize.isAccessibilitySize ? 2 : 1
+        let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
 
         HStack(spacing: VaultTokens.Spacing.md) {
             ItemTileBadge(
-                symbolName: summary.type.symbolName,
+                symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                 monogram: summary.name,
                 accentColor: summary.type.accentColor,
                 size: 36
@@ -61,6 +71,9 @@ public struct VaultItemRow: View {
     }
 
     private var resolvedSubtitle: Text? {
+        if let subtitleOverride, !subtitleOverride.isEmpty {
+            return Text(subtitleOverride)
+        }
         switch summary.type {
         case .secureNote:
             // Never expose note contents in list rows (§5.3, §9.4)

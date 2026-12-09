@@ -588,7 +588,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在离线分析密码库安全性…"
+            "value": "正在离线分析保险库安全性…"
           }
         }
       }
@@ -653,6 +653,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "归档"
+          }
+        }
+      }
+    },
+    "Archived Items": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档项目"
           }
         }
       }
@@ -1500,7 +1516,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "复制链接"
+            "value": "拷贝链接"
           }
         }
       }
@@ -1516,7 +1532,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "复制分享链接"
+            "value": "拷贝分享链接"
           }
         }
       }
@@ -1532,7 +1548,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "自动填充后复制验证码"
+            "value": "自动填充后拷贝验证码"
           }
         }
       }
@@ -1564,7 +1580,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "复制分享链接"
+            "value": "拷贝分享链接"
           }
         }
       }
@@ -1580,7 +1596,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "复制套接字路径"
+            "value": "拷贝套接字路径"
           }
         }
       }
@@ -1869,6 +1885,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除此 Send？"
+          }
+        }
+      }
+    },
+    "Deleted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除"
           }
         }
       }
@@ -2173,6 +2205,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "电子邮箱"
+          }
+        }
+      }
+    },
+    "Empty Trash…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Empty Trash…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清倒废纸篓…"
           }
         }
       }
@@ -2508,7 +2556,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导出密码库"
+            "value": "导出保险库"
           }
         }
       }
@@ -2785,6 +2833,22 @@
         }
       }
     },
+    "Folder Actions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder Actions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件夹操作"
+          }
+        }
+      }
+    },
     "Full Name": {
       "localizations": {
         "en": {
@@ -2860,7 +2924,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "您复制的生成结果将加密保存在本机历史记录中。"
+            "value": "您拷贝的生成结果将加密保存在本机历史记录中。"
           }
         }
       }
@@ -3308,7 +3372,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导入密码库"
+            "value": "导入保险库"
           }
         }
       }
@@ -3324,7 +3388,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "将通过系统自动填充扩展注册的通行密钥导入到您的加密密码库中。"
+            "value": "将通过系统自动填充扩展注册的通行密钥导入到您的加密保险库中。"
           }
         }
       }
@@ -3916,7 +3980,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "锁定密码库"
+            "value": "锁定保险库"
           }
         }
       }
@@ -3932,7 +3996,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "立即锁定密码库"
+            "value": "立即锁定保险库"
           }
         }
       }
@@ -4305,6 +4369,38 @@
         }
       }
     },
+    "New Card": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Card"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建银行卡"
+          }
+        }
+      }
+    },
+    "New Identity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Identity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建身份信息"
+          }
+        }
+      }
+    },
     "New Item": {
       "localizations": {
         "en": {
@@ -4321,6 +4417,22 @@
         }
       }
     },
+    "New Login": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Login"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建登录信息"
+          }
+        }
+      }
+    },
     "New Login with Code": {
       "localizations": {
         "en": {
@@ -4333,6 +4445,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建带验证码的登录项"
+          }
+        }
+      }
+    },
+    "New SSH Key": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New SSH Key"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建 SSH 密钥"
+          }
+        }
+      }
+    },
+    "New Secure Note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Secure Note"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建安全笔记"
           }
         }
       }
@@ -4749,6 +4893,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "组织 Duo"
+          }
+        }
+      }
+    },
+    "Other Matches": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other Matches"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他匹配项"
           }
         }
       }
@@ -5373,6 +5533,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "已记住的设备"
+          }
+        }
+      }
+    },
+    "Remove": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除"
           }
         }
       }
@@ -6252,7 +6428,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "退出登录将从此设备移除 %@ 的本地缓存密码库和加密密钥。"
+            "value": "退出登录将从此设备移除 %@ 的本地缓存保险库和加密密钥。"
           }
         }
       }
@@ -6333,6 +6509,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "前缀匹配"
+          }
+        }
+      }
+    },
+    "State": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "State"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "省/州"
           }
         }
       }
@@ -6604,7 +6796,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "点击复制"
+            "value": "点击拷贝"
           }
         }
       }
@@ -6940,7 +7132,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "解锁 OpenVault 以访问您的密码库"
+            "value": "解锁 OpenVault 以访问您的保险库"
           }
         }
       }
@@ -6956,7 +7148,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "解锁密码库"
+            "value": "解锁保险库"
           }
         }
       }
@@ -7020,7 +7212,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "使用生物识别认证以访问您的密码库。"
+            "value": "使用生物识别认证以访问您的保险库。"
           }
         }
       }
@@ -7340,7 +7532,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "密码库导出已保存"
+            "value": "保险库导出已保存"
           }
         }
       }
@@ -7356,7 +7548,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "密码库已锁定"
+            "value": "保险库已锁定"
           }
         }
       }
@@ -7388,7 +7580,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "密码库同步"
+            "value": "保险库同步"
           }
         }
       }
@@ -7404,7 +7596,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "密码库工具"
+            "value": "保险库工具"
           }
         }
       }
@@ -7420,7 +7612,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "密码库已是最新状态。"
+            "value": "保险库已是最新状态。"
           }
         }
       }
@@ -7644,7 +7836,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "警告：此格式将以未加密明文导出您的密码库。任何获取该文件的人都可以直接读取您的密码。"
+            "value": "警告：此格式将以未加密明文导出您的保险库。任何获取该文件的人都可以直接读取您的密码。"
           }
         }
       }
@@ -7820,7 +8012,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "您的账号 PBKDF2 迭代次数低于 600,000 次。建议在网页密码库中升级至至少 600,000 次迭代或改用 Argon2id。"
+            "value": "您的账号 PBKDF2 迭代次数低于 600,000 次。建议在网页保险库中升级至至少 600,000 次迭代或改用 Argon2id。"
           }
         }
       }

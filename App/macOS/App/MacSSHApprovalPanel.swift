@@ -190,7 +190,7 @@ private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
 
     var id: Int { rawValue }
 
-    var title: String {
+    var title: LocalizedStringKey {
         switch self {
         case .once:
             return "Once"
@@ -321,7 +321,11 @@ private struct SSHApprovalPanelView: View {
                                         : .opacity.combined(with: .offset(y: -10))
                                 )
                                 .onTapGesture {
-                                    revealPasswordInput(initialCharacter: nil)
+                                    if request.isVaultLocked {
+                                        revealPasswordInput(initialCharacter: nil)
+                                    } else {
+                                        triggerSystemAuthenticationFallback()
+                                    }
                                 }
                         }
 
@@ -494,7 +498,7 @@ private struct SSHApprovalPanelView: View {
 
     // MARK: - Touch ID & Password Slot
 
-    private var statusTitle: String {
+    private var statusTitle: LocalizedStringKey {
         switch phase {
         case .waiting:
             return request.isVaultLocked
@@ -551,7 +555,7 @@ private struct SSHApprovalPanelView: View {
     }
 
     private var passwordBox: some View {
-        let placeholder = request.isVaultLocked ? "Master Password" : "Mac Login Password"
+        let placeholder: LocalizedStringKey = "Master Password"
 
         return HStack(spacing: 6) {
             SecureField(placeholder, text: $passwordDraft)
@@ -688,7 +692,11 @@ private struct SSHApprovalPanelView: View {
                     phase = .waiting
                 case .biometricUnavailable:
                     phase = .waiting
-                    revealPasswordInput(initialCharacter: nil)
+                    if request.isVaultLocked {
+                        revealPasswordInput(initialCharacter: nil)
+                    } else {
+                        triggerSystemAuthenticationFallback()
+                    }
                 default:
                     failCount &+= 1
                     phase = .failed
@@ -710,6 +718,43 @@ private struct SSHApprovalPanelView: View {
         }
     }
 
+    private func triggerSystemAuthenticationFallback() {
+        guard phase != .approved, !isClosing else { return }
+        guard Date() < deadline else {
+            dismissWithAnimation { onDeny() }
+            return
+        }
+        authTask?.cancel()
+        invalidateEmbeddedTouchID()
+        embeddedTouchIDFallbackActive = true
+        let reason = String(localized: "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\"")
+
+        authTask = Task { @MainActor in
+            phase = .verifying
+            do {
+                _ = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                guard !Task.isCancelled else { return }
+                guard Date() < deadline else {
+                    dismissWithAnimation { onDeny() }
+                    return
+                }
+                completeApproval()
+            } catch let coreError as VaultCoreError {
+                guard !Task.isCancelled else { return }
+                if coreError == .biometricCanceled {
+                    phase = .waiting
+                } else {
+                    failCount &+= 1
+                    phase = .failed
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failCount &+= 1
+                phase = .failed
+            }
+        }
+    }
+
     private func submitPasswordFallback() {
         let enteredPassword = passwordDraft
         guard !enteredPassword.isEmpty, phase != .verifying, phase != .approved else { return }
@@ -720,19 +765,14 @@ private struct SSHApprovalPanelView: View {
 
         authTask?.cancel()
         invalidateEmbeddedTouchID()
-        let reason = "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
 
         authTask = Task { @MainActor in
             phase = .verifying
             do {
-                if request.isVaultLocked {
-                    guard let onUnlockWithMasterPassword else {
-                        throw VaultCoreError.invalidCredentials
-                    }
-                    try await onUnlockWithMasterPassword(request.accountID, enteredPassword)
-                } else {
-                    _ = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                guard let onUnlockWithMasterPassword else {
+                    throw VaultCoreError.invalidCredentials
                 }
+                try await onUnlockWithMasterPassword(request.accountID, enteredPassword)
                 guard !Task.isCancelled else { return }
                 guard Date() < deadline else {
                     dismissWithAnimation { onDeny() }
@@ -743,9 +783,7 @@ private struct SSHApprovalPanelView: View {
                 guard !Task.isCancelled else { return }
                 phase = .waiting
                 passwordFailCount &+= 1
-                passwordError = request.isVaultLocked
-                    ? "Incorrect master password"
-                    : "Incorrect Mac login password"
+                passwordError = String(localized: "Incorrect master password")
                 clearTask?.cancel()
                 clearTask = Task { @MainActor in
                     if !reduceMotion {
@@ -805,11 +843,16 @@ private struct SSHApprovalPanelView: View {
             isPasswordFocused = true
             return .handled
         }
-        // Cancel active Touch ID evaluation so typing reveals the password field immediately (§7.14).
+        // Cancel active Touch ID evaluation so typing reveals the master password field (when locked)
+        // or triggers the system password dialog (when unlocked, since macOS verifies login passwords only in-system).
         authTask?.cancel()
         invalidateEmbeddedTouchID()
         phase = .waiting
-        revealPasswordInput(initialCharacter: press.characters)
+        if request.isVaultLocked {
+            revealPasswordInput(initialCharacter: press.characters)
+        } else {
+            triggerSystemAuthenticationFallback()
+        }
         return .handled
     }
 

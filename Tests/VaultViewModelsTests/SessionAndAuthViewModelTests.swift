@@ -294,6 +294,39 @@ struct LoginViewModelTests {
         #expect(requests[0].apiURL == "https://api.example.com")
         #expect(requests[0].email == "alice@example.com")
     }
+
+    @Test("2FA authenticator and email providers require exactly 6 numeric digits")
+    func twoFactorSixDigitValidation() async {
+        let mock = MockVaultCoreService()
+        await mock.setSignInHandler { _ in
+            .twoFactorRequired(providers: [.authenticator, .email, .yubikey], details: [:])
+        }
+
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "Secret123!"
+        _ = await vm.submit()
+
+        vm.twoFactorProvider = .authenticator
+        vm.twoFactorCode = "12345"
+        #expect(vm.canSubmit == false)
+        vm.twoFactorCode = "12345a"
+        #expect(vm.canSubmit == false)
+        vm.twoFactorCode = "123456"
+        #expect(vm.canSubmit == true)
+
+        vm.twoFactorProvider = .email
+        vm.twoFactorCode = "1234567"
+        #expect(vm.canSubmit == false)
+        vm.twoFactorCode = "654321"
+        #expect(vm.canSubmit == true)
+
+        // YubiKey OTP tokens are not restricted to 6 numeric digits.
+        vm.twoFactorProvider = .yubikey
+        vm.twoFactorCode = "ccccccbcgujhdgvkjhef"
+        #expect(vm.canSubmit == true)
+    }
 }
 
 @Suite("UnlockViewModel Tests")

@@ -426,6 +426,7 @@ public struct VerificationCodeField: View {
     private let secondsRemaining: TimeInterval
     private let period: TimeInterval
     private let font: Font
+    private let useCircularCountdown: Bool
     private let onCopy: (() -> Void)?
 
     public init(
@@ -433,12 +434,14 @@ public struct VerificationCodeField: View {
         secondsRemaining: TimeInterval,
         period: TimeInterval = 30,
         font: Font = VaultTokens.Typography.monospacedCode,
+        useCircularCountdown: Bool = false,
         onCopy: (() -> Void)? = nil
     ) {
         self.code = code
         self.secondsRemaining = secondsRemaining
         self.period = period
         self.font = font
+        self.useCircularCountdown = useCircularCountdown
         self.onCopy = onCopy
     }
 
@@ -461,7 +464,13 @@ public struct VerificationCodeField: View {
 
                 InlineCopyBadge(isPresented: $isCopied, trigger: copyCount)
 
-                if expiring {
+                if useCircularCountdown {
+                    OTPRingCountdown(
+                        secondsRemaining: secondsRemaining,
+                        period: period,
+                        size: 28
+                    )
+                } else if expiring {
                     Text("\(wholeSeconds)s")
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
@@ -480,7 +489,9 @@ public struct VerificationCodeField: View {
                 #endif
             }
 
-            OTPCountdownBar(secondsRemaining: secondsRemaining, period: period)
+            if !useCircularCountdown {
+                OTPCountdownBar(secondsRemaining: secondsRemaining, period: period)
+            }
         }
         .contentShape(Rectangle())
         .vaultHaptic(.lightImpact, trigger: copyCount)

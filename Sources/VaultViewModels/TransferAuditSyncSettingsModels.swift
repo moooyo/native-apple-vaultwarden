@@ -306,6 +306,13 @@ public enum ClipboardLifetime: Int, Codable, Sendable, Equatable, Hashable, Case
     }
 }
 
+/// Default approval policy before signing with an SSH key in Settings › SSH (§7.11).
+public enum SSHApprovalPolicy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case askEveryTime
+    case cache15Minutes
+    case untilVaultLocks
+}
+
 /// User-selected app language override.
 public enum AppLanguage: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case system
@@ -337,6 +344,7 @@ public final class SettingsViewModel {
     private static let showUsernamesInListKey = "openvault.privacy.showUsernamesInList"
     private static let showInMenuBarKey = "openvault.macos.showInMenuBar"
     private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
+    private static let sshApprovalPolicyKey = "openvault.ssh.approvalPolicy"
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
 
@@ -400,6 +408,14 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != lockOnSleepOrScreenLock {
                 defaults.set(lockOnSleepOrScreenLock, forKey: Self.lockOnSleepOrScreenLockKey)
+            }
+        }
+    }
+
+    public var sshApprovalPolicy: SSHApprovalPolicy {
+        didSet {
+            if oldValue != sshApprovalPolicy {
+                defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
             }
         }
     }
@@ -485,6 +501,13 @@ public final class SettingsViewModel {
             self.lockOnSleepOrScreenLock = defaults.bool(forKey: Self.lockOnSleepOrScreenLockKey)
         } else {
             self.lockOnSleepOrScreenLock = true
+        }
+
+        if let rawSSHPolicy = defaults.string(forKey: Self.sshApprovalPolicyKey),
+           let parsedSSHPolicy = SSHApprovalPolicy(rawValue: rawSSHPolicy) {
+            self.sshApprovalPolicy = parsedSSHPolicy
+        } else {
+            self.sshApprovalPolicy = .askEveryTime
         }
 
         if let rawLang = defaults.string(forKey: Self.languageKey),

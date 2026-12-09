@@ -41,6 +41,25 @@ struct AutoFillPickerView: View {
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
 
+                if let statusMessage, !statusMessage.isEmpty {
+                    HStack(spacing: VaultTokens.Spacing.sm) {
+                        if statusMessage.hasSuffix("…") {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "info.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(statusMessage)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.vertical, VaultTokens.Spacing.sm)
+                    .background(VaultTokens.Colors.subtleFill.opacity(0.6))
+                }
+
                 List {
                     if displayedCandidates.isEmpty {
                         if isSearchingOther {
@@ -59,7 +78,7 @@ struct AutoFillPickerView: View {
                                     )
                                 )
                             }
-                        } else {
+                        } else if statusMessage == nil {
                             ContentUnavailableView(
                                 "No Matching Credentials",
                                 systemImage: "key.slash",
@@ -70,16 +89,33 @@ struct AutoFillPickerView: View {
                                 )
                             )
                         }
-                    } else {
-                        Section(
-                            isSearchingOther
-                                ? "Search Results"
-                                : (requestingDomain.isEmpty
-                                    ? "Credentials"
-                                    : "Choose credential for \(requestingDomain)")
-                        ) {
+                    } else if isSearchingOther {
+                        Section("Search Results") {
                             ForEach(displayedCandidates) { candidate in
                                 candidateRow(candidate)
+                            }
+                        }
+                    } else {
+                        let exactMatches = displayedCandidates.filter(\.isExactDomainMatch)
+                        let otherMatches = displayedCandidates.filter { !$0.isExactDomainMatch }
+
+                        if !exactMatches.isEmpty {
+                            Section(
+                                requestingDomain.isEmpty
+                                    ? "Credentials"
+                                    : "Choose credential for \(requestingDomain)"
+                            ) {
+                                ForEach(exactMatches) { candidate in
+                                    candidateRow(candidate)
+                                }
+                            }
+                        }
+
+                        if !otherMatches.isEmpty {
+                            Section(exactMatches.isEmpty && !requestingDomain.isEmpty ? "Matches for \(requestingDomain)" : "Other Matches") {
+                                ForEach(otherMatches) { candidate in
+                                    candidateRow(candidate)
+                                }
                             }
                         }
                     }

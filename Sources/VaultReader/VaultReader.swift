@@ -259,7 +259,8 @@ public actor VaultReader {
                                 credentialID: nil,
                                 hasTOTP: metadata.hasTOTP,
                                 isPendingHandoff: false,
-                                recentlyUsed: isRecent
+                                recentlyUsed: isRecent,
+                                isExactDomainMatch: uriMatch.isExactHost
                             ),
                             isExactMatch: uriMatch.isExactHost,
                             recentRank: recentRank
@@ -289,7 +290,8 @@ public actor VaultReader {
                                 credentialID: nil,
                                 hasTOTP: true,
                                 isPendingHandoff: false,
-                                recentlyUsed: isRecent
+                                recentlyUsed: isRecent,
+                                isExactDomainMatch: uriMatch.isExactHost
                             ),
                             isExactMatch: uriMatch.isExactHost,
                             recentRank: recentRank
@@ -373,7 +375,8 @@ public actor VaultReader {
                                 credentialID: passkey.credentialID,
                                 hasTOTP: metadata.hasTOTP,
                                 isPendingHandoff: false,
-                                recentlyUsed: isRecent
+                                recentlyUsed: isRecent,
+                                isExactDomainMatch: passkey.rpID == normalizedRPID
                             ),
                             isExactMatch: passkey.rpID == normalizedRPID,
                             recentRank: recentRank
@@ -397,7 +400,8 @@ public actor VaultReader {
                     staged: staged,
                     normalizedRPID: stagedRPID,
                     accountID: accountID,
-                    recentRanks: recentRanks
+                    recentRanks: recentRanks,
+                    isExactDomainMatch: stagedRPID == normalizedRPID
                 )
                 ranked.append(
                     RankedCandidate(
@@ -1620,7 +1624,8 @@ public actor VaultReader {
         staged: StagedPasskeyRegistration,
         normalizedRPID: String,
         accountID: String,
-        recentRanks: [String: Int]
+        recentRanks: [String: Int],
+        isExactDomainMatch: Bool = true
     ) -> CredentialCandidate {
         let backingID = staged.cipherID ?? staged.id
         let recordID = CredentialRecordIdentifier.encode(
@@ -1643,7 +1648,8 @@ public actor VaultReader {
             credentialID: staged.credentialID,
             hasTOTP: false,
             isPendingHandoff: true,
-            recentlyUsed: recentRanks[backingID] != nil
+            recentlyUsed: recentRanks[backingID] != nil,
+            isExactDomainMatch: isExactDomainMatch
         )
     }
 

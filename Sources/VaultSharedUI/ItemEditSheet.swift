@@ -66,11 +66,7 @@ public struct ItemEditSheet: View {
                 customFieldsSection(viewModel: viewModel)
             }
             .formStyle(.grouped)
-            .navigationTitle(
-                viewModel.isEditing
-                    ? Text("Edit Item", bundle: .module)
-                    : Text("New Item", bundle: .module)
-            )
+            .navigationTitle(sheetTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -85,8 +81,25 @@ public struct ItemEditSheet: View {
                     .disabled(viewModel.isSaving)
                 }
 
+                #if os(macOS)
+                if !viewModel.isEditing {
+                    ToolbarItem(placement: .primaryAction) {
+                        Picker(selection: $viewModel.type) {
+                            ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
+                                cipherType.labelText.tag(cipherType)
+                            }
+                        } label: {
+                            Text("Type", bundle: .module)
+                        }
+                        .labelsHidden()
+                        .frame(width: 140)
+                    }
+                }
+                #endif
+
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
+                        hasAttemptedSave = true
                         saveItem()
                     } label: {
                         if viewModel.isSaving {
@@ -97,6 +110,7 @@ public struct ItemEditSheet: View {
                                 .fontWeight(.semibold)
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!viewModel.isValid || viewModel.isSaving)
                     .accessibilityLabel(
@@ -132,30 +146,72 @@ public struct ItemEditSheet: View {
         #endif
     }
 
+    private var sheetTitle: Text {
+        if viewModel.isEditing {
+            return Text("Edit Item", bundle: .module)
+        }
+        switch viewModel.type {
+        case .login: return Text("New Login", bundle: .module)
+        case .card: return Text("New Card", bundle: .module)
+        case .identity: return Text("New Identity", bundle: .module)
+        case .secureNote: return Text("New Secure Note", bundle: .module)
+        case .sshKey: return Text("New SSH Key", bundle: .module)
+        }
+    }
+
     // MARK: - General
 
     @ViewBuilder
     private func generalSection(viewModel: ItemEditViewModel) -> some View {
         @Bindable var viewModel = viewModel
 
-        Section {
-            if !viewModel.isEditing {
-                Picker(selection: $viewModel.type) {
-                    ForEach(CipherType.allCases, id: \.self) { cipherType in
-                        Label {
-                            cipherType.labelText
-                        } icon: {
-                            Image(systemName: cipherType.symbolName)
+        #if !os(macOS)
+        if !viewModel.isEditing {
+            Section {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 84), spacing: 8)],
+                    spacing: 8
+                ) {
+                    ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
+                        let selected = viewModel.type == cipherType
+                        Button {
+                            viewModel.type = cipherType
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: cipherType.symbolName)
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(selected ? Color.accentColor : cipherType.accentColor)
+                                cipherType.labelText
+                                    .font(VaultTokens.Typography.caption.weight(.semibold))
+                                    .foregroundStyle(selected ? Color.accentColor : .primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.14) : VaultTokens.Colors.subtleFill,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                            .overlay {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
+                                }
+                            }
                         }
-                        .tag(cipherType)
+                        .buttonStyle(.plain)
                     }
-                } label: {
-                    Text("Type", bundle: .module)
                 }
-                #if os(macOS)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                #endif
-            } else {
+                .padding(.vertical, 4)
+            } header: {
+                Text("Type", bundle: .module)
+            }
+        }
+        #endif
+
+        Section {
+            if viewModel.isEditing {
                 LabeledContent {
                     viewModel.type.labelText
                 } label: {

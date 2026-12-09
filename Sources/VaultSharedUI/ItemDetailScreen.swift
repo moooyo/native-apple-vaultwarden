@@ -17,6 +17,9 @@ public struct ItemDetailScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if !os(macOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     private let viewModel: ItemDetailViewModel
     private let accountID: String
@@ -43,7 +46,7 @@ public struct ItemDetailScreen: View {
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
 
-    // macOS in-place draft editing state (§0, §7.4)
+    // In-place draft editing state (§0, §5.4, §6.3, §7.4)
     @State private var isEditingInPlace = false
     @State private var isSavingInPlace = false
     @State private var inPlaceError: String?
@@ -51,7 +54,7 @@ public struct ItemDetailScreen: View {
     @State private var draftUsername = ""
     @State private var draftPassword = ""
     @State private var draftTOTP = ""
-    @State private var draftURI = ""
+    @State private var draftURIs: [String] = []
     @State private var draftNotes = ""
     @State private var draftCardholder = ""
     @State private var draftCardBrand = ""
@@ -59,11 +62,24 @@ public struct ItemDetailScreen: View {
     @State private var draftCardExpMonth = ""
     @State private var draftCardExpYear = ""
     @State private var draftCardCode = ""
+    @State private var draftIdentityTitle = ""
     @State private var draftIdentityFirstName = ""
+    @State private var draftIdentityMiddleName = ""
     @State private var draftIdentityLastName = ""
+    @State private var draftIdentityUsername = ""
     @State private var draftIdentityEmail = ""
     @State private var draftIdentityPhone = ""
     @State private var draftIdentityCompany = ""
+    @State private var draftIdentityAddress1 = ""
+    @State private var draftIdentityAddress2 = ""
+    @State private var draftIdentityAddress3 = ""
+    @State private var draftIdentityCity = ""
+    @State private var draftIdentityState = ""
+    @State private var draftIdentityPostalCode = ""
+    @State private var draftIdentityCountry = ""
+    @State private var draftIdentitySSN = ""
+    @State private var draftIdentityPassport = ""
+    @State private var draftIdentityLicense = ""
     @State private var draftSSHPublicKey = ""
     @State private var draftSSHPrivateKey = ""
     @State private var draftSSHFingerprint = ""
@@ -214,7 +230,7 @@ public struct ItemDetailScreen: View {
     private var detailToolbar: some ToolbarContent {
         if let cipher = viewModel.cipher {
             if isEditingInPlace {
-                ToolbarItemGroup(placement: .cancellationAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
                     Button {
                         cancelInPlaceEdit()
                     } label: {
@@ -222,9 +238,7 @@ public struct ItemDetailScreen: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     .disabled(isSavingInPlace)
-                }
 
-                ToolbarItemGroup(placement: .confirmationAction) {
                     Button {
                         saveInPlaceEdit(original: cipher)
                     } label: {
@@ -305,7 +319,11 @@ public struct ItemDetailScreen: View {
                 if cipher.edit && cipher.deletedDate == nil {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            onEdit(cipher)
+                            if onSaveInPlace != nil {
+                                startInPlaceEdit(from: cipher)
+                            } else {
+                                onEdit(cipher)
+                            }
                         } label: {
                             Text("Edit", bundle: .module)
                         }
@@ -427,10 +445,6 @@ public struct ItemDetailScreen: View {
                     if !cipher.passwordHistory.isEmpty {
                         passwordHistorySection(history: cipher.passwordHistory)
                     }
-
-                    #if !os(macOS)
-                    metadataSection(cipher: cipher)
-                    #endif
                 }
                 .padding(.top, 22)
             }
@@ -575,97 +589,161 @@ public struct ItemDetailScreen: View {
         let hasTOTP = !(login.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let hasPasskeys = !login.passkeys.isEmpty
         let hasURIs = !login.uris.isEmpty
+        let hasCredentials = hasUsername || hasPassword || hasTOTP
+        let hasLinksOrPasskeys = hasURIs || hasPasskeys
 
-        if hasUsername || hasPassword || hasTOTP || hasPasskeys || hasURIs {
+        #if os(macOS)
+        if hasCredentials || hasLinksOrPasskeys {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    if let username = login.username, !username.isEmpty {
-                        CopyableFieldRow(
-                            label: Text("Username", bundle: .module),
-                            value: username,
-                            isSecret: false,
-                            onCopy: { copySecret(username) }
-                        )
+                    loginCredentialRows(
+                        login: login,
+                        hasUsername: hasUsername,
+                        hasPassword: hasPassword,
+                        hasTOTP: hasTOTP
+                    )
+
+                    if hasCredentials && hasLinksOrPasskeys {
+                        Divider()
                     }
 
-                    if let password = login.password, !password.isEmpty, canViewPassword {
-                        if hasUsername {
-                            Divider()
-                        }
-                        let isRevealed = viewModel.isRevealed(.password)
-                        let displayed = viewModel.revealedValues[.password] ?? password
-                        CopyableFieldRow(
-                            label: Text("Password", bundle: .module),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecret(displayed) },
-                            onToggleReveal: { toggleReveal(.password) }
-                        )
-                    }
+                    loginLinkAndPasskeyRows(
+                        login: login,
+                        hasURIs: hasURIs,
+                        hasPasskeys: hasPasskeys
+                    )
+                }
+            }
+        }
+        #else
+        if hasCredentials {
+            ConcentricRectangleCard {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    loginCredentialRows(
+                        login: login,
+                        hasUsername: hasUsername,
+                        hasPassword: hasPassword,
+                        hasTOTP: hasTOTP
+                    )
+                }
+            }
+        }
 
-                    if hasTOTP {
-                        if hasUsername || hasPassword {
-                            Divider()
-                        }
-                        DetailLiveTOTPRow(
-                            viewModel: viewModel,
-                            onCopy: { code in copySecret(code) }
-                        )
-                    }
+        if hasLinksOrPasskeys {
+            ConcentricRectangleCard {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    loginLinkAndPasskeyRows(
+                        login: login,
+                        hasURIs: hasURIs,
+                        hasPasskeys: hasPasskeys
+                    )
+                }
+            }
+        }
+        #endif
+    }
 
-                    if hasPasskeys {
-                        if hasUsername || hasPassword || hasTOTP {
-                            Divider()
-                        }
-                        ForEach(Array(login.passkeys.enumerated()), id: \.offset) { index, passkey in
-                            if index > 0 {
-                                Divider()
-                            }
-                            passkeyRow(passkey)
-                        }
-                    }
+    @ViewBuilder
+    private func loginCredentialRows(
+        login: PlaintextLogin,
+        hasUsername: Bool,
+        hasPassword: Bool,
+        hasTOTP: Bool
+    ) -> some View {
+        if let username = login.username, !username.isEmpty {
+            CopyableFieldRow(
+                label: Text("Username", bundle: .module),
+                value: username,
+                isSecret: false,
+                onCopy: { copySecret(username) }
+            )
+        }
 
-                    if hasURIs {
-                        if hasUsername || hasPassword || hasTOTP || hasPasskeys {
-                            Divider()
-                        }
-                        ForEach(Array(login.uris.enumerated()), id: \.offset) { index, entry in
-                            if index > 0 {
-                                Divider()
-                            }
-                            HStack(spacing: VaultTokens.Spacing.sm) {
-                                CopyableFieldRow(
-                                    label: Text("Website", bundle: .module),
-                                    value: entry.uri,
-                                    isSecret: false,
-                                    onCopy: {
-                                        platformBridge.copyPlaintext(entry.uri)
-                                        recordUse()
-                                    }
-                                )
+        if let password = login.password, !password.isEmpty, hasPassword {
+            if hasUsername {
+                Divider()
+            }
+            let isRevealed = viewModel.isRevealed(.password)
+            let displayed = viewModel.revealedValues[.password] ?? password
+            CopyableFieldRow(
+                label: Text("Password", bundle: .module),
+                value: displayed,
+                isSecret: true,
+                isRevealed: isRevealed,
+                onCopy: { copySecret(displayed) },
+                onToggleReveal: { toggleReveal(.password) }
+            )
+        }
 
-                                if let url = normalizedURL(from: entry.uri) {
-                                    Button {
-                                        openURL(url)
-                                    } label: {
-                                        Image(systemName: "arrow.up.right")
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                            .frame(
-                                                minWidth: 36,
-                                                minHeight: 36
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(Text("Open website", bundle: .module))
-                                }
-                            }
+        if hasTOTP {
+            if hasUsername || hasPassword {
+                Divider()
+            }
+            DetailLiveTOTPRow(
+                viewModel: viewModel,
+                useCircularCountdown: isCompactPhoneLayout,
+                onCopy: { code in copySecret(code) }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func loginLinkAndPasskeyRows(
+        login: PlaintextLogin,
+        hasURIs: Bool,
+        hasPasskeys: Bool
+    ) -> some View {
+        if hasURIs {
+            ForEach(Array(login.uris.enumerated()), id: \.offset) { index, entry in
+                if index > 0 {
+                    Divider()
+                }
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    CopyableFieldRow(
+                        label: Text("Website", bundle: .module),
+                        value: entry.uri,
+                        isSecret: false,
+                        onCopy: {
+                            platformBridge.copyPlaintext(entry.uri)
+                            recordUse()
                         }
+                    )
+
+                    if let url = normalizedURL(from: entry.uri) {
+                        Button {
+                            openURL(url)
+                        } label: {
+                            Image(systemName: "arrow.up.right")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(minWidth: 36, minHeight: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Open website", bundle: .module))
                     }
                 }
             }
         }
+
+        if hasPasskeys {
+            if hasURIs {
+                Divider()
+            }
+            ForEach(Array(login.passkeys.enumerated()), id: \.offset) { index, passkey in
+                if index > 0 {
+                    Divider()
+                }
+                passkeyRow(passkey)
+            }
+        }
+    }
+
+    private var isCompactPhoneLayout: Bool {
+        #if os(macOS)
+        return false
+        #else
+        return horizontalSizeClass == .compact
+        #endif
     }
 
     private func passkeyRow(_ passkey: PlaintextPasskey) -> some View {
@@ -1247,10 +1325,52 @@ public struct ItemDetailScreen: View {
 
                                 Divider()
 
-                                inPlaceRow(label: Text("Website", bundle: .module)) {
-                                    TextField("https://example.com", text: $draftURI)
-                                        .textFieldStyle(.roundedBorder)
-                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                inPlaceRow(label: Text("Website", bundle: .module), alignment: .top) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        ForEach(Array(draftURIs.indices), id: \.self) { index in
+                                            HStack(spacing: 6) {
+                                                TextField(
+                                                    "https://example.com",
+                                                    text: Binding(
+                                                        get: { index < draftURIs.count ? draftURIs[index] : "" },
+                                                        set: { newValue in
+                                                            if index < draftURIs.count {
+                                                                draftURIs[index] = newValue
+                                                            }
+                                                        }
+                                                    )
+                                                )
+                                                .textFieldStyle(.roundedBorder)
+                                                .onSubmit { saveInPlaceEdit(original: cipher) }
+
+                                                if draftURIs.count > 1 {
+                                                    Button(role: .destructive) {
+                                                        if index < draftURIs.count {
+                                                            draftURIs.remove(at: index)
+                                                        }
+                                                    } label: {
+                                                        Image(systemName: "minus.circle.fill")
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                    .accessibilityLabel(Text("Remove", bundle: .module))
+                                                }
+                                            }
+                                        }
+
+                                        Button {
+                                            draftURIs.append("")
+                                        } label: {
+                                            Label {
+                                                Text("Add Website", bundle: .module)
+                                            } icon: {
+                                                Image(systemName: "plus.circle")
+                                            }
+                                            .font(VaultTokens.Typography.footnote.weight(.medium))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(Color.accentColor)
+                                    }
                                 }
                             }
                         }
@@ -1302,14 +1422,38 @@ public struct ItemDetailScreen: View {
                     } else if cipher.type == .identity {
                         ConcentricRectangleCard {
                             VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Title", bundle: .module)) {
+                                    TextField("", text: $draftIdentityTitle)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
                                 inPlaceRow(label: Text("First Name", bundle: .module)) {
                                     TextField("", text: $draftIdentityFirstName)
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
+                                inPlaceRow(label: Text("Middle Name", bundle: .module)) {
+                                    TextField("", text: $draftIdentityMiddleName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
                                 inPlaceRow(label: Text("Last Name", bundle: .module)) {
                                     TextField("", text: $draftIdentityLastName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Username", bundle: .module)) {
+                                    TextField("", text: $draftIdentityUsername)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Company", bundle: .module)) {
+                                    TextField("", text: $draftIdentityCompany)
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -1325,10 +1469,75 @@ public struct ItemDetailScreen: View {
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
-                                Divider()
-                                inPlaceRow(label: Text("Company", bundle: .module)) {
-                                    TextField("", text: $draftIdentityCompany)
+                            }
+                        }
+
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Address 1", bundle: .module)) {
+                                    TextField("", text: $draftIdentityAddress1)
                                         .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Address 2", bundle: .module)) {
+                                    TextField("", text: $draftIdentityAddress2)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Address 3", bundle: .module)) {
+                                    TextField("", text: $draftIdentityAddress3)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("City", bundle: .module)) {
+                                    TextField("", text: $draftIdentityCity)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("State", bundle: .module)) {
+                                    TextField("", text: $draftIdentityState)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Postal Code", bundle: .module)) {
+                                    TextField("", text: $draftIdentityPostalCode)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Country", bundle: .module)) {
+                                    TextField("", text: $draftIdentityCountry)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                            }
+                        }
+
+                        ConcentricRectangleCard {
+                            VStack(alignment: .leading, spacing: 12) {
+                                inPlaceRow(label: Text("Social Security Number", bundle: .module)) {
+                                    TextField("", text: $draftIdentitySSN)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("Passport Number", bundle: .module)) {
+                                    TextField("", text: $draftIdentityPassport)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
+                                }
+                                Divider()
+                                inPlaceRow(label: Text("License Number", bundle: .module)) {
+                                    TextField("", text: $draftIdentityLicense)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(VaultTokens.Typography.monospacedSecret)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                             }
@@ -1399,29 +1608,63 @@ public struct ItemDetailScreen: View {
                                 )
                         }
                     }
+
+                    #if !os(macOS)
+                    if cipher.deletedDate == nil {
+                        Button(role: .destructive) {
+                            isEditingInPlace = false
+                            onTrash()
+                        } label: {
+                            Label {
+                                Text("Move to Trash", bundle: .module)
+                            } icon: {
+                                Image(systemName: "trash")
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .padding(.top, VaultTokens.Spacing.xs)
+                    }
+                    #endif
                 }
                 .padding(.top, 22)
             }
             .frame(maxWidth: 560, alignment: .leading)
             .frame(maxWidth: .infinity)
+            #if os(macOS)
             .padding(.horizontal, 48)
             .padding(.top, 36)
             .padding(.bottom, 28)
+            #else
+            .padding(VaultTokens.Spacing.lg)
+            #endif
         }
     }
 
+    @ViewBuilder
     private func inPlaceRow<Field: View>(
         label: Text,
         alignment: VerticalAlignment = .center,
         @ViewBuilder field: () -> Field
     ) -> some View {
-        HStack(alignment: alignment, spacing: VaultTokens.Spacing.md) {
-            label
-                .font(VaultTokens.Typography.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(width: 88, alignment: .leading)
-            field()
-                .frame(maxWidth: .infinity, alignment: .leading)
+        if isCompactPhoneLayout {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                label
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                field()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            HStack(alignment: alignment, spacing: VaultTokens.Spacing.md) {
+                label
+                    .font(VaultTokens.Typography.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 88, alignment: .leading)
+                field()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -1432,7 +1675,8 @@ public struct ItemDetailScreen: View {
         draftUsername = cipher.login?.username ?? ""
         draftPassword = viewModel.revealedValues[.password] ?? cipher.login?.password ?? ""
         draftTOTP = cipher.login?.totp ?? ""
-        draftURI = cipher.login?.uris.first?.uri ?? ""
+        let existingURIs = cipher.login?.uris.map(\.uri) ?? []
+        draftURIs = existingURIs.isEmpty ? [""] : existingURIs
         draftNotes = viewModel.revealedValues[.notes] ?? cipher.notes ?? ""
         draftCardholder = cipher.card?.cardholderName ?? ""
         draftCardBrand = cipher.card?.brand ?? ""
@@ -1440,11 +1684,24 @@ public struct ItemDetailScreen: View {
         draftCardExpMonth = cipher.card?.expMonth ?? ""
         draftCardExpYear = cipher.card?.expYear ?? ""
         draftCardCode = viewModel.revealedValues[.cardCode] ?? cipher.card?.code ?? ""
+        draftIdentityTitle = cipher.identity?.title ?? ""
         draftIdentityFirstName = cipher.identity?.firstName ?? ""
+        draftIdentityMiddleName = cipher.identity?.middleName ?? ""
         draftIdentityLastName = cipher.identity?.lastName ?? ""
+        draftIdentityUsername = cipher.identity?.username ?? ""
         draftIdentityEmail = cipher.identity?.email ?? ""
         draftIdentityPhone = cipher.identity?.phone ?? ""
         draftIdentityCompany = cipher.identity?.company ?? ""
+        draftIdentityAddress1 = cipher.identity?.address1 ?? ""
+        draftIdentityAddress2 = cipher.identity?.address2 ?? ""
+        draftIdentityAddress3 = cipher.identity?.address3 ?? ""
+        draftIdentityCity = cipher.identity?.city ?? ""
+        draftIdentityState = cipher.identity?.state ?? ""
+        draftIdentityPostalCode = cipher.identity?.postalCode ?? ""
+        draftIdentityCountry = cipher.identity?.country ?? ""
+        draftIdentitySSN = cipher.identity?.ssn ?? ""
+        draftIdentityPassport = cipher.identity?.passportNumber ?? ""
+        draftIdentityLicense = cipher.identity?.licenseNumber ?? ""
         draftSSHPublicKey = cipher.sshKey?.publicKey ?? ""
         draftSSHPrivateKey = viewModel.revealedValues[.sshPrivateKey] ?? cipher.sshKey?.privateKey ?? ""
         draftSSHFingerprint = cipher.sshKey?.keyFingerprint ?? ""
@@ -1492,42 +1749,55 @@ public struct ItemDetailScreen: View {
             login.password = draftPassword.isEmpty ? nil : draftPassword
             let trimmedTOTP = draftTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
             login.totp = trimmedTOTP.isEmpty ? nil : trimmedTOTP
-            let trimmedURI = draftURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedURI.isEmpty {
-                if !login.uris.isEmpty {
-                    login.uris.removeFirst()
+            let existingMatches = login.uris.map(\.match)
+            let cleanedURIs = draftURIs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .enumerated()
+                .compactMap { index, uri -> PlaintextUri? in
+                    guard !uri.isEmpty else { return nil }
+                    let preservedMatch = index < existingMatches.count ? existingMatches[index] : nil
+                    return PlaintextUri(uri: uri, match: preservedMatch)
                 }
-            } else if login.uris.isEmpty {
-                login.uris = [PlaintextUri(uri: trimmedURI)]
-            } else {
-                login.uris[0].uri = trimmedURI
-            }
+            login.uris = cleanedURIs
             updated.login = login
 
         case .card:
             var card = original.card ?? PlaintextCard()
-            card.cardholderName = draftCardholder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardholder.trimmingCharacters(in: .whitespacesAndNewlines)
-            card.brand = draftCardBrand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardBrand.trimmingCharacters(in: .whitespacesAndNewlines)
-            card.number = draftCardNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-            card.expMonth = draftCardExpMonth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardExpMonth.trimmingCharacters(in: .whitespacesAndNewlines)
-            card.expYear = draftCardExpYear.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardExpYear.trimmingCharacters(in: .whitespacesAndNewlines)
-            card.code = draftCardCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftCardCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            card.cardholderName = trimmedOrNil(draftCardholder)
+            card.brand = trimmedOrNil(draftCardBrand)
+            card.number = trimmedOrNil(draftCardNumber)
+            card.expMonth = trimmedOrNil(draftCardExpMonth)
+            card.expYear = trimmedOrNil(draftCardExpYear)
+            card.code = trimmedOrNil(draftCardCode)
             updated.card = card
 
         case .identity:
             var identity = original.identity ?? PlaintextIdentity()
-            identity.firstName = draftIdentityFirstName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityFirstName.trimmingCharacters(in: .whitespacesAndNewlines)
-            identity.lastName = draftIdentityLastName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityLastName.trimmingCharacters(in: .whitespacesAndNewlines)
-            identity.email = draftIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-            identity.phone = draftIdentityPhone.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityPhone.trimmingCharacters(in: .whitespacesAndNewlines)
-            identity.company = draftIdentityCompany.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftIdentityCompany.trimmingCharacters(in: .whitespacesAndNewlines)
+            identity.title = trimmedOrNil(draftIdentityTitle)
+            identity.firstName = trimmedOrNil(draftIdentityFirstName)
+            identity.middleName = trimmedOrNil(draftIdentityMiddleName)
+            identity.lastName = trimmedOrNil(draftIdentityLastName)
+            identity.username = trimmedOrNil(draftIdentityUsername)
+            identity.email = trimmedOrNil(draftIdentityEmail)
+            identity.phone = trimmedOrNil(draftIdentityPhone)
+            identity.company = trimmedOrNil(draftIdentityCompany)
+            identity.address1 = trimmedOrNil(draftIdentityAddress1)
+            identity.address2 = trimmedOrNil(draftIdentityAddress2)
+            identity.address3 = trimmedOrNil(draftIdentityAddress3)
+            identity.city = trimmedOrNil(draftIdentityCity)
+            identity.state = trimmedOrNil(draftIdentityState)
+            identity.postalCode = trimmedOrNil(draftIdentityPostalCode)
+            identity.country = trimmedOrNil(draftIdentityCountry)
+            identity.ssn = trimmedOrNil(draftIdentitySSN)
+            identity.passportNumber = trimmedOrNil(draftIdentityPassport)
+            identity.licenseNumber = trimmedOrNil(draftIdentityLicense)
             updated.identity = identity
 
         case .sshKey:
             var ssh = original.sshKey ?? PlaintextSshKey()
-            ssh.publicKey = draftSSHPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            ssh.privateKey = draftSSHPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            ssh.keyFingerprint = draftSSHFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftSSHFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+            ssh.publicKey = trimmedOrNil(draftSSHPublicKey)
+            ssh.privateKey = trimmedOrNil(draftSSHPrivateKey)
+            ssh.keyFingerprint = trimmedOrNil(draftSSHFingerprint)
             updated.sshKey = ssh
 
         case .secureNote:
@@ -1592,6 +1862,11 @@ public struct ItemDetailScreen: View {
         toastMessage = nil
     }
 
+    private func trimmedOrNil(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -1605,6 +1880,7 @@ public struct ItemDetailScreen: View {
 /// Live TOTP row driven by `TimelineView` ticking once per second.
 private struct DetailLiveTOTPRow: View {
     let viewModel: ItemDetailViewModel
+    var useCircularCountdown: Bool = false
     let onCopy: (String) -> Void
 
     var body: some View {
@@ -1644,6 +1920,7 @@ private struct DetailLiveTOTPRow: View {
                             code: snapshot.code,
                             secondsRemaining: TimeInterval(snapshot.secondsRemaining),
                             period: TimeInterval(snapshot.period),
+                            useCircularCountdown: useCircularCountdown,
                             onCopy: { onCopy(snapshot.code) }
                         )
                     } else {

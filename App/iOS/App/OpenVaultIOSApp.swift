@@ -313,7 +313,7 @@ private struct IOSUnlockHostView: View {
     }
 }
 
-// MARK: - Unlocked Workspace (4 Primary Tabs + Native Bottom Search)
+// MARK: - Unlocked Workspace (4 Primary Tabs + Native Bottom Search + iPad Adaptable Sidebar §6, §8)
 
 private enum IOSDestination: Hashable {
     case vault
@@ -321,6 +321,10 @@ private enum IOSDestination: Hashable {
     case send
     case generator
     case search
+    case type(CipherType)
+    case folder(String)
+    case archived
+    case trashed
 }
 
 private struct IOSUnlockedWorkspace: View {
@@ -338,8 +342,12 @@ private struct IOSUnlockedWorkspace: View {
     let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selectedTab: IOSDestination = .vault
     @State private var isShowingSettings: Bool = false
+    @State private var codesEditPresentation: IOSEditPresentation?
+    @State private var isCreatingSidebarFolder: Bool = false
+    @State private var sidebarNewFolderName: String = ""
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -361,7 +369,10 @@ private struct IOSUnlockedWorkspace: View {
                     CodesScreen(
                         viewModel: codesModel,
                         accountID: account.id,
-                        clipboardLifetime: settingsModel.clipboardLifetime.timeInterval
+                        clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+                        onAddCodeLogin: {
+                            codesEditPresentation = .create(type: .login, folderID: nil)
+                        }
                     )
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -418,11 +429,137 @@ private struct IOSUnlockedWorkspace: View {
                     onActivity: { root.recordUserActivity() }
                 )
             }
+
+            TabSection("Types") {
+                ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
+                    Tab(Self.typeTitle(for: cipherType), systemImage: Self.typeSymbol(for: cipherType), value: IOSDestination.type(cipherType)) {
+                        IOSVaultTab(
+                            core: core,
+                            account: account,
+                            sessionModel: sessionModel,
+                            settingsModel: settingsModel,
+                            vaultListModel: vaultListModel,
+                            syncModel: syncModel,
+                            forcedTitle: Self.typeTitle(for: cipherType),
+                            onOpenSettings: { isShowingSettings = true },
+                            onActivity: { root.recordUserActivity() }
+                        )
+                    }
+                    .badge(vaultListModel.count(for: cipherType))
+                    .tabPlacement(.sidebarOnly)
+                }
+            }
+            .defaultVisibility(.hidden, for: .tabBar)
+
+            TabSection("Folders") {
+                ForEach(vaultListModel.folders) { folder in
+                    Tab(folder.name, systemImage: "folder.fill", value: IOSDestination.folder(folder.id)) {
+                        IOSVaultTab(
+                            core: core,
+                            account: account,
+                            sessionModel: sessionModel,
+                            settingsModel: settingsModel,
+                            vaultListModel: vaultListModel,
+                            syncModel: syncModel,
+                            forcedTitle: folder.name,
+                            onOpenSettings: { isShowingSettings = true },
+                            onActivity: { root.recordUserActivity() }
+                        )
+                    }
+                    .badge(folder.itemCount)
+                    .tabPlacement(.sidebarOnly)
+                }
+            }
+            .sectionActions {
+                Button("New Folder", systemImage: "plus") {
+                    sidebarNewFolderName = ""
+                    isCreatingSidebarFolder = true
+                }
+            }
+            .defaultVisibility(.hidden, for: .tabBar)
+
+            TabSection("Hidden Items") {
+                Tab("Archived", systemImage: "archivebox.fill", value: IOSDestination.archived) {
+                    NavigationStack {
+                        IOSHiddenItemsView(
+                            core: core,
+                            accountID: account.id,
+                            scope: .archived,
+                            includeArchivedSection: false,
+                            clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+                            folders: vaultListModel.folders,
+                            showUsername: settingsModel.showUsernamesInList,
+                            showWebsiteIcons: settingsModel.showWebsiteIcons,
+                            onMutated: {
+                                Task {
+                                    await vaultListModel.load(accountID: account.id)
+                                }
+                            }
+                        )
+                    }
+                }
+                .tabPlacement(.sidebarOnly)
+
+                Tab("Trash", systemImage: "trash.fill", value: IOSDestination.trashed) {
+                    NavigationStack {
+                        IOSHiddenItemsView(
+                            core: core,
+                            accountID: account.id,
+                            scope: .trashed,
+                            includeArchivedSection: false,
+                            clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+                            folders: vaultListModel.folders,
+                            showUsername: settingsModel.showUsernamesInList,
+                            showWebsiteIcons: settingsModel.showWebsiteIcons,
+                            onMutated: {
+                                Task {
+                                    await vaultListModel.load(accountID: account.id)
+                                }
+                            }
+                        )
+                    }
+                }
+                .tabPlacement(.sidebarOnly)
+            }
+            .defaultVisibility(.hidden, for: .tabBar)
         }
         .tabViewStyle(.sidebarAdaptable)
         .tabBarMinimizeBehavior(.onScrollDown)
-        .onChange(of: selectedTab) { _, _ in
+        .onChange(of: selectedTab) { _, destination in
             root.recordUserActivity()
+            applySidebarDestination(destination)
+        }
+        .sheet(item: $codesEditPresentation) { presentation in
+            IOSItemEditHost(
+                core: core,
+                accountID: account.id,
+                folders: vaultListModel.folders,
+                presentation: presentation,
+                onSaved: { _ in
+                    codesEditPresentation = nil
+                    Task {
+                        await vaultListModel.load(accountID: account.id)
+                        await codesModel.load(accountID: account.id)
+                    }
+                },
+                onCancel: {
+                    codesEditPresentation = nil
+                }
+            )
+        }
+        .alert("New Folder", isPresented: $isCreatingSidebarFolder) {
+            TextField("Folder name", text: $sidebarNewFolderName)
+            Button("Save") {
+                let name = sidebarNewFolderName
+                sidebarNewFolderName = ""
+                Task {
+                    _ = try? await vaultListModel.createFolder(accountID: account.id, name: name)
+                }
+            }
+            .disabled(sidebarNewFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {
+                sidebarNewFolderName = ""
+            }
         }
         .sheet(isPresented: $isShowingSettings) {
             NavigationStack {
@@ -434,6 +571,7 @@ private struct IOSUnlockedWorkspace: View {
                     sessionModel: sessionModel,
                     account: account,
                     folders: vaultListModel.folders,
+                    itemCount: vaultListModel.totalActiveCount,
                     onCreateFolder: { name in
                         _ = try? await vaultListModel.createFolder(accountID: account.id, name: name)
                     },
@@ -453,6 +591,55 @@ private struct IOSUnlockedWorkspace: View {
                     }
                 }
             }
+            .presentationSizing(.page)
+        }
+    }
+
+    private func applySidebarDestination(_ destination: IOSDestination) {
+        switch destination {
+        case .vault:
+            vaultListModel.scope = .active
+            vaultListModel.typeFilter = nil
+            vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
+            vaultListModel.favoritesOnly = false
+            vaultListModel.codesOnly = false
+        case .type(let cipherType):
+            vaultListModel.scope = .active
+            vaultListModel.typeFilter = cipherType
+            vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
+            vaultListModel.favoritesOnly = false
+            vaultListModel.codesOnly = false
+        case .folder(let folderID):
+            vaultListModel.scope = .active
+            vaultListModel.typeFilter = nil
+            vaultListModel.folderFilter = folderID
+            vaultListModel.unfiledOnly = false
+            vaultListModel.favoritesOnly = false
+            vaultListModel.codesOnly = false
+        case .codes, .send, .generator, .search, .archived, .trashed:
+            break
+        }
+    }
+
+    private static func typeTitle(for type: CipherType) -> String {
+        switch type {
+        case .login: "Logins"
+        case .card: "Cards"
+        case .identity: "Identities"
+        case .secureNote: "Secure Notes"
+        case .sshKey: "SSH Keys"
+        }
+    }
+
+    private static func typeSymbol(for type: CipherType) -> String {
+        switch type {
+        case .login: "key.fill"
+        case .card: "creditcard.fill"
+        case .identity: "person.text.rectangle.fill"
+        case .secureNote: "note.text"
+        case .sshKey: "terminal.fill"
         }
     }
 }
@@ -474,7 +661,9 @@ private struct IOSSettingsGearButton: View {
 
 private enum IOSVaultRoute: Hashable {
     case item(String)
+    case folder(String)
     case hidden(VaultScope)
+    case combinedHidden
 }
 
 private enum IOSEditPresentation: Identifiable {
@@ -498,6 +687,7 @@ private struct IOSVaultTab: View {
     let settingsModel: SettingsViewModel
     @Bindable var vaultListModel: VaultListViewModel
     let syncModel: SyncStatusViewModel
+    var forcedTitle: String? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -574,6 +764,10 @@ private struct IOSVaultTab: View {
                                 Task {
                                     try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: selectedID)
                                 }
+                            },
+                            onSaveInPlace: { updated in
+                                _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                                await reloadVaultAndCounts()
                             }
                         )
                         .id(selectedID)
@@ -764,18 +958,71 @@ private struct IOSVaultTab: View {
                     Task {
                         try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
                     }
+                },
+                onSaveInPlace: { updated in
+                    _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                    await reloadVaultAndCounts()
                 }
             )
             .navigationTransition(.zoom(sourceID: cipherID, in: pinnedZoomNamespace))
+
+        case .folder(let folderID):
+            IOSFolderDetailView(
+                core: core,
+                account: account,
+                folderID: folderID,
+                settingsModel: settingsModel,
+                vaultListModel: vaultListModel,
+                onCopyPassword: { summary in
+                    copyPasswordFromList(summary: summary)
+                },
+                onNewItemInFolder: {
+                    editPresentation = .create(type: .login, folderID: folderID)
+                },
+                onRenameFolder: { folder in
+                    renamingFolder = folder
+                    renameFolderName = folder.name
+                },
+                onDeleteFolder: { folder in
+                    handleDeleteFolder(folder)
+                    if folder.itemCount == 0 && !navigationPath.isEmpty {
+                        navigationPath.removeLast()
+                    }
+                },
+                onMutated: {
+                    Task {
+                        await reloadVaultAndCounts()
+                    }
+                }
+            )
 
         case .hidden(let scope):
             IOSHiddenItemsView(
                 core: core,
                 accountID: account.id,
                 scope: scope,
+                includeArchivedSection: false,
                 clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
+                showWebsiteIcons: settingsModel.showWebsiteIcons,
+                onMutated: {
+                    Task {
+                        await reloadVaultAndCounts()
+                    }
+                }
+            )
+
+        case .combinedHidden:
+            IOSHiddenItemsView(
+                core: core,
+                accountID: account.id,
+                scope: .trashed,
+                includeArchivedSection: true,
+                clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
+                folders: vaultListModel.folders,
+                showUsername: settingsModel.showUsernamesInList,
+                showWebsiteIcons: settingsModel.showWebsiteIcons,
                 onMutated: {
                     Task {
                         await reloadVaultAndCounts()
@@ -840,9 +1087,9 @@ private struct IOSVaultTab: View {
                 }
             }
 
-            if !vaultListModel.folders.isEmpty || vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
+            if !isSplitView || !vaultListModel.folders.isEmpty || vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
                 Section {
-                    if vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
+                    if isSplitView && (vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly) {
                         Button {
                             vaultListModel.folderFilter = nil
                             vaultListModel.unfiledOnly = false
@@ -852,23 +1099,43 @@ private struct IOSVaultTab: View {
                         }
                     }
 
+                    if vaultListModel.folders.isEmpty && !isSplitView {
+                        Text("No folders yet")
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
                     ForEach(vaultListModel.folders) { folder in
-                        Button {
-                            vaultListModel.folderFilter = (vaultListModel.folderFilter == folder.id) ? nil : folder.id
-                            onActivity()
-                        } label: {
-                            HStack {
-                                Label(
-                                    folder.name,
-                                    systemImage: vaultListModel.folderFilter == folder.id ? "folder.fill" : "folder"
-                                )
-                                Spacer()
-                                Text("\(folder.itemCount)")
-                                    .font(VaultTokens.Typography.footnote)
-                                    .foregroundStyle(.secondary)
+                        Group {
+                            if isSplitView {
+                                Button {
+                                    vaultListModel.folderFilter = (vaultListModel.folderFilter == folder.id) ? nil : folder.id
+                                    onActivity()
+                                } label: {
+                                    HStack {
+                                        Label(
+                                            folder.name,
+                                            systemImage: vaultListModel.folderFilter == folder.id ? "folder.fill" : "folder"
+                                        )
+                                        Spacer()
+                                        Text("\(folder.itemCount)")
+                                            .font(VaultTokens.Typography.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .tint(.primary)
+                            } else {
+                                NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
+                                    HStack {
+                                        Label(folder.name, systemImage: "folder")
+                                        Spacer()
+                                        Text("\(folder.itemCount)")
+                                            .font(VaultTokens.Typography.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
-                        .tint(.primary)
                         .contextMenu {
                             Button {
                                 editPresentation = .create(type: .login, folderID: folder.id)
@@ -1006,7 +1273,7 @@ private struct IOSVaultTab: View {
             }
 
             Section("Hidden Items") {
-                NavigationLink(value: IOSVaultRoute.hidden(.archived)) {
+                NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.archived) : IOSVaultRoute.combinedHidden) {
                     HStack {
                         Label("Archived", systemImage: "archivebox")
                         Spacer()
@@ -1016,7 +1283,7 @@ private struct IOSVaultTab: View {
                     }
                 }
 
-                NavigationLink(value: IOSVaultRoute.hidden(.trashed)) {
+                NavigationLink(value: isSplitView ? IOSVaultRoute.hidden(.trashed) : IOSVaultRoute.combinedHidden) {
                     HStack {
                         Label("Trash", systemImage: "trash")
                         Spacer()
@@ -1029,7 +1296,7 @@ private struct IOSVaultTab: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("Vault")
+        .navigationTitle(forcedTitle ?? "Vault")
         .refreshable {
             onActivity()
             _ = try? await syncModel.sync(accountID: account.id)
@@ -1112,7 +1379,11 @@ private struct IOSVaultTab: View {
                 vaultListModel.selectedCipherID = summary.id
                 onActivity()
             } label: {
-                VaultItemRow(summary: summary, showUsername: settingsModel.showUsernamesInList)
+                VaultItemRow(
+                    summary: summary,
+                    showUsername: settingsModel.showUsernamesInList,
+                    showWebsiteIcons: settingsModel.showWebsiteIcons
+                )
             }
             .tint(.primary)
             .listRowBackground(
@@ -1122,7 +1393,11 @@ private struct IOSVaultTab: View {
             )
         } else {
             NavigationLink(value: IOSVaultRoute.item(summary.id)) {
-                VaultItemRow(summary: summary, showUsername: settingsModel.showUsernamesInList)
+                VaultItemRow(
+                    summary: summary,
+                    showUsername: settingsModel.showUsernamesInList,
+                    showWebsiteIcons: settingsModel.showWebsiteIcons
+                )
             }
         }
     }
@@ -1279,7 +1554,11 @@ private struct IOSSearchTab: View {
                     Section(count == 1 ? "1 Result" : "\(count) Results") {
                         ForEach(searchModel.summaries) { summary in
                             NavigationLink(value: summary.id) {
-                                VaultItemRow(summary: summary, showUsername: settingsModel.showUsernamesInList)
+                                VaultItemRow(
+                                    summary: summary,
+                                    showUsername: settingsModel.showUsernamesInList,
+                                    showWebsiteIcons: settingsModel.showWebsiteIcons
+                                )
                             }
                         }
                     }
@@ -1352,6 +1631,11 @@ private struct IOSSearchTab: View {
                             try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
                             await searchModel.search(accountID: account.id)
                         }
+                    },
+                    onSaveInPlace: { updated in
+                        _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                        await searchModel.search(accountID: account.id)
+                        await vaultListModel.load(accountID: account.id)
                     }
                 )
             }
@@ -1391,19 +1675,144 @@ private struct IOSSearchTab: View {
     }
 }
 
-// MARK: - Hidden Items (Archived & Trash)
+// MARK: - Folder Detail (iPhone §5.6)
+
+private struct IOSFolderDetailView: View {
+    let core: any VaultCoreServicing
+    let account: AccountInfo
+    let folderID: String
+    let settingsModel: SettingsViewModel
+    let vaultListModel: VaultListViewModel
+    let onCopyPassword: (CipherSummary) -> Void
+    let onNewItemInFolder: () -> Void
+    let onRenameFolder: (FolderSummary) -> Void
+    let onDeleteFolder: (FolderSummary) -> Void
+    let onMutated: () -> Void
+
+    @State private var folderItems: [CipherSummary] = []
+    @State private var isLoading = false
+
+    private var folder: FolderSummary? {
+        vaultListModel.folders.first { $0.id == folderID }
+    }
+
+    var body: some View {
+        List {
+            if isLoading && folderItems.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else if folderItems.isEmpty {
+                ContentUnavailableView(
+                    "Empty Folder",
+                    systemImage: "folder",
+                    description: Text("Add an item to this folder using the + button.")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                ForEach(folderItems) { summary in
+                    NavigationLink(value: IOSVaultRoute.item(summary.id)) {
+                        VaultItemRow(
+                            summary: summary,
+                            showUsername: settingsModel.showUsernamesInList,
+                            showWebsiteIcons: settingsModel.showWebsiteIcons
+                        )
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        if summary.type == .login {
+                            Button {
+                                onCopyPassword(summary)
+                            } label: {
+                                Label("Copy Password", systemImage: "key.fill")
+                            }
+                            .tint(.blue)
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            Task {
+                                try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                await loadFolderItems()
+                                onMutated()
+                            }
+                        } label: {
+                            Label("Trash", systemImage: "trash")
+                        }
+
+                        Button {
+                            Task {
+                                try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                await loadFolderItems()
+                                onMutated()
+                            }
+                        } label: {
+                            Label("Archive", systemImage: "archivebox")
+                        }
+                        .tint(.orange)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(folder?.name ?? "Folder")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if let folder {
+                    Menu {
+                        Button {
+                            onRenameFolder(folder)
+                        } label: {
+                            Label("Rename Folder", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            onDeleteFolder(folder)
+                        } label: {
+                            Label("Delete Folder", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("Folder Actions")
+                }
+
+                Button {
+                    onNewItemInFolder()
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("New Item")
+            }
+        }
+        .task(id: "\(account.id)::\(folderID)::\(vaultListModel.summaries.count)") {
+            await loadFolderItems()
+        }
+    }
+
+    private func loadFolderItems() async {
+        isLoading = true
+        defer { isLoading = false }
+        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
+            folderItems = snapshot.summaries.filter { $0.folderID == folderID }
+        }
+    }
+}
+
+// MARK: - Hidden Items (Archived & Trash — Combined on iPhone §5.15, Scoped on iPad Sidebar)
 
 private struct IOSHiddenItemsView: View {
     let core: any VaultCoreServicing
     let accountID: String
     let scope: VaultScope
+    let includeArchivedSection: Bool
     let clipboardLifetime: TimeInterval?
     let folders: [FolderSummary]
     let showUsername: Bool
+    let showWebsiteIcons: Bool
     let onMutated: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewModel: VaultListViewModel
+    @State private var archivedViewModel: VaultListViewModel
     @State private var pendingDeleteCipher: CipherSummary?
     @State private var isConfirmingEmptyTrash: Bool = false
     @State private var editPresentation: IOSEditPresentation?
@@ -1415,26 +1824,64 @@ private struct IOSHiddenItemsView: View {
         core: any VaultCoreServicing,
         accountID: String,
         scope: VaultScope,
+        includeArchivedSection: Bool = false,
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         showUsername: Bool,
+        showWebsiteIcons: Bool = true,
         onMutated: @escaping () -> Void
     ) {
         self.core = core
         self.accountID = accountID
         self.scope = scope
+        self.includeArchivedSection = includeArchivedSection
         self.clipboardLifetime = clipboardLifetime
         self.folders = folders
         self.showUsername = showUsername
+        self.showWebsiteIcons = showWebsiteIcons
         self.onMutated = onMutated
         let model = VaultListViewModel(core: core)
         model.scope = scope
         _viewModel = State(initialValue: model)
+
+        let archModel = VaultListViewModel(core: core)
+        archModel.scope = .archived
+        _archivedViewModel = State(initialValue: archModel)
     }
 
     var body: some View {
         List {
-            if viewModel.isLoading && viewModel.summaries.isEmpty {
+            if includeArchivedSection {
+                Section("Trash") {
+                    if viewModel.isLoading && viewModel.summaries.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    } else if viewModel.summaries.isEmpty {
+                        Text("Trash is empty")
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(viewModel.summaries) { summary in
+                            hiddenRow(summary: summary, isTrashed: true, model: viewModel)
+                        }
+                    }
+                }
+
+                Section("Archived") {
+                    if archivedViewModel.isLoading && archivedViewModel.summaries.isEmpty {
+                        ProgressView()
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    } else if archivedViewModel.summaries.isEmpty {
+                        Text("No archived items")
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(archivedViewModel.summaries) { summary in
+                            hiddenRow(summary: summary, isTrashed: false, model: archivedViewModel)
+                        }
+                    }
+                }
+            } else if viewModel.isLoading && viewModel.summaries.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
             } else if viewModel.summaries.isEmpty {
@@ -1450,90 +1897,12 @@ private struct IOSHiddenItemsView: View {
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(viewModel.summaries) { summary in
-                    NavigationLink(value: summary.id) {
-                        VaultItemRow(summary: summary, showUsername: showUsername)
-                    }
-                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        Button {
-                            Task {
-                                if scope == .trashed {
-                                    try? await viewModel.restoreCipher(accountID: accountID, cipherID: summary.id)
-                                    showToast("Restored \"\(summary.name)\"")
-                                } else {
-                                    try? await viewModel.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                                    showToast("Unarchived \"\(summary.name)\"")
-                                }
-                                onMutated()
-                            }
-                        } label: {
-                            Label(
-                                scope == .trashed ? "Restore" : "Unarchive",
-                                systemImage: "arrow.uturn.backward"
-                            )
-                        }
-                        .tint(.blue)
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if scope == .trashed {
-                            Button(role: .destructive) {
-                                warningHapticTrigger &+= 1
-                                pendingDeleteCipher = summary
-                            } label: {
-                                Label("Delete", systemImage: "trash.slash")
-                            }
-                        } else {
-                            Button(role: .destructive) {
-                                Task {
-                                    try? await viewModel.trashCipher(accountID: accountID, cipherID: summary.id)
-                                    onMutated()
-                                }
-                            } label: {
-                                Label("Trash", systemImage: "trash")
-                            }
-                        }
-                    }
-                    .contextMenu {
-                        Button {
-                            Task {
-                                if scope == .trashed {
-                                    try? await viewModel.restoreCipher(accountID: accountID, cipherID: summary.id)
-                                    showToast("Restored \"\(summary.name)\"")
-                                } else {
-                                    try? await viewModel.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                                    showToast("Unarchived \"\(summary.name)\"")
-                                }
-                                onMutated()
-                            }
-                        } label: {
-                            Label(
-                                scope == .trashed ? "Restore" : "Unarchive",
-                                systemImage: "arrow.uturn.backward"
-                            )
-                        }
-
-                        if scope == .trashed {
-                            Button(role: .destructive) {
-                                warningHapticTrigger &+= 1
-                                pendingDeleteCipher = summary
-                            } label: {
-                                Label("Delete Permanently", systemImage: "trash.slash")
-                            }
-                        } else {
-                            Button(role: .destructive) {
-                                Task {
-                                    try? await viewModel.trashCipher(accountID: accountID, cipherID: summary.id)
-                                    onMutated()
-                                }
-                            } label: {
-                                Label("Move to Trash", systemImage: "trash")
-                            }
-                        }
-                    }
+                    hiddenRow(summary: summary, isTrashed: scope == .trashed, model: viewModel)
                 }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(scope == .trashed ? "Trash" : "Archived")
+        .navigationTitle(includeArchivedSection ? "Trash & Archive" : (scope == .trashed ? "Trash" : "Archived"))
         .vaultHaptic(.warning, trigger: warningHapticTrigger)
         .overlay(alignment: .bottom) {
             if let toastMessage {
@@ -1548,6 +1917,7 @@ private struct IOSHiddenItemsView: View {
         }
         .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
         .navigationDestination(for: String.self) { cipherID in
+            let isTrashedItem = viewModel.summaries.contains(where: { $0.id == cipherID && $0.isTrashed })
             IOSItemDetailHost(
                 core: core,
                 accountID: accountID,
@@ -1559,29 +1929,36 @@ private struct IOSHiddenItemsView: View {
                 },
                 onTrash: {
                     Task {
-                        try? await viewModel.trashCipher(accountID: accountID, cipherID: cipherID)
+                        try? await archivedViewModel.trashCipher(accountID: accountID, cipherID: cipherID)
+                        await reloadHiddenLists()
                         onMutated()
                     }
                 },
                 onArchive: {
                     Task {
-                        if scope == .archived {
-                            try? await viewModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
-                        } else {
-                            try? await viewModel.archiveCipher(accountID: accountID, cipherID: cipherID)
+                        if !isTrashedItem {
+                            try? await archivedViewModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+                            await reloadHiddenLists()
+                            onMutated()
                         }
-                        onMutated()
                     }
                 },
                 onToggleFavorite: nil,
-                onRestore: scope == .trashed ? {
+                onSaveInPlace: isTrashedItem ? nil : { updated in
+                    _ = try await core.updateCipher(accountID: accountID, cipher: updated)
+                    await reloadHiddenLists()
+                    onMutated()
+                },
+                onRestore: isTrashedItem ? {
                     Task {
+                        let restored = viewModel.summaries.first(where: { $0.id == cipherID })
                         try? await viewModel.restoreCipher(accountID: accountID, cipherID: cipherID)
-                        showToast("Restored item")
+                        showToast(restoreMessage(for: restored))
+                        await reloadHiddenLists()
                         onMutated()
                     }
                 } : nil,
-                onDeletePermanently: scope == .trashed ? {
+                onDeletePermanently: isTrashedItem ? {
                     if let target = viewModel.summaries.first(where: { $0.id == cipherID }) {
                         warningHapticTrigger &+= 1
                         pendingDeleteCipher = target
@@ -1590,9 +1967,9 @@ private struct IOSHiddenItemsView: View {
             )
         }
         .toolbar {
-            if scope == .trashed && !viewModel.summaries.isEmpty {
+            if (scope == .trashed || includeArchivedSection) && !viewModel.summaries.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Empty Trash", role: .destructive) {
+                    Button("Empty", role: .destructive) {
                         warningHapticTrigger &+= 1
                         isConfirmingEmptyTrash = true
                     }
@@ -1600,15 +1977,14 @@ private struct IOSHiddenItemsView: View {
             }
         }
         .task(id: accountID) {
-            await viewModel.load(accountID: accountID)
+            await reloadHiddenLists()
         }
-        .confirmationDialog(
+        .alert(
             "Delete Item Permanently?",
             isPresented: Binding(
                 get: { pendingDeleteCipher != nil },
                 set: { if !$0 { pendingDeleteCipher = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("Delete Permanently", role: .destructive) {
                 guard let target = pendingDeleteCipher else { return }
@@ -1616,6 +1992,7 @@ private struct IOSHiddenItemsView: View {
                 Task {
                     try? await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
                     showToast("Deleted permanently")
+                    await reloadHiddenLists()
                     onMutated()
                 }
             }
@@ -1625,15 +2002,12 @@ private struct IOSHiddenItemsView: View {
         } message: {
             Text("This item will be permanently destroyed and cannot be recovered.")
         }
-        .confirmationDialog(
-            "Empty Trash?",
-            isPresented: $isConfirmingEmptyTrash,
-            titleVisibility: .visible
-        ) {
+        .alert("Empty Trash?", isPresented: $isConfirmingEmptyTrash) {
             Button("Empty Trash", role: .destructive) {
                 Task {
                     _ = try? await viewModel.emptyTrash(accountID: accountID)
                     showToast("Trash emptied")
+                    await reloadHiddenLists()
                     onMutated()
                 }
             }
@@ -1650,7 +2024,7 @@ private struct IOSHiddenItemsView: View {
                 onSaved: { _ in
                     editPresentation = nil
                     Task {
-                        await viewModel.load(accountID: accountID)
+                        await reloadHiddenLists()
                         onMutated()
                     }
                 },
@@ -1658,6 +2032,129 @@ private struct IOSHiddenItemsView: View {
                     editPresentation = nil
                 }
             )
+        }
+    }
+
+    @ViewBuilder
+    private func hiddenRow(
+        summary: CipherSummary,
+        isTrashed: Bool,
+        model: VaultListViewModel
+    ) -> some View {
+        NavigationLink(value: summary.id) {
+            VaultItemRow(
+                summary: summary,
+                showUsername: showUsername,
+                showWebsiteIcons: showWebsiteIcons,
+                subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
+            )
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                Task {
+                    if isTrashed {
+                        try? await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                        showToast(restoreMessage(for: summary))
+                    } else {
+                        try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                        showToast("Unarchived \"\(summary.name)\"")
+                    }
+                    await reloadHiddenLists()
+                    onMutated()
+                }
+            } label: {
+                Label(
+                    isTrashed ? "Restore" : "Unarchive",
+                    systemImage: "arrow.uturn.backward"
+                )
+            }
+            .tint(.blue)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if isTrashed {
+                Button(role: .destructive) {
+                    warningHapticTrigger &+= 1
+                    pendingDeleteCipher = summary
+                } label: {
+                    Label("Delete", systemImage: "trash.slash")
+                }
+            } else {
+                Button(role: .destructive) {
+                    Task {
+                        try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                        await reloadHiddenLists()
+                        onMutated()
+                    }
+                } label: {
+                    Label("Trash", systemImage: "trash")
+                }
+            }
+        }
+        .contextMenu {
+            Button {
+                Task {
+                    if isTrashed {
+                        try? await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                        showToast(restoreMessage(for: summary))
+                    } else {
+                        try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                        showToast("Unarchived \"\(summary.name)\"")
+                    }
+                    await reloadHiddenLists()
+                    onMutated()
+                }
+            } label: {
+                Label(
+                    isTrashed ? "Restore" : "Unarchive",
+                    systemImage: "arrow.uturn.backward"
+                )
+            }
+
+            if isTrashed {
+                Button(role: .destructive) {
+                    warningHapticTrigger &+= 1
+                    pendingDeleteCipher = summary
+                } label: {
+                    Label("Delete Permanently", systemImage: "trash.slash")
+                }
+            } else {
+                Button(role: .destructive) {
+                    Task {
+                        try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                        await reloadHiddenLists()
+                        onMutated()
+                    }
+                } label: {
+                    Label("Move to Trash", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private func trashedSubtitle(for summary: CipherSummary) -> String {
+        let dateText = summary.revisionDate.formatted(.dateTime.month(.abbreviated).day())
+        if let folderID = summary.folderID,
+           let folderName = folders.first(where: { $0.id == folderID })?.name {
+            return "Deleted \(dateText) · Was in \(folderName)"
+        }
+        return "Deleted \(dateText)"
+    }
+
+    private func restoreMessage(for summary: CipherSummary?) -> String {
+        if let folderID = summary?.folderID,
+           let folderName = folders.first(where: { $0.id == folderID })?.name {
+            return "Restored to \"\(folderName)\""
+        }
+        if let name = summary?.name, !name.isEmpty {
+            return "Restored \"\(name)\""
+        }
+        return "Restored item"
+    }
+
+    private func reloadHiddenLists() async {
+        await viewModel.load(accountID: accountID)
+        if includeArchivedSection {
+            await archivedViewModel.load(accountID: accountID)
         }
     }
 
@@ -1685,6 +2182,7 @@ private struct IOSItemDetailHost: View {
     let onTrash: () -> Void
     let onArchive: () -> Void
     let onToggleFavorite: (() -> Void)?
+    let onSaveInPlace: ((PlaintextCipher) async throws -> Void)?
     let onRestore: (() -> Void)?
     let onDeletePermanently: (() -> Void)?
 
@@ -1701,6 +2199,7 @@ private struct IOSItemDetailHost: View {
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)?,
+        onSaveInPlace: ((PlaintextCipher) async throws -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil
     ) {
@@ -1714,6 +2213,7 @@ private struct IOSItemDetailHost: View {
         self.onTrash = onTrash
         self.onArchive = onArchive
         self.onToggleFavorite = onToggleFavorite
+        self.onSaveInPlace = onSaveInPlace
         self.onRestore = onRestore
         self.onDeletePermanently = onDeletePermanently
     }
@@ -1730,6 +2230,7 @@ private struct IOSItemDetailHost: View {
             onTrash: onTrash,
             onArchive: onArchive,
             onToggleFavorite: onToggleFavorite,
+            onSaveInPlace: onSaveInPlace,
             onRestore: onRestore,
             onDeletePermanently: onDeletePermanently
         )

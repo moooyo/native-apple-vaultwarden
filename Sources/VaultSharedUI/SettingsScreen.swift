@@ -22,6 +22,7 @@ public struct SettingsScreen: View {
     private let sessionModel: AppSessionViewModel
     private let account: AccountInfo
     private let folders: [FolderSummary]
+    private let itemCount: Int?
     private let onCreateFolder: ((String) async -> Void)?
     private let onRenameFolder: ((String, String) async -> Void)?
     private let onDeleteFolder: ((String) async -> Void)?
@@ -38,6 +39,7 @@ public struct SettingsScreen: View {
         sessionModel: AppSessionViewModel,
         account: AccountInfo,
         folders: [FolderSummary],
+        itemCount: Int? = nil,
         onCreateFolder: ((String) async -> Void)? = nil,
         onRenameFolder: ((String, String) async -> Void)? = nil,
         onDeleteFolder: ((String) async -> Void)? = nil
@@ -49,6 +51,7 @@ public struct SettingsScreen: View {
         self.sessionModel = sessionModel
         self.account = account
         self.folders = folders
+        self.itemCount = itemCount
         self.onCreateFolder = onCreateFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
@@ -180,11 +183,11 @@ public struct SettingsScreen: View {
                         viewModel: transferModel,
                         accountID: account.id,
                         folders: folders,
-                        accountEmail: account.email
+                        accountEmail: account.email,
+                        itemCount: itemCount
                     )
                 case .about:
                     Form {
-                        toolsSection
                         aboutSection
                     }
                     .formStyle(.grouped)
@@ -566,7 +569,8 @@ public struct SettingsScreen: View {
                     viewModel: transferModel,
                     accountID: account.id,
                     folders: folders,
-                    accountEmail: account.email
+                    accountEmail: account.email,
+                    itemCount: itemCount
                 )
             } label: {
                 Label {

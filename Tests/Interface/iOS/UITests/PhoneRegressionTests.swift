@@ -114,11 +114,11 @@ final class PhoneRegressionTests: XCTestCase {
         XCTAssertTrue(loginChoice.waitForExistence(timeout: 5))
         loginChoice.tap()
 
-        let sheetTitle = app.navigationBars["New Item"].firstMatch
-        XCTAssertTrue(sheetTitle.waitForExistence(timeout: 6), "Expected unified ItemEditSheet.")
+        let sheetTitle = app.navigationBars["New Login"].firstMatch
+        XCTAssertTrue(sheetTitle.waitForExistence(timeout: 6), "Expected unified ItemEditSheet titled New Login.")
         captureBoard("iPhone-NewItem", from: app)
 
-        let cancelButton = app.navigationBars["New Item"].buttons["Cancel"].firstMatch
+        let cancelButton = app.navigationBars["New Login"].buttons["Cancel"].firstMatch
         XCTAssertTrue(cancelButton.waitForExistence(timeout: 5))
         cancelButton.tap()
         waitForVaultHome(in: app)

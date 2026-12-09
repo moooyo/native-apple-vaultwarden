@@ -366,6 +366,7 @@ struct TransferAuditSyncSettingsViewModelTests {
         vm.clipboardLifetime = .thirtySeconds
         vm.copyCodeAfterFill = false
         vm.showWebsiteIcons = false
+        vm.sshApprovalPolicy = .cache15Minutes
         vm.language = .simplifiedChinese
         vm.appearance = .dark
 
@@ -378,6 +379,7 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(reloaded.clipboardLifetime == .thirtySeconds)
         #expect(reloaded.copyCodeAfterFill == false)
         #expect(reloaded.showWebsiteIcons == false)
+        #expect(reloaded.sshApprovalPolicy == .cache15Minutes)
         #expect(reloaded.language == .simplifiedChinese)
         #expect(reloaded.appearance == .dark)
 
