@@ -18,6 +18,14 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>OpenVaultAppGroupID</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultKeychainAccessGroup</key>
+	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultKeychainService</key>
+	<string>$(OPENVAULT_BUNDLE_ID)</string>
+	<key>OpenVaultXPCServiceName</key>
+	<string>$(OPENVAULT_BUNDLE_ID).core</string>
 	<key>XPCService</key>
 	<dict>
 		<key>ServiceType</key>

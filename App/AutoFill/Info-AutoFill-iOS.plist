@@ -20,8 +20,12 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>OpenVaultAppGroupID</key>
+	<string>group.$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)dev.moooyo.openvault.shared</string>
+	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultKeychainService</key>
+	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionAttributes</key>

@@ -4,18 +4,47 @@ import Foundation
 /// Cross-target constants shared by the main app, embedded XPC core service,
 /// and AutoFill credential provider extension.
 public enum OpenVaultConstants {
-    /// Shared App Group container identifier (signed profile).
-    public static let appGroupID = "group.dev.moooyo.openvault"
+    /// Shared App Group container identifier read from Info.plist when present
+    /// (expands `$(TeamIdentifierPrefix)<bundleID>.shared` on macOS and `group.<bundleID>` on iOS).
+    public static var appGroupID: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "group.dev.moooyo.openvault"
+    }
 
     /// Shared Keychain access group read from Info.plist when present (signed profile),
     /// falling back to the canonical logical identifier.
     public static var keychainAccessGroup: String {
-        Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainAccessGroup") as? String
-            ?? "dev.moooyo.openvault.shared"
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainAccessGroup") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "dev.moooyo.openvault.shared"
+    }
+
+    /// Shared Keychain service namespace across main app, XPC service, and AutoFill extension.
+    public static var keychainService: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainService") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "dev.moooyo.openvault"
     }
 
     /// Mach/XPC bundle identifier for the embedded macOS `OpenVaultCore.xpc` service.
-    public static let xpcServiceName = "dev.moooyo.openvault.core"
+    public static var xpcServiceName: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultXPCServiceName") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "dev.moooyo.openvault.core"
+    }
 
     /// Default server URL; empty requires the user to configure their self-hosted server.
     public static let defaultServerURL = ""

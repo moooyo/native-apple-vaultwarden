@@ -24,8 +24,12 @@
 	<true/>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock your encrypted vault and authorize credential filling with Face ID.</string>
+	<key>OpenVaultAppGroupID</key>
+	<string>group.$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultKeychainAccessGroup</key>
-	<string>$(AppIdentifierPrefix)dev.moooyo.openvault.shared</string>
+	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultKeychainService</key>
+	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

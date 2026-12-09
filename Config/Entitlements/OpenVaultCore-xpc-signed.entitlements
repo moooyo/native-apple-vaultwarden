@@ -8,11 +8,11 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>$(TeamIdentifierPrefix)group.dev.moooyo.openvault</string>
+		<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)dev.moooyo.openvault.shared</string>
+		<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
 	</array>
 	<key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
 	<array>

@@ -23,7 +23,7 @@ targets:
     deploymentTarget: "26.0"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill
         PRODUCT_NAME: OpenVaultAutoFill
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/AutoFill/Info-AutoFill-macOS.plist
@@ -37,7 +37,7 @@ targets:
         embed: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)
         CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVault-macOS-signed.entitlements
 
   OpenVaultAutoFill-iOS:
@@ -46,7 +46,7 @@ targets:
     deploymentTarget: "27.0"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.autofill
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill
         PRODUCT_NAME: OpenVaultAutoFill
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: App/AutoFill/Info-AutoFill-iOS.plist

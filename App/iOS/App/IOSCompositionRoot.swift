@@ -302,14 +302,15 @@ final class IOSCompositionRoot {
             )
 
             let accessGroup = OpenVaultConstants.keychainAccessGroup
+            let service = OpenVaultConstants.keychainService
             let keychain = KeychainBridge(
                 configuration: .dataProtection(
                     accessGroup: accessGroup,
-                    service: Self.keychainService
+                    service: service
                 )
             )
             let keyProvider = DatabaseKeyProvider(
-                storage: .shared(accessGroup: accessGroup, service: Self.keychainService)
+                storage: .shared(accessGroup: accessGroup, service: service)
             )
 
             var passphrase = try await keyProvider.loadOrCreate(for: dbURL)

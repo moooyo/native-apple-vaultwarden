@@ -407,7 +407,7 @@ actor CoreServiceCompositionRoot {
         }
 
         let accessGroup = OpenVaultConstants.keychainAccessGroup
-        let service = "dev.moooyo.openvault"
+        let service = OpenVaultConstants.keychainService
         let keychain = KeychainBridge(
             configuration: .dataProtection(
                 accessGroup: accessGroup,

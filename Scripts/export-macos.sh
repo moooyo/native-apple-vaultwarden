@@ -12,6 +12,7 @@ SELF_SIGNED=0
 SIGNING_DIR="${HOME}/Library/Application Support/OpenVault Signing"
 OUTPUT_DIR="build/releases"
 TEAM_ID="${OPENVAULT_DEVELOPMENT_TEAM:-}"
+BUNDLE_ID="${OPENVAULT_BUNDLE_ID:-dev.moooyo.openvault}"
 SIGN_IDENTITY=""
 NOTARIZE_PROFILE=""
 ARCHS="arm64"
@@ -24,6 +25,7 @@ Usage: export-macos.sh [options]
   --self-signed              (local) Sign with local self-signed identity in --signing-dir
   --signing-dir DIR          Directory holding local signing keychain and requirement
   --team TEAM_ID             (signed) Apple Developer Team ID
+  --bundle-id ID             (signed) Base Bundle ID prefix (default: dev.moooyo.openvault)
   --sign-identity ID         (signed) Developer ID Application identity override
   --notarize-profile NAME    (signed) notarytool keychain profile for notarization + stapling
   --archs "arm64"|"arm64 x86_64"  Target architectures (default: arm64)
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --self-signed) SELF_SIGNED=1; shift ;;
     --signing-dir) SIGNING_DIR="$2"; shift 2 ;;
     --team) TEAM_ID="$2"; shift 2 ;;
+    --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --notarize-profile) NOTARIZE_PROFILE="$2"; shift 2 ;;
     --archs) ARCHS="$2"; shift 2 ;;
@@ -109,7 +112,8 @@ SPEC_FILE="Config/profile.${PROFILE}.yml"
 echo "==> Generating Xcode project from $SPEC_FILE..."
 (
   cd "$SRC_DIR"
-  OPENVAULT_DEVELOPMENT_TEAM="$TEAM_ID" xcodegen generate --spec "$SPEC_FILE" --project .
+  OPENVAULT_DEVELOPMENT_TEAM="$TEAM_ID" OPENVAULT_BUNDLE_ID="$BUNDLE_ID" \
+    xcodegen generate --spec "$SPEC_FILE" --project .
   mkdir -p OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
   cp "$REPO_ROOT/Package.resolved" OpenVault.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 )
@@ -127,7 +131,7 @@ BUILD_ARGS=(
 )
 
 if [[ "$PROFILE" == "signed" ]]; then
-  BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID")
+  BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID" "OPENVAULT_BUNDLE_ID=$BUNDLE_ID")
   if [[ -n "$SIGN_IDENTITY" ]]; then
     BUILD_ARGS+=("CODE_SIGN_STYLE=Manual" "CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
   fi
