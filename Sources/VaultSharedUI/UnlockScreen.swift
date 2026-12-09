@@ -1,3 +1,6 @@
+#if os(macOS)
+import LocalAuthentication
+#endif
 import SwiftUI
 import VaultCoreAPI
 import VaultDesignSystem
@@ -41,6 +44,10 @@ public struct UnlockScreen: View {
     @State private var localBiometricFailCount = 0
     @State private var passwordClearTask: Task<Void, Never>?
     @State private var biometricTask: Task<Void, Never>?
+    #if os(macOS)
+    @State private var embeddedTouchIDContext: LAContext?
+    @State private var embeddedTouchIDFallbackActive = false
+    #endif
     @FocusState private var isPasswordFieldFocused: Bool
     @FocusState private var isMacStageFocused: Bool
 
@@ -570,7 +577,11 @@ public struct UnlockScreen: View {
         if viewModel.didUnlock {
             return "Unlocked"
         }
-        if isBiometricScanning || viewModel.isVerifying {
+        // When embedded LAAuthenticationView is mounted and passively awaiting a finger,
+        // keep showing "Unlock with Touch ID" (or "Try Again" after a mismatch) until actual
+        // vault decryption starts (`viewModel.isVerifying`).
+        let isAwaitingEmbeddedTouch = (embeddedTouchIDContext != nil && !embeddedTouchIDFallbackActive)
+        if viewModel.isVerifying || (isBiometricScanning && !isAwaitingEmbeddedTouch) {
             return "Unlocking…"
         }
         if biometricErrorText != nil {
@@ -580,21 +591,34 @@ public struct UnlockScreen: View {
     }
 
     private func macTouchIDGlyph(isWindowActive: Bool) -> some View {
-        let isBusy = isBiometricScanning || viewModel.isVerifying
         let isDone = viewModel.didUnlock
+        let showEmbeddedView = platformBridge.supportsEmbeddedTouchIDView
+            && isWindowActive
+            && !embeddedTouchIDFallbackActive
+            && !isDone
+            && embeddedTouchIDContext != nil
+        let isBusy = viewModel.isVerifying || (isBiometricScanning && !showEmbeddedView)
 
         return ZStack {
-            Image(systemName: "touchid")
-                .font(.system(size: 46, weight: .light))
-                .foregroundStyle(Color.pink)
-                .opacity((isBusy || isDone) ? 0 : 1)
-                .scaleEffect((isBusy || isDone) && !reduceMotion ? 0.86 : 1)
-                .vaultShake(trigger: activeBiometricFailTrigger)
-
-            if isBusy && !isDone {
-                ProgressView()
-                    .controlSize(.regular)
+            if showEmbeddedView, let ctx = embeddedTouchIDContext {
+                MacEmbeddedTouchIDView(context: ctx, controlSize: .large)
+                    .id(ObjectIdentifier(ctx))
+                    .frame(width: 60, height: 60)
+                    .vaultShake(trigger: activeBiometricFailTrigger)
                     .transition(.opacity)
+            } else {
+                Image(systemName: "touchid")
+                    .font(.system(size: 46, weight: .light))
+                    .foregroundStyle(Color.pink)
+                    .opacity((isBusy || isDone) ? 0 : 1)
+                    .scaleEffect((isBusy || isDone) && !reduceMotion ? 0.86 : 1)
+                    .vaultShake(trigger: activeBiometricFailTrigger)
+
+                if isBusy && !isDone {
+                    ProgressView()
+                        .controlSize(.regular)
+                        .transition(.opacity)
+                }
             }
 
             if isDone {
@@ -607,6 +631,7 @@ public struct UnlockScreen: View {
         .frame(width: 60, height: 60)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isDone)
+        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: showEmbeddedView)
         .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
     }
 
@@ -771,6 +796,10 @@ public struct UnlockScreen: View {
         biometricTask?.cancel()
         biometricTask = nil
         isBiometricScanning = false
+        #if os(macOS)
+        embeddedTouchIDContext?.invalidate()
+        embeddedTouchIDContext = nil
+        #endif
     }
 
     private func startBiometricEvaluation(automatic: Bool) {
@@ -797,10 +826,56 @@ public struct UnlockScreen: View {
         )
 
         biometricTask?.cancel()
+        #if os(macOS)
+        embeddedTouchIDContext?.invalidate()
+        let activeEmbeddedContext: LAContext?
+        if platformBridge.supportsEmbeddedTouchIDView && !embeddedTouchIDFallbackActive {
+            let freshContext = LAContext()
+            freshContext.touchIDAuthenticationAllowableReuseDuration = 0
+            var probeError: NSError?
+            if freshContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &probeError) {
+                embeddedTouchIDContext = freshContext
+                activeEmbeddedContext = freshContext
+            } else {
+                embeddedTouchIDContext = nil
+                activeEmbeddedContext = nil
+            }
+        } else {
+            embeddedTouchIDContext = nil
+            activeEmbeddedContext = nil
+        }
+        #endif
+
         biometricTask = Task {
-            defer { isBiometricScanning = false }
+            defer {
+                isBiometricScanning = false
+                #if os(macOS)
+                if let ctx = activeEmbeddedContext, embeddedTouchIDContext === ctx {
+                    embeddedTouchIDContext = nil
+                }
+                #endif
+            }
             do {
+                #if os(macOS)
+                let externalizedContext: Data?
+                if let ctx = activeEmbeddedContext {
+                    // Yield one layout turn so LAAuthenticationView attaches to the host window before evaluation.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(
+                        embeddedContext: ctx,
+                        reason: reason,
+                        onFallbackToSystemDialog: {
+                            embeddedTouchIDFallbackActive = true
+                            embeddedTouchIDContext = nil
+                        }
+                    )
+                } else {
+                    externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(reason: reason)
+                }
+                #else
                 let externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(reason: reason)
+                #endif
                 guard !Task.isCancelled else { return }
                 let unlocked = await viewModel.unlockWithBiometrics(
                     reason: reason,
@@ -827,6 +902,20 @@ public struct UnlockScreen: View {
                     if localBiometricFailCount >= viewModel.maxBiometricRetries {
                         viewModel.switchToPasswordInput()
                     }
+                    #if os(macOS)
+                    // On macOS passive Touch ID, re-arm a fresh embedded context for the next touch if retries remain.
+                    if controlActiveState == .key
+                        && localBiometricFailCount < viewModel.maxBiometricRetries
+                        && platformBridge.supportsEmbeddedTouchIDView
+                        && !embeddedTouchIDFallbackActive {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            if controlActiveState == .key && !viewModel.didUnlock && !isBiometricScanning {
+                                startBiometricEvaluation(automatic: false)
+                            }
+                        }
+                    }
+                    #endif
                 default:
                     if !automatic {
                         viewModel.switchToPasswordInput()

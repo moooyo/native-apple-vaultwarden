@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCoreAPI
 import VaultProtocol
@@ -12,6 +13,7 @@ import VaultSharedUI
 final class MacPlatformBridge: PlatformBridge {
     let clipboard: MacClipboard
     let supportsSSHAgent: Bool = true
+    let supportsEmbeddedTouchIDView: Bool = true
 
     #if OPENVAULT_SIGNED_PROFILE
     let runtimeProfile: CoreRuntimeProfile = .signed
@@ -35,6 +37,18 @@ final class MacPlatformBridge: PlatformBridge {
 
     func evaluateBiometricsForUnlock(reason: String) async throws -> Data? {
         try await MacBiometricAuth.evaluateForUnlock(reason: reason)
+    }
+
+    func evaluateBiometricsForUnlock(
+        embeddedContext: LAContext,
+        reason: String,
+        onFallbackToSystemDialog: @escaping @MainActor () -> Void
+    ) async throws -> Data? {
+        try await MacBiometricAuth.evaluateForUnlock(
+            embeddedContext: embeddedContext,
+            reason: reason,
+            onFallbackToSystemDialog: onFallbackToSystemDialog
+        )
     }
 
     func pickImportFile() async throws -> (data: Data, fileName: String)? {

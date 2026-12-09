@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import LocalAuthentication
+#endif
 import SwiftUI
 import Testing
 @testable import VaultDesignSystem
@@ -255,4 +258,24 @@ struct VaultDesignSystemTests {
         #expect(strong.localizedAccessibilityLabel(locale: en) == "Password strength: Strong")
         #expect(strong.localizedAccessibilityLabel(locale: zhHans) == "密码强度：强")
     }
+
+    #if os(macOS)
+    @Test("MacEmbeddedTouchIDCompatibility classifies -1007 and invalidDimensions for fallback")
+    func macEmbeddedTouchIDCompatibilityClassification() {
+        let seedError = NSError(domain: "com.apple.LocalAuthentication", code: -1007)
+        #expect(MacEmbeddedTouchIDCompatibility.isIncompatiblePresentationError(seedError) == true)
+
+        let invalidDimensions = NSError(domain: LAError.errorDomain, code: LAError.invalidDimensions.rawValue)
+        #expect(MacEmbeddedTouchIDCompatibility.isIncompatiblePresentationError(invalidDimensions) == true)
+
+        let userCancel = NSError(domain: LAError.errorDomain, code: LAError.userCancel.rawValue)
+        #expect(MacEmbeddedTouchIDCompatibility.isIncompatiblePresentationError(userCancel) == false)
+
+        let authFailed = NSError(domain: LAError.errorDomain, code: LAError.authenticationFailed.rawValue)
+        #expect(MacEmbeddedTouchIDCompatibility.isIncompatiblePresentationError(authFailed) == false)
+
+        let unrelatedDomain = NSError(domain: "org.openvault.other", code: -1007)
+        #expect(MacEmbeddedTouchIDCompatibility.isIncompatiblePresentationError(unrelatedDomain) == false)
+    }
+    #endif
 }
