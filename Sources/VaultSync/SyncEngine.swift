@@ -482,8 +482,10 @@ public actor SyncEngine {
         }
 
         // Flush any unblocked outbox mutations after verifying account key and applying server state.
+        // Intentionally keep `sync_state.lastRevisionDate` at the `/api/sync` watermark (`revisionDateString`)
+        // rather than advancing to a post-flush `revisionDate`, so concurrent remote edits from other
+        // devices between `/api/sync` and flush completion are never silently skipped.
         var flushedOperations = 0
-        var finalRevisionDate = revisionDateString
         do {
             flushedOperations = try await flushOutboxInternal(
                 accountID: accountID,
@@ -494,22 +496,6 @@ public actor SyncEngine {
             // Ensure AutoFill reflects the committed sync batch even if a subsequent flush fails.
             await publishAllIdentities(accountID: accountID)
             throw error
-        }
-
-        if flushedOperations > 0,
-           let postFlushRevResponse = try? await api.revisionDate(accountID: accountID, lease: lease),
-           let postFlushRevision = Self.canonicalRevisionString(from: postFlushRevResponse) {
-            finalRevisionDate = postFlushRevision
-            try? await mutationCoordinator.run { [database, syncStateRow] in
-                try await database.setSyncState(
-                    SyncStateRow(
-                        accountID: accountID,
-                        lastRevisionDate: postFlushRevision,
-                        lastSecurityStamp: syncStateRow.lastSecurityStamp,
-                        lastFullSyncAt: syncStateRow.lastFullSyncAt
-                    )
-                )
-            }
         }
 
         // Publish AutoFill credential identities (replaceAll on first init, incremental diff thereafter).
@@ -526,7 +512,7 @@ public actor SyncEngine {
             flushedOutboxOperations: flushedOperations,
             droppedMessages: droppedMessages,
             accountKeyChanged: false,
-            revisionDate: finalRevisionDate
+            revisionDate: revisionDateString
         )
     }
 
@@ -769,7 +755,8 @@ public actor SyncEngine {
                 accountID: accountID,
                 localEntityID: row.entityID,
                 serverCipher: serverRow,
-                blindIndexes: blindIndexes
+                blindIndexes: blindIndexes,
+                expectedPayloadJSON: row.payloadJSON
             )
         }
 
@@ -861,7 +848,8 @@ public actor SyncEngine {
                 accountID: accountID,
                 localEntityID: row.entityID,
                 serverCipher: serverRow,
-                blindIndexes: blindIndexes
+                blindIndexes: blindIndexes,
+                expectedPayloadJSON: row.payloadJSON
             )
         }
 
@@ -961,17 +949,10 @@ public actor SyncEngine {
         )
 
         try await mutationCoordinator.run { [database] in
-            try await database.inTransaction { db in
-                try db.upsertFolders([folderRow])
-                if response.id != row.entityID {
-                    do {
-                        try db.deleteFolder(id: row.entityID, accountID: accountID)
-                    } catch VaultStorageError.notFound {}
-                }
-                do {
-                    try db.clearOutbox(id: row.id, accountID: accountID)
-                } catch VaultStorageError.notFound {}
-            }
+            try await database.finalizeFolderOutboxWrite(
+                expected: row,
+                serverFolder: folderRow
+            )
         }
         return true
     }
@@ -1033,12 +1014,10 @@ public actor SyncEngine {
         )
 
         try await mutationCoordinator.run { [database] in
-            try await database.inTransaction { db in
-                try db.upsertFolders([folderRow])
-                do {
-                    try db.clearOutbox(id: row.id, accountID: accountID)
-                } catch VaultStorageError.notFound {}
-            }
+            try await database.finalizeFolderOutboxWrite(
+                expected: row,
+                serverFolder: folderRow
+            )
         }
         return true
     }

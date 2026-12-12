@@ -393,8 +393,11 @@ extension VaultContainer {
             encryptedFor: accountID
         )
 
-        // Attempt online creation outside VaultMutationCoordinator.
-        if let lease = try? await activeLease(for: accountID),
+        let hasUnmappedFolder = await hasPendingFolderCreate(accountID: accountID, folderID: draft.folderID)
+
+        // Attempt online creation outside VaultMutationCoordinator unless referencing an offline-only folder ID.
+        if !hasUnmappedFolder,
+           let lease = try? await activeLease(for: accountID),
            let client = try? await apiClient(for: accountID) {
             do {
                 let response: CipherResponse
@@ -480,6 +483,8 @@ extension VaultContainer {
 
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: rawID)
         let resolvedID = existing.id
+        let existingEncCipherKey = existing.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        let existingAttachments = existing.encBlob.flatMap { try? CipherPayload.decode(from: $0).attachments }
 
         let encrypted: EncryptedCipherResult
         let blindEntries: [BlindIndexEntry]
@@ -487,7 +492,9 @@ extension VaultContainer {
             encrypted = try await keyring.encryptCipher(
                 accountID: accountID,
                 plaintext: cipher,
-                generatePerItemKey: true
+                generatePerItemKey: true,
+                existingEncCipherKey: existingEncCipherKey,
+                existingAttachments: existingAttachments
             )
             let rawBlind = try await keyring.computeCipherBlindIndexes(
                 accountID: accountID,
@@ -505,8 +512,10 @@ extension VaultContainer {
             entityType: .cipher,
             entityID: resolvedID
         )) ?? false
+        let hasUnmappedFolder = await hasPendingFolderCreate(accountID: accountID, folderID: cipher.folderID)
 
         if !hasPending,
+           !hasUnmappedFolder,
            let lease = try? await activeLease(for: accountID),
            let client = try? await apiClient(for: accountID) {
             let lastKnownRevision = BitwardenJSON.parseISO8601Date(existing.revisionDate)
@@ -1080,6 +1089,12 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Outbox entry \(outboxID) was not found.")
         }
 
+        if target.issue == .accountKeyChanged && action == .keepLocalCopy {
+            throw VaultCoreError.invalidInput(
+                "Offline changes encrypted with a previous account key cannot be uploaded. Choose Use Server to discard them."
+            )
+        }
+
         switch target.entityType {
         case .folder:
             do {
@@ -1087,6 +1102,21 @@ extension VaultContainer {
                     switch action {
                     case .useServer:
                         try await database.clearOutbox(id: target.id, accountID: accountID)
+                        if target.opType == .create {
+                            do {
+                                try await database.deleteFolder(id: target.entityID, accountID: accountID)
+                            } catch VaultStorageError.notFound {}
+                        } else if let existingSync = try await database.syncState(accountID: accountID) {
+                            // Clear cached revision watermark so the next sync fetches authoritative server folder state.
+                            try await database.setSyncState(
+                                SyncStateRow(
+                                    accountID: accountID,
+                                    lastRevisionDate: nil,
+                                    lastSecurityStamp: existingSync.lastSecurityStamp,
+                                    lastFullSyncAt: existingSync.lastFullSyncAt
+                                )
+                            )
+                        }
                     case .keepLocalCopy:
                         _ = try await database.setOutboxIssue(expected: target, issue: nil)
                     }
@@ -1134,12 +1164,17 @@ extension VaultContainer {
             var changedIDs = [target.entityID]
 
             if action == .keepLocalCopy {
-                let outboxPayload: OutboxCipherPayload
+                var outboxPayload: OutboxCipherPayload
                 do {
                     outboxPayload = try OutboxCipherPayload.decode(from: target.payloadJSON)
                 } catch {
                     throw VaultCoreError.invalidInput("Outbox payload cannot be decoded for local copy.")
                 }
+
+                // Respect `outbox.folder_id` (which `deleteFolder` clears to NULL) so deleted folders are not resurrected.
+                let authoritativeFolderID = try? await database.outboxFolderID(id: target.id, accountID: accountID)
+                outboxPayload.folderId = authoritativeFolderID
+                let sanitizedPayloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
 
                 let freshID = UUID().uuidString.lowercased()
                 let nowISO = BitwardenJSON.formatISO8601Date(now())
@@ -1148,7 +1183,7 @@ extension VaultContainer {
                     id: freshID,
                     accountID: accountID,
                     type: outboxPayload.type.rawValue,
-                    folderID: outboxPayload.folderId,
+                    folderID: authoritativeFolderID,
                     organizationID: outboxPayload.organizationId,
                     favorite: outboxPayload.favorite,
                     reprompt: outboxPayload.reprompt,
@@ -1168,7 +1203,7 @@ extension VaultContainer {
                     opType: .create,
                     entityType: .cipher,
                     entityID: freshID,
-                    payloadJSON: target.payloadJSON,
+                    payloadJSON: sanitizedPayloadJSON,
                     lastKnownRevisionDate: nil,
                     issue: nil
                 )
@@ -1316,13 +1351,22 @@ extension VaultContainer {
                 creationDateISO = nowISO
             }
 
+            let existingEncCipherKey = opType == .update
+                ? existingRow?.encCipherKey.flatMap { try? EncString(parsing: $0) }
+                : nil
+            let existingAttachments = opType == .update
+                ? existingRow?.encBlob.flatMap { try? CipherPayload.decode(from: $0).attachments }
+                : nil
+
             let encrypted: EncryptedCipherResult
             let blindEntries: [BlindIndexEntry]
             do {
                 encrypted = try await keyring.encryptCipher(
                     accountID: accountID,
                     plaintext: targetPlaintext,
-                    generatePerItemKey: true
+                    generatePerItemKey: true,
+                    existingEncCipherKey: existingEncCipherKey,
+                    existingAttachments: existingAttachments
                 )
                 let rawBlind = try await keyring.computeCipherBlindIndexes(
                     accountID: accountID,
@@ -1449,6 +1493,16 @@ extension VaultContainer {
 
         for row in legacyRows {
             if pendingIDs.contains(row.id) {
+                skippedCount += 1
+                continue
+            }
+
+            // Do not rotate a legacy user-keyed cipher that owns attachments, because server
+            // attachments remain encrypted under the user key and `CipherRequest` cannot re-encrypt them.
+            if let blob = row.encBlob,
+               let payload = try? CipherPayload.decode(from: blob),
+               let attachments = payload.attachments,
+               !attachments.isEmpty {
                 skippedCount += 1
                 continue
             }
@@ -1618,6 +1672,14 @@ extension VaultContainer {
             searchIndexCache[accountID] = index
         }
         return index
+    }
+
+    func hasPendingFolderCreate(accountID: String, folderID: String?) async -> Bool {
+        guard let folderID, !folderID.isEmpty else { return false }
+        guard let rows = try? await database.outbox(accountID: accountID) else { return false }
+        return rows.contains {
+            $0.entityType == .folder && $0.entityID == folderID && $0.opType == .create
+        }
     }
 
     func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {

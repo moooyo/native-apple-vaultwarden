@@ -938,6 +938,54 @@ struct VaultCoreTests {
         let emptyAccountsResp = await XPCRequestDispatcher.dispatch(.accounts, using: harness.container)
         #expect(emptyAccountsResp == .accounts([]))
     }
+
+    @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")
+    func resolveOutboxIssueRejectsKeepLocalCopyOnAccountKeyChanged() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "keychange@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let info) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        try await harness.database.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: info.id,
+                opType: .update,
+                entityType: .cipher,
+                entityID: "cipher-rotated",
+                payloadJSON: "{}",
+                lastKnownRevisionDate: nil,
+                issue: .accountKeyChanged
+            )
+        )
+        let row = try #require(try await harness.container.pendingOutbox(accountID: info.id).first)
+
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.resolveOutboxIssue(
+                accountID: info.id,
+                outboxID: row.id,
+                action: .keepLocalCopy
+            )
+        }
+        // Outbox entry remains parked rather than being uploaded under the old key.
+        let stillParked = try await harness.container.pendingOutbox(accountID: info.id)
+        #expect(stillParked.count == 1)
+        #expect(stillParked[0].issue == OutboxIssue.accountKeyChanged)
+    }
 }
 
 // MARK: - Event Stream Test Helper

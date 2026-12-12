@@ -338,4 +338,116 @@ struct OutboxPasskeyAndUtilityTests {
         try await db.deleteOrganization(id: "org-2", accountID: "acct-1")
         #expect(try await db.sshPublicIdentities(accountID: "acct-1").isEmpty)
     }
+
+    @Test("finalizeOutboxWrite preserves a concurrently coalesced local edit instead of dropping it")
+    func finalizeOutboxWritePreservesConcurrentCoalescedEdit() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("cas.sqlite"),
+            passphrase: TestDBFactory.makePassphrase(0x49)
+        )
+        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
+
+        let v1Cipher = TestDBFactory.makeCipher(id: "c-1", revisionDate: "2026-01-01T00:00:00Z", encName: "2.v1|v1|v1")
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .update,
+                entityType: .cipher,
+                entityID: "c-1",
+                payloadJSON: "{\"version\":1}",
+                lastKnownRevisionDate: "2026-01-01T00:00:00Z"
+            ),
+            localCipher: v1Cipher
+        )
+        let initialRow = try #require(try await db.outbox(accountID: "acct-1").first)
+
+        // While PUT(V1) is in flight, a newer local edit V2 coalesces in place into the same row ID.
+        let v2Cipher = TestDBFactory.makeCipher(id: "c-1", revisionDate: "2026-01-01T00:00:05Z", encName: "2.v2|v2|v2")
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .update,
+                entityType: .cipher,
+                entityID: "c-1",
+                payloadJSON: "{\"version\":2}",
+                lastKnownRevisionDate: "2026-01-01T00:00:00Z"
+            ),
+            localCipher: v2Cipher
+        )
+
+        // PUT(V1) completes and finalizes with expectedPayloadJSON == V1.
+        let serverV1 = TestDBFactory.makeCipher(id: "c-1", revisionDate: "2026-01-01T00:01:00Z", encName: "2.v1|v1|v1")
+        try await db.finalizeOutboxWrite(
+            id: initialRow.id,
+            accountID: "acct-1",
+            localEntityID: "c-1",
+            serverCipher: serverV1,
+            blindIndexes: nil,
+            expectedPayloadJSON: initialRow.payloadJSON
+        )
+
+        // Local cipher must retain V2 (not overwritten with V1) and outbox row must remain queued for V2.
+        let persisted = try #require(try await db.cipher(id: "c-1", accountID: "acct-1"))
+        #expect(persisted.encName == "2.v2|v2|v2")
+        let remaining = try await db.outbox(accountID: "acct-1")
+        #expect(remaining.count == 1)
+        #expect(remaining[0].payloadJSON == "{\"version\":2}")
+        #expect(remaining[0].lastKnownRevisionDate == "2026-01-01T00:01:00Z")
+    }
+
+    @Test("finalizeFolderOutboxWrite remaps folder_id on ciphers and outbox instead of nullifying")
+    func finalizeFolderOutboxWriteRemapsFolderReferences() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("folder-remap.sqlite"),
+            passphrase: TestDBFactory.makePassphrase(0x4A)
+        )
+        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
+
+        try await db.upsertFolders([
+            FolderRow(id: "local-folder", accountID: "acct-1", encName: "2.work|iv|mac", revisionDate: "2026-01-01T00:00:00Z"),
+        ])
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .create,
+                entityType: .folder,
+                entityID: "local-folder",
+                payloadJSON: "{\"name\":\"2.work|iv|mac\"}"
+            )
+        )
+        let folderOp = try #require(try await db.outbox(accountID: "acct-1").first)
+
+        let cipherInFolder = TestDBFactory.makeCipher(id: "local-cipher", folderID: "local-folder")
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .create,
+                entityType: .cipher,
+                entityID: "local-cipher",
+                payloadJSON: "{}"
+            ),
+            folderID: "local-folder",
+            localCipher: cipherInFolder
+        )
+        let cipherOp = try #require(try await db.outbox(accountID: "acct-1").first { $0.entityType == OutboxEntityType.cipher })
+
+        try await db.finalizeFolderOutboxWrite(
+            expected: folderOp,
+            serverFolder: FolderRow(
+                id: "server-folder",
+                accountID: "acct-1",
+                encName: "2.work|iv|mac",
+                revisionDate: "2026-01-01T00:02:00Z"
+            )
+        )
+
+        #expect(try await db.folder(id: "local-folder", accountID: "acct-1") == nil)
+        #expect(try await db.folder(id: "server-folder", accountID: "acct-1") != nil)
+        #expect(try await db.cipher(id: "local-cipher", accountID: "acct-1")?.folderID == "server-folder")
+        #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == "server-folder")
+    }
 }

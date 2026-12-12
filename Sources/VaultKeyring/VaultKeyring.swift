@@ -879,19 +879,30 @@ public actor VaultKeyring {
         return summaries
     }
 
-    /// Encrypts a full `PlaintextCipher` using either a fresh per-item key (default) or the
-    /// account/organization key directly, populating encrypted URI checksums for login items.
+    /// Encrypts a full `PlaintextCipher` using an existing per-item key (when provided),
+    /// a fresh per-item key, or the account/organization key directly, populating encrypted
+    /// URI checksums for login items and preserving existing encrypted attachment metadata.
+    ///
+    /// When `existingEncCipherKey` is supplied, the existing per-item key is unwrapped and reused
+    /// so server-side attachments remain decryptable. When `existingEncCipherKey` is `nil` and
+    /// `existingAttachments` is non-empty, the cipher stays on `baseKey` so legacy user-keyed
+    /// attachments are never orphaned.
     public func encryptCipher(
         accountID: String,
         plaintext: PlaintextCipher,
-        generatePerItemKey: Bool = true
+        generatePerItemKey: Bool = true,
+        existingEncCipherKey: EncString? = nil,
+        existingAttachments: [AttachmentModel]? = nil
     ) throws -> EncryptedCipherResult {
         let context = try requireContext(for: accountID)
         let baseKey = try resolveBaseKey(in: context, organizationID: plaintext.organizationID)
 
         let itemKey: SymmetricCryptoKey?
         let encCipherKey: EncString?
-        if generatePerItemKey {
+        if let existingEncCipherKey {
+            itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
+            encCipherKey = existingEncCipherKey
+        } else if generatePerItemKey && (existingAttachments?.isEmpty ?? true) {
             let generated: SymmetricCryptoKey
             do {
                 generated = try SymmetricCryptoKey.random()
@@ -1018,7 +1029,7 @@ public actor VaultKeyring {
             secureNote: encSecureNote,
             sshKey: encSshKey,
             fields: encFields,
-            attachments: nil,
+            attachments: existingAttachments?.isEmpty == false ? existingAttachments : nil,
             collectionIds: plaintext.collectionIDs.isEmpty ? nil : plaintext.collectionIDs,
             passwordHistory: encHistory
         )

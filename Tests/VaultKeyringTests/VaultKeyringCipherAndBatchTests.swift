@@ -923,4 +923,83 @@ struct VaultKeyringCipherAndBatchTests {
         )
         #expect(blindEntries.contains { $0.scope == .domain && $0.tokenHash == expectedHost[0] })
     }
+
+    @Test("encryptCipher reuses existingEncCipherKey and preserves attachments without orphaning them")
+    func encryptCipherPreservesExistingKeyAndAttachments() async throws {
+        let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-att")
+
+        // 1. Cipher with an existing per-item key and an attachment encrypted under that key.
+        let initialPlain = PlaintextCipher(
+            id: "c-att",
+            type: .login,
+            name: "Initial Login",
+            login: PlaintextLogin(username: "alice", password: "old-password")
+        )
+        let initialEncrypted = try await keyring.encryptCipher(
+            accountID: "acct-att",
+            plaintext: initialPlain,
+            generatePerItemKey: true
+        )
+        let originalEncKey = try #require(initialEncrypted.encCipherKey)
+        let rawItemKey = try SymmetricCrypto.decrypt(originalEncKey, using: userKey)
+        let itemKey = try SymmetricCryptoKey(combined: rawItemKey)
+        let encFileName = try SymmetricCrypto.encrypt("recovery.txt", using: itemKey)
+        let existingAttachment = AttachmentModel(
+            id: "att-1",
+            fileName: encFileName,
+            size: "128",
+            sizeName: "128 B"
+        )
+
+        var updatedPlain = initialPlain
+        updatedPlain.name = "Updated Login"
+        updatedPlain.login?.password = "new-password"
+
+        let updatedEncrypted = try await keyring.encryptCipher(
+            accountID: "acct-att",
+            plaintext: updatedPlain,
+            generatePerItemKey: true,
+            existingEncCipherKey: originalEncKey,
+            existingAttachments: [existingAttachment]
+        )
+
+        #expect(updatedEncrypted.encCipherKey == originalEncKey)
+        #expect(updatedEncrypted.payload.attachments?.count == 1)
+
+        let record = try Self.makeRecord(
+            id: "c-att",
+            accountID: "acct-att",
+            plaintext: updatedPlain,
+            encrypted: updatedEncrypted
+        )
+        let detail = try await keyring.decryptDetail(accountID: "acct-att", record: record)
+        #expect(detail.name == "Updated Login")
+        #expect(detail.login?.password == "new-password")
+        #expect(detail.attachments.map { $0.fileName } == ["recovery.txt"])
+
+        // 2. Legacy user-keyed cipher with attachments must NOT rotate to a per-item key.
+        let legacyEncFileName = try SymmetricCrypto.encrypt("legacy.pdf", using: userKey)
+        let legacyAttachment = AttachmentModel(
+            id: "att-legacy",
+            fileName: legacyEncFileName,
+            size: "256",
+            sizeName: "256 B"
+        )
+        let legacyUpdated = try await keyring.encryptCipher(
+            accountID: "acct-att",
+            plaintext: updatedPlain,
+            generatePerItemKey: true,
+            existingEncCipherKey: nil,
+            existingAttachments: [legacyAttachment]
+        )
+        #expect(legacyUpdated.encCipherKey == nil)
+        let legacyRecord = try Self.makeRecord(
+            id: "c-legacy",
+            accountID: "acct-att",
+            plaintext: updatedPlain,
+            encrypted: legacyUpdated
+        )
+        let legacyDetail = try await keyring.decryptDetail(accountID: "acct-att", record: legacyRecord)
+        #expect(legacyDetail.attachments.map { $0.fileName } == ["legacy.pdf"])
+    }
 }
