@@ -1,0 +1,878 @@
+import Foundation
+import VaultCrypto
+import VaultGenerators
+import VaultKeyring
+import VaultNetwork
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+import VaultSync
+
+extension VaultContainer {
+    // MARK: - Redacted JIT Single-Item Inspection & TOTP
+
+    public func cipherDetail(
+        accountID: String,
+        cipherID: String
+    ) async throws -> CipherDetailView {
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        return CipherDetailView(redacting: detail, id: row.id)
+    }
+
+    public func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft {
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        guard detail.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
+        if detail.reprompt != 0 {
+            guard let repromptPassword, !repromptPassword.isEmpty else {
+                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+            }
+            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+        }
+        return CipherEditDraft(redacting: detail, id: row.id)
+    }
+
+    public func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    ) async throws -> String {
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        if detail.reprompt != 0 {
+            guard let repromptPassword, !repromptPassword.isEmpty else {
+                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+            }
+            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+        }
+        if !detail.viewPassword {
+            switch field {
+            case .password, .totp, .cardCode, .passwordHistory:
+                throw VaultCoreError.invalidInput("Password viewing is restricted by organization permissions.")
+            case .customField(let index):
+                if detail.fields.indices.contains(index), detail.fields[index].type == .hidden {
+                    throw VaultCoreError.invalidInput("Hidden field viewing is restricted by organization permissions.")
+                }
+            case .notes, .cardNumber, .identitySSN, .identityPassportNumber, .identityLicenseNumber, .sshPrivateKey:
+                break
+            }
+        }
+        let value: String? = switch field {
+        case .password:
+            detail.login?.password
+        case .totp:
+            detail.login?.totp
+        case .notes:
+            detail.notes
+        case .cardNumber:
+            detail.card?.number
+        case .cardCode:
+            detail.card?.code
+        case .identitySSN:
+            detail.identity?.ssn
+        case .identityPassportNumber:
+            detail.identity?.passportNumber
+        case .identityLicenseNumber:
+            detail.identity?.licenseNumber
+        case .sshPrivateKey:
+            detail.sshKey?.privateKey
+        case .customField(let index):
+            detail.fields.indices.contains(index) ? detail.fields[index].value : nil
+        case .passwordHistory(let index):
+            detail.passwordHistory.indices.contains(index) ? detail.passwordHistory[index].password : nil
+        }
+
+        guard let value, !value.isEmpty else {
+            throw VaultCoreError.invalidInput("Requested secret field is empty or unavailable.")
+        }
+        return value
+    }
+
+    public func totpCode(
+        accountID: String,
+        cipherID: String,
+        at date: Date
+    ) async throws -> TOTPCodeSnapshot {
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let input = try Self.makeCipherRecordInput(from: row)
+        let rawTOTP: String?
+        do {
+            rawTOTP = try await keyring.decryptLoginTOTP(accountID: accountID, record: input)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard let rawTOTP,
+              !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher does not have a TOTP secret configured.")
+        }
+
+        let config: TOTPConfiguration
+        do {
+            config = try TOTP.parse(rawTOTP)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let code = TOTP.code(for: config, at: date)
+        let remaining = TOTP.secondsRemaining(for: config, at: date)
+        return TOTPCodeSnapshot(
+            cipherID: row.id,
+            code: code,
+            secondsRemaining: remaining,
+            period: config.period
+        )
+    }
+
+    public func activeTOTPCodes(
+        accountID: String,
+        at date: Date
+    ) async throws -> [TOTPCodeSnapshot] {
+        try await requireUnlocked(accountID: accountID)
+
+        let all = try await cachedAllSummaries(accountID: accountID)
+        let totpIDs = Set(all.lazy.filter { $0.isActive && $0.hasTOTP }.map(\.id))
+        guard !totpIDs.isEmpty else { return [] }
+
+        let activeRows: [CipherRow]
+        do {
+            activeRows = try await database.ciphers(accountID: accountID, scope: .active)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        var snapshots: [TOTPCodeSnapshot] = []
+        snapshots.reserveCapacity(totpIDs.count)
+
+        for row in activeRows where totpIDs.contains(row.id) {
+            guard let input = try? Self.makeCipherRecordInput(from: row),
+                  let rawTOTP = try? await keyring.decryptLoginTOTP(accountID: accountID, record: input),
+                  !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let config = try? TOTP.parse(rawTOTP) else {
+                continue
+            }
+            let code = TOTP.code(for: config, at: date)
+            let remaining = TOTP.secondsRemaining(for: config, at: date)
+            snapshots.append(
+                TOTPCodeSnapshot(
+                    cipherID: row.id,
+                    code: code,
+                    secondsRemaining: remaining,
+                    period: config.period
+                )
+            )
+        }
+        return snapshots
+    }
+
+    // MARK: - Cipher Mutations (Online + Offline Outbox Coalescing)
+
+    public func createCipher(
+        accountID: String,
+        draft: CipherCreateInput
+    ) async throws -> CipherSummary {
+        try await createPlaintextCipher(accountID: accountID, draft: draft.toPlaintextCipher())
+    }
+
+    public func patchCipher(
+        accountID: String,
+        patch: CipherPatch
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+
+        guard !patch.cipherID.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+        }
+        let existingRow = try await loadResolvedCipherRow(accountID: accountID, cipherID: patch.cipherID)
+        var existingDetail = try await decryptSingleRow(accountID: accountID, row: existingRow)
+        existingDetail.id = existingRow.id
+
+        let updatedDetail: PlaintextCipher
+        do {
+            updatedDetail = try existingDetail.applying(patch)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await updatePlaintextCipher(accountID: accountID, cipher: updatedDetail)
+    }
+
+    package func createPlaintextCipher(
+        accountID: String,
+        draft: PlaintextCipher
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+
+        let encrypted: EncryptedCipherResult
+        let blindEntries: [BlindIndexEntry]
+        do {
+            encrypted = try await keyring.encryptCipher(
+                accountID: accountID,
+                plaintext: draft,
+                generatePerItemKey: true
+            )
+            let rawBlind = try await keyring.computeCipherBlindIndexes(
+                accountID: accountID,
+                payload: encrypted.payload,
+                encCipherKey: encrypted.encCipherKey,
+                organizationID: draft.organizationID
+            )
+            blindEntries = rawBlind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let request = CipherRequest(
+            type: draft.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: draft.folderID,
+            organizationId: draft.organizationID,
+            favorite: draft.favorite,
+            reprompt: draft.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload,
+            lastKnownRevisionDate: nil,
+            encryptedFor: accountID
+        )
+
+        let hasUnmappedFolder = await hasPendingFolderCreate(accountID: accountID, folderID: draft.folderID)
+
+        // Attempt online creation outside VaultMutationCoordinator unless referencing an offline-only folder ID.
+        if !hasUnmappedFolder,
+           let lease = try? await activeLease(for: accountID),
+           let client = try? await apiClient(for: accountID) {
+            do {
+                let response: CipherResponse
+                if !draft.collectionIDs.isEmpty {
+                    response = try await client.createCipherWithCollections(
+                        CipherCreateWithCollectionsRequest(
+                            cipher: request,
+                            collectionIds: draft.collectionIDs
+                        ),
+                        accountID: accountID,
+                        lease: lease
+                    )
+                } else {
+                    response = try await client.createCipher(
+                        request,
+                        accountID: accountID,
+                        lease: lease
+                    )
+                }
+
+                let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
+                try await mutationCoordinator.run { [database] in
+                    try await database.upsertCiphers([serverRow])
+                    try await database.replaceBlindIndexes(
+                        accountID: accountID,
+                        cipherID: serverRow.id,
+                        entries: blindEntries
+                    )
+                }
+
+                return try await finishCipherMutation(
+                    accountID: accountID,
+                    cipherRow: serverRow,
+                    hasPendingChanges: false,
+                    pendingIssue: nil,
+                    changedCipherIDs: [serverRow.id]
+                )
+            } catch let error as NetworkingError {
+                if error == .cipherCreateUnconfirmed {
+                    return try await enqueueOfflineCipherCreate(
+                        accountID: accountID,
+                        draft: draft,
+                        encrypted: encrypted,
+                        blindEntries: blindEntries,
+                        issue: .unconfirmedCreate
+                    )
+                }
+                if Self.shouldQueueOffline(error) {
+                    return try await enqueueOfflineCipherCreate(
+                        accountID: accountID,
+                        draft: draft,
+                        encrypted: encrypted,
+                        blindEntries: blindEntries,
+                        issue: nil
+                    )
+                }
+                throw VaultCoreError.mapNetworkingError(error)
+            } catch let error as VaultCoreError {
+                throw error
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        }
+
+        return try await enqueueOfflineCipherCreate(
+            accountID: accountID,
+            draft: draft,
+            encrypted: encrypted,
+            blindEntries: blindEntries,
+            issue: nil
+        )
+    }
+
+    package func updatePlaintextCipher(
+        accountID: String,
+        cipher: PlaintextCipher
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+
+        guard let rawID = cipher.id, !rawID.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+        }
+
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: rawID)
+        let resolvedID = existing.id
+        let existingEncCipherKey = existing.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        let existingAttachments = existing.encBlob.flatMap { try? CipherPayload.decode(from: $0).attachments }
+
+        let encrypted: EncryptedCipherResult
+        let blindEntries: [BlindIndexEntry]
+        do {
+            encrypted = try await keyring.encryptCipher(
+                accountID: accountID,
+                plaintext: cipher,
+                generatePerItemKey: true,
+                existingEncCipherKey: existingEncCipherKey,
+                existingAttachments: existingAttachments
+            )
+            let rawBlind = try await keyring.computeCipherBlindIndexes(
+                accountID: accountID,
+                payload: encrypted.payload,
+                encCipherKey: encrypted.encCipherKey,
+                organizationID: cipher.organizationID
+            )
+            blindEntries = rawBlind.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let hasPending = (try? await database.hasPendingOutbox(
+            accountID: accountID,
+            entityType: .cipher,
+            entityID: resolvedID
+        )) ?? false
+        let hasUnmappedFolder = await hasPendingFolderCreate(accountID: accountID, folderID: cipher.folderID)
+
+        if !hasPending,
+           !hasUnmappedFolder,
+           let lease = try? await activeLease(for: accountID),
+           let client = try? await apiClient(for: accountID) {
+            let lastKnownRevision = BitwardenJSON.parseISO8601Date(existing.revisionDate)
+            let request = CipherRequest(
+                type: cipher.type,
+                name: encrypted.encName,
+                notes: encrypted.encNotes,
+                folderId: cipher.folderID,
+                organizationId: cipher.organizationID,
+                favorite: cipher.favorite,
+                reprompt: cipher.reprompt,
+                key: encrypted.encCipherKey,
+                payload: encrypted.payload,
+                lastKnownRevisionDate: lastKnownRevision,
+                encryptedFor: accountID
+            )
+
+            do {
+                let response = try await client.updateCipher(
+                    id: resolvedID,
+                    request: request,
+                    accountID: accountID,
+                    lease: lease
+                )
+                let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
+                try await mutationCoordinator.run { [database] in
+                    try await database.upsertCiphers([serverRow])
+                    try await database.replaceBlindIndexes(
+                        accountID: accountID,
+                        cipherID: serverRow.id,
+                        entries: blindEntries
+                    )
+                }
+
+                return try await finishCipherMutation(
+                    accountID: accountID,
+                    cipherRow: serverRow,
+                    hasPendingChanges: false,
+                    pendingIssue: nil,
+                    changedCipherIDs: [serverRow.id]
+                )
+            } catch let error as NetworkingError {
+                if Self.shouldQueueOffline(error) {
+                    return try await enqueueOfflineCipherUpdate(
+                        accountID: accountID,
+                        existing: existing,
+                        cipher: cipher,
+                        encrypted: encrypted,
+                        blindEntries: blindEntries
+                    )
+                }
+                throw VaultCoreError.mapNetworkingError(error)
+            } catch let error as VaultCoreError {
+                throw error
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        }
+
+        return try await enqueueOfflineCipherUpdate(
+            accountID: accountID,
+            existing: existing,
+            cipher: cipher,
+            encrypted: encrypted,
+            blindEntries: blindEntries
+        )
+    }
+
+    public func trashCipher(accountID: String, cipherID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        do {
+            try await client.softDeleteCipher(id: existing.id, accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let deletedISO = BitwardenJSON.formatISO8601Date(now())
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.setCipherVisibility(
+                    id: existing.id,
+                    accountID: accountID,
+                    deletedDate: deletedISO,
+                    archivedDate: existing.archivedDate
+                )
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existing.id])
+    }
+
+    public func restoreCipher(accountID: String, cipherID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        let response: CipherResponse
+        do {
+            response = try await client.restoreCipher(id: existing.id, accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.upsertCiphers([serverRow])
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [serverRow.id])
+    }
+
+    public func archiveCipher(accountID: String, cipherID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        let response: CipherResponse
+        do {
+            response = try await client.archiveCipher(id: existing.id, accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.upsertCiphers([serverRow])
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [serverRow.id])
+    }
+
+    public func unarchiveCipher(accountID: String, cipherID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        let response: CipherResponse
+        do {
+            response = try await client.unarchiveCipher(id: existing.id, accountID: accountID, lease: lease)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.upsertCiphers([serverRow])
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [serverRow.id])
+    }
+
+    public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
+
+        let resolvedID: String
+        do {
+            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let hasPending = (try? await database.hasPendingOutbox(
+            accountID: accountID,
+            entityType: .cipher,
+            entityID: resolvedID
+        )) ?? false
+
+        if !hasPending,
+           let lease = try? await activeLease(for: accountID),
+           let client = try? await apiClient(for: accountID) {
+            do {
+                try await client.deleteCipher(id: resolvedID, accountID: accountID, lease: lease)
+                try await mutationCoordinator.run { [database] in
+                    do {
+                        try await database.deleteCipher(id: resolvedID, accountID: accountID)
+                    } catch VaultStorageError.notFound {
+                        // Already deleted locally.
+                    }
+                }
+                await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+                return
+            } catch let error as NetworkingError {
+                if case .httpStatus(404, _, _) = error {
+                    try? await mutationCoordinator.run { [database] in
+                        try? await database.deleteCipher(id: resolvedID, accountID: accountID)
+                    }
+                    await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+                    return
+                }
+                if !Self.shouldQueueOffline(error) {
+                    throw VaultCoreError.mapNetworkingError(error)
+                }
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        }
+
+        // Offline or pending outbox path: coalesce delete atomically (create+delete cancels cleanly).
+        let outboxOp = OutboxDraft(
+            accountID: accountID,
+            opType: .delete,
+            entityType: .cipher,
+            entityID: resolvedID,
+            payloadJSON: "{}",
+            lastKnownRevisionDate: nil,
+            issue: nil
+        )
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.enqueueAndCoalesceOutbox(outboxOp, folderID: nil, localCipher: nil)
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+    }
+
+    public func emptyTrash(accountID: String) async throws -> Int {
+        try await requireUnlocked(accountID: accountID)
+
+        let trashedRows: [CipherRow]
+        do {
+            trashedRows = try await database.ciphers(accountID: accountID, scope: .trashed)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        var deletedCount = 0
+        for row in trashedRows {
+            try await permanentlyDeleteCipher(accountID: accountID, cipherID: row.id)
+            deletedCount += 1
+        }
+        return deletedCount
+    }
+
+    public func recordUse(
+        accountID: String,
+        cipherID: String,
+        context: String
+    ) async throws {
+        do {
+            try await database.recordUse(
+                of: cipherID,
+                accountID: accountID,
+                context: context,
+                at: now()
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
+        do {
+            let resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
+            guard let row = try await database.cipher(id: resolvedID, accountID: accountID) else {
+                throw VaultCoreError.invalidInput("Cipher not found.")
+            }
+            return row
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    func decryptSingleRow(accountID: String, row: CipherRow) async throws -> PlaintextCipher {
+        let input = try Self.makeCipherRecordInput(from: row)
+        do {
+            return try await keyring.decryptDetail(accountID: accountID, record: input)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    private func enqueueOfflineCipherCreate(
+        accountID: String,
+        draft: PlaintextCipher,
+        encrypted: EncryptedCipherResult,
+        blindEntries: [BlindIndexEntry],
+        issue: OutboxIssue?
+    ) async throws -> CipherSummary {
+        let localID = UUID().uuidString.lowercased()
+        let nowISO = BitwardenJSON.formatISO8601Date(now())
+        let encBlob = try Self.encodeCipherPayload(encrypted.payload)
+
+        let localRow = CipherRow(
+            id: localID,
+            accountID: accountID,
+            type: draft.type.rawValue,
+            folderID: draft.folderID,
+            organizationID: draft.organizationID,
+            favorite: draft.favorite,
+            reprompt: draft.reprompt,
+            edit: draft.edit,
+            viewPassword: draft.viewPassword,
+            revisionDate: nowISO,
+            creationDate: nowISO,
+            deletedDate: nil,
+            archivedDate: nil,
+            encName: encrypted.encName.stringValue,
+            encNotes: encrypted.encNotes?.stringValue,
+            encBlob: encBlob,
+            encCipherKey: encrypted.encCipherKey?.stringValue
+        )
+
+        let outboxPayload = OutboxCipherPayload(
+            type: draft.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: draft.folderID,
+            organizationId: draft.organizationID,
+            favorite: draft.favorite,
+            reprompt: draft.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload
+        )
+        let payloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
+        let outboxDraft = OutboxDraft(
+            accountID: accountID,
+            opType: .create,
+            entityType: .cipher,
+            entityID: localID,
+            payloadJSON: payloadJSON,
+            lastKnownRevisionDate: nil,
+            issue: issue
+        )
+
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.enqueueAndCoalesceOutbox(
+                    outboxDraft,
+                    folderID: draft.folderID,
+                    localCipher: localRow
+                )
+                try await database.replaceBlindIndexes(
+                    accountID: accountID,
+                    cipherID: localID,
+                    entries: blindEntries
+                )
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await finishCipherMutation(
+            accountID: accountID,
+            cipherRow: localRow,
+            hasPendingChanges: true,
+            pendingIssue: issue,
+            changedCipherIDs: [localID]
+        )
+    }
+
+    private func enqueueOfflineCipherUpdate(
+        accountID: String,
+        existing: CipherRow,
+        cipher: PlaintextCipher,
+        encrypted: EncryptedCipherResult,
+        blindEntries: [BlindIndexEntry]
+    ) async throws -> CipherSummary {
+        let nowISO = BitwardenJSON.formatISO8601Date(now())
+        let encBlob = try Self.encodeCipherPayload(encrypted.payload)
+
+        let localRow = CipherRow(
+            id: existing.id,
+            accountID: accountID,
+            type: cipher.type.rawValue,
+            folderID: cipher.folderID,
+            organizationID: cipher.organizationID,
+            favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            edit: cipher.edit,
+            viewPassword: cipher.viewPassword,
+            revisionDate: nowISO,
+            creationDate: existing.creationDate,
+            deletedDate: existing.deletedDate,
+            archivedDate: existing.archivedDate,
+            encName: encrypted.encName.stringValue,
+            encNotes: encrypted.encNotes?.stringValue,
+            encBlob: encBlob,
+            encCipherKey: encrypted.encCipherKey?.stringValue
+        )
+
+        let outboxPayload = OutboxCipherPayload(
+            type: cipher.type,
+            name: encrypted.encName,
+            notes: encrypted.encNotes,
+            folderId: cipher.folderID,
+            organizationId: cipher.organizationID,
+            favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            key: encrypted.encCipherKey,
+            payload: encrypted.payload
+        )
+        let payloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
+        let outboxDraft = OutboxDraft(
+            accountID: accountID,
+            opType: .update,
+            entityType: .cipher,
+            entityID: existing.id,
+            payloadJSON: payloadJSON,
+            lastKnownRevisionDate: existing.revisionDate,
+            issue: nil
+        )
+
+        do {
+            try await mutationCoordinator.run { [database] in
+                try await database.enqueueAndCoalesceOutbox(
+                    outboxDraft,
+                    folderID: cipher.folderID,
+                    localCipher: localRow
+                )
+                try await database.replaceBlindIndexes(
+                    accountID: accountID,
+                    cipherID: existing.id,
+                    entries: blindEntries
+                )
+            }
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await finishCipherMutation(
+            accountID: accountID,
+            cipherRow: localRow,
+            hasPendingChanges: true,
+            pendingIssue: nil,
+            changedCipherIDs: [existing.id]
+        )
+    }
+
+    private func finishCipherMutation(
+        accountID: String,
+        cipherRow: CipherRow,
+        hasPendingChanges: Bool,
+        pendingIssue: OutboxIssue?,
+        changedCipherIDs: [String]
+    ) async throws -> CipherSummary {
+        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+
+        let input = try Self.makeCipherRecordInput(
+            from: cipherRow,
+            hasPendingChanges: hasPendingChanges,
+            pendingIssue: pendingIssue
+        )
+        let decrypted: [CipherSummary]
+        do {
+            decrypted = try await keyring.decryptSummaries(
+                accountID: accountID,
+                records: [input],
+                onMissingKey: .placeholder()
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard let summary = decrypted.first else {
+            throw VaultCoreError.crypto("Unable to build summary for mutated cipher.")
+        }
+        return summary
+    }
+
+    func postVaultMutationRefresh(
+        accountID: String,
+        changedCipherIDs: [String]
+    ) async {
+        await patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
+        if let engine = try? await syncEngine(for: accountID) {
+            await engine.publishIncrementalDiff(
+                accountID: accountID,
+                changedCipherIDs: changedCipherIDs
+            )
+        }
+        if sshAgentEnabled {
+            await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+        }
+        emit(.vaultChanged(accountID: accountID))
+    }
+}
