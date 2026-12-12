@@ -609,11 +609,16 @@ struct StatusPillBadge: View {
     }
 }
 
+extension EnvironmentValues {
+    @Entry var vaultDetailResetToken: String = ""
+}
+
 /// Tap-to-copy row displaying a labeled value, optional secret reveal toggle, and 1.6s `InlineCopyBadge`.
 /// On macOS: hover/focus highlights the row, reveals secrets in-place with a 40pt trailing fade for
 /// clipped long passwords, and presents `LargeTypePasswordPopover` after 0.45s without resizing the row.
 struct CopyableFieldRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vaultDetailResetToken) private var detailResetToken
     @State private var isCopied = false
     @State private var copyTrigger = 0
     @State private var isHovering = false
@@ -780,6 +785,20 @@ struct CopyableFieldRow: View {
         .onDisappear {
             hoverDelayTask?.cancel()
             showLargeType = false
+            isCopied = false
+            macAccessibilityRevealed = false
+        }
+        .onChange(of: detailResetToken) { _, _ in
+            hoverDelayTask?.cancel()
+            showLargeType = false
+            isCopied = false
+            macAccessibilityRevealed = false
+        }
+        .onChange(of: value) { _, _ in
+            hoverDelayTask?.cancel()
+            showLargeType = false
+            isCopied = false
+            macAccessibilityRevealed = false
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -868,5 +887,11 @@ struct CopyableFieldRow: View {
             }
         }
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
+        .onChange(of: detailResetToken) { _, _ in
+            isCopied = false
+        }
+        .onChange(of: value) { _, _ in
+            isCopied = false
+        }
     }
 }

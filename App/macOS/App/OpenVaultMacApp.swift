@@ -514,10 +514,17 @@ final class MacAppState {
     func triggerSync() {
         guard case .unlocked(let account) = sessionModel.phase else { return }
         Task {
-            _ = try? await syncModel.sync(accountID: account.id, forceFullSync: false)
-            await vaultListModel.load(accountID: account.id)
-            await refreshHiddenCounts(accountID: account.id)
-            showResultToast(localized("Synced"))
+            do {
+                _ = try await syncModel.sync(accountID: account.id, forceFullSync: false)
+                await vaultListModel.load(accountID: account.id)
+                await refreshRecentActiveSummaries(accountID: account.id)
+                if sidebarSelection == .codes {
+                    await codesModel.load(accountID: account.id)
+                }
+                showResultToast(localized("Synced"))
+            } catch {
+                showResultToast(error.localizedDescription)
+            }
         }
     }
 
@@ -566,9 +573,13 @@ final class MacAppState {
         guard case .unlocked(let account) = sessionModel.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         Task {
-            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
-            await refreshHiddenCounts(accountID: account.id)
-            itemDetailModel.clear()
+            do {
+                try await vaultListModel.trashCipher(accountID: account.id, cipherID: cipherID)
+                await refreshRecentActiveSummaries(accountID: account.id)
+                itemDetailModel.clear()
+            } catch {
+                showResultToast(error.localizedDescription)
+            }
         }
     }
 
@@ -589,18 +600,21 @@ final class MacAppState {
     }
 
     func archiveSelectedItem() {
-        guard let account = sessionModel.activeAccount,
+        guard case .unlocked(let account) = sessionModel.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
         let selectedSummary = vaultListModel.summaries.first { $0.id == cipherID }
         Task {
-            if selectedSummary?.isArchived == true {
-                try? await vaultListModel.unarchiveCipher(accountID: account.id, cipherID: cipherID)
-            } else {
-                try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+            do {
+                if selectedSummary?.isArchived == true {
+                    try await vaultListModel.unarchiveCipher(accountID: account.id, cipherID: cipherID)
+                } else {
+                    try await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+                }
+                await refreshRecentActiveSummaries(accountID: account.id)
+                itemDetailModel.clear()
+            } catch {
+                showResultToast(error.localizedDescription)
             }
-            await refreshHiddenCounts(accountID: account.id)
-            await refreshRecentActiveSummaries(accountID: account.id)
-            itemDetailModel.clear()
         }
     }
 
@@ -1008,6 +1022,9 @@ private struct MacRootSceneView: View {
             Task {
                 await appState.vaultListModel.load(accountID: account.id)
                 await appState.refreshRecentActiveSummaries(accountID: account.id)
+                if appState.sidebarSelection == .codes {
+                    await appState.codesModel.load(accountID: account.id)
+                }
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
         }
@@ -1155,6 +1172,7 @@ private struct MacMainWorkspaceView: View {
                     }
                     Task {
                         await appState.vaultListModel.load(accountID: account.id)
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                         await appState.itemDetailModel.load(
                             accountID: account.id,
                             cipherID: savedSummary.id
@@ -1267,9 +1285,13 @@ private struct MacMainWorkspaceView: View {
             Button("Cancel", role: .cancel) {}
             Button("Empty Trash", role: .destructive) {
                 Task {
-                    _ = try? await appState.vaultListModel.emptyTrash(accountID: account.id)
-                    await appState.refreshHiddenCounts(accountID: account.id)
-                    appState.showResultToast(appState.localized("Trash emptied"))
+                    do {
+                        _ = try await appState.vaultListModel.emptyTrash(accountID: account.id)
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        appState.showResultToast(appState.localized("Trash emptied"))
+                    } catch {
+                        appState.showResultToast(error.localizedDescription)
+                    }
                 }
             }
         } message: {
@@ -1289,10 +1311,16 @@ private struct MacMainWorkspaceView: View {
                 guard let targetID = pendingPermanentDeleteID else { return }
                 pendingPermanentDeleteID = nil
                 Task {
-                    try? await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
-                    await appState.refreshHiddenCounts(accountID: account.id)
-                    appState.itemDetailModel.clear()
-                    appState.showResultToast(appState.localized("Deleted permanently"))
+                    do {
+                        try await appState.vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        if appState.itemDetailModel.cipherID == targetID {
+                            appState.itemDetailModel.clear()
+                        }
+                        appState.showResultToast(appState.localized("Deleted permanently"))
+                    } catch {
+                        appState.showResultToast(error.localizedDescription)
+                    }
                 }
             }
         } message: {
@@ -1689,12 +1717,19 @@ private struct MacVaultListColumnView: View {
         if summary.isTrashed {
             Button("Restore") {
                 Task {
-                    try? await appState.vaultListModel.restoreCipher(
-                        accountID: account.id,
-                        cipherID: summary.id
-                    )
-                    await appState.refreshRecentActiveSummaries(accountID: account.id)
-                    appState.showResultToast(macRestoreToastMessage(appState: appState, for: summary))
+                    do {
+                        try await appState.vaultListModel.restoreCipher(
+                            accountID: account.id,
+                            cipherID: summary.id
+                        )
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        if appState.itemDetailModel.cipherID == summary.id {
+                            appState.itemDetailModel.clear()
+                        }
+                        appState.showResultToast(macRestoreToastMessage(appState: appState, for: summary))
+                    } catch {
+                        appState.showResultToast(error.localizedDescription)
+                    }
                 }
             }
             Button("Delete Permanently…", role: .destructive) {
@@ -1721,32 +1756,53 @@ private struct MacVaultListColumnView: View {
 
             Button("Move to Trash", role: .destructive) {
                 Task {
-                    try? await appState.vaultListModel.trashCipher(
-                        accountID: account.id,
-                        cipherID: summary.id
-                    )
-                    await appState.refreshHiddenCounts(accountID: account.id)
+                    do {
+                        try await appState.vaultListModel.trashCipher(
+                            accountID: account.id,
+                            cipherID: summary.id
+                        )
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        if appState.itemDetailModel.cipherID == summary.id {
+                            appState.itemDetailModel.clear()
+                        }
+                    } catch {
+                        appState.showResultToast(error.localizedDescription)
+                    }
                 }
             }
 
             if summary.isArchived {
                 Button("Unarchive") {
                     Task {
-                        try? await appState.vaultListModel.unarchiveCipher(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
-                        await appState.refreshHiddenCounts(accountID: account.id)
+                        do {
+                            try await appState.vaultListModel.unarchiveCipher(
+                                accountID: account.id,
+                                cipherID: summary.id
+                            )
+                            await appState.refreshRecentActiveSummaries(accountID: account.id)
+                            if appState.itemDetailModel.cipherID == summary.id {
+                                appState.itemDetailModel.clear()
+                            }
+                        } catch {
+                            appState.showResultToast(error.localizedDescription)
+                        }
                     }
                 }
             } else {
                 Button("Archive") {
                     Task {
-                        try? await appState.vaultListModel.archiveCipher(
-                            accountID: account.id,
-                            cipherID: summary.id
-                        )
-                        await appState.refreshHiddenCounts(accountID: account.id)
+                        do {
+                            try await appState.vaultListModel.archiveCipher(
+                                accountID: account.id,
+                                cipherID: summary.id
+                            )
+                            await appState.refreshRecentActiveSummaries(accountID: account.id)
+                            if appState.itemDetailModel.cipherID == summary.id {
+                                appState.itemDetailModel.clear()
+                            }
+                        } catch {
+                            appState.showResultToast(error.localizedDescription)
+                        }
                     }
                 }
             }
@@ -1821,37 +1877,54 @@ private struct MacVaultDetailColumnView: View {
                     onTrash: {
                         guard selectedSummary?.isTrashed != true else { return }
                         Task {
-                            try? await appState.vaultListModel.trashCipher(
-                                accountID: account.id,
-                                cipherID: selectedID
-                            )
-                            await appState.refreshHiddenCounts(accountID: account.id)
-                            appState.itemDetailModel.clear()
+                            do {
+                                try await appState.vaultListModel.trashCipher(
+                                    accountID: account.id,
+                                    cipherID: selectedID
+                                )
+                                await appState.refreshRecentActiveSummaries(accountID: account.id)
+                                if appState.itemDetailModel.cipherID == selectedID {
+                                    appState.itemDetailModel.clear()
+                                }
+                            } catch {
+                                appState.showResultToast(error.localizedDescription)
+                            }
                         }
                     },
                     onArchive: {
                         Task {
-                            if selectedSummary?.isArchived == true {
-                                try? await appState.vaultListModel.unarchiveCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
-                            } else {
-                                try? await appState.vaultListModel.archiveCipher(
-                                    accountID: account.id,
-                                    cipherID: selectedID
-                                )
+                            do {
+                                if selectedSummary?.isArchived == true {
+                                    try await appState.vaultListModel.unarchiveCipher(
+                                        accountID: account.id,
+                                        cipherID: selectedID
+                                    )
+                                } else {
+                                    try await appState.vaultListModel.archiveCipher(
+                                        accountID: account.id,
+                                        cipherID: selectedID
+                                    )
+                                }
+                                await appState.refreshRecentActiveSummaries(accountID: account.id)
+                                if appState.itemDetailModel.cipherID == selectedID {
+                                    appState.itemDetailModel.clear()
+                                }
+                            } catch {
+                                appState.showResultToast(error.localizedDescription)
                             }
-                            await appState.refreshHiddenCounts(accountID: account.id)
-                            appState.itemDetailModel.clear()
                         }
                     },
                     onToggleFavorite: {
                         Task {
-                            try? await appState.vaultListModel.toggleFavorite(
-                                accountID: account.id,
-                                cipherID: selectedID
-                            )
+                            do {
+                                try await appState.vaultListModel.toggleFavorite(
+                                    accountID: account.id,
+                                    cipherID: selectedID
+                                )
+                                await appState.refreshRecentActiveSummaries(accountID: account.id)
+                            } catch {
+                                appState.showResultToast(error.localizedDescription)
+                            }
                         }
                     },
                     onSaveInPlace: { updatedCipher in
@@ -1860,16 +1933,23 @@ private struct MacVaultDetailColumnView: View {
                             cipher: updatedCipher
                         )
                         await appState.vaultListModel.load(accountID: account.id)
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                     },
                     onRestore: {
                         Task {
-                            try? await appState.vaultListModel.restoreCipher(
-                                accountID: account.id,
-                                cipherID: selectedID
-                            )
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
-                            appState.itemDetailModel.clear()
-                            appState.showResultToast(macRestoreToastMessage(appState: appState, for: selectedSummary))
+                            do {
+                                try await appState.vaultListModel.restoreCipher(
+                                    accountID: account.id,
+                                    cipherID: selectedID
+                                )
+                                await appState.refreshRecentActiveSummaries(accountID: account.id)
+                                if appState.itemDetailModel.cipherID == selectedID {
+                                    appState.itemDetailModel.clear()
+                                }
+                                appState.showResultToast(macRestoreToastMessage(appState: appState, for: selectedSummary))
+                            } catch {
+                                appState.showResultToast(error.localizedDescription)
+                            }
                         }
                     },
                     onDeletePermanently: {
@@ -2332,6 +2412,7 @@ private struct MacMenuBarPopoverView: View {
     let appState: MacAppState
 
     private struct CachedMenuBarTOTP {
+        let period: Int
         let step: Int
         let code: String
     }
@@ -2663,8 +2744,9 @@ private struct MacMenuBarPopoverView: View {
                 if summary.hasTOTP {
                     // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7)
                     let isCopied = copiedKey == "\(summary.id)-c"
-                    let currentStep = Int(Date().timeIntervalSince1970) / 30
                     let cachedTOTP = liveTOTPCodes[summary.id]
+                    let effectivePeriod = max(1, cachedTOTP?.period ?? 30)
+                    let currentStep = Int(Date().timeIntervalSince1970) / effectivePeriod
                     let formattedLiveCode = (cachedTOTP?.step == currentStep ? cachedTOTP?.code : nil)
                         .map(formatSixDigitCode)
                     Button {
@@ -2690,11 +2772,14 @@ private struct MacMenuBarPopoverView: View {
                     .help("Copy Verification Code")
                     .accessibilityLabel("Copy Verification Code")
                     .accessibilityValue(formattedLiveCode.map(Text.init) ?? Text("Code"))
-                    .task(id: "\(summary.id)-\(currentStep)") {
-                        guard liveTOTPCodes[summary.id]?.step != currentStep else { return }
+                    .task(id: "\(summary.id)-\(effectivePeriod)-\(currentStep)") {
+                        if let cached = liveTOTPCodes[summary.id],
+                           cached.step == Int(Date().timeIntervalSince1970) / max(1, cached.period) {
+                            return
+                        }
                         try? await Task.sleep(for: .milliseconds(150))
                         guard !Task.isCancelled else { return }
-                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id, step: currentStep)
+                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
                     }
                 }
             }
@@ -2753,7 +2838,7 @@ private struct MacMenuBarPopoverView: View {
         }
     }
 
-    private func loadLiveTOTP(accountID: String, cipherID: String, step: Int) async {
+    private func loadLiveTOTP(accountID: String, cipherID: String) async {
         let now = Date()
         if let snapshot = try? await appState.core.totpCode(
             accountID: accountID,
@@ -2761,8 +2846,8 @@ private struct MacMenuBarPopoverView: View {
             at: now
         ) {
             let period = max(1, snapshot.period)
-            let resolvedStep = period == 30 ? step : (Int(now.timeIntervalSince1970) / period)
-            liveTOTPCodes[cipherID] = CachedMenuBarTOTP(step: resolvedStep, code: snapshot.code)
+            let resolvedStep = Int(now.timeIntervalSince1970) / period
+            liveTOTPCodes[cipherID] = CachedMenuBarTOTP(period: period, step: resolvedStep, code: snapshot.code)
         }
     }
 

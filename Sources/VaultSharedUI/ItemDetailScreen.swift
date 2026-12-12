@@ -156,6 +156,7 @@ public struct ItemDetailScreen: View {
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else {
                     detailScrollView(for: cipher)
+                        .environment(\.vaultDetailResetToken, cipher.id ?? cipherID)
                         .transition(.opacity)
                 }
             } else if let error = viewModel.errorMessage {
@@ -2077,15 +2078,23 @@ public struct ItemDetailScreen: View {
 
         isSavingInPlace = true
         inPlaceError = nil
+        let targetAccountID = accountID
+        let targetCipherID = original.id ?? cipherID
         Task {
             defer { isSavingInPlace = false }
             do {
                 try await onSaveInPlace(updated)
-                await viewModel.load(accountID: accountID, cipherID: cipherID)
+                guard accountID == targetAccountID, cipherID == targetCipherID else {
+                    return
+                }
+                await viewModel.load(accountID: targetAccountID, cipherID: targetCipherID)
                 withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
                     isEditingInPlace = false
                 }
             } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else {
+                    return
+                }
                 inPlaceError = error.localizedDescription
             }
         }

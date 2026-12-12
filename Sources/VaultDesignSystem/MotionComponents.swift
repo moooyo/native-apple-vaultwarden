@@ -473,7 +473,7 @@ public struct LargeTypePasswordPopover: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: 440, maxHeight: 240)
+                .frame(width: 420, height: 220)
             } else {
                 VaultFlowLayout(horizontalSpacing: 12, verticalSpacing: 10) {
                     ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
