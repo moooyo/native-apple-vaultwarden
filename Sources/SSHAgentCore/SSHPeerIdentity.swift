@@ -133,8 +133,11 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                 &guestCode
             )
             if copyStatus == errSecSuccess, let guestCode {
-                // Only treat the peer as trusted code-signed if its signature is valid
-                // and NOT ad-hoc signed (ad-hoc binaries can claim arbitrary identifiers).
+                // Only treat the peer as trusted code-signed if its signature is valid,
+                // NOT ad-hoc signed, and anchored to Apple's trust root:
+                // - Binaries with a Team ID must satisfy `anchor apple generic`.
+                // - Platform binaries without a Team ID must satisfy `anchor apple` so a
+                //   self-signed binary cannot spoof `platform:<signingID>` and hijack approvals.
                 let validStatus = SecCodeCheckValidity(guestCode, SecCSFlags(), nil)
                 var staticCode: SecStaticCode?
                 let staticStatus = SecCodeCopyStaticCode(guestCode, SecCSFlags(), &staticCode)
@@ -151,12 +154,24 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                     if infoStatus == errSecSuccess, let info = infoCF as? [String: Any] {
                         let rawFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
                         let isAdHoc = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
-                        if !isAdHoc {
-                            let identifier = info[kSecCodeInfoIdentifier as String] as? String
-                            let team = info[kSecCodeInfoTeamIdentifier as String] as? String
-                            if let identifier, !identifier.isEmpty {
+                        if !isAdHoc,
+                           let identifier = info[kSecCodeInfoIdentifier as String] as? String,
+                           !identifier.isEmpty {
+                            let rawTeam = info[kSecCodeInfoTeamIdentifier as String] as? String
+                            let resolvedTeam = (rawTeam?.isEmpty == false) ? rawTeam : nil
+                            let requirementString = resolvedTeam != nil
+                                ? "anchor apple generic"
+                                : "anchor apple"
+                            var anchorRequirement: SecRequirement?
+                            if SecRequirementCreateWithString(
+                                requirementString as CFString,
+                                SecCSFlags(),
+                                &anchorRequirement
+                            ) == errSecSuccess,
+                               let anchorRequirement,
+                               SecCodeCheckValidity(guestCode, SecCSFlags(), anchorRequirement) == errSecSuccess {
                                 signingID = identifier
-                                teamID = (team?.isEmpty == false) ? team : nil
+                                teamID = resolvedTeam
                                 isCodeSigned = true
                             }
                         }

@@ -153,6 +153,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 let algorithms = request.supportedAlgorithms.compactMap {
                     COSEAlgorithm(rawValue: $0.rawValue)
                 }
+                if !request.supportedAlgorithms.isEmpty && algorithms.isEmpty {
+                    throw VaultReaderError.unsupportedAlgorithm
+                }
                 let excluded = (request.excludedCredentials ?? []).map(\.credentialID)
 
                 let output = try await reader.registerPasskey(
@@ -238,11 +241,24 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     list = try await reader.candidates(forDomain: currentDomain, kind: currentKindFilter)
                 } else {
                     let allMatches = try await reader.searchCandidates(query: trimmed, limit: 100)
+                    let activeRequestedRPID = activePasskeyRPID()
                     if let currentKindFilter {
-                        list = allMatches.filter { $0.kind == currentKindFilter }
-                    } else if currentPasskeyRequest == nil && currentPasskeyRequestParameters == nil {
+                        list = allMatches.filter { candidate in
+                            guard candidate.kind == currentKindFilter else { return false }
+                            if candidate.kind == .passkey, let requestedRPID = activeRequestedRPID {
+                                return Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: requestedRPID)
+                            }
+                            return true
+                        }
+                    } else if activeRequestedRPID == nil {
                         // In credential-list mode without a passkey assertion request, only password/TOTP logins can be returned (§5.12).
                         list = allMatches.filter { $0.kind != .passkey }
+                    } else if let requestedRPID = activeRequestedRPID {
+                        // Never allow manual search to surface cross-RP passkeys for a passkey assertion request.
+                        list = allMatches.filter { candidate in
+                            candidate.kind != .passkey
+                                || Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: requestedRPID)
+                        }
                     } else {
                         list = allMatches
                     }
@@ -281,16 +297,21 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
                 case .passkey:
                     let clientDataHash: Data
-                    let relyingParty: String
+                    let requestedRPID: String
                     if let passkeyReq = currentPasskeyRequest {
                         clientDataHash = passkeyReq.clientDataHash
-                        relyingParty = candidate.rpID ?? currentDomain
+                        requestedRPID = (passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
+                            ?? currentDomain
                     } else if let passkeyParams = currentPasskeyRequestParameters {
                         clientDataHash = passkeyParams.clientDataHash
-                        relyingParty = candidate.rpID ?? passkeyParams.relyingPartyIdentifier
+                        requestedRPID = passkeyParams.relyingPartyIdentifier
                     } else {
                         throw VaultReaderError.invalidCredentialMaterial
                     }
+                    guard Self.isPasskeyRPID(candidate.rpID, validForRequestedRPID: requestedRPID) else {
+                        throw VaultReaderError.invalidCredentialMaterial
+                    }
+                    let relyingParty = candidate.rpID ?? requestedRPID
                     presentPicker(
                         candidates: currentCandidates,
                         status: String(localized: "Signing in with passkey…"),
@@ -400,6 +421,28 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             domain: ASExtensionErrorDomain,
             code: code.rawValue
         ))
+    }
+
+    private func activePasskeyRPID() -> String? {
+        if let passkeyReq = currentPasskeyRequest {
+            let rp = (passkeyReq.credentialIdentity as? ASPasskeyCredentialIdentity)?.relyingPartyIdentifier
+                ?? currentDomain
+            return rp.isEmpty ? nil : rp
+        }
+        if let passkeyParams = currentPasskeyRequestParameters {
+            return passkeyParams.relyingPartyIdentifier.isEmpty ? nil : passkeyParams.relyingPartyIdentifier
+        }
+        return nil
+    }
+
+    private static func isPasskeyRPID(_ candidateRPID: String?, validForRequestedRPID requestedRPID: String) -> Bool {
+        let req = requestedRPID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !req.isEmpty else { return false }
+        guard let rawCandidate = candidateRPID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawCandidate.isEmpty else {
+            return false
+        }
+        return req == rawCandidate || req.hasSuffix("." + rawCandidate)
     }
 
     private static func shouldCopyTOTPOnFill() -> Bool {

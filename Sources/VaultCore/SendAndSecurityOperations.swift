@@ -644,7 +644,8 @@ extension VaultContainer {
         let compatPath = useBitwardenCompatPath ? configuration.sshAgentCompatSocketPath : nil
         let agentConfig = SSHAgentConfiguration(
             socketPath: configuration.sshAgentSocketPath,
-            compatibilitySymlinkPath: compatPath
+            compatibilitySymlinkPath: compatPath,
+            knownHosts: SSHKnownHosts.load()
         )
         let server = SSHAgentServer(
             configuration: agentConfig,
@@ -713,7 +714,8 @@ extension VaultContainer {
                       organizationID: row.organizationID,
                       cipherKey: itemKey
                   ),
-                  !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                  !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (try? SSHKeyEncoding.parseAuthorizedPublicKey(publicKey)) != nil else {
                 continue
             }
 

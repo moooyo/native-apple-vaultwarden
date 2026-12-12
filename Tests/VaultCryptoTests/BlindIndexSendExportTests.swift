@@ -60,6 +60,14 @@ struct BlindIndexSendExportTests {
                 == NormalizedDomain(host: "bucket.s3.amazonaws.com", registrableDomain: "bucket.s3.amazonaws.com")
         )
         #expect(
+            BlindIndex.normalizeDomain("https://s3.amazonaws.com")
+                == NormalizedDomain(host: "s3.amazonaws.com", registrableDomain: "s3.amazonaws.com")
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://tenant-a.firebaseapp.com/login")
+                == NormalizedDomain(host: "tenant-a.firebaseapp.com", registrableDomain: "tenant-a.firebaseapp.com")
+        )
+        #expect(
             BlindIndex.normalizeDomain("localhost:8080")
                 == NormalizedDomain(host: "localhost", registrableDomain: "localhost")
         )
@@ -73,6 +81,9 @@ struct BlindIndexSendExportTests {
         )
         #expect(BlindIndex.normalizeDomain("") == nil)
         #expect(BlindIndex.normalizeDomain("mailto:user@example.com") == nil)
+        #expect(BlindIndex.normalizeDomain("androidapp://com.google.android.gm") == nil)
+        #expect(BlindIndex.normalizeDomain("iosapp://com.mybank.app") == nil)
+        #expect(BlindIndex.normalizeDomain("ssh://git.example.com") == nil)
 
         // RP ID normalization
         #expect(BlindIndex.normalizeRPID("  Accounts.Example.COM. ") == "accounts.example.com")

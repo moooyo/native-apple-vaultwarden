@@ -115,10 +115,13 @@ public enum BlindIndex {
         "com.pl", "net.pl", "org.pl", "gov.pl",
         "com.es", "nom.es", "org.es", "gob.es", "edu.es",
         "com.sa", "net.sa", "org.sa", "gov.sa", "edu.sa",
-        // Common hosted public suffixes
+        // Common hosted multi-tenant public suffixes
         "github.io", "gitlab.io", "pages.dev", "workers.dev",
         "vercel.app", "netlify.app", "herokuapp.com", "appspot.com",
         "cloudfront.net", "s3.amazonaws.com", "azurewebsites.net",
+        "firebaseapp.com", "web.app", "fly.dev", "onrender.com",
+        "blogspot.com", "r2.dev", "supabase.co", "myshopify.com",
+        "pythonanywhere.com",
     ]
 
     /// Extracts a normalized lowercase host and registrable domain (eTLD+1) from a URL or hostname.
@@ -143,6 +146,9 @@ public enum BlindIndex {
             let lastTwo = labels.suffix(2).joined(separator: ".")
             if labels.count >= 4, multiLabelPublicSuffixes.contains(lastThree) {
                 registrable = labels.suffix(4).joined(separator: ".")
+            } else if labels.count == 3, multiLabelPublicSuffixes.contains(lastThree) {
+                // Exact 3-label public suffix (e.g. `s3.amazonaws.com`): do not collapse to `amazonaws.com`.
+                registrable = host
             } else if multiLabelPublicSuffixes.contains(lastTwo) {
                 registrable = labels.suffix(3).joined(separator: ".")
             } else {
@@ -197,6 +203,13 @@ public enum BlindIndex {
     private static func extractNormalizedHost(from input: String) -> String? {
         let withScheme: String
         if input.contains("://") {
+            // Only treat HTTP/HTTPS URIs as web domains; reject mobile app schemes
+            // (`androidapp://`, `iosapp://`) and non-web schemes (`ssh://`, `file://`, etc.).
+            guard let schemeEnd = input.range(of: "://") else { return nil }
+            let scheme = input[..<schemeEnd.lowerBound].lowercased()
+            guard scheme == "http" || scheme == "https" else {
+                return nil
+            }
             withScheme = input
         } else {
             // Reject non-hierarchical schemes like mailto:, tel:, javascript:, data:

@@ -302,13 +302,24 @@ public actor VaultReader {
         }
 
         // 2. O(1) blind-indexed passkey discovery + un-drained handoff merge.
+        // Walk all intermediate parent domains up to the registrable domain (eTLD+1)
+        // so 4+ label origins like `login.corp.example.com` match `corp.example.com`.
         if wantPasskey, let normalizedRPID = BlindIndex.normalizeRPID(domain) {
             var queriedRPIDs = [normalizedRPID]
             if let normalizedDomain = BlindIndex.normalizeDomain(normalizedRPID),
                normalizedDomain.registrableDomain != normalizedRPID,
-               normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain),
-               let parentRPID = BlindIndex.normalizeRPID(normalizedDomain.registrableDomain) {
-                queriedRPIDs.append(parentRPID)
+               normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain) {
+                var current = normalizedRPID
+                while let dotIndex = current.firstIndex(of: ".") {
+                    let parent = String(current[current.index(after: dotIndex)...])
+                    if let parentRPID = BlindIndex.normalizeRPID(parent) {
+                        queriedRPIDs.append(parentRPID)
+                    }
+                    if parent == normalizedDomain.registrableDomain {
+                        break
+                    }
+                    current = parent
+                }
             }
             let queriedRPIDSet = Set(queriedRPIDs)
 
@@ -835,9 +846,10 @@ public actor VaultReader {
                 guard let rawUserHandle = passkey.userHandle,
                       let userHandle = Self.decodeBinaryField(rawUserHandle),
                       let rawKeyValue = passkey.keyValue,
-                      let keyDER = Self.decodeBinaryField(rawKeyValue) else {
+                      var keyDER = Self.decodeBinaryField(rawKeyValue) else {
                     throw VaultReaderError.invalidCredentialMaterial
                 }
+                defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
                 let storedSignCount = Self.parseSignCount(passkey.counter)
                 return try Self.signPasskeyAssertion(
@@ -886,9 +898,10 @@ public actor VaultReader {
                 }
             }
 
-            guard let keyDER = staged.pkcs8PrivateKeyDER else {
+            guard var keyDER = staged.pkcs8PrivateKeyDER else {
                 throw VaultReaderError.invalidCredentialMaterial
             }
+            defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
             return try Self.signPasskeyAssertion(
                 rpID: normalizedRPID,
@@ -1764,12 +1777,19 @@ public actor VaultReader {
 
             case .host:
                 guard let norm = entry.normalized, norm.host == queryNormalized.host else { continue }
+                if let entryPort = Self.effectivePort(of: entry.rawURI),
+                   let queryPort = Self.effectivePort(of: queryRaw),
+                   entryPort != queryPort {
+                    continue
+                }
                 return URIMatchResult(host: norm.host, isExactHost: true)
 
             case .startsWith:
                 if queryRaw.contains("://") {
-                    if queryRaw.hasPrefix(entry.rawURI), let norm = entry.normalized {
-                        return URIMatchResult(host: norm.host, isExactHost: norm.host == queryNormalized.host)
+                    if let norm = entry.normalized,
+                       norm.host == queryNormalized.host,
+                       Self.matchesPrefixWithBoundary(queryRaw, prefix: entry.rawURI) {
+                        return URIMatchResult(host: norm.host, isExactHost: true)
                     }
                 } else if let norm = entry.normalized, norm.host == queryNormalized.host {
                     return URIMatchResult(host: norm.host, isExactHost: true)
@@ -1796,6 +1816,30 @@ public actor VaultReader {
         }
 
         return registrableMatch
+    }
+
+    private static func effectivePort(of rawURI: String) -> Int? {
+        let candidate = rawURI.contains("://") ? rawURI : "https://\(rawURI)"
+        guard let components = URLComponents(string: candidate) else { return nil }
+        if let port = components.port {
+            return port
+        }
+        guard rawURI.contains("://") else { return nil }
+        switch components.scheme?.lowercased() {
+        case "http": return 80
+        case "https": return 443
+        default: return nil
+        }
+    }
+
+    private static func matchesPrefixWithBoundary(_ query: String, prefix: String) -> Bool {
+        guard !prefix.isEmpty, query.hasPrefix(prefix) else { return false }
+        if query.count == prefix.count || prefix.hasSuffix("/") {
+            return true
+        }
+        let nextIndex = query.index(query.startIndex, offsetBy: prefix.count)
+        let nextChar = query[nextIndex]
+        return nextChar == "/" || nextChar == "?" || nextChar == "#"
     }
 
     private static func liveLoginMatchesRecord(

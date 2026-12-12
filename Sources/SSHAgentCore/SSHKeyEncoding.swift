@@ -576,7 +576,7 @@ struct PEMDocument: ~Copyable {
         for i in (startLine + 1)..<lines.count {
             let trimmed = trimASCIIWhitespace(lines[i])
             if trimmed.isEmpty { continue }
-            if trimmed == expectedEndMarker {
+            if trimmed.elementsEqual(expectedEndMarker) {
                 endIndex = i
                 break
             }
@@ -633,19 +633,19 @@ struct PEMDocument: ~Copyable {
         return result
     }
 
-    private static func trimASCIIWhitespace(_ slice: ArraySlice<UInt8>) -> [UInt8] {
+    private static func trimASCIIWhitespace(_ slice: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
         var start = slice.startIndex
         var end = slice.endIndex
         while start < end, isASCIIWhitespace(slice[start]) { start += 1 }
         while end > start, isASCIIWhitespace(slice[end - 1]) { end -= 1 }
-        return Array(slice[start..<end])
+        return slice[start..<end]
     }
 
     private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
         byte == 0x20 || byte == 0x09 || byte == 0x0D || byte == 0x0A
     }
 
-    private static func extractPEMHeader(_ line: [UInt8], prefix: String, suffix: String) -> String? {
+    private static func extractPEMHeader(_ line: ArraySlice<UInt8>, prefix: String, suffix: String) -> String? {
         let prefixBytes = Array(prefix.utf8)
         let suffixBytes = Array(suffix.utf8)
         guard line.count > prefixBytes.count + suffixBytes.count,
@@ -653,17 +653,19 @@ struct PEMDocument: ~Copyable {
               line.suffix(suffixBytes.count).elementsEqual(suffixBytes) else {
             return nil
         }
-        let middle = line[prefixBytes.count..<(line.count - suffixBytes.count)]
+        let middle = line.dropFirst(prefixBytes.count).dropLast(suffixBytes.count)
         return String(bytes: middle, encoding: .ascii)
     }
 
-    private static func hasCaseInsensitivePrefix(_ line: [UInt8], _ lowercasePrefix: String) -> Bool {
+    private static func hasCaseInsensitivePrefix(_ line: ArraySlice<UInt8>, _ lowercasePrefix: String) -> Bool {
         let prefixBytes = Array(lowercasePrefix.utf8)
         guard line.count >= prefixBytes.count else { return false }
-        for i in 0..<prefixBytes.count {
-            let b = line[i]
+        var idx = line.startIndex
+        for expected in prefixBytes {
+            let b = line[idx]
             let lower = (b >= 65 && b <= 90) ? (b + 32) : b
-            if lower != prefixBytes[i] { return false }
+            if lower != expected { return false }
+            idx = line.index(after: idx)
         }
         return true
     }

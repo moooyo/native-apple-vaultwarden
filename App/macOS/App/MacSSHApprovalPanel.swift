@@ -69,12 +69,11 @@ final class MacSSHApprovalPresenter {
             return .denied
         }
 
-        let effectiveTimeout: TimeInterval
-        if request.remainingTimeoutSeconds > 0 {
-            effectiveTimeout = min(request.remainingTimeoutSeconds, Self.defaultTimeoutSeconds)
-        } else {
-            effectiveTimeout = Self.defaultTimeoutSeconds
+        guard request.remainingTimeoutSeconds > 0 else {
+            return .denied
         }
+
+        let effectiveTimeout = min(request.remainingTimeoutSeconds, Self.defaultTimeoutSeconds)
 
         let deadline = Date().addingTimeInterval(effectiveTimeout)
 

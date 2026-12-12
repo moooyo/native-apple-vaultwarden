@@ -11,18 +11,29 @@ public struct CredentialKey: Sendable {
         case rs256(RSAPrivateKeyBox)
     }
 
-    /// Thread-safe immutable wrapper around an in-memory RSA `SecKey` pair.
+    /// Thread-safe wrapper around an in-memory RSA `SecKey` pair that zeroes its PKCS#8 buffer on `deinit`.
     private final class RSAPrivateKeyBox: @unchecked Sendable {
         let privateKey: SecKey
         let publicKey: SecKey
-        let pkcs8Representation: Data
+        private var pkcs8Bytes: [UInt8]
         let coseKey: COSEKey
+
+        var pkcs8Representation: Data {
+            Data(pkcs8Bytes)
+        }
 
         init(privateKey: SecKey, publicKey: SecKey, pkcs8Representation: Data, coseKey: COSEKey) {
             self.privateKey = privateKey
             self.publicKey = publicKey
-            self.pkcs8Representation = pkcs8Representation
+            self.pkcs8Bytes = Array(pkcs8Representation)
             self.coseKey = coseKey
+        }
+
+        deinit {
+            pkcs8Bytes.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress, buf.count > 0 else { return }
+                _ = memset_s(base, buf.count, 0, buf.count)
+            }
         }
     }
 
