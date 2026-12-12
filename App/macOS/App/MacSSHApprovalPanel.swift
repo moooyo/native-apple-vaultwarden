@@ -353,8 +353,8 @@ private struct SSHApprovalPanelView: View {
                 }
                 .padding(.top, 16)
 
-                // Passive Touch ID indicator (40pt) + shared status / password slot
-                VStack(spacing: 6) {
+                // Passive Touch ID indicator (64pt matches LAAuthenticationView .regular) + shared status / password slot
+                VStack(spacing: 8) {
                     touchIDIndicator
                         .onTapGesture {
                             if phase == .waiting || phase == .failed {
@@ -410,7 +410,7 @@ private struct SSHApprovalPanelView: View {
                     }
                     .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.2), value: passwordError)
                 }
-                .padding(.top, 20)
+                .padding(.top, 12)
 
                 Spacer(minLength: 0)
             }
@@ -587,12 +587,12 @@ private struct SSHApprovalPanelView: View {
             if showEmbeddedView, let ctx = embeddedTouchIDContext {
                 MacEmbeddedTouchIDView(context: ctx, controlSize: .regular)
                     .id(ObjectIdentifier(ctx))
-                    .frame(width: 44, height: 44)
+                    .frame(width: 64, height: 64)
                     .vaultShake(trigger: failCount)
                     .transition(.opacity)
             } else {
                 Image(systemName: "touchid")
-                    .font(.system(size: 36, weight: .light))
+                    .font(.system(size: 42, weight: .light))
                     .foregroundStyle(Color.pink)
                     .opacity((phase == .verifying || phase == .approved) ? 0 : 1)
                     .scaleEffect((phase == .verifying || phase == .approved) && !reduceMotion ? 0.86 : 1)
@@ -607,12 +607,12 @@ private struct SSHApprovalPanelView: View {
 
             if phase == .approved {
                 Image(systemName: "checkmark.circle")
-                    .font(.system(size: 36, weight: .light))
+                    .font(.system(size: 42, weight: .light))
                     .foregroundStyle(Color.accentColor)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
             }
         }
-        .frame(width: 44, height: 44)
+        .frame(width: 64, height: 64)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: phase)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: showEmbeddedView)
         .accessibilityLabel(statusTitle)

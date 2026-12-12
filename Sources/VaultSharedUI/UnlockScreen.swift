@@ -540,9 +540,9 @@ public struct UnlockScreen: View {
             }
 
             GeometryReader { proxy in
-                // Keep hero top-aligned (~236pt on 800pt standard window per §7.2) so toggling
-                // biometrics or revealing the password field never shifts the icon or email.
-                let heroTopOffset = min(236, max(48, proxy.size.height * 0.295))
+                // Keep hero top-aligned gently above vertical midline on 800pt windows while
+                // leaving comfortable breathing room down to the 540pt minimum height (§7.2).
+                let heroTopOffset = min(210, max(40, (proxy.size.height - 340) * 0.45))
 
                 VStack(spacing: 0) {
                     Spacer()
@@ -569,7 +569,7 @@ public struct UnlockScreen: View {
                     VStack(spacing: 0) {
                         if viewModel.account.biometricEnabled {
                             macTouchIDGlyph(isWindowActive: isWindowActive)
-                                .padding(.top, 48)
+                                .padding(.top, 36)
                                 .opacity(isWindowActive ? 1.0 : 0.32)
                                 .saturation(isWindowActive ? 1.0 : 0.0)
                                 .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: isWindowActive)
@@ -619,7 +619,7 @@ public struct UnlockScreen: View {
                             }
                         }
                         .frame(width: 280, height: 40)
-                        .padding(.top, viewModel.account.biometricEnabled ? 10 : 36)
+                        .padding(.top, viewModel.account.biometricEnabled ? 14 : 36)
 
                         // Fixed 24pt reserved error row (zero layout shift per §9.6 #3)
                         Group {
@@ -627,11 +627,12 @@ public struct UnlockScreen: View {
                                 Text(error)
                                     .font(.system(size: 12))
                                     .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
                                     .transition(.opacity)
                             }
                         }
-                        .frame(height: 24)
+                        .frame(maxWidth: 320, minHeight: 24)
                         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: passwordErrorText)
                     }
 
@@ -687,9 +688,9 @@ public struct UnlockScreen: View {
 
         return ZStack {
             if showEmbeddedView, let ctx = embeddedTouchIDContext {
-                MacEmbeddedTouchIDView(context: ctx, controlSize: .large)
+                MacEmbeddedTouchIDView(context: ctx, controlSize: .regular)
                     .id(ObjectIdentifier(ctx))
-                    .frame(width: 60, height: 60)
+                    .frame(width: 64, height: 64)
                     .vaultShake(trigger: activeBiometricFailTrigger)
                     .transition(.opacity)
             } else {
@@ -714,7 +715,7 @@ public struct UnlockScreen: View {
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.7).combined(with: .opacity))
             }
         }
-        .frame(width: 60, height: 60)
+        .frame(width: 64, height: 64)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isDone)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: showEmbeddedView)
