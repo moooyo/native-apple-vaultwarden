@@ -32,6 +32,7 @@ enum MacSidebarDestination: Hashable {
     case codes
     case type(CipherType)
     case folder(String)
+    case unfiled
     case send
     case generator
     case audit
@@ -43,7 +44,7 @@ enum MacSidebarDestination: Hashable {
         switch self {
         case .codes, .send, .generator, .audit, .sync:
             return true
-        case .allItems, .favorites, .type, .folder, .archive, .trash:
+        case .allItems, .favorites, .type, .folder, .unfiled, .archive, .trash:
             return false
         }
     }
@@ -60,6 +61,8 @@ enum MacSidebarDestination: Hashable {
             return cipherType.macDisplayTitle
         case .folder:
             return "Folder"
+        case .unfiled:
+            return "Unfiled"
         case .send:
             return "Send"
         case .generator:
@@ -264,7 +267,9 @@ final class MacAppState {
 
     func unlockViewModel(for account: AccountInfo) -> UnlockViewModel {
         if let existing = cachedUnlockModel {
-            if existing.account.id != account.id || existing.account.biometricEnabled != account.biometricEnabled {
+            if existing.didUnlock
+                || existing.account.id != account.id
+                || existing.account.biometricEnabled != account.biometricEnabled {
                 existing.reset(for: account)
             } else {
                 existing.account = account
@@ -282,6 +287,7 @@ final class MacAppState {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
 
+        cachedUnlockModel = nil
         activeEditModel = nil
         transferSheetMode = nil
         isPresentingNewFolderAlert = false
@@ -340,6 +346,7 @@ final class MacAppState {
             vaultListModel.favoritesOnly = false
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
             await vaultListModel.load(accountID: accountID)
 
         case .favorites:
@@ -347,6 +354,7 @@ final class MacAppState {
             vaultListModel.favoritesOnly = true
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
             await vaultListModel.load(accountID: accountID)
 
         case .type(let cipherType):
@@ -354,6 +362,7 @@ final class MacAppState {
             vaultListModel.favoritesOnly = false
             vaultListModel.typeFilter = cipherType
             vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
             await vaultListModel.load(accountID: accountID)
 
         case .folder(let folderID):
@@ -361,6 +370,15 @@ final class MacAppState {
             vaultListModel.favoritesOnly = false
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = folderID
+            vaultListModel.unfiledOnly = false
+            await vaultListModel.load(accountID: accountID)
+
+        case .unfiled:
+            vaultListModel.scope = .active
+            vaultListModel.favoritesOnly = false
+            vaultListModel.typeFilter = nil
+            vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = true
             await vaultListModel.load(accountID: accountID)
 
         case .archive:
@@ -368,6 +386,7 @@ final class MacAppState {
             vaultListModel.favoritesOnly = false
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
             await vaultListModel.load(accountID: accountID)
 
         case .trash:
@@ -375,6 +394,7 @@ final class MacAppState {
             vaultListModel.favoritesOnly = false
             vaultListModel.typeFilter = nil
             vaultListModel.folderFilter = nil
+            vaultListModel.unfiledOnly = false
             await vaultListModel.load(accountID: accountID)
 
         case .codes:
@@ -666,11 +686,13 @@ private struct OpenVaultCommands: Commands {
 
             Divider()
 
+            let isTrashSelection = appState.sidebarSelection == .trash
+
             Button("Edit") {
                 appState.editCommandTrigger &+= 1
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
 
             Button("Item Info") {
                 appState.infoCommandTrigger &+= 1
@@ -698,17 +720,34 @@ private struct OpenVaultCommands: Commands {
             .keyboardShortcut("c", modifiers: [.option, .command])
             .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
 
+            Button("Generate & Copy Password") {
+                guard case .unlocked(let account) = appState.sessionModel.phase else { return }
+                appState.generatorModel.mode = .password
+                let generated = appState.generatorModel.generate()
+                guard !generated.isEmpty else { return }
+                appState.platformBridge.copySecret(
+                    generated,
+                    lifetime: appState.settingsModel.clipboardLifetime.timeInterval
+                )
+                appState.showResultToast(appState.localized("Copied generated password"))
+                Task {
+                    await appState.generatorModel.recordSecret(generated, accountID: account.id)
+                }
+            }
+            .keyboardShortcut("g", modifiers: [.option, .command])
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
             Divider()
 
             Button("Archive") {
                 appState.archiveSelectedItem()
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
 
             Button("Move to Trash", role: .destructive) {
                 appState.trashSelectedItem()
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
 
             Divider()
 
@@ -773,8 +812,23 @@ private struct MacRootSceneView: View {
                 .transition(.opacity)
 
             case .locked(let account):
+                // Full-bleed frosted skeleton stays stationary while only the foreground lock controls
+                // scale down (0.96) and fade on unlock (§3.5).
+                ZStack {
+                    VaultSkeletonBackdrop()
+                        .blur(radius: 12)
+                        .scaleEffect(reduceMotion ? 1.0 : 1.015)
+
+                    Color(nsColor: .windowBackgroundColor)
+                        .opacity(0.46)
+                        .ignoresSafeArea()
+                }
+                .zIndex(1)
+                .transition(.opacity)
+
                 UnlockScreen(
                     viewModel: appState.unlockViewModel(for: account),
+                    showsFrostedBackdrop: false,
                     onSignOut: {
                         Task {
                             await appState.sessionModel.signOut(accountID: account.id)
@@ -786,15 +840,30 @@ private struct MacRootSceneView: View {
                 .transition(VaultMotion.macLockOverlayTransition(reduceMotion: reduceMotion))
 
             case .unlocked(let account):
-                MacMainWorkspaceView(
-                    appState: appState,
-                    account: account,
-                    isFrostingForLock: isFrostingForLock,
-                    animateEntrance: animateWorkspaceEntrance
-                )
+                ZStack {
+                    MacMainWorkspaceView(
+                        appState: appState,
+                        account: account,
+                        isFrostingForLock: isFrostingForLock,
+                        animateEntrance: animateWorkspaceEntrance
+                    )
                     .id(workspaceRenderID)
-                    .zIndex(1)
-                    .transition(.opacity)
+
+                    if isFrostingForLock {
+                        // Swap to pure-shape frosted skeleton within 0.16s so cleared empty lists
+                        // are never visible during the lock transition (§3.5).
+                        ZStack {
+                            VaultSkeletonBackdrop()
+                                .blur(radius: 12)
+                            Color(nsColor: .windowBackgroundColor)
+                                .opacity(0.46)
+                                .ignoresSafeArea()
+                        }
+                        .transition(.opacity)
+                    }
+                }
+                .zIndex(1)
+                .transition(.opacity)
             }
         }
         .background(
@@ -839,12 +908,12 @@ private struct MacRootSceneView: View {
                     isFrostingForLock = false
                     displayedPhase = newPhase
                 } else {
-                    // Foreground lock: frost workspace blur 0 -> 12 (0.22s easeOut) before revealing skeleton + UnlockScreen (§3.5).
+                    // Foreground lock: frost workspace blur 0 -> 12 and swap to skeleton within 0.16s before fading in UnlockScreen (§3.5).
                     withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
                         isFrostingForLock = true
                     }
                     unlockDelayTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
+                        try? await Task.sleep(for: .milliseconds(160))
                         guard !Task.isCancelled else { return }
                         withAnimation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion)) {
                             displayedPhase = newPhase
@@ -878,6 +947,7 @@ private struct MacRootSceneView: View {
             Task {
                 await appState.vaultListModel.load(accountID: account.id)
                 await appState.refreshHiddenCounts(accountID: account.id)
+                await appState.refreshRecentActiveSummaries(accountID: account.id)
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
         }
@@ -907,7 +977,7 @@ private struct MacMainWorkspaceView: View {
             if isWorkspaceOnly {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 216, ideal: 244, max: 290)
+                        .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
@@ -928,7 +998,7 @@ private struct MacMainWorkspaceView: View {
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 216, ideal: 244, max: 290)
+                        .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
@@ -1265,6 +1335,12 @@ private struct MacMainWorkspaceView: View {
                             }
                         }
                 }
+
+                if appState.vaultListModel.unfiledCount > 0 {
+                    Label("Unfiled", systemImage: "tray")
+                        .badge(appState.vaultListModel.unfiledCount)
+                        .tag(MacSidebarDestination.unfiled)
+                }
             } header: {
                 HStack {
                     Text("Folders")
@@ -1457,7 +1533,8 @@ private struct MacMainWorkspaceView: View {
     private func trashSubtitle(for summary: CipherSummary) -> String? {
         guard summary.isTrashed else { return nil }
         let deletedLabel = appState.localized("Deleted")
-        let dateText = summary.revisionDate.formatted(.dateTime.month(.abbreviated).day())
+        let effectiveDate = summary.deletedDate ?? summary.revisionDate
+        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day())
         if let folderID = summary.folderID,
            let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
             let wasIn = appState.localized("Was in \(folderName)")
@@ -1971,6 +2048,16 @@ private struct MacSettingsSceneView: View {
                     Text(appState.platformBridge.supportsSystemAutoFill ? LocalizedStringKey("Enabled") : LocalizedStringKey("Local Build"))
                         .foregroundStyle(.secondary)
                 }
+
+                Button("Open System Settings…") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension"),
+                       NSWorkspace.shared.open(url) {
+                        return
+                    }
+                    if let fallback = URL(string: "x-apple.systempreferences:") {
+                        NSWorkspace.shared.open(fallback)
+                    }
+                }
             } footer: {
                 Text("Choose OpenVault in System Settings › General › AutoFill & Passwords.")
             }
@@ -2016,6 +2103,18 @@ private struct MacMenuBarPopoverView: View {
     @State private var selectedRowID: String?
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
+    @State private var liveTOTPCodes: [String: String] = [:]
+
+    private var statusPillTitle: LocalizedStringKey {
+        switch appState.sessionModel.phase {
+        case .unlocked:
+            return "Unlocked"
+        case .locked:
+            return "Locked"
+        case .signedOut, .loading:
+            return "Signed Out"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2029,7 +2128,7 @@ private struct MacMenuBarPopoverView: View {
                     Circle()
                         .fill(appState.sessionModel.phase.isUnlocked ? VaultTokens.Colors.strong : Color.secondary)
                         .frame(width: 6, height: 6)
-                    Text(appState.sessionModel.phase.isUnlocked ? LocalizedStringKey("Unlocked") : LocalizedStringKey("Locked"))
+                    Text(statusPillTitle)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -2093,6 +2192,7 @@ private struct MacMenuBarPopoverView: View {
             quickResults = []
             selectedRowID = nil
             copiedKey = nil
+            liveTOTPCodes = [:]
         }
     }
 
@@ -2235,7 +2335,12 @@ private struct MacMenuBarPopoverView: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if let subtitle = summary.subtitle, !subtitle.isEmpty {
+                        if summary.type == .secureNote {
+                            Text("Secure Note")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let subtitle = summary.subtitle, !subtitle.isEmpty {
                             Text(subtitle)
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
@@ -2288,16 +2393,29 @@ private struct MacMenuBarPopoverView: View {
                 if summary.hasTOTP {
                     // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7)
                     let isCopied = copiedKey == "\(summary.id)-c"
+                    let formattedLiveCode = liveTOTPCodes[summary.id].map(formatSixDigitCode)
                     Button {
                         copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
                     } label: {
-                        Text(isCopied ? LocalizedStringKey("Copied") : LocalizedStringKey("Code"))
-                            .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
-                            .frame(width: 68, height: 30)
-                            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        Group {
+                            if isCopied {
+                                Text("Copied")
+                            } else if let formattedLiveCode {
+                                Text(formattedLiveCode)
+                            } else {
+                                Text("Code")
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+                        .monospacedDigit()
+                        .frame(width: 68, height: 30)
+                        .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .help("Copy Verification Code")
+                    .task(id: "\(summary.id)-\(Int(Date().timeIntervalSince1970) / 30)") {
+                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
+                    }
                 }
             }
         }
@@ -2353,6 +2471,22 @@ private struct MacMenuBarPopoverView: View {
                 flashCopied(key)
             }
         }
+    }
+
+    private func loadLiveTOTP(accountID: String, cipherID: String) async {
+        if let snapshot = try? await appState.core.totpCode(
+            accountID: accountID,
+            cipherID: cipherID,
+            at: Date()
+        ) {
+            liveTOTPCodes[cipherID] = snapshot.code
+        }
+    }
+
+    private func formatSixDigitCode(_ raw: String) -> String {
+        guard raw.count == 6 else { return raw }
+        let idx = raw.index(raw.startIndex, offsetBy: 3)
+        return "\(raw[..<idx]) \(raw[idx...])"
     }
 
     private func copyTOTP(accountID: String, cipherID: String, key: String) {

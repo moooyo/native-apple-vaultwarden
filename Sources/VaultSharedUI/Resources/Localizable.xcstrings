@@ -8370,6 +8370,38 @@
           }
         }
       }
+    },
+    "Incorrect master password": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incorrect master password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主密码不正确"
+          }
+        }
+      }
+    },
+    "Enter the 6-digit code from your authenticator app or email to finish signing in.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the 6-digit code from your authenticator app or email to finish signing in."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入验证器应用或邮件中的 6 位验证码以完成登录。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -263,6 +263,11 @@ public struct TransferScreen: View {
             ) {
                 Text("Master Password", bundle: .module)
             }
+            .onSubmit {
+                if canExport(viewModel: viewModel) {
+                    runExport()
+                }
+            }
 
             ProminentActionButton(
                 "Export Vault",

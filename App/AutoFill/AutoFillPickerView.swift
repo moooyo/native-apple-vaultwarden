@@ -7,16 +7,46 @@ import VaultReader
 /// - Shows OpenVault brand mark + requesting domain header + Close control.
 /// - "Search Other Credentials" expands an inline auto-focused search field inside the sheet
 ///   (up to 4 filtered results, Esc clears then exits search, never jumps into the main app).
+enum AutoFillStatusKind: Equatable {
+    case busy
+    case info
+    case success
+}
+
 struct AutoFillPickerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let requestingDomain: String
     let candidates: [CredentialCandidate]
     let statusMessage: String?
+    let statusKind: AutoFillStatusKind
+    let activeSearchQuery: String
     let onSearch: (String) -> Void
     let onSelect: (CredentialCandidate) -> Void
     let onCancel: () -> Void
+
+    init(
+        requestingDomain: String,
+        candidates: [CredentialCandidate],
+        statusMessage: String?,
+        statusKind: AutoFillStatusKind = .info,
+        activeSearchQuery: String = "",
+        onSearch: @escaping (String) -> Void,
+        onSelect: @escaping (CredentialCandidate) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.requestingDomain = requestingDomain
+        self.candidates = candidates
+        self.statusMessage = statusMessage
+        self.statusKind = statusKind
+        self.activeSearchQuery = activeSearchQuery
+        self.onSearch = onSearch
+        self.onSelect = onSelect
+        self.onCancel = onCancel
+    }
 
     @State private var isSearchingOther = false
     @State private var searchText = ""
@@ -24,7 +54,13 @@ struct AutoFillPickerView: View {
 
     private var displayedCandidates: [CredentialCandidate] {
         if isSearchingOther {
-            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return []
+            }
+            // Wait until the controller delivers results for the current query so stale
+            // domain-matched credentials never flash during inline search.
+            if activeSearchQuery != trimmed {
                 return []
             }
             return Array(candidates.prefix(4))
@@ -56,15 +92,16 @@ struct AutoFillPickerView: View {
                 }
 
                 if let statusMessage, !statusMessage.isEmpty {
-                    let isSuccess = statusMessage.hasPrefix("Signed in")
+                    let isSuccess = statusKind == .success
                     HStack(spacing: VaultTokens.Spacing.sm) {
-                        if isSuccess {
+                        switch statusKind {
+                        case .success:
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(VaultTokens.Colors.strong)
-                        } else if statusMessage.hasSuffix("…") {
+                        case .busy:
                             ProgressView()
                                 .controlSize(.small)
-                        } else {
+                        case .info:
                             Image(systemName: "info.circle")
                                 .foregroundStyle(.secondary)
                         }
@@ -235,7 +272,8 @@ struct AutoFillPickerView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 38)
+            .padding(.vertical, 8)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             .background(VaultTokens.Colors.subtleFill, in: Capsule())
 
             Button("Cancel") {
@@ -243,8 +281,24 @@ struct AutoFillPickerView: View {
             }
             .font(VaultTokens.Typography.subheadline.weight(.medium))
             .padding(.horizontal, 14)
-            .frame(height: 36)
-            .glassEffect(.regular.interactive(), in: Capsule())
+            .padding(.vertical, 8)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .background {
+                if reduceTransparency || contrast == .increased {
+                    Capsule()
+                        .fill(VaultTokens.Colors.cardBackground)
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    contrast == .increased
+                                        ? VaultTokens.Colors.highContrastBorder
+                                        : VaultTokens.Colors.separator,
+                                    lineWidth: contrast == .increased ? 1 : 0.5
+                                )
+                        }
+                }
+            }
+            .modifier(AutoFillConditionalGlassCapsuleModifier(enabled: !reduceTransparency && contrast != .increased))
         }
     }
 
@@ -349,3 +403,16 @@ struct AutoFillPickerView: View {
         }
     }
 }
+
+private struct AutoFillConditionalGlassCapsuleModifier: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+        }
+    }
+}
+

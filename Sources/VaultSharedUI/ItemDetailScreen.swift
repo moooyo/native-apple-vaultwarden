@@ -16,6 +16,9 @@ public struct ItemDetailScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @Environment(\.locale) private var locale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -256,20 +259,27 @@ public struct ItemDetailScreen: View {
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
+                    let isSaveEnabled = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSavingInPlace
+                    let onAccent = VaultTokens.Colors.onAccentForeground(
+                        colorScheme: colorScheme,
+                        contrast: contrast
+                    )
                     Button {
                         saveInPlaceEdit(original: cipher)
                     } label: {
                         if isSavingInPlace {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(onAccent)
                         } else {
                             Text("Save", bundle: .module)
                                 .fontWeight(.semibold)
+                                .foregroundStyle(isSaveEnabled ? onAccent : Color.secondary)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("s", modifiers: .command)
-                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingInPlace)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isSaveEnabled)
                 }
             } else {
                 #if os(macOS)
@@ -369,7 +379,7 @@ public struct ItemDetailScreen: View {
                                     platformBridge.copyPlaintext(firstURL)
                                     recordUse()
                                     urlCopyTrigger &+= 1
-                                    showToast(VaultSharedStrings.localized("Copied URL"))
+                                    showToast(VaultSharedStrings.localized("Copied URL", locale: locale))
                                 } label: {
                                     Label {
                                         Text("Copy Website", bundle: .module)
@@ -493,8 +503,13 @@ public struct ItemDetailScreen: View {
                 .controlSize(.small)
             }
             if let onRestore {
+                let onAccent = VaultTokens.Colors.onAccentForeground(
+                    colorScheme: colorScheme,
+                    contrast: contrast
+                )
                 Button(action: onRestore) {
                     Text("Restore", bundle: .module)
+                        .foregroundStyle(onAccent)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -864,28 +879,57 @@ public struct ItemDetailScreen: View {
     // MARK: - Card Section
 
     private func cardSection(card: PlaintextCard) -> some View {
-        ConcentricRectangleCard {
+        let holder = card.cardholderName?.isEmpty == false ? card.cardholderName : nil
+        let brand = card.brand?.isEmpty == false ? card.brand : nil
+        let number = card.number?.isEmpty == false ? card.number : nil
+        let expiration = [card.expMonth, card.expYear]
+            .compactMap { $0?.isEmpty == false ? $0 : nil }
+            .joined(separator: " / ")
+        let hasExpiration = !expiration.isEmpty
+        let code = card.code?.isEmpty == false ? card.code : nil
+
+        let hasAfterHolder = brand != nil || number != nil || hasExpiration || code != nil
+        let hasAfterBrand = number != nil || hasExpiration || code != nil
+        let hasAfterNumber = hasExpiration || code != nil
+
+        return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                if let holder = card.cardholderName, !holder.isEmpty {
+                if let holder {
                     CopyableFieldRow(
                         label: Text("Cardholder Name", bundle: .module),
                         value: holder,
                         onCopy: { copySecret(holder) }
                     )
-                    Divider()
+                    if hasAfterHolder { Divider() }
                 }
 
-                if let brand = card.brand, !brand.isEmpty {
+                if let brand {
+                    #if os(macOS)
+                    HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+                        Text("Brand", bundle: .module)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 88, alignment: .leading)
+                        Text(brand)
+                            .font(VaultTokens.Typography.body)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 38)
+                    #else
                     LabeledContent {
                         Text(brand)
                     } label: {
                         Text("Brand", bundle: .module)
                             .foregroundStyle(.secondary)
                     }
-                    Divider()
+                    #endif
+                    if hasAfterBrand { Divider() }
                 }
 
-                if let number = card.number, !number.isEmpty {
+                if let number {
                     let isRevealed = viewModel.isRevealed(.cardNumber)
                     let displayed = viewModel.revealedValues[.cardNumber] ?? number
                     CopyableFieldRow(
@@ -896,23 +940,20 @@ public struct ItemDetailScreen: View {
                         onCopy: { copySecret(displayed) },
                         onToggleReveal: { toggleReveal(.cardNumber) }
                     )
-                    Divider()
+                    if hasAfterNumber { Divider() }
                 }
 
-                let expiration = [card.expMonth, card.expYear]
-                    .compactMap { $0?.isEmpty == false ? $0 : nil }
-                    .joined(separator: " / ")
-                if !expiration.isEmpty {
+                if hasExpiration {
                     CopyableFieldRow(
                         label: Text("Expiration", bundle: .module),
                         value: expiration,
                         monospaced: true,
                         onCopy: { copySecret(expiration) }
                     )
+                    if code != nil { Divider() }
                 }
 
-                if let code = card.code, !code.isEmpty {
-                    Divider()
+                if let code {
                     let isRevealed = viewModel.isRevealed(.cardCode)
                     let displayed = viewModel.revealedValues[.cardCode] ?? code
                     CopyableFieldRow(
@@ -1260,16 +1301,18 @@ public struct ItemDetailScreen: View {
         }
         .font(VaultTokens.Typography.footnote)
 
-        if let folderID = cipher.folderID,
-           let folder = folders.first(where: { $0.id == folderID }) {
-            LabeledContent {
+        LabeledContent {
+            if let folderID = cipher.folderID,
+               let folder = folders.first(where: { $0.id == folderID }) {
                 Text(folder.name)
-            } label: {
-                Text("Folder", bundle: .module)
-                    .foregroundStyle(.secondary)
+            } else {
+                Text("No Folder", bundle: .module)
             }
-            .font(VaultTokens.Typography.footnote)
+        } label: {
+            Text("Folder", bundle: .module)
+                .foregroundStyle(.secondary)
         }
+        .font(VaultTokens.Typography.footnote)
 
         if let updated = cipher.revisionDate {
             LabeledContent {
@@ -1323,6 +1366,17 @@ public struct ItemDetailScreen: View {
                     .onSubmit {
                         saveInPlaceEdit(original: cipher)
                     }
+                    .background {
+                        // Preserve Cmd+S shortcut alongside Return (.defaultAction) per §7.4 & §9.3
+                        Button("") {
+                            saveInPlaceEdit(original: cipher)
+                        }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSavingInPlace)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                    }
                 }
 
                 if let inPlaceError {
@@ -1337,6 +1391,7 @@ public struct ItemDetailScreen: View {
                                 inPlaceRow(label: Text("Username", bundle: .module)) {
                                     TextField("", text: $draftUsername)
                                         .textFieldStyle(.roundedBorder)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
 
@@ -1347,6 +1402,7 @@ public struct ItemDetailScreen: View {
                                         TextField("", text: $draftPassword)
                                             .textFieldStyle(.roundedBorder)
                                             .font(VaultTokens.Typography.monospacedSecret)
+                                            .modifier(InPlaceCredentialInputModifier())
                                             .onSubmit { saveInPlaceEdit(original: cipher) }
 
                                         Button {
@@ -1371,6 +1427,7 @@ public struct ItemDetailScreen: View {
                                     TextField("", text: $draftTOTP)
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
 
@@ -1385,6 +1442,7 @@ public struct ItemDetailScreen: View {
                                                     text: $entry.uri
                                                 )
                                                 .textFieldStyle(.roundedBorder)
+                                                .modifier(InPlaceCredentialInputModifier())
                                                 .onSubmit { saveInPlaceEdit(original: cipher) }
 
                                                 if draftURIs.count > 1 {
@@ -1435,6 +1493,7 @@ public struct ItemDetailScreen: View {
                                     TextField("", text: $draftCardNumber)
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
@@ -1442,11 +1501,13 @@ public struct ItemDetailScreen: View {
                                     HStack(spacing: 8) {
                                         TextField("MM", text: $draftCardExpMonth)
                                             .textFieldStyle(.roundedBorder)
+                                            .modifier(InPlaceCredentialInputModifier())
                                             .frame(width: 64)
                                             .onSubmit { saveInPlaceEdit(original: cipher) }
                                         Text("/")
                                         TextField("YYYY", text: $draftCardExpYear)
                                             .textFieldStyle(.roundedBorder)
+                                            .modifier(InPlaceCredentialInputModifier())
                                             .frame(width: 84)
                                             .onSubmit { saveInPlaceEdit(original: cipher) }
                                     }
@@ -1456,6 +1517,7 @@ public struct ItemDetailScreen: View {
                                     TextField("", text: $draftCardCode)
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .frame(width: 100)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -1491,6 +1553,7 @@ public struct ItemDetailScreen: View {
                                 inPlaceRow(label: Text("Username", bundle: .module)) {
                                     TextField("", text: $draftIdentityUsername)
                                         .textFieldStyle(.roundedBorder)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
@@ -1503,6 +1566,7 @@ public struct ItemDetailScreen: View {
                                 inPlaceRow(label: Text("Email", bundle: .module)) {
                                     TextField("", text: $draftIdentityEmail)
                                         .textFieldStyle(.roundedBorder)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
@@ -1591,12 +1655,14 @@ public struct ItemDetailScreen: View {
                                     TextField("", text: $draftSSHPublicKey)
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Private Key", bundle: .module), alignment: .top) {
                                     TextEditor(text: $draftSSHPrivateKey)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .frame(minHeight: 72)
                                         .scrollContentBackground(.hidden)
                                         .padding(6)
@@ -1610,6 +1676,7 @@ public struct ItemDetailScreen: View {
                                     TextField("", text: $draftSSHFingerprint)
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                             }
@@ -1773,7 +1840,7 @@ public struct ItemDetailScreen: View {
         guard let onSaveInPlace, !isSavingInPlace else { return }
         let trimmedName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
-            inPlaceError = VaultSharedStrings.localized("Item name is required.")
+            inPlaceError = VaultSharedStrings.localized("Item name is required.", locale: locale)
             return
         }
 
@@ -1844,7 +1911,7 @@ public struct ItemDetailScreen: View {
             ssh.privateKey = trimmedOrNil(draftSSHPrivateKey)
             ssh.keyFingerprint = trimmedOrNil(draftSSHFingerprint)
             guard ssh.isComplete else {
-                inPlaceError = VaultSharedStrings.localized("Public key, private key, and fingerprint are required.")
+                inPlaceError = VaultSharedStrings.localized("Public key, private key, and fingerprint are required.", locale: locale)
                 return
             }
             updated.sshKey = ssh
@@ -1926,17 +1993,46 @@ public struct ItemDetailScreen: View {
     }
 }
 
-/// Live TOTP row driven by `TimelineView` ticking once per second.
+/// Disables autocorrection and auto-capitalization for in-place credential/technical inputs.
+private struct InPlaceCredentialInputModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+        #else
+        content
+            .autocorrectionDisabled()
+        #endif
+    }
+}
+
+/// Live TOTP row driven by epoch-aligned `TimelineView` so countdowns stay clock-synchronized
+/// with `CodesScreen` (§0, §5.8, §9.4).
 private struct DetailLiveTOTPRow: View {
     let viewModel: ItemDetailViewModel
     var useCircularCountdown: Bool = false
     let onCopy: (String) -> Void
 
+    #if os(macOS)
+    @State private var isHovering = false
+    @FocusState private var isRowFocused: Bool
+    #endif
+
+    private func synchronizedRemaining(period: Int, at date: Date) -> TimeInterval {
+        let periodSeconds = TimeInterval(max(1, period))
+        let elapsed = date.timeIntervalSince1970.truncatingRemainder(dividingBy: periodSeconds)
+        let normalizedElapsed = elapsed < 0 ? elapsed + periodSeconds : elapsed
+        let remaining = periodSeconds - normalizedElapsed
+        return max(0.01, min(periodSeconds, remaining))
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
             let tickSecond = Int(context.date.timeIntervalSince1970)
             Group {
                 #if os(macOS)
+                let isHighlighted = isHovering || isRowFocused
                 HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
                     Text("Verification Code", bundle: .module)
                         .font(VaultTokens.Typography.subheadline)
@@ -1946,7 +2042,7 @@ private struct DetailLiveTOTPRow: View {
                     if let snapshot = viewModel.currentTOTP {
                         VerificationCodeField(
                             code: snapshot.code,
-                            secondsRemaining: TimeInterval(snapshot.secondsRemaining),
+                            secondsRemaining: synchronizedRemaining(period: snapshot.period, at: context.date),
                             period: TimeInterval(snapshot.period),
                             onCopy: { onCopy(snapshot.code) }
                         )
@@ -1958,6 +2054,29 @@ private struct DetailLiveTOTPRow: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
+                .frame(minHeight: 38)
+                .background(
+                    isHighlighted ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .focusable()
+                .focused($isRowFocused)
+                .onHover { hovering in
+                    isHovering = hovering
+                }
+                .onTapGesture {
+                    if let snapshot = viewModel.currentTOTP {
+                        onCopy(snapshot.code)
+                    }
+                }
+                .onKeyPress(.return) {
+                    if let snapshot = viewModel.currentTOTP {
+                        onCopy(snapshot.code)
+                        return .handled
+                    }
+                    return .ignored
+                }
                 #else
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     Text("Verification Code", bundle: .module)
@@ -1967,7 +2086,7 @@ private struct DetailLiveTOTPRow: View {
                     if let snapshot = viewModel.currentTOTP {
                         VerificationCodeField(
                             code: snapshot.code,
-                            secondsRemaining: TimeInterval(snapshot.secondsRemaining),
+                            secondsRemaining: synchronizedRemaining(period: snapshot.period, at: context.date),
                             period: TimeInterval(snapshot.period),
                             useCircularCountdown: useCircularCountdown,
                             onCopy: { onCopy(snapshot.code) }

@@ -54,12 +54,12 @@ public final class LoginViewModel {
         if twoFactorChallenge != nil {
             let hasPassword = !password.isEmpty || pendingTwoFactorPassword != nil
             let hasProvider = twoFactorProvider != nil
-            let trimmedCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
             let hasValidCode: Bool
             if twoFactorProvider == .authenticator || twoFactorProvider == .email {
-                hasValidCode = trimmedCode.count == 6 && trimmedCode.allSatisfy(\.isASCII) && trimmedCode.allSatisfy(\.isNumber)
+                hasValidCode = normalizedCode.count == 6 && normalizedCode.allSatisfy(\.isASCII) && normalizedCode.allSatisfy(\.isNumber)
             } else {
-                hasValidCode = !trimmedCode.isEmpty
+                hasValidCode = !normalizedCode.isEmpty
             }
             return hasPassword && hasProvider && hasValidCode
         }
@@ -125,7 +125,7 @@ public final class LoginViewModel {
             return nil
         }
 
-        let trimmedCode = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
         if isTwoFactorStep {
             guard twoFactorProvider != nil else {
                 errorMessage = VaultCoreError.invalidInput("Select a two-factor provider.").localizedDescription
@@ -136,7 +136,7 @@ public final class LoginViewModel {
                 return nil
             }
             if (twoFactorProvider == .authenticator || twoFactorProvider == .email)
-                && (trimmedCode.count != 6 || !trimmedCode.allSatisfy(\.isNumber)) {
+                && (trimmedCode.count != 6 || !trimmedCode.allSatisfy(\.isASCII) || !trimmedCode.allSatisfy(\.isNumber)) {
                 errorMessage = VaultCoreError.invalidInput("Enter a 6-digit verification code.").localizedDescription
                 return nil
             }
@@ -317,6 +317,13 @@ public final class LoginViewModel {
 
     private func persistRecentServers() {
         defaults?.set(recentServers, forKey: Self.recentServersKey)
+    }
+
+    private static func normalizedTwoFactorCode(_ raw: String, provider: TwoFactorProvider?) -> String {
+        if provider == .authenticator || provider == .email {
+            return String(raw.filter { !$0.isWhitespace })
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func preferredProvider(from providers: [TwoFactorProvider]) -> TwoFactorProvider? {

@@ -192,32 +192,24 @@ public struct SettingsScreen: View {
                     }
                     .formStyle(.grouped)
                 case .folders:
-                    NavigationStack {
-                        SettingsFoldersScreen(
-                            folders: folders,
-                            onCreateFolder: onCreateFolder,
-                            onRenameFolder: onRenameFolder,
-                            onDeleteFolder: onDeleteFolder
-                        )
-                    }
+                    SettingsFoldersScreen(
+                        folders: folders,
+                        onCreateFolder: onCreateFolder,
+                        onRenameFolder: onRenameFolder,
+                        onDeleteFolder: onDeleteFolder
+                    )
                 case .transfer:
-                    NavigationStack {
-                        TransferScreen(
-                            viewModel: transferModel,
-                            accountID: account.id,
-                            folders: folders,
-                            accountEmail: account.email,
-                            itemCount: itemCount
-                        )
-                    }
+                    TransferScreen(
+                        viewModel: transferModel,
+                        accountID: account.id,
+                        folders: folders,
+                        accountEmail: account.email,
+                        itemCount: itemCount
+                    )
                 case .syncStatus:
-                    NavigationStack {
-                        SyncStatusScreen(viewModel: syncModel, accountID: account.id)
-                    }
+                    SyncStatusScreen(viewModel: syncModel, accountID: account.id)
                 case .passwordHealth:
-                    NavigationStack {
-                        AuditScreen(viewModel: auditModel, accountID: account.id)
-                    }
+                    AuditScreen(viewModel: auditModel, accountID: account.id)
                 case .about:
                     Form {
                         aboutSection
@@ -808,6 +800,13 @@ private struct SettingsFoldersScreen: View {
             TextField(text: $newFolderName) {
                 Text("Folder name", bundle: .module)
             }
+            .onSubmit {
+                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                newFolderName = ""
+                showCreateAlert = false
+                Task { await onCreateFolder?(trimmed) }
+            }
             Button(role: .cancel) { newFolderName = "" } label: { Text("Cancel", bundle: .module) }
             Button {
                 let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -828,6 +827,12 @@ private struct SettingsFoldersScreen: View {
         ) {
             TextField(text: $renameDraft) {
                 Text("Folder name", bundle: .module)
+            }
+            .onSubmit {
+                let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let folder = renamingFolder, !trimmed.isEmpty else { return }
+                renamingFolder = nil
+                Task { await onRenameFolder?(folder.id, trimmed) }
             }
             Button(role: .cancel) { renamingFolder = nil } label: { Text("Cancel", bundle: .module) }
             Button {

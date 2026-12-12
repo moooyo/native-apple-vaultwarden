@@ -26,7 +26,6 @@ public struct GeneratorScreen: View {
     @State private var copyTrigger = 0
     @State private var modeSwitchTrigger = 0
     @ScaledMetric(relativeTo: .title3) private var outputBoxHeight: CGFloat = 76
-    @ScaledMetric(relativeTo: .caption) private var strengthRowHeight: CGFloat = 28
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -243,20 +242,16 @@ public struct GeneratorScreen: View {
 
                     InlineCopyBadge(isPresented: $showCopiedBadge, trigger: copyTrigger)
                 }
-                .frame(minHeight: outputBoxHeight)
+                .frame(height: outputBoxHeight)
 
-                // Reserve identical height for strength meter across all 3 modes (§9.6 #10)
-                Group {
-                    if viewModel.mode != .username {
-                        strengthBar(
-                            style: PasswordStrengthStyle(score: viewModel.strengthLevel.rawValue),
-                            entropyBits: viewModel.entropyBits
-                        )
-                    } else {
-                        Color.clear
-                    }
-                }
-                .frame(minHeight: strengthRowHeight)
+                // Render the real strength bar invisibly in username mode so vertical geometry
+                // stays pixel-identical across all 3 modes and Dynamic Type sizes (§9.6 #10).
+                strengthBar(
+                    style: PasswordStrengthStyle(score: viewModel.strengthLevel.rawValue),
+                    entropyBits: viewModel.entropyBits
+                )
+                .opacity(viewModel.mode == .username ? 0 : 1)
+                .accessibilityHidden(viewModel.mode == .username)
 
                 let actionLayout = dynamicTypeSize.isAccessibilitySize
                     ? AnyLayout(VStackLayout(spacing: VaultTokens.Spacing.sm))
@@ -273,7 +268,9 @@ public struct GeneratorScreen: View {
                         } icon: {
                             Image(systemName: "arrow.clockwise")
                         }
-                        #if !os(macOS)
+                        #if os(macOS)
+                        .frame(maxWidth: .infinity)
+                        #else
                         .frame(maxWidth: .infinity, minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                         #endif
                     }
@@ -350,6 +347,20 @@ public struct GeneratorScreen: View {
         @Bindable var viewModel = viewModel
 
         VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+            #if os(macOS)
+            Stepper(
+                value: $viewModel.passwordOptions.length,
+                in: PasswordGenerator.validLengthRange.lowerBound...64
+            ) {
+                HStack {
+                    Text("Length", bundle: .module)
+                    Spacer()
+                    Text("\(viewModel.passwordOptions.length)")
+                        .font(VaultTokens.Typography.monospacedSecret)
+                        .monospacedDigit()
+                }
+            }
+            #else
             HStack {
                 Text("Length", bundle: .module)
                 Spacer()
@@ -365,6 +376,7 @@ public struct GeneratorScreen: View {
                 in: Double(PasswordGenerator.validLengthRange.lowerBound)...64,
                 step: 1
             )
+            #endif
 
             Divider()
 
@@ -665,9 +677,13 @@ public struct GeneratorScreen: View {
                         .lineLimit(2)
                         .privacySensitive()
 
-                    Text(item.createdAt, format: .relative(presentation: .named))
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        inferredHistoryModeLabel(for: item.value)
+                        Text("·")
+                        Text(item.createdAt, format: .relative(presentation: .named))
+                    }
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -703,6 +719,36 @@ public struct GeneratorScreen: View {
     }
 
     // MARK: - Actions
+
+    private func inferredHistoryModeLabel(for value: String) -> Text {
+        // Distinguish email-shaped usernames from random passwords that happen to contain '@'.
+        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+        if parts.count == 2 {
+            let local = parts[0]
+            let domain = parts[1]
+            let allowedLocal = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._+-"))
+            let allowedDomain = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-"))
+            if !local.isEmpty,
+               !domain.isEmpty,
+               domain.contains("."),
+               local.unicodeScalars.allSatisfy(allowedLocal.contains),
+               domain.unicodeScalars.allSatisfy(allowedDomain.contains) {
+                return Text("Username", bundle: .module)
+            }
+        }
+        // Passphrases consist of 3+ separator-delimited segments with at least two alphabetic words (optional trailing digits).
+        let segments = value.split(separator: "-")
+        if segments.count >= 3 {
+            let wordSegments = segments.filter { seg in
+                let lettersOnly = seg.filter(\.isLetter)
+                return lettersOnly.count >= 3 && seg.allSatisfy { $0.isLetter || $0.isNumber }
+            }
+            if wordSegments.count >= 2 && segments.allSatisfy({ $0.allSatisfy { $0.isLetter || $0.isNumber } }) {
+                return Text("Passphrase", bundle: .module)
+            }
+        }
+        return Text("Password", bundle: .module)
+    }
 
     private func copyGeneratedValue() {
         let value = viewModel.generatedValue

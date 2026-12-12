@@ -127,10 +127,15 @@ struct GeneratorViewModelTests {
             .dropFirst("alice+".count)
             .dropLast("@example.com".count)
 
-        // Editing base email preserves the random suffix live (§5.9, §7.7)
+        // Editing base email preserves the random suffix live and updates matching latest history in place (§5.9, §7.7)
+        await vmA.recordCurrentSecret(accountID: "acct-1")
+        let historyCountBeforeEdit = vmA.history.count
         vmA.usernameBaseEmail = "bob@work.org"
         vmA.refreshUsernamePreservingRandomPart()
         #expect(vmA.generatedValue == "bob+\(tagBeforeEdit)@work.org")
+        #expect(vmA.history.count == historyCountBeforeEdit)
+        #expect(vmA.history.first?.value == "bob+\(tagBeforeEdit)@work.org")
+        await vmA.clearHistory(accountID: "acct-1")
 
         vmA.usernameStrategy = .catchAllEmail
         vmA.usernameCatchAllDomain = "mail.example.com"

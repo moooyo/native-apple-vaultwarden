@@ -567,6 +567,7 @@ struct ErrorBannerView: View {
 
 /// Compact pill badge used for metadata tags and status flags.
 struct StatusPillBadge: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let text: Text
     var systemImage: String? = nil
     var tint: Color = .secondary
@@ -583,7 +584,13 @@ struct StatusPillBadge: View {
         .foregroundStyle(tint)
         .padding(.horizontal, VaultTokens.Spacing.xs)
         .padding(.vertical, 3)
-        .background(tint.opacity(0.14), in: Capsule())
+        .background(tint.opacity(contrast == .increased ? 0.22 : 0.14), in: Capsule())
+        .overlay {
+            if contrast == .increased {
+                Capsule()
+                    .strokeBorder(tint.opacity(0.65), lineWidth: 1)
+            }
+        }
     }
 }
 
@@ -694,33 +701,21 @@ struct CopyableFieldRow: View {
             isActiveHighlight ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
-        .overlay(alignment: .bottomLeading) {
-            if isSecret && showLargeType {
-                LargeTypePasswordPopover(secret: value)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(VaultTokens.Colors.separator.opacity(0.6), lineWidth: 0.5)
+        .popover(
+            isPresented: Binding(
+                get: { isSecret && showLargeType },
+                set: { newValue in
+                    if !newValue {
+                        showLargeType = false
                     }
-                    .shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
-                    .fixedSize()
-                    .alignmentGuide(.bottom) { d in d[.top] - 6 }
-                    .padding(.leading, 96)
-                    .allowsHitTesting(false)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .opacity
-                                .combined(with: .scale(scale: 0.94, anchor: .topLeading))
-                                .combined(with: .offset(y: -6))
-                    )
-            }
+                }
+            ),
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            LargeTypePasswordPopover(secret: value)
+                .fixedSize()
         }
-        .animation(
-            VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.largeTypeAppearDuration),
-            value: showLargeType
-        )
-        .zIndex(showLargeType ? 50 : 0)
         .contentShape(Rectangle())
         .focusable()
         .focused($isRowFocused)

@@ -352,6 +352,22 @@
           }
         }
       }
+    },
+    "Unlock OpenVault to browse saved credentials.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock OpenVault to browse saved credentials."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁 OpenVault 以浏览已保存的凭据。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

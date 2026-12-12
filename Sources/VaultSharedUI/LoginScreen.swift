@@ -168,7 +168,7 @@ public struct LoginScreen: View {
                                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
                         }
 
-                        if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
+                        if let info = viewModel.passwordHintMessage {
                             HStack(spacing: VaultTokens.Spacing.sm) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(VaultTokens.Colors.strong)
@@ -265,67 +265,70 @@ public struct LoginScreen: View {
         let isTwoFactor = viewModel.twoFactorChallenge != nil
 
         return VStack(spacing: 0) {
-            // Fixed top inset so icon & title never shift between Credentials and 2FA (§9.6 #5)
-            VStack(spacing: 0) {
-                OpenVaultAppIconTile(size: 64)
+            ScrollView(.vertical) {
+                // Fixed top inset so icon & title never shift between Credentials and 2FA (§9.6 #5)
+                VStack(spacing: 0) {
+                    OpenVaultAppIconTile(size: 64)
 
-                Text(
-                    isTwoFactor ? "Two-Step Verification" : "Sign in to OpenVault",
-                    bundle: .module
-                )
-                .font(.system(size: 22, weight: .bold))
-                .multilineTextAlignment(.center)
-                .padding(.top, 16)
-                .contentTransition(.opacity)
+                    Text(
+                        isTwoFactor ? "Two-Step Verification" : "Sign in to OpenVault",
+                        bundle: .module
+                    )
+                    .font(.system(size: 22, weight: .bold))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 16)
+                    .contentTransition(.opacity)
 
-                // Reserve fixed 18pt subtitle height on step 2 only; omit filler copy on step 1 (§1.5, §7.1, §9.6 #5)
-                Group {
-                    if let challenge = viewModel.twoFactorChallenge {
-                        if let hint = challenge.emailHint, !hint.isEmpty {
-                            Text("Verification email: \(hint)", bundle: .module)
+                    // Reserve fixed 18pt subtitle height on step 2 only; omit filler copy on step 1 (§1.5, §7.1, §9.6 #5)
+                    Group {
+                        if let challenge = viewModel.twoFactorChallenge {
+                            if let hint = challenge.emailHint, !hint.isEmpty {
+                                Text("Verification email: \(hint)", bundle: .module)
+                            } else {
+                                Text("Enter the verification code from your second factor.", bundle: .module)
+                            }
                         } else {
-                            Text("Enter the verification code from your second factor.", bundle: .module)
+                            Color.clear
+                                .frame(height: 0)
                         }
-                    } else {
-                        Color.clear
-                            .frame(height: 0)
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, isTwoFactor ? 6 : 0)
+
+                    Group {
+                        if let challenge = viewModel.twoFactorChallenge {
+                            macTwoFactorFields(viewModel: viewModel, challenge: challenge)
+                        } else {
+                            macCredentialFields(viewModel: viewModel)
+                        }
+                    }
+                    .frame(width: 340)
+                    .padding(.top, 24)
+
+                    if let info = viewModel.passwordHintMessage {
+                        Text(info)
+                            .font(.system(size: 12))
+                            .foregroundStyle(VaultTokens.Colors.strong)
+                            .multilineTextAlignment(.center)
+                            .frame(width: 340)
+                            .padding(.top, 10)
+                    }
+
+                    if let error = viewModel.errorMessage {
+                        ErrorBannerView(message: error)
+                            .frame(width: 340)
+                            .padding(.top, 12)
                     }
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .multilineTextAlignment(.center)
-                .padding(.top, isTwoFactor ? 6 : 0)
-
-                Group {
-                    if let challenge = viewModel.twoFactorChallenge {
-                        macTwoFactorFields(viewModel: viewModel, challenge: challenge)
-                    } else {
-                        macCredentialFields(viewModel: viewModel)
-                    }
-                }
-                .frame(width: 340)
-                .padding(.top, 24)
-
-                if let info = viewModel.emailCodeSentMessage ?? viewModel.passwordHintMessage {
-                    Text(info)
-                        .font(.system(size: 12))
-                        .foregroundStyle(VaultTokens.Colors.strong)
-                        .multilineTextAlignment(.center)
-                        .frame(width: 340)
-                        .padding(.top, 10)
-                }
-
-                if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
-                        .frame(width: 340)
-                        .padding(.top, 12)
-                }
+                .padding(.top, 44)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.top, 44)
-            .frame(maxWidth: .infinity)
-
-            Spacer(minLength: 16)
+            .scrollIndicators(.automatic)
+            .scrollBounceBehavior(.basedOnSize)
 
             // Footer: Help (?) on leading, Back + Sign In / Verify on trailing
             HStack(spacing: 8) {
@@ -341,11 +344,19 @@ public struct LoginScreen: View {
                 .accessibilityLabel(Text("Help", bundle: .module))
                 .popover(isPresented: $showHelpPopover, arrowEdge: .top) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Self-Hosted & Official Servers", bundle: .module)
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("Enter your Vaultwarden or Bitwarden server URL, then sign in with your account email and master password.", bundle: .module)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        if isTwoFactor {
+                            Text("Two-Step Verification", bundle: .module)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Enter the 6-digit code from your authenticator app or email to finish signing in.", bundle: .module)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Self-Hosted & Official Servers", bundle: .module)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("Enter your Vaultwarden or Bitwarden server URL, then sign in with your account email and master password.", bundle: .module)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(14)
                     .frame(width: 280)
@@ -391,6 +402,13 @@ public struct LoginScreen: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        .onAppear {
+            if !isTwoFactor && focusedField == nil {
+                focusedField = viewModel.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? .server
+                    : .email
+            }
+        }
         .animation(
             VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28),
             value: isTwoFactor
@@ -537,6 +555,7 @@ public struct LoginScreen: View {
             }
 
             HStack {
+                Spacer()
                 Button {
                     openPasswordHintAlert()
                 } label: {
@@ -553,8 +572,6 @@ public struct LoginScreen: View {
                 .buttonStyle(.plain)
                 .disabled(viewModel.isRequestingPasswordHint)
                 .accessibilityIdentifier("login-password-hint-button")
-
-                Spacer()
             }
             .padding(.top, 2)
 
@@ -623,9 +640,13 @@ public struct LoginScreen: View {
                 submitLogin()
             }
 
-            // Strict 3-column symmetric row keeps "Remember this Mac" centered and reserves Resend height (§1.3, §7.1, §9.6 #4)
+            // Strict 3-column symmetric row (1fr auto 1fr) keeps "Remember this Mac" centered
+            // without colliding with Resend in any localization (§1.3, §7.1, §9.6 #4)
             let isEmailProvider = viewModel.twoFactorProvider == .email
-            ZStack {
+            HStack(spacing: 8) {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: 1)
+
                 Toggle(isOn: $viewModel.rememberTwoFactor) {
                     Text("Remember this Mac", bundle: .module)
                         .font(.system(size: 13))
@@ -645,12 +666,14 @@ public struct LoginScreen: View {
                         Text(emailResentBanner ? "Resent" : "Resend", bundle: .module)
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                     .buttonStyle(.plain)
                     .opacity(isEmailProvider ? 1 : 0)
                     .disabled(!isEmailProvider || viewModel.isRequestingEmailCode)
                     .accessibilityHidden(!isEmailProvider)
                 }
+                .frame(maxWidth: .infinity)
             }
             .frame(maxWidth: .infinity, minHeight: 24)
         }
@@ -679,7 +702,7 @@ public struct LoginScreen: View {
                             Text("Email Address", bundle: .module)
                         }
                         .textFieldStyle(.roundedBorder)
-                        .textContentType(.emailAddress)
+                        .textContentType(.username)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
@@ -873,7 +896,11 @@ public struct LoginScreen: View {
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
-                    .keyboardType(.numbersAndPunctuation)
+                    .keyboardType(
+                        (viewModel.twoFactorProvider == .authenticator || viewModel.twoFactorProvider == .email)
+                            ? .numberPad
+                            : .default
+                    )
                     .submitLabel(.done)
                     #endif
                     .focused($focusedField, equals: .twoFactorCode)
@@ -898,7 +925,16 @@ public struct LoginScreen: View {
                     }
                     .disabled(!viewModel.canSubmit)
 
-                    // Reserve Resend Email button height so switching methods never shifts page (§5.1, §9.6 #4)
+                    Button(role: .cancel) {
+                        viewModel.cancelTwoFactor()
+                    } label: {
+                        Text("Back to Sign In", bundle: .module)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    // Reserve Resend Email button height at the foot so switching methods never shifts layout
+                    // and Authenticator mode never shows an empty gap between visible buttons (§5.1, §9.6 #4)
                     Button {
                         Task {
                             await viewModel.requestEmailCode()
@@ -925,14 +961,6 @@ public struct LoginScreen: View {
                     .disabled(viewModel.twoFactorProvider != .email || viewModel.isRequestingEmailCode)
                     .opacity(viewModel.twoFactorProvider == .email ? 1 : 0)
                     .accessibilityHidden(viewModel.twoFactorProvider != .email)
-
-                    Button(role: .cancel) {
-                        viewModel.cancelTwoFactor()
-                    } label: {
-                        Text("Back to Sign In", bundle: .module)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
         }

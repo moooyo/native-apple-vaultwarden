@@ -141,7 +141,9 @@ extension VaultCoreError {
         switch error {
         case .userCanceled:
             return .biometricCanceled
-        case .authenticationFailed, .passwordFallback, .invalidUserKey:
+        case .passwordFallback:
+            return .biometricFallbackToPassword
+        case .authenticationFailed, .invalidUserKey:
             return .biometricFailed
         case .unavailable, .notFound:
             return .biometricUnavailable

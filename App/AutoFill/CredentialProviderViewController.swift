@@ -196,19 +196,24 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     private func loadPickerCandidates(domain: String, kind: CredentialCandidateKind) {
-        presentPicker(candidates: [], status: "Unlocking OpenVault…")
+        presentPicker(
+            candidates: [],
+            status: String(localized: "Unlocking OpenVault…"),
+            statusKind: .busy,
+            activeSearchQuery: ""
+        )
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let reader = try await environment.makeReader()
                 _ = try await reader.unlockWithBiometrics(
-                    reason: "Unlock OpenVault to browse saved credentials."
+                    reason: String(localized: "Unlock OpenVault to browse saved credentials.")
                 )
                 let list = try await reader.candidates(forDomain: domain, kind: kind)
-                presentPicker(candidates: list, status: nil)
+                presentPicker(candidates: list, status: nil, statusKind: .info, activeSearchQuery: "")
             } catch {
-                presentPicker(candidates: [], status: error.localizedDescription)
+                presentPicker(candidates: [], status: error.localizedDescription, statusKind: .info, activeSearchQuery: "")
             }
         }
     }
@@ -234,9 +239,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         list = allMatches
                     }
                 }
-                presentPicker(candidates: list, status: nil)
+                presentPicker(candidates: list, status: nil, statusKind: .info, activeSearchQuery: trimmed)
             } catch {
-                presentPicker(candidates: [], status: error.localizedDescription)
+                presentPicker(candidates: [], status: error.localizedDescription, statusKind: .info, activeSearchQuery: "")
             }
         }
     }
@@ -280,7 +285,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     }
                     presentPicker(
                         candidates: currentCandidates,
-                        status: "Signing in with passkey…"
+                        status: String(localized: "Signing in with passkey…"),
+                        statusKind: .busy
                     )
                     let assertion = try await reader.assertPasskey(
                         recordIdentifier: candidate.id,
@@ -299,7 +305,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     )
                     presentPicker(
                         candidates: currentCandidates,
-                        status: "Signed in with passkey"
+                        status: String(localized: "Signed in with passkey"),
+                        statusKind: .success
                     )
                     try? await Task.sleep(for: .milliseconds(450))
                     await environment.lockAndReset()
@@ -312,12 +319,19 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    private func presentPicker(candidates: [CredentialCandidate], status: String?) {
+    private func presentPicker(
+        candidates: [CredentialCandidate],
+        status: String?,
+        statusKind: AutoFillStatusKind = .info,
+        activeSearchQuery: String = ""
+    ) {
         currentCandidates = candidates
         let rootView = AutoFillPickerView(
             requestingDomain: currentDomain,
             candidates: candidates,
             statusMessage: status,
+            statusKind: statusKind,
+            activeSearchQuery: activeSearchQuery,
             onSearch: { [weak self] query in self?.handleSearch(query) },
             onSelect: { [weak self] candidate in self?.handleSelection(candidate) },
             onCancel: { [weak self] in

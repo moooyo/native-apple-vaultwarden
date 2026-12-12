@@ -8,6 +8,7 @@ import VaultProtocol
 /// - Uses fixed system orange for the pinned star indicator.
 public struct VaultItemRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
 
     private let summary: CipherSummary
     private let showUsername: Bool
@@ -98,7 +99,7 @@ public struct VaultItemRow: View {
             }
             return summary.type.labelText
         case .identity:
-            let identityLabel = String(localized: "Identity", bundle: .module)
+            let identityLabel = VaultSharedStrings.localized("Identity", locale: locale)
             if let sub = summary.subtitle, !sub.isEmpty {
                 if sub.hasPrefix(identityLabel) {
                     return Text(sub)
@@ -107,7 +108,7 @@ public struct VaultItemRow: View {
             }
             return Text("\(identityLabel) · \(summary.name)")
         case .sshKey:
-            let sshLabel = String(localized: "SSH Key", bundle: .module)
+            let sshLabel = VaultSharedStrings.localized("SSH Key", locale: locale)
             let algo = inferredSSHAlgorithm
             return Text("\(sshLabel) · \(algo)")
         }

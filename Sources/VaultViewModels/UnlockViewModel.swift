@@ -168,6 +168,11 @@ public final class UnlockViewModel {
                 case .biometricCanceled:
                     // Silent cancel per handoff §3.4: remain on lock screen without error text.
                     errorMessage = nil
+                case .biometricFallbackToPassword:
+                    // User tapped "Enter Password" on the system biometric sheet: switch silently
+                    // to master password entry without shaking or firing an error haptic.
+                    showPasswordInput = true
+                    errorMessage = nil
                 case .biometricUnavailable:
                     // Biometry locked out or unavailable: show password entry only (§3.4).
                     biometricUnavailable = true
@@ -221,6 +226,15 @@ public final class UnlockViewModel {
         guard account.biometricEnabled, !biometricUnavailable else { return }
         showPasswordInput = false
         errorMessage = nil
+    }
+
+    /// Resets transient biometric retry count on a fresh foreground return while preserving
+    /// hard `biometricUnavailable` lockout state.
+    public func resetBiometricRetries() {
+        biometricRetryCount = 0
+        if !showPasswordInput {
+            errorMessage = nil
+        }
     }
 
     /// Resets transient unlock state when switching to a different account.

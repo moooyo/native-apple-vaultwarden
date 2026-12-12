@@ -17,6 +17,7 @@ public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError, Codable 
     case keyChanged
     case biometricUnavailable
     case biometricCanceled
+    case biometricFallbackToPassword
     case biometricFailed
     case storage(String)
     case crypto(String)
@@ -51,6 +52,8 @@ public enum VaultCoreError: Error, Equatable, Sendable, LocalizedError, Codable 
             return "Biometric unlock is unavailable."
         case .biometricCanceled:
             return "Biometric authentication was canceled."
+        case .biometricFallbackToPassword:
+            return "Switched to master password authentication."
         case .biometricFailed:
             return "Biometric authentication failed."
         case .storage(let detail):

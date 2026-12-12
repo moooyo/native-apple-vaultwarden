@@ -123,6 +123,7 @@ final class MacSSHApprovalPresenter {
 
                 self.activePanel = panel
                 panel.orderFrontRegardless()
+                panel.makeKey()
 
                 self.activeTimeoutTask = Task { [weak self] in
                     let clock = ContinuousClock()
@@ -627,23 +628,28 @@ private struct SSHApprovalPanelView: View {
             Button {
                 submitPasswordFallback()
             } label: {
+                let onAccent = VaultTokens.Colors.onAccentForeground(
+                    colorScheme: colorScheme,
+                    contrast: contrast
+                )
                 ZStack {
                     Circle()
                         .fill(passwordDraft.isEmpty ? VaultTokens.Colors.subtleFill : Color.accentColor)
                     if phase == .verifying {
                         ProgressView()
                             .controlSize(.mini)
+                            .tint(onAccent)
                     } else if phase == .approved {
                         Image(systemName: "checkmark")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(onAccent)
                     } else {
                         Image(systemName: "arrow.right")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(passwordDraft.isEmpty ? Color.secondary : Color.white)
+                            .foregroundStyle(passwordDraft.isEmpty ? Color.secondary : onAccent)
                     }
                 }
-                .frame(width: 26, height: 26)
+                .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
             .disabled(passwordDraft.isEmpty || phase == .verifying || phase == .approved)
@@ -884,14 +890,14 @@ private struct SSHApprovalPanelView: View {
             isPasswordFocused = true
             return .handled
         }
-        // Cancel active Touch ID evaluation so typing reveals the master password field (when locked)
-        // or triggers the system password dialog (when unlocked, since macOS verifies login passwords only in-system).
-        authTask?.cancel()
-        invalidateEmbeddedTouchID()
-        phase = .waiting
         if request.isVaultLocked {
+            // Keep passive Touch ID active while the master-password field is revealed (§7.14, §7.2).
             revealPasswordInput(initialCharacter: press.characters)
         } else {
+            // Cancel active Touch ID only before opening macOS system password authentication dialog.
+            authTask?.cancel()
+            invalidateEmbeddedTouchID()
+            phase = .waiting
             triggerSystemAuthenticationFallback()
         }
         return .handled

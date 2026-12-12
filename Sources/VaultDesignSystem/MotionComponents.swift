@@ -20,8 +20,8 @@ public struct OpenVaultAppIconTile: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         let gradientColors: [Color] = colorScheme == .dark
-            ? [Color(white: 0.18), Color(white: 0.09)]
-            : [Color.white, Color(red: 0.933, green: 0.949, blue: 0.980)]
+            ? [VaultTokens.Colors.cardBackground, VaultTokens.Colors.groupedBackground]
+            : [VaultTokens.Colors.cardBackground, VaultTokens.Colors.groupedBackground]
 
         let ringOpacity: Double = contrast == .increased
             ? 0.45
@@ -29,7 +29,7 @@ public struct OpenVaultAppIconTile: View {
 
         let shadowColor: Color = colorScheme == .dark
             ? Color.black.opacity(0.45)
-            : Color(red: 0.094, green: 0.251, blue: 0.745).opacity(0.16)
+            : Color.accentColor.opacity(0.14)
 
         ZStack {
             shape
@@ -71,6 +71,8 @@ public struct OpenVaultLockBadgeIcon: View {
 
     @State private var ripplePhase: CGFloat = 0
     @State private var showRipple = false
+    @State private var rippleTask: Task<Void, Never>?
+    @State private var lastRippledTrigger: Int = 0
 
     public init(
         size: CGFloat = 96,
@@ -113,33 +115,47 @@ public struct OpenVaultLockBadgeIcon: View {
                 ? .spring(duration: 0.22, bounce: 0.35)
                 : .spring(duration: 0.28, bounce: 0.25)
         }
-        .onChange(of: unlockTrigger) { _, _ in
+        .onChange(of: unlockTrigger) { _, newValue in
+            guard newValue != lastRippledTrigger else { return }
+            lastRippledTrigger = newValue
             triggerRipple()
         }
         .onChange(of: isUnlocked) { _, unlocked in
             if unlocked {
-                triggerRipple()
+                if unlockTrigger == lastRippledTrigger {
+                    triggerRipple()
+                }
             } else {
+                rippleTask?.cancel()
+                rippleTask = nil
                 showRipple = false
                 ripplePhase = 0
             }
+        }
+        .onDisappear {
+            rippleTask?.cancel()
+            rippleTask = nil
         }
         .accessibilityHidden(true)
     }
 
     private func triggerRipple() {
+        rippleTask?.cancel()
+        rippleTask = nil
         guard !reduceMotion else {
             showRipple = false
             return
         }
         ripplePhase = 0
         showRipple = true
-        Task { @MainActor in
+        rippleTask = Task { @MainActor in
             await Task.yield()
+            guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.58)) {
                 ripplePhase = 1
             }
             try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
             if ripplePhase >= 0.99 {
                 showRipple = false
             }
@@ -542,51 +558,60 @@ public struct FadingLongSecretText: View {
     public var body: some View {
         let shouldFade = isRevealed && isTruncated
 
-        ColoredSecretText(
-            secret,
-            font: font,
-            isRevealed: isRevealed,
-            lineLimit: 1
-        )
-        .fixedSize(horizontal: true, vertical: false)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .clipped()
-        .mask {
-            if shouldFade {
-                HStack(spacing: 0) {
-                    Rectangle().fill(Color.black)
-                    LinearGradient(
-                        colors: [.black, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 40)
-                }
-            } else {
-                Rectangle().fill(Color.black)
-            }
-        }
-        .background {
-            // Off-layout intrinsic width measurer so long secrets never push row width
-            // and truncation is already known before hover or keyboard focus begins.
-            Text(secret)
-                .font(font)
-                .monospacedDigit()
-                .lineLimit(1)
+        // Use a single-line height anchor with minWidth: 0 so a long secret never inflates
+        // the surrounding HStack width; render the full un-ellipsized text inside an overlay
+        // clipped to the actual container bounds with a 40pt trailing fade when truncated (§7.4).
+        Text(" ")
+            .font(font)
+            .lineLimit(1)
+            .hidden()
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                ColoredSecretText(
+                    secret,
+                    font: font,
+                    isRevealed: isRevealed,
+                    lineLimit: 1
+                )
                 .fixedSize(horizontal: true, vertical: false)
-                .hidden()
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                    intrinsicWidth = width
-                    updateTruncation()
+            }
+            .clipped()
+            .mask {
+                if shouldFade {
+                    HStack(spacing: 0) {
+                        Rectangle().fill(Color.black)
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 40)
+                    }
+                } else {
+                    Rectangle().fill(Color.black)
                 }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            containerWidth = width
-            updateTruncation()
-        }
-        .onChange(of: secret) { _, _ in
-            updateTruncation()
-        }
+            }
+            .background {
+                // Off-layout intrinsic width measurer so long secrets never push row width
+                // and truncation is already known before hover or keyboard focus begins.
+                Text(secret)
+                    .font(font)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .hidden()
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                        intrinsicWidth = width
+                        updateTruncation()
+                    }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                containerWidth = width
+                updateTruncation()
+            }
+            .onChange(of: secret) { _, _ in
+                updateTruncation()
+            }
     }
 
     private func updateTruncation() {

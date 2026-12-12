@@ -77,6 +77,10 @@ public struct SendWorkspaceScreen: View {
                                 platformBridge.copyPlaintext(link)
                                 copyHapticTrigger &+= 1
                             },
+                            onCopySecretText: { secretText in
+                                platformBridge.copySecret(secretText, lifetime: nil)
+                                copyHapticTrigger &+= 1
+                            },
                             onEdit: {
                                 editingSend = activeSend
                             },
@@ -126,10 +130,12 @@ public struct SendWorkspaceScreen: View {
             }
         }
         #endif
+        #if os(macOS)
         .searchable(
             text: $viewModel.searchQuery,
             prompt: Text("Search Sends", bundle: .module)
         )
+        #endif
         .navigationTitle(Text("Send", bundle: .module))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -192,6 +198,10 @@ public struct SendWorkspaceScreen: View {
                     platformBridge.copyPlaintext(link)
                     copyHapticTrigger &+= 1
                 },
+                onCopySecretText: { secretText in
+                    platformBridge.copySecret(secretText, lifetime: nil)
+                    copyHapticTrigger &+= 1
+                },
                 onEdit: {
                     selectedSend = nil
                     editingSend = send
@@ -208,7 +218,6 @@ public struct SendWorkspaceScreen: View {
                 },
                 onDelete: {
                     selectedSend = nil
-                    deleteWarningHapticTrigger &+= 1
                     pendingDeleteSend = send
                 },
                 onClose: {
@@ -324,6 +333,23 @@ public struct SendWorkspaceScreen: View {
                 } else if viewModel.filteredSends.isEmpty {
                     emptyStateView
                 } else {
+                    #if os(macOS)
+                    List(selection: $activeSplitSendID) {
+                        if let error = viewModel.errorMessage {
+                            Section {
+                                ErrorBannerView(message: error) {
+                                    Task { await viewModel.load(accountID: accountID) }
+                                }
+                            }
+                        }
+
+                        ForEach(viewModel.filteredSends) { send in
+                            sendRow(send)
+                                .tag(send.id)
+                        }
+                    }
+                    .listStyle(.inset)
+                    #else
                     List {
                         if let error = viewModel.errorMessage {
                             Section {
@@ -337,10 +363,7 @@ public struct SendWorkspaceScreen: View {
                             sendRow(send)
                         }
                     }
-                    #if os(iOS)
                     .listStyle(.insetGrouped)
-                    #else
-                    .listStyle(.inset)
                     #endif
                 }
             }
@@ -483,13 +506,15 @@ public struct SendWorkspaceScreen: View {
                             copiedSendID = nil
                         }
                     }
-                )
+                ),
+                trigger: copyHapticTrigger
             )
 
             // Hide copy-link action for expired or disabled Sends (§5.13, §9.4)
             if let shareLink, !isUnavailable {
                 Button {
                     platformBridge.copyPlaintext(shareLink)
+                    copyHapticTrigger &+= 1
                     copiedSendID = send.id
                 } label: {
                     Image(systemName: "link")
@@ -508,6 +533,7 @@ public struct SendWorkspaceScreen: View {
             if let shareLink, !isUnavailable {
                 Button {
                     platformBridge.copyPlaintext(shareLink)
+                    copyHapticTrigger &+= 1
                     copiedSendID = send.id
                 } label: {
                     Label {
@@ -564,6 +590,7 @@ private struct SendDetailContent: View {
     let shareURL: String?
     let isSubmitting: Bool
     let onCopyLink: (String) -> Void
+    let onCopySecretText: (String) -> Void
     let onEdit: () -> Void
     let onRemovePassword: () -> Void
     let onDelete: () -> Void
@@ -576,6 +603,9 @@ private struct SendDetailContent: View {
     var body: some View {
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
         let isUnavailable = isExpired || send.disabled
+        let hasLeadingContentCard = (shareURL != nil && !isUnavailable)
+            || (send.type == .text && (send.text?.isEmpty == false))
+            || (send.type == .file && send.fileName != nil)
 
         ScrollView {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
@@ -682,12 +712,11 @@ private struct SendDetailContent: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                onCopyLink(text)
+                                onCopySecretText(text)
                                 textCopyTrigger &+= 1
                                 copiedText = true
                             }
                         }
-                        .vaultHaptic(.lightImpact, trigger: textCopyTrigger)
                     } else if send.type == .file, let fileName = send.fileName {
                         ConcentricRectangleCard {
                             LabeledContent {
@@ -701,7 +730,7 @@ private struct SendDetailContent: View {
 
                 // Invariant §9.6 #2: On iOS/iPadOS, expired explanation sits below the first card as a footer, never between header and first card.
                 #if !os(macOS)
-                if isExpired {
+                if isExpired && hasLeadingContentCard {
                     Text("This Send has expired and recipients can no longer open it.", bundle: .module)
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
@@ -770,6 +799,15 @@ private struct SendDetailContent: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
+                #if !os(macOS)
+                if isExpired && !hasLeadingContentCard {
+                    Text("This Send has expired and recipients can no longer open it.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, VaultTokens.Spacing.xs)
+                }
+                #endif
+
                 if let notes = send.notes, !notes.isEmpty {
                     ConcentricRectangleCard {
                         VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
@@ -825,6 +863,7 @@ private struct SendDetailSheet: View {
     let shareURL: String?
     let isSubmitting: Bool
     let onCopyLink: (String) -> Void
+    let onCopySecretText: (String) -> Void
     let onEdit: () -> Void
     let onRemovePassword: () -> Void
     let onDelete: () -> Void
@@ -837,6 +876,7 @@ private struct SendDetailSheet: View {
                 shareURL: shareURL,
                 isSubmitting: isSubmitting,
                 onCopyLink: onCopyLink,
+                onCopySecretText: onCopySecretText,
                 onEdit: onEdit,
                 onRemovePassword: onRemovePassword,
                 onDelete: onDelete
@@ -862,6 +902,8 @@ private struct SendDetailSheet: View {
 
 private struct SendEditorSheet: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     let viewModel: SendWorkspaceViewModel
     let accountID: String
@@ -881,10 +923,12 @@ private struct SendEditorSheet: View {
     @State private var expirationDate: Date
     @State private var hasMaxAccessCount: Bool
     @State private var maxAccessCount: Int
+    @State private var maxAccessCountText: String
     @State private var password: String = ""
     @State private var disabled: Bool
     @State private var hideEmail: Bool
     @State private var pickerError: String?
+    @FocusState private var isNameFieldFocused: Bool
 
     init(
         viewModel: SendWorkspaceViewModel,
@@ -900,6 +944,7 @@ private struct SendEditorSheet: View {
         self.onDismiss = onDismiss
 
         let defaultDeletion = Date().addingTimeInterval(7 * 24 * 60 * 60)
+        let initialMaxAccess = existing?.maxAccessCount ?? 5
         _sendType = State(initialValue: existing?.type ?? .text)
         _name = State(initialValue: existing?.name ?? "")
         _hasManuallyEditedName = State(initialValue: existing != nil)
@@ -910,7 +955,8 @@ private struct SendEditorSheet: View {
         _hasExpirationDate = State(initialValue: existing?.expirationDate != nil)
         _expirationDate = State(initialValue: existing?.expirationDate ?? defaultDeletion)
         _hasMaxAccessCount = State(initialValue: existing?.maxAccessCount != nil)
-        _maxAccessCount = State(initialValue: existing?.maxAccessCount ?? 5)
+        _maxAccessCount = State(initialValue: initialMaxAccess)
+        _maxAccessCountText = State(initialValue: String(initialMaxAccess))
         _disabled = State(initialValue: existing?.disabled ?? false)
         _hideEmail = State(initialValue: existing?.hideEmail ?? false)
     }
@@ -957,6 +1003,7 @@ private struct SendEditorSheet: View {
                     ) {
                         Text("Name", bundle: .module)
                     }
+                    .focused($isNameFieldFocused)
                 } header: {
                     Text("Details", bundle: .module)
                 }
@@ -1046,9 +1093,10 @@ private struct SendEditorSheet: View {
                             TextField(
                                 "5",
                                 text: Binding(
-                                    get: { String(maxAccessCount) },
+                                    get: { maxAccessCountText },
                                     set: { raw in
                                         let digits = raw.filter { $0.isASCII && $0.isNumber }
+                                        maxAccessCountText = digits
                                         if let parsed = Int(digits), parsed > 0 {
                                             maxAccessCount = min(parsed, 100_000)
                                         }
@@ -1062,8 +1110,18 @@ private struct SendEditorSheet: View {
                             .keyboardType(.numberPad)
                             #endif
 
-                            Stepper("", value: $maxAccessCount, in: 1...100_000)
-                                .labelsHidden()
+                            Stepper(
+                                "",
+                                value: Binding(
+                                    get: { maxAccessCount },
+                                    set: { newValue in
+                                        maxAccessCount = newValue
+                                        maxAccessCountText = String(newValue)
+                                    }
+                                ),
+                                in: 1...100_000
+                            )
+                            .labelsHidden()
                         }
                     }
 
@@ -1117,22 +1175,37 @@ private struct SendEditorSheet: View {
                     .disabled(viewModel.isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    let onAccent = VaultTokens.Colors.onAccentForeground(
+                        colorScheme: colorScheme,
+                        contrast: contrast
+                    )
                     Button {
                         submit()
                     } label: {
                         if viewModel.isSubmitting {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(onAccent)
                         } else if existing == nil {
                             Text("Create & Copy Link", bundle: .module)
                                 .fontWeight(.semibold)
+                                .foregroundStyle(canSave ? onAccent : Color.secondary)
                         } else {
                             Text("Save", bundle: .module)
                                 .fontWeight(.semibold)
+                                .foregroundStyle(canSave ? onAccent : Color.secondary)
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
+                }
+            }
+            .onAppear {
+                if existing == nil {
+                    Task { @MainActor in
+                        isNameFieldFocused = true
+                    }
                 }
             }
         }

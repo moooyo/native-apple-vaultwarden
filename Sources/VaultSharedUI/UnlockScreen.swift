@@ -23,6 +23,7 @@ public struct UnlockScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     #if os(macOS)
@@ -32,6 +33,8 @@ public struct UnlockScreen: View {
     #endif
 
     private let viewModel: UnlockViewModel
+    private let showsFrostedBackdrop: Bool
+    private let isBiometricAutoTriggerPaused: Bool
     private let onSignOut: () -> Void
     private let onUnlocked: (() -> Void)?
 
@@ -54,10 +57,14 @@ public struct UnlockScreen: View {
 
     public init(
         viewModel: UnlockViewModel,
+        showsFrostedBackdrop: Bool = true,
+        isBiometricAutoTriggerPaused: Bool = false,
         onSignOut: @escaping () -> Void,
         onUnlocked: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
+        self.showsFrostedBackdrop = showsFrostedBackdrop
+        self.isBiometricAutoTriggerPaused = isBiometricAutoTriggerPaused
         self.onSignOut = onSignOut
         self.onUnlocked = onUnlocked
     }
@@ -84,7 +91,13 @@ public struct UnlockScreen: View {
     }
 
     private var passwordErrorText: String? {
-        viewModel.showPasswordInput ? viewModel.errorMessage : nil
+        guard viewModel.showPasswordInput, let error = viewModel.errorMessage else {
+            return nil
+        }
+        if error == VaultCoreError.invalidCredentials.localizedDescription {
+            return VaultSharedStrings.localized("Incorrect master password", locale: locale)
+        }
+        return error
     }
 
     public var body: some View {
@@ -112,7 +125,15 @@ public struct UnlockScreen: View {
             if viewModel.showPasswordInput {
                 // Auto-focus password input on entry when biometrics are disabled (§5.2, §9.1)
                 isPasswordFieldFocused = true
-            } else {
+            } else if !isBiometricAutoTriggerPaused {
+                startBiometricEvaluation(automatic: true)
+            }
+            #endif
+        }
+        .onChange(of: isBiometricAutoTriggerPaused) { _, paused in
+            #if !os(macOS)
+            if !paused && scenePhase == .active && !viewModel.showPasswordInput && !viewModel.didUnlock {
+                viewModel.resetBiometricRetries()
                 startBiometricEvaluation(automatic: true)
             }
             #endif
@@ -127,12 +148,13 @@ public struct UnlockScreen: View {
                     wasBackgrounded = false
                     hasAttemptedAutoBiometrics = false
                     localBiometricFailCount = 0
+                    viewModel.resetBiometricRetries()
                     #if os(macOS)
                     if controlActiveState == .key {
                         startBiometricEvaluation(automatic: true)
                     }
                     #else
-                    if !viewModel.showPasswordInput {
+                    if !viewModel.showPasswordInput && !isBiometricAutoTriggerPaused {
                         startBiometricEvaluation(automatic: true)
                     }
                     #endif
@@ -228,7 +250,22 @@ public struct UnlockScreen: View {
                                     .frame(width: 44, height: 44)
                                     .contentShape(Circle())
                             }
-                            .glassEffect(.regular.interactive(), in: Circle())
+                            .background {
+                                if reduceTransparency || colorSchemeContrast == .increased {
+                                    Circle()
+                                        .fill(VaultTokens.Colors.cardBackground)
+                                        .overlay {
+                                            Circle()
+                                                .strokeBorder(
+                                                    colorSchemeContrast == .increased
+                                                        ? VaultTokens.Colors.highContrastBorder
+                                                        : VaultTokens.Colors.separator,
+                                                    lineWidth: colorSchemeContrast == .increased ? 1 : 0.5
+                                                )
+                                        }
+                                }
+                            }
+                            .modifier(ConditionalInteractiveGlassCircleModifier(enabled: !reduceTransparency && colorSchemeContrast != .increased))
                             .accessibilityLabel(Text("More", bundle: .module))
                             .accessibilityIdentifier("unlock-more-menu")
                         }
@@ -484,119 +521,128 @@ public struct UnlockScreen: View {
         let isWindowActive = controlActiveState == .key
 
         return ZStack {
-            // Pure-shape frosted workspace skeleton (NEVER renders real vault items)
-            VaultSkeletonBackdrop()
-                .blur(radius: 12)
-                .scaleEffect(reduceMotion ? 1.0 : 1.015)
+            if showsFrostedBackdrop {
+                // Pure-shape frosted workspace skeleton (NEVER renders real vault items)
+                VaultSkeletonBackdrop()
+                    .blur(radius: 12)
+                    .scaleEffect(reduceMotion ? 1.0 : 1.015)
 
-            Color(nsColor: .windowBackgroundColor)
-                .opacity(0.46)
-                .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                Spacer(minLength: 48)
-
-                // Hero icon + email (stable position across active/inactive)
-                VStack(spacing: 0) {
-                    OpenVaultLockBadgeIcon(
-                        size: 84,
-                        isUnlocked: viewModel.didUnlock,
-                        unlockTrigger: viewModel.unlockSuccessCount
-                    )
-
-                    Text(viewModel.account.email)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .padding(.top, 16)
-                        .accessibilityLabel(
-                            Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
-                        )
-                }
-
-                // Passive Touch ID glyph + shared status/password slot
-                VStack(spacing: 0) {
-                    if viewModel.account.biometricEnabled {
-                        macTouchIDGlyph(isWindowActive: isWindowActive)
-                            .padding(.top, 48)
-                            .opacity(isWindowActive ? 1.0 : 0.32)
-                            .saturation(isWindowActive ? 1.0 : 0.0)
-                            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: isWindowActive)
-                            .onTapGesture {
-                                guard isWindowActive else { return }
-                                startBiometricEvaluation(automatic: false)
-                            }
-                    }
-
-                    // 280x40 shared slot: status line rises/fades immediately while password box springs in after 0.06s (§7.2)
-                    ZStack {
-                        if !viewModel.showPasswordInput {
-                            Text(macStatusTitle)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .contentTransition(.opacity)
-                                .opacity(isWindowActive ? 1.0 : 0.0)
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .opacity.combined(with: .offset(y: -10))
-                                )
-                                .animation(
-                                    VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22),
-                                    value: viewModel.showPasswordInput
-                                )
-                                .onTapGesture {
-                                    revealMacPasswordField(initialCharacter: nil)
-                                }
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityHint(Text("Type your master password or click to enter it", bundle: .module))
-                        }
-
-                        if viewModel.showPasswordInput {
-                            macPasswordBox
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .opacity
-                                            .combined(with: .offset(y: 12))
-                                            .combined(with: .scale(scale: 0.94))
-                                )
-                                .animation(
-                                    VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
-                                    value: viewModel.showPasswordInput
-                                )
-                        }
-                    }
-                    .frame(width: 280, height: 40)
-                    .padding(.top, viewModel.account.biometricEnabled ? 10 : 36)
-
-                    // Fixed 24pt reserved error row (zero layout shift per §9.6 #3)
-                    Group {
-                        if let error = passwordErrorText {
-                            Text(error)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .transition(.opacity)
-                        }
-                    }
-                    .frame(height: 24)
-                    .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: passwordErrorText)
-                }
-
-                Spacer(minLength: 48)
-
-                // Bottom-centered Sign Out link
-                Button {
-                    showSignOutConfirmation = true
-                } label: {
-                    Text("Sign Out…", bundle: .module)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 26)
+                Color(nsColor: .windowBackgroundColor)
+                    .opacity(0.46)
+                    .ignoresSafeArea()
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            GeometryReader { proxy in
+                // Keep hero top-aligned (~236pt on 800pt standard window per §7.2) so toggling
+                // biometrics or revealing the password field never shifts the icon or email.
+                let heroTopOffset = min(236, max(48, proxy.size.height * 0.295))
+
+                VStack(spacing: 0) {
+                    Spacer()
+                        .frame(height: heroTopOffset)
+
+                    // Hero icon + email (stable position across active/inactive)
+                    VStack(spacing: 0) {
+                        OpenVaultLockBadgeIcon(
+                            size: 84,
+                            isUnlocked: viewModel.didUnlock,
+                            unlockTrigger: viewModel.unlockSuccessCount
+                        )
+
+                        Text(viewModel.account.email)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.top, 16)
+                            .accessibilityLabel(
+                                Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
+                            )
+                    }
+
+                    // Passive Touch ID glyph + shared status/password slot
+                    VStack(spacing: 0) {
+                        if viewModel.account.biometricEnabled {
+                            macTouchIDGlyph(isWindowActive: isWindowActive)
+                                .padding(.top, 48)
+                                .opacity(isWindowActive ? 1.0 : 0.32)
+                                .saturation(isWindowActive ? 1.0 : 0.0)
+                                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: isWindowActive)
+                                .onTapGesture {
+                                    guard isWindowActive else { return }
+                                    startBiometricEvaluation(automatic: false)
+                                }
+                        }
+
+                        // 280x40 shared slot: status line rises/fades immediately while password box springs in after 0.06s (§7.2)
+                        ZStack {
+                            if !viewModel.showPasswordInput {
+                                Text(macStatusTitle)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .contentTransition(.opacity)
+                                    .opacity(isWindowActive ? 1.0 : 0.0)
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .opacity.combined(with: .offset(y: -10))
+                                    )
+                                    .animation(
+                                        VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22),
+                                        value: viewModel.showPasswordInput
+                                    )
+                                    .onTapGesture {
+                                        revealMacPasswordField(initialCharacter: nil)
+                                    }
+                                    .accessibilityAddTraits(.isButton)
+                                    .accessibilityHint(Text("Type your master password or click to enter it", bundle: .module))
+                            }
+
+                            if viewModel.showPasswordInput {
+                                macPasswordBox
+                                    .transition(
+                                        reduceMotion
+                                            ? .opacity
+                                            : .opacity
+                                                .combined(with: .offset(y: 12))
+                                                .combined(with: .scale(scale: 0.94))
+                                    )
+                                    .animation(
+                                        VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion),
+                                        value: viewModel.showPasswordInput
+                                    )
+                            }
+                        }
+                        .frame(width: 280, height: 40)
+                        .padding(.top, viewModel.account.biometricEnabled ? 10 : 36)
+
+                        // Fixed 24pt reserved error row (zero layout shift per §9.6 #3)
+                        Group {
+                            if let error = passwordErrorText {
+                                Text(error)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .frame(height: 24)
+                        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: passwordErrorText)
+                    }
+
+                    Spacer(minLength: 24)
+
+                    // Bottom-centered Sign Out link
+                    Button {
+                        showSignOutConfirmation = true
+                    } label: {
+                        Text("Sign Out…", bundle: .module)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 26)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .focusable()
         .focusEffectDisabled()
@@ -690,6 +736,9 @@ public struct UnlockScreen: View {
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
                         viewModel.switchToBiometricInput()
                     }
+                    if controlActiveState == .key && !isBiometricScanning && !viewModel.didUnlock {
+                        startBiometricEvaluation(automatic: false)
+                    }
                     return .handled
                 }
                 return .ignored
@@ -782,12 +831,12 @@ public struct UnlockScreen: View {
 
     private func revealMacPasswordField(initialCharacter: String?) {
         // Touch ID stays active while the password field is expanded (§7.2).
+        // Status line carries its own immediate 0.22s lift/fade animation while the password box
+        // carries its own 0.06s delayed spring animation.
         if let initialCharacter, !initialCharacter.isEmpty {
             viewModel.password.append(initialCharacter)
         }
-        withAnimation(VaultMotion.passwordFieldReveal(reduceMotion: reduceMotion)) {
-            viewModel.switchToPasswordInput()
-        }
+        viewModel.switchToPasswordInput()
         Task { @MainActor in
             isPasswordFieldFocused = true
         }
@@ -932,6 +981,10 @@ public struct UnlockScreen: View {
                 case .biometricCanceled:
                     // Silent cancel: remain on lock screen without error (§3.4)
                     localBiometricError = nil
+                case .biometricFallbackToPassword:
+                    // System "Enter Password" button: switch silently to password input without error/shake.
+                    localBiometricError = nil
+                    viewModel.switchToPasswordInput()
                 case .biometricUnavailable:
                     // Unavailable / lockout: hide Touch/Face ID retry and open master-password input directly (§3.4)
                     viewModel.markBiometricsUnavailable()
@@ -985,3 +1038,18 @@ public struct UnlockScreen: View {
         onUnlocked?()
     }
 }
+
+#if !os(macOS)
+private struct ConditionalInteractiveGlassCircleModifier: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            content
+        }
+    }
+}
+#endif
+

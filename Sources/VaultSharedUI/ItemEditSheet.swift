@@ -9,6 +9,12 @@ import VaultViewModels
 /// login URIs, TOTP seed validation, SSH key completeness validation, custom fields,
 /// folder assignment, favorite, and master-password reprompt.
 public struct ItemEditSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
     private let viewModel: ItemEditViewModel
     private let accountID: String
     private let folders: [FolderSummary]
@@ -98,6 +104,11 @@ public struct ItemEditSheet: View {
                 #endif
 
                 ToolbarItem(placement: .confirmationAction) {
+                    let isSaveEnabled = viewModel.isValid && !viewModel.isSaving
+                    let onAccent = VaultTokens.Colors.onAccentForeground(
+                        colorScheme: colorScheme,
+                        contrast: contrast
+                    )
                     Button {
                         hasAttemptedSave = true
                         saveItem()
@@ -105,14 +116,16 @@ public struct ItemEditSheet: View {
                         if viewModel.isSaving {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(onAccent)
                         } else {
                             Text("Save", bundle: .module)
                                 .fontWeight(.semibold)
+                                .foregroundStyle(isSaveEnabled ? onAccent : Color.secondary)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!viewModel.isValid || viewModel.isSaving)
+                    .disabled(!isSaveEnabled)
                     .accessibilityLabel(
                         viewModel.isValid
                             ? Text("Save", bundle: .module)
@@ -134,14 +147,19 @@ public struct ItemEditSheet: View {
                 }
             }
             .onChange(of: viewModel.type) { _, newType in
-                if !viewModel.isEditing && newType == .login && viewModel.loginPassword.isEmpty {
-                    if let generated = try? PasswordGenerator.generate() {
+                if !viewModel.isEditing && newType == .login {
+                    if viewModel.loginPassword.isEmpty,
+                       let generated = try? PasswordGenerator.generate() {
                         viewModel.loginPassword = generated
+                    }
+                    if viewModel.loginURIs.isEmpty {
+                        viewModel.loginURIs.append(EditableLoginURI())
                     }
                 }
             }
         }
         #if os(iOS)
+        .frame(minHeight: horizontalSizeClass == .regular ? 580 : nil)
         .presentationSizing(.form)
         #endif
     }
@@ -194,14 +212,19 @@ public struct ItemEditSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 10)
                             .background(
-                                selected ? Color.accentColor.opacity(0.14) : VaultTokens.Colors.subtleFill,
+                                selected
+                                    ? Color.accentColor.opacity(contrast == .increased ? 0.24 : 0.14)
+                                    : VaultTokens.Colors.subtleFill,
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
                             .overlay {
-                                if selected {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(Color.accentColor, lineWidth: 1.5)
-                                }
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        selected
+                                            ? Color.accentColor
+                                            : (contrast == .increased ? VaultTokens.Colors.highContrastBorder : Color.clear),
+                                        lineWidth: selected ? 1.5 : (contrast == .increased ? 1 : 0)
+                                    )
                             }
                         }
                         .buttonStyle(.plain)

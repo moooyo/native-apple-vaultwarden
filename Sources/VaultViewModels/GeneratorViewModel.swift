@@ -57,9 +57,11 @@ public final class GeneratorViewModel {
 
     /// Updates the rendered username live when editing the base email or catch-all domain
     /// while preserving the previously generated random suffix/local part (§5.9, §7.7).
+    /// Also rewrites the latest matching history entry in place without adding duplicates.
     public func refreshUsernamePreservingRandomPart() {
         guard mode == .username else { return }
         errorMessage = nil
+        let previousValue = generatedValue
 
         switch usernameStrategy {
         case .plusAddressedEmail:
@@ -100,6 +102,18 @@ public final class GeneratorViewModel {
 
         case .randomWord:
             break
+        }
+
+        if !generatedValue.isEmpty,
+           !previousValue.isEmpty,
+           generatedValue != previousValue,
+           let first = history.first,
+           first.value == previousValue {
+            history[0] = GeneratorHistoryItem(
+                id: first.id,
+                value: generatedValue,
+                createdAt: first.createdAt
+            )
         }
     }
 

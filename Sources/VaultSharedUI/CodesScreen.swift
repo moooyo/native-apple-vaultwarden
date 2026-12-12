@@ -67,10 +67,12 @@ public struct CodesScreen: View {
                 }
             }
             .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+            #if os(macOS)
             .searchable(
                 text: $viewModel.searchQuery,
                 prompt: Text("Search verification codes", bundle: .module)
             )
+            #endif
             .navigationTitle(Text("Codes", bundle: .module))
             .toolbar {
                 if let onAddCodeLogin {
@@ -514,6 +516,7 @@ public struct CodesScreen: View {
 
     private func codeCard(for entry: TOTPEntry, at date: Date) -> some View {
         let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
+        let isCopied = copiedCipherID == entry.id
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
@@ -539,18 +542,36 @@ public struct CodesScreen: View {
                     }
 
                     Spacer()
+
+                    if isCopied {
+                        InlineCopyBadge(
+                            isPresented: Binding(
+                                get: { copiedCipherID == entry.id },
+                                set: { presented in
+                                    if !presented && copiedCipherID == entry.id {
+                                        copiedCipherID = nil
+                                    }
+                                }
+                            ),
+                            trigger: copyTrigger
+                        )
+                    }
                 }
 
                 VerificationCodeField(
                     code: entry.snapshot.code,
                     secondsRemaining: remaining,
                     period: TimeInterval(entry.snapshot.period),
-                    font: .system(size: 30, weight: .bold, design: .monospaced),
+                    font: VaultTokens.Typography.monospacedCode,
                     useCircularCountdown: true,
                     onCopy: {
-                        platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
+                        copyCode(entry)
                     }
                 )
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                copyCode(entry)
             }
         }
     }

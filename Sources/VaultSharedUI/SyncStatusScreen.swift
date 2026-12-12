@@ -8,6 +8,9 @@ import VaultViewModels
 /// separated from conflicted/blocked outbox issues (with `.useServer` and `.keepLocalCopy`
 /// resolution actions), and AutoFill passkey handoff draining.
 public struct SyncStatusScreen: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     private let viewModel: SyncStatusViewModel
     private let accountID: String
 
@@ -202,6 +205,12 @@ public struct SyncStatusScreen: View {
                                 resolve(row: row, action: .keepLocalCopy)
                             } label: {
                                 Text("Keep Local Copy", bundle: .module)
+                                    .foregroundStyle(
+                                        VaultTokens.Colors.onAccentForeground(
+                                            colorScheme: colorScheme,
+                                            contrast: contrast
+                                        )
+                                    )
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)

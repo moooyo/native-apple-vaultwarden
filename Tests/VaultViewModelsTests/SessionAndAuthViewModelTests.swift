@@ -313,6 +313,8 @@ struct LoginViewModelTests {
         #expect(vm.canSubmit == false)
         vm.twoFactorCode = "12345a"
         #expect(vm.canSubmit == false)
+        vm.twoFactorCode = "123 456"
+        #expect(vm.canSubmit == true)
         vm.twoFactorCode = "123456"
         #expect(vm.canSubmit == true)
 
@@ -439,5 +441,33 @@ struct UnlockViewModelTests {
         #expect(vm.canRetryBiometrics == false)
         #expect(vm.showPasswordInput == true)
         #expect(vm.errorMessage == nil)
+    }
+
+    @Test("biometricFallbackToPassword switches silently without error or failure count, and resetBiometricRetries restores retry eligibility")
+    func biometricFallbackAndForegroundReset() async {
+        let mock = MockVaultCoreService()
+        await mock.setUnlockBiometricsHandler { _, _, _ in
+            throw VaultCoreError.biometricFallbackToPassword
+        }
+
+        let account = MockFixtures.account(id: "acct-1", isUnlocked: false, biometricEnabled: true)
+        let vm = UnlockViewModel(core: mock, account: account)
+
+        _ = await vm.unlockWithBiometrics(reason: "Unlock vault")
+        #expect(vm.showPasswordInput == true)
+        #expect(vm.biometricRetryCount == 0)
+        #expect(vm.biometricFailureCount == 0)
+        #expect(vm.errorMessage == nil)
+
+        // Failed attempt increments retry count; foreground reset clears retry count cleanly.
+        vm.switchToBiometricInput()
+        await mock.setUnlockBiometricsHandler { _, _, _ in
+            throw VaultCoreError.biometricFailed
+        }
+        _ = await vm.unlockWithBiometrics(reason: "Unlock vault")
+        #expect(vm.biometricRetryCount == 1)
+        vm.resetBiometricRetries()
+        #expect(vm.biometricRetryCount == 0)
+        #expect(vm.canRetryBiometrics == true)
     }
 }

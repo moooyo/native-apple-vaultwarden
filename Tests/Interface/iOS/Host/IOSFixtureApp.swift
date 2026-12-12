@@ -304,6 +304,8 @@ private struct IOSAutoFillPreviewHost: View {
             requestingDomain: "github.com",
             candidates: filteredCandidates,
             statusMessage: selectedTitle.map { "Selected \($0)" },
+            statusKind: selectedTitle == nil ? .info : .success,
+            activeSearchQuery: query.trimmingCharacters(in: .whitespacesAndNewlines),
             onSearch: { newValue in
                 query = newValue
             },
