@@ -11,9 +11,20 @@ set -euo pipefail
 #   OPENVAULT_DEVELOPMENT_TEAM=YOUR_TEAM_ID
 #   OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
 #   OPENVAULT_SIGN_IDENTITY=...
+#   OPENVAULT_IOS_APP_PROFILE=OpenVault iOS Dev
+#   OPENVAULT_IOS_AUTOFILL_PROFILE=OpenVault AutoFill iOS Dev
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 LOCAL_SIGNING_CONFIG="$REPO_ROOT/.openvault.signing.local"
+if [[ ! -f "$LOCAL_SIGNING_CONFIG" ]]; then
+  COMMON_GIT_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$COMMON_GIT_DIR" ]]; then
+    COMMON_ROOT="$(cd "$COMMON_GIT_DIR/.." 2>/dev/null && pwd || true)"
+    if [[ -n "$COMMON_ROOT" && -f "$COMMON_ROOT/.openvault.signing.local" ]]; then
+      LOCAL_SIGNING_CONFIG="$COMMON_ROOT/.openvault.signing.local"
+    fi
+  fi
+fi
 if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
   while IFS='=' read -r raw_key raw_val; do
     key="$(printf '%s' "$raw_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -23,6 +34,8 @@ if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
       OPENVAULT_DEVELOPMENT_TEAM) : "${OPENVAULT_DEVELOPMENT_TEAM:=$val}" ;;
       OPENVAULT_BUNDLE_ID) : "${OPENVAULT_BUNDLE_ID:=$val}" ;;
       OPENVAULT_SIGN_IDENTITY) : "${OPENVAULT_SIGN_IDENTITY:=$val}" ;;
+      OPENVAULT_IOS_APP_PROFILE) : "${OPENVAULT_IOS_APP_PROFILE:=$val}" ;;
+      OPENVAULT_IOS_AUTOFILL_PROFILE) : "${OPENVAULT_IOS_AUTOFILL_PROFILE:=$val}" ;;
     esac
   done < "$LOCAL_SIGNING_CONFIG"
 fi
@@ -33,6 +46,8 @@ CONFIGURATION="Release"
 TEAM_ID="${OPENVAULT_DEVELOPMENT_TEAM:-}"
 BUNDLE_ID="${OPENVAULT_BUNDLE_ID:-dev.moooyo.openvault}"
 SIGN_IDENTITY="${OPENVAULT_SIGN_IDENTITY:-}"
+IOS_APP_PROFILE="${OPENVAULT_IOS_APP_PROFILE:-}"
+IOS_AUTOFILL_PROFILE="${OPENVAULT_IOS_AUTOFILL_PROFILE:-}"
 ALLOW_PROVISIONING_UPDATES=1
 DEVICE_ID=""
 INSTALL_TO_DEVICE=0
@@ -48,6 +63,8 @@ Usage: build-ios.sh [options]
   --team TEAM_ID                (signed) Apple Developer Team ID (or OPENVAULT_DEVELOPMENT_TEAM / .openvault.signing.local)
   --bundle-id ID                (signed) Base Bundle ID prefix (default: dev.moooyo.openvault)
   --sign-identity ID            (signed) Explicit signing identity override (switches to Manual signing)
+  --app-profile NAME            (signed) Manual provisioning profile name/UUID for OpenVault-iOS
+  --autofill-profile NAME       (signed) Manual provisioning profile name/UUID for OpenVaultAutoFill-iOS
   --no-provisioning-updates     (signed) Disable xcodebuild -allowProvisioningUpdates
   --device UDID_OR_NAME         Physical iOS device identifier for --install (auto-detects single connected device if omitted)
   --install                     Install built OpenVault.app onto a connected iOS device via xcrun devicectl
@@ -64,6 +81,8 @@ while [[ $# -gt 0 ]]; do
     --team) TEAM_ID="$2"; shift 2 ;;
     --bundle-id) BUNDLE_ID="$2"; shift 2 ;;
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
+    --app-profile) IOS_APP_PROFILE="$2"; shift 2 ;;
+    --autofill-profile) IOS_AUTOFILL_PROFILE="$2"; shift 2 ;;
     --no-provisioning-updates) ALLOW_PROVISIONING_UPDATES=0; shift ;;
     --device) DEVICE_ID="$2"; shift 2 ;;
     --install) INSTALL_TO_DEVICE=1; shift ;;
@@ -105,6 +124,15 @@ fi
 if [[ "$PROFILE" == "signed" && -z "$TEAM_ID" ]]; then
   echo "--profile signed requires --team TEAM_ID, OPENVAULT_DEVELOPMENT_TEAM, or .openvault.signing.local." >&2
   exit 1
+fi
+
+HAS_MANUAL_PROFILES=0
+if [[ -n "$IOS_APP_PROFILE" || -n "$IOS_AUTOFILL_PROFILE" ]]; then
+  HAS_MANUAL_PROFILES=1
+  if [[ "$PROFILE" == "signed" && "$DESTINATION" == "device" ]] && [[ -z "$IOS_APP_PROFILE" || -z "$IOS_AUTOFILL_PROFILE" ]]; then
+    echo "Manual iOS signing requires both OPENVAULT_IOS_APP_PROFILE and OPENVAULT_IOS_AUTOFILL_PROFILE." >&2
+    exit 1
+  fi
 fi
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
@@ -170,8 +198,19 @@ BUILD_ARGS=(
 
 if [[ "$PROFILE" == "signed" ]]; then
   BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID" "OPENVAULT_BUNDLE_ID=$BUNDLE_ID")
-  if [[ -n "$SIGN_IDENTITY" ]]; then
-    BUILD_ARGS+=("CODE_SIGN_STYLE=Manual" "CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+  if [[ "$DESTINATION" == "device" && ( -n "$SIGN_IDENTITY" || "$HAS_MANUAL_PROFILES" -eq 1 ) ]]; then
+    BUILD_ARGS+=("CODE_SIGN_STYLE=Manual")
+    if [[ -n "$SIGN_IDENTITY" ]]; then
+      BUILD_ARGS+=("CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+    else
+      BUILD_ARGS+=("CODE_SIGN_IDENTITY=Apple Development")
+    fi
+    if [[ "$HAS_MANUAL_PROFILES" -eq 1 ]]; then
+      BUILD_ARGS+=(
+        "OPENVAULT_IOS_APP_PROFILE=$IOS_APP_PROFILE"
+        "OPENVAULT_IOS_AUTOFILL_PROFILE=$IOS_AUTOFILL_PROFILE"
+      )
+    fi
   elif [[ "$ALLOW_PROVISIONING_UPDATES" -eq 1 ]]; then
     BUILD_ARGS+=(-allowProvisioningUpdates)
   fi

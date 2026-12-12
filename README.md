@@ -42,7 +42,7 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault -configuration Release
 
 ### Export Verified macOS & iOS Builds
 
-You can place local defaults in a gitignored `.openvault.signing.local` file at the repository root (`OPENVAULT_DEVELOPMENT_TEAM=...` and optional `OPENVAULT_BUNDLE_ID=...`) so signed build commands do not require repeating flags.
+You can place local defaults in a gitignored `.openvault.signing.local` file at the repository root (`OPENVAULT_DEVELOPMENT_TEAM=...`, optional `OPENVAULT_BUNDLE_ID=...`, `OPENVAULT_SIGN_IDENTITY=...`, and optional manual provisioning profile specifiers `OPENVAULT_MACOS_APP_PROFILE`, `OPENVAULT_MACOS_AUTOFILL_PROFILE`, `OPENVAULT_MACOS_CORE_PROFILE`, `OPENVAULT_IOS_APP_PROFILE`, `OPENVAULT_IOS_AUTOFILL_PROFILE`) so signed build commands work with either Automatic or Manual provisioning without repeating flags.
 
 ```sh
 # Local unsigned / ad-hoc macOS archive (runs swift test gate automatically)
