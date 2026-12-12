@@ -33,11 +33,19 @@ extension XCTestCase {
         showAutoFillPreview: Bool = false
     ) -> XCUIApplication {
         let app = XCUIApplication()
+        let effectiveAppearance: FixtureAppearance
+        if let forced = ProcessInfo.processInfo.environment["OPENVAULT_FORCE_APPEARANCE"]?.lowercased(),
+           let parsed = FixtureAppearance(rawValue: forced) {
+            effectiveAppearance = parsed
+        } else {
+            effectiveAppearance = appearance
+        }
+        let effectiveLocale = ProcessInfo.processInfo.environment["OPENVAULT_FORCE_LOCALE"] ?? locale
         var args = [
-            "-AppleLanguages", "(\(locale))",
+            "-AppleLanguages", "(\(effectiveLocale))",
             "--mode", mode.rawValue,
-            "--appearance", appearance.rawValue,
-            "--locale", locale,
+            "--appearance", effectiveAppearance.rawValue,
+            "--locale", effectiveLocale,
         ]
         if showAutoFillPreview {
             args.append("--show-autofill-preview")

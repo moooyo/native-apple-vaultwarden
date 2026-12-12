@@ -449,6 +449,12 @@ private struct SSHApprovalPanelView: View {
                     .foregroundStyle(.white)
             }
             .frame(width: 44, height: 44)
+            .overlay {
+                if contrast == .increased {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                }
+            }
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {

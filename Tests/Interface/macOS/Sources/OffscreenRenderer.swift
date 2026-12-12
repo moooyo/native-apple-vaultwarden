@@ -7,6 +7,9 @@ import SwiftUI
 enum RenderAppearance: String, CaseIterable, Codable, Sendable {
     case light
     case dark
+    case darkHighContrast = "dark-high-contrast"
+
+    static let standardCases: [RenderAppearance] = [.light, .dark]
 
     var nsAppearanceName: NSAppearance.Name {
         switch self {
@@ -14,6 +17,8 @@ enum RenderAppearance: String, CaseIterable, Codable, Sendable {
             return .aqua
         case .dark:
             return .darkAqua
+        case .darkHighContrast:
+            return .accessibilityHighContrastDarkAqua
         }
     }
 
@@ -21,7 +26,7 @@ enum RenderAppearance: String, CaseIterable, Codable, Sendable {
         switch self {
         case .light:
             return .light
-        case .dark:
+        case .dark, .darkHighContrast:
             return .dark
         }
     }

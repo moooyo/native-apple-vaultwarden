@@ -7,6 +7,7 @@ private struct MacReviewOptions: Sendable {
     var localeIdentifier: String?
     var runInteractions: Bool
     var captureBoards: Bool
+    var includeDarkHighContrast: Bool
     var showHelp: Bool
 
     static func parse(_ args: [String]) throws -> MacReviewOptions {
@@ -15,6 +16,7 @@ private struct MacReviewOptions: Sendable {
         var explicitInteractions = false
         var explicitBoards = false
         var explicitAll = false
+        var includeDarkHighContrast = false
         var showHelp = false
 
         var index = 0
@@ -41,6 +43,9 @@ private struct MacReviewOptions: Sendable {
                 index += 1
             case "--check-all":
                 explicitAll = true
+                index += 1
+            case "--dark-high-contrast":
+                includeDarkHighContrast = true
                 index += 1
             case "-h", "--help":
                 showHelp = true
@@ -76,6 +81,7 @@ private struct MacReviewOptions: Sendable {
             localeIdentifier: localeIdentifier,
             runInteractions: runInteractions,
             captureBoards: captureBoards,
+            includeDarkHighContrast: includeDarkHighContrast,
             showHelp: showHelp
         )
     }
@@ -131,15 +137,22 @@ private final class MacReviewAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if options.captureBoards {
-            print("==> Capturing 13 macOS design boards (Light + Dark = 26 PNGs) -> \(options.outputDir.path)")
+            let appearances: [RenderAppearance] = options.includeDarkHighContrast
+                ? [.darkHighContrast]
+                : RenderAppearance.standardCases
+            let totalCount = MacBoardSnapshots.allBoards.count * appearances.count
+            print("==> Capturing \(MacBoardSnapshots.allBoards.count) macOS design boards (\(totalCount) PNGs) -> \(options.outputDir.path)")
             do {
                 let capturer = MacBoardSnapshots()
                 let locale = options.localeIdentifier.map(Locale.init(identifier:))
-                let manifest = try await capturer.captureAll(outputDir: options.outputDir, locale: locale)
-                let expectedCount = MacBoardSnapshots.allBoards.count * RenderAppearance.allCases.count
-                if manifest.captureCount != expectedCount {
+                let manifest = try await capturer.captureAll(
+                    outputDir: options.outputDir,
+                    locale: locale,
+                    appearances: appearances
+                )
+                if manifest.captureCount != totalCount {
                     hadFailure = true
-                    fputs("[FAIL] Expected \(expectedCount) captures, got \(manifest.captureCount).\n", stderr)
+                    fputs("[FAIL] Expected \(totalCount) captures, got \(manifest.captureCount).\n", stderr)
                 } else {
                     print("[PASS] Verified all \(manifest.captureCount) macOS board captures.")
                 }

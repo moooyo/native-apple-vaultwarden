@@ -11,6 +11,8 @@ import VaultViewModels
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     #if os(iOS)
     @Environment(\.openURL) private var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -157,7 +159,11 @@ public struct SettingsScreen: View {
         let sidebarWidth: CGFloat = availableWidth > 0 ? min(260, max(242, availableWidth * 0.32)) : 248
         return HStack(spacing: 0) {
             List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
+                let isSelected = (selectedPadCategory ?? .account) == category
+                let useHighContrastSelectionFg = isSelected && colorScheme == .dark && contrast == .increased
                 padCategoryLabel(category)
+                    .foregroundStyle(useHighContrastSelectionFg ? Color.black : Color.primary)
+                    .tint(useHighContrastSelectionFg ? Color.black : Color.accentColor)
                     .tag(category)
             }
             .listStyle(.sidebar)

@@ -56,16 +56,19 @@ final class MacBoardSnapshots {
         )
     }
 
-    /// Captures all 13 boards in both Light and Dark appearances (26 PNGs total) and writes
-    /// `<outputDir>/manifest.json`.
-    func captureAll(outputDir: URL, locale: Locale? = nil) async throws -> MacSnapshotManifest {
+    /// Captures all 13 boards across the requested appearances and writes `<outputDir>/manifest.json`.
+    func captureAll(
+        outputDir: URL,
+        locale: Locale? = nil,
+        appearances: [RenderAppearance] = RenderAppearance.standardCases
+    ) async throws -> MacSnapshotManifest {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         let fixture = try await PreparedBoardFixtures.build()
         var metrics: [CapturedBoardMetrics] = []
-        metrics.reserveCapacity(Self.allBoards.count * RenderAppearance.allCases.count)
+        metrics.reserveCapacity(Self.allBoards.count * appearances.count)
 
-        for appearance in RenderAppearance.allCases {
+        for appearance in appearances {
             for spec in Self.allBoards {
                 let relativePath = "\(appearance.rawValue)/\(spec.name).png"
                 let destination = outputDir.appendingPathComponent(relativePath)

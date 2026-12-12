@@ -1328,6 +1328,8 @@ private struct IOSFixtureItemEditHost: View {
 // MARK: - Type Filter Strip
 
 private struct IOSFixtureTypeFilterStrip: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Binding var selectedType: CipherType?
     @Binding var favoritesOnly: Bool
 
@@ -1371,7 +1373,11 @@ private struct IOSFixtureTypeFilterStrip: View {
         isSelected: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let selectedFg = VaultTokens.Colors.onAccentForeground(
+            colorScheme: colorScheme,
+            contrast: contrast
+        )
+        return Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(VaultTokens.Typography.footnote.weight(.semibold))
                 .padding(.horizontal, VaultTokens.Spacing.md)
@@ -1381,7 +1387,13 @@ private struct IOSFixtureTypeFilterStrip: View {
                     isSelected ? Color.accentColor : VaultTokens.Colors.cardBackground,
                     in: Capsule()
                 )
-                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .overlay {
+                    if !isSelected && contrast == .increased {
+                        Capsule()
+                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                    }
+                }
+                .foregroundStyle(isSelected ? selectedFg : Color.primary)
         }
         .buttonStyle(.plain)
     }
