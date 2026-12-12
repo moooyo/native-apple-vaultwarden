@@ -19,19 +19,37 @@ public struct TOTPEntry: Identifiable, Sendable, Equatable, Hashable {
 @MainActor
 @Observable
 public final class CodesViewModel {
-    public private(set) var entries: [TOTPEntry] = []
-    public var searchQuery: String = ""
+    public private(set) var entries: [TOTPEntry] = [] {
+        didSet {
+            recomputeFilteredEntries()
+        }
+    }
+    public var searchQuery: String = "" {
+        didSet {
+            if oldValue != searchQuery {
+                recomputeFilteredEntries()
+            }
+        }
+    }
+    public private(set) var filteredEntries: [TOTPEntry] = []
     public private(set) var isLoading: Bool = false
     public var errorMessage: String?
     public private(set) var lastUpdatedAt: Date?
 
-    public var filteredEntries: [TOTPEntry] {
+    private func recomputeFilteredEntries() {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return entries }
-        return entries.filter { entry in
-            entry.summary.name.localizedCaseInsensitiveContains(query)
-                || (entry.summary.subtitle?.localizedCaseInsensitiveContains(query) ?? false)
-                || entry.summary.domains.contains { $0.localizedCaseInsensitiveContains(query) }
+        let next: [TOTPEntry]
+        if query.isEmpty {
+            next = entries
+        } else {
+            next = entries.filter { entry in
+                entry.summary.name.localizedCaseInsensitiveContains(query)
+                    || (entry.summary.subtitle?.localizedCaseInsensitiveContains(query) ?? false)
+                    || entry.summary.domains.contains { $0.localizedCaseInsensitiveContains(query) }
+            }
+        }
+        if filteredEntries != next {
+            filteredEntries = next
         }
     }
 
@@ -63,7 +81,10 @@ public final class CodesViewModel {
                     .map { ($0.id, $0) }
             )
             summariesByID = summaryMap
-            entries = buildEntries(codes: codes, summariesByID: summaryMap)
+            let nextEntries = buildEntries(codes: codes, summariesByID: summaryMap)
+            if entries != nextEntries {
+                entries = nextEntries
+            }
             lastUpdatedAt = date
             isLoading = false
         } catch {
@@ -125,7 +146,10 @@ public final class CodesViewModel {
             let codes = try await core.activeTOTPCodes(accountID: accountID, at: date)
             guard currentRequestID == requestID else { return }
 
-            entries = buildEntries(codes: codes, summariesByID: summariesByID)
+            let nextEntries = buildEntries(codes: codes, summariesByID: summariesByID)
+            if entries != nextEntries {
+                entries = nextEntries
+            }
             lastUpdatedAt = date
         } catch {
             guard currentRequestID == requestID else { return }

@@ -222,17 +222,22 @@ public final class VaultListViewModel {
 
             guard currentRequestID == requestID else { return }
 
-            folders = snapshot.folders
-            organizations = snapshot.organizations
-            collections = snapshot.collections
-            pendingOutboxCount = snapshot.pendingOutboxCount
-            outboxIssuesCount = snapshot.outboxIssuesCount
-            archivedCount = snapshot.archivedCount
-            trashedCount = snapshot.trashedCount
+            let sameActiveSnapshot = (requestedScope == .active)
+                && (loadedAccountID == accountID)
+                && (loadedScope == .active)
+                && (cachedSnapshotSummaries == snapshot.summaries)
+
+            if folders != snapshot.folders { folders = snapshot.folders }
+            if organizations != snapshot.organizations { organizations = snapshot.organizations }
+            if collections != snapshot.collections { collections = snapshot.collections }
+            if pendingOutboxCount != snapshot.pendingOutboxCount { pendingOutboxCount = snapshot.pendingOutboxCount }
+            if outboxIssuesCount != snapshot.outboxIssuesCount { outboxIssuesCount = snapshot.outboxIssuesCount }
+            if archivedCount != snapshot.archivedCount { archivedCount = snapshot.archivedCount }
+            if trashedCount != snapshot.trashedCount { trashedCount = snapshot.trashedCount }
             cachedSnapshotSummaries = snapshot.summaries
             loadedAccountID = accountID
             loadedScope = requestedScope
-            if requestedScope == .active {
+            if requestedScope == .active, !sameActiveSnapshot {
                 recomputeActiveCounts(from: snapshot.summaries)
             }
             rawSummaries = loadedSummaries
@@ -530,7 +535,6 @@ public final class VaultListViewModel {
     }
 
     private func recomputeActiveCounts(from activeSummaries: [CipherSummary]) {
-        totalActiveCount = activeSummaries.count
         var counts: [CipherType: Int] = [:]
         var pinned: [CipherSummary] = []
         var totpTotal = 0
@@ -554,38 +558,49 @@ public final class VaultListViewModel {
             return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
         }
 
-        typeCounts = counts
-        pinnedCount = pinned.count
-        pinnedSummaries = pinned
-        codesCount = totpTotal
-        unfiledCount = unfiledTotal
-        recentActiveSummaries = activeSummaries.sorted { lhs, rhs in
+        let sortedRecent = activeSummaries.sorted { lhs, rhs in
             if lhs.revisionDate != rhs.revisionDate {
                 return lhs.revisionDate > rhs.revisionDate
             }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
+
+        if totalActiveCount != activeSummaries.count { totalActiveCount = activeSummaries.count }
+        if typeCounts != counts { typeCounts = counts }
+        if pinnedCount != pinned.count { pinnedCount = pinned.count }
+        if pinnedSummaries != pinned { pinnedSummaries = pinned }
+        if codesCount != totpTotal { codesCount = totpTotal }
+        if unfiledCount != unfiledTotal { unfiledCount = unfiledTotal }
+        if recentActiveSummaries != sortedRecent { recentActiveSummaries = sortedRecent }
     }
 
     private func recomputeDisplayedSummaries() {
-        var filtered = rawSummaries
+        let applyCoreFilters = !isSearchResult
+        var filtered: [CipherSummary] = []
+        filtered.reserveCapacity(rawSummaries.count)
 
-        if !isSearchResult {
-            if let typeFilter {
-                filtered = filtered.filter { $0.type == typeFilter }
+        for summary in rawSummaries {
+            if applyCoreFilters {
+                if let typeFilter, summary.type != typeFilter {
+                    continue
+                }
+                if let folderFilter {
+                    if summary.folderID != folderFilter {
+                        continue
+                    }
+                } else if unfiledOnly {
+                    if let fid = summary.folderID, !fid.isEmpty {
+                        continue
+                    }
+                }
             }
-            if let folderFilter {
-                filtered = filtered.filter { $0.folderID == folderFilter }
-            } else if unfiledOnly {
-                filtered = filtered.filter { $0.folderID == nil || $0.folderID?.isEmpty == true }
+            if favoritesOnly && !summary.favorite {
+                continue
             }
-        }
-
-        if favoritesOnly {
-            filtered = filtered.filter(\.favorite)
-        }
-        if codesOnly {
-            filtered = filtered.filter(\.hasTOTP)
+            if codesOnly && !summary.hasTOTP {
+                continue
+            }
+            filtered.append(summary)
         }
 
         switch sortOrder {
@@ -622,6 +637,8 @@ public final class VaultListViewModel {
             }
         }
 
-        summaries = filtered
+        if summaries != filtered {
+            summaries = filtered
+        }
     }
 }

@@ -6,7 +6,7 @@ import VaultProtocol
 /// - Consumes ONLY `CipherSummary` and NEVER holds or renders secret material.
 /// - Displays `"Secure Note"` only for notes (never exposing note text).
 /// - Uses fixed system orange for the pinned star indicator.
-public struct VaultItemRow: View {
+public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
 
@@ -14,6 +14,13 @@ public struct VaultItemRow: View {
     private let showUsername: Bool
     private let showWebsiteIcons: Bool
     private let subtitleOverride: String?
+
+    public nonisolated static func == (lhs: VaultItemRow, rhs: VaultItemRow) -> Bool {
+        lhs.summary == rhs.summary
+            && lhs.showUsername == rhs.showUsername
+            && lhs.showWebsiteIcons == rhs.showWebsiteIcons
+            && lhs.subtitleOverride == rhs.subtitleOverride
+    }
 
     public init(
         summary: CipherSummary,
