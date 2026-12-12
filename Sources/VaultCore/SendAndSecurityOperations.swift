@@ -20,11 +20,13 @@ extension VaultContainer {
         if let lease = try? await activeLease(for: accountID),
            let client = try? await apiClient(for: accountID) {
             do {
+                let cacheGeneration = try? await database.sendCacheGeneration(accountID: accountID)
                 let remote = try await client.sends(accountID: accountID, lease: lease)
                 _ = try? await database.cacheSends(
                     remote,
                     accountID: accountID,
-                    update: .completeListing
+                    update: .completeListing,
+                    ifUnchangedSince: cacheGeneration
                 )
                 responses = remote
             } catch let error as NetworkingError {
@@ -249,13 +251,29 @@ extension VaultContainer {
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
 
+        let resolvedFileName: String?
+        if existing.type == .file {
+            let trimmedDraftName = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let trimmedDraftName, !trimmedDraftName.isEmpty {
+                resolvedFileName = trimmedDraftName
+            } else {
+                resolvedFileName = try? await keyring.decryptSend(
+                    accountID: accountID,
+                    send: existing,
+                    vaultBaseURL: vaultBaseURL
+                ).fileName
+            }
+        } else {
+            resolvedFileName = draft.fileName
+        }
+
         let sendDraft = SendDraft(
             type: existing.type,
             name: draft.name,
             notes: draft.notes,
             text: draft.text,
             textHidden: draft.textHidden,
-            fileName: draft.fileName,
+            fileName: resolvedFileName,
             fileLength: nil,
             password: draft.password,
             maxAccessCount: draft.maxAccessCount,
@@ -418,10 +436,16 @@ extension VaultContainer {
 
         for var cipher in parsed.ciphers {
             cipher.id = nil
+            // Strip foreign organization/collection bindings on personal vault import so imports
+            // never fail mid-loop with missing organization keys or HTTP 400/403 collection errors.
+            cipher.organizationID = nil
+            cipher.collectionIDs = []
             if let oldFolderID = cipher.folderID, let mappedFolderID = folderIDMap[oldFolderID] {
                 cipher.folderID = mappedFolderID
             } else if let destinationFolderID, !destinationFolderID.isEmpty {
                 cipher.folderID = destinationFolderID
+            } else {
+                cipher.folderID = nil
             }
             let summary = try await createCipher(accountID: accountID, draft: cipher)
             cipher.id = summary.id
@@ -455,12 +479,14 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
+        // Personal vault exports exclude organization-owned ciphers and fail loudly on any
+        // undecryptable personal cipher instead of silently dropping backup entries.
+        let personalRows = allRows.filter { $0.organizationID == nil || $0.organizationID?.isEmpty == true }
         var decryptedCiphers: [PlaintextCipher] = []
-        decryptedCiphers.reserveCapacity(allRows.count)
-        for row in allRows {
-            if let detail = try? await decryptSingleRow(accountID: accountID, row: row) {
-                decryptedCiphers.append(detail)
-            }
+        decryptedCiphers.reserveCapacity(personalRows.count)
+        for row in personalRows {
+            let detail = try await decryptSingleRow(accountID: accountID, row: row)
+            decryptedCiphers.append(detail)
         }
 
         let folderInputs: [(id: String, encName: EncString?, revisionDate: Date)] = folderRows.map { row in

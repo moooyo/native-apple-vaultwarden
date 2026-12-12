@@ -26,6 +26,7 @@ public struct TransferScreen: View {
     @State private var selectedMode: TransferWorkspaceMode
     @State private var confirmExportPassword: String = ""
     @State private var lastExportSaved: Bool?
+    @State private var lastExportSummary: (excludedAttachments: Int, excludedTrash: Int)?
     @State private var lastPickedFileName: String?
     @State private var fileOperationError: String?
 
@@ -83,6 +84,11 @@ public struct TransferScreen: View {
         }
         .formStyle(.grouped)
         .navigationTitle(navigationTitleText)
+        .onDisappear {
+            // Release any imported plaintext ciphers or export bytes from UI memory once dismissed.
+            confirmExportPassword = ""
+            viewModel.clear()
+        }
     }
 
     private var navigationTitleText: Text {
@@ -283,7 +289,7 @@ public struct TransferScreen: View {
             }
             .disabled(!canExport(viewModel: viewModel))
 
-            if let payload = viewModel.lastExportPayload, lastExportSaved == true {
+            if let summary = lastExportSummary, lastExportSaved == true {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                     Label {
                         Text("Vault Export Saved", bundle: .module)
@@ -294,7 +300,7 @@ public struct TransferScreen: View {
                     }
 
                     Text(
-                        "Excluded attachments: \(payload.excludedAttachmentsCount) · Excluded trashed items: \(payload.excludedTrashCount)",
+                        "Excluded attachments: \(summary.excludedAttachments) · Excluded trashed items: \(summary.excludedTrash)",
                         bundle: .module
                     )
                     .font(VaultTokens.Typography.caption)
@@ -353,17 +359,26 @@ public struct TransferScreen: View {
     private func runExport() {
         fileOperationError = nil
         lastExportSaved = nil
+        lastExportSummary = nil
         Task {
             defer {
                 confirmExportPassword = ""
+                viewModel.clearExportPayload()
             }
             do {
                 let payload = try await viewModel.exportVault(accountID: accountID)
                 let suggestedName = "openvault-export.\(payload.suggestedFileExtension)"
-                lastExportSaved = try await platformBridge.saveExportFile(
+                let saved = try await platformBridge.saveExportFile(
                     payload.data,
                     suggestedName: suggestedName
                 )
+                lastExportSaved = saved
+                if saved {
+                    lastExportSummary = (
+                        excludedAttachments: payload.excludedAttachmentsCount,
+                        excludedTrash: payload.excludedTrashCount
+                    )
+                }
             } catch {
                 if viewModel.errorMessage == nil {
                     fileOperationError = error.localizedDescription

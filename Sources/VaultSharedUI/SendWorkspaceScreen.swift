@@ -16,6 +16,7 @@ public struct SendWorkspaceScreen: View {
     private let viewModel: SendWorkspaceViewModel
     private let accountID: String
     private let serverBaseURL: String
+    private let clipboardLifetime: TimeInterval?
     private let createTrigger: Int
 
     @State private var selectedSend: PlaintextSend?
@@ -36,11 +37,13 @@ public struct SendWorkspaceScreen: View {
         viewModel: SendWorkspaceViewModel,
         accountID: String,
         serverBaseURL: String,
+        clipboardLifetime: TimeInterval? = nil,
         createTrigger: Int = 0
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.serverBaseURL = serverBaseURL
+        self.clipboardLifetime = clipboardLifetime
         self.createTrigger = createTrigger
     }
 
@@ -82,7 +85,7 @@ public struct SendWorkspaceScreen: View {
                                 copyHapticTrigger &+= 1
                             },
                             onCopySecretText: { secretText in
-                                platformBridge.copySecret(secretText, lifetime: nil)
+                                platformBridge.copySecret(secretText, lifetime: clipboardLifetime)
                                 copyHapticTrigger &+= 1
                             },
                             onEdit: {
@@ -203,7 +206,7 @@ public struct SendWorkspaceScreen: View {
                     copyHapticTrigger &+= 1
                 },
                 onCopySecretText: { secretText in
-                    platformBridge.copySecret(secretText, lifetime: nil)
+                    platformBridge.copySecret(secretText, lifetime: clipboardLifetime)
                     copyHapticTrigger &+= 1
                 },
                 onEdit: {
@@ -335,7 +338,18 @@ public struct SendWorkspaceScreen: View {
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if viewModel.filteredSends.isEmpty {
-                    emptyStateView
+                    if let error = viewModel.errorMessage {
+                        VStack(spacing: VaultTokens.Spacing.lg) {
+                            ErrorBannerView(message: error) {
+                                Task { await viewModel.load(accountID: accountID) }
+                            }
+                            .frame(maxWidth: 440)
+                        }
+                        .padding(VaultTokens.Spacing.lg)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        emptyStateView
+                    }
                 } else {
                     #if os(macOS)
                     List(selection: $activeSplitSendID) {
@@ -1312,6 +1326,9 @@ private struct SendEditorSheet: View {
                     }
                 }
             }
+            .onDisappear {
+                cleanupStagedSendFile(selectedFileURL)
+            }
         }
     }
 
@@ -1320,6 +1337,9 @@ private struct SendEditorSheet: View {
         Task {
             do {
                 if let url = try await platformBridge.pickSendFileURL() {
+                    if selectedFileURL != url {
+                        cleanupStagedSendFile(selectedFileURL)
+                    }
                     selectedFileURL = url
                     if !hasManuallyEditedName {
                         name = url.lastPathComponent
@@ -1328,6 +1348,22 @@ private struct SendEditorSheet: View {
             } catch {
                 pickerError = error.localizedDescription
             }
+        }
+    }
+
+    private func cleanupStagedSendFile(_ fileURL: URL?) {
+        guard let fileURL else { return }
+        let stagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-send-staging", isDirectory: true)
+            .standardizedFileURL
+        let standardized = fileURL.standardizedFileURL
+        guard standardized.path.hasPrefix(stagingRoot.path + "/") else { return }
+        // Remove the per-upload UUID directory under `tmp/openvault-send-staging/`.
+        let parentDir = standardized.deletingLastPathComponent()
+        if parentDir.deletingLastPathComponent() == stagingRoot {
+            try? FileManager.default.removeItem(at: parentDir)
+        } else {
+            try? FileManager.default.removeItem(at: standardized)
         }
     }
 

@@ -295,9 +295,12 @@ public final class HTTPTransport: Sendable {
     }
 
     /// Streams a file from disk as the request body without buffering the full file in memory.
+    /// Set `applyServerPin` to `false` for external third-party upload targets (such as Azure Blob Storage)
+    /// that present their own TLS certificate chain rather than the Bitwarden server's SPKI pin.
     public func uploadFile(
         _ request: URLRequest,
-        fileURL: URL
+        fileURL: URL,
+        applyServerPin: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         guard let expectedURL = request.url else {
             throw NetworkingError.invalidServerURL
@@ -306,7 +309,9 @@ public final class HTTPTransport: Sendable {
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let taskDelegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
+        let taskDelegate = DirectHTTPDelegate(
+            pinnedSPKISHA256: applyServerPin ? pinnedSPKISHA256 : []
+        )
         do {
             let (data, response) = try await session.upload(
                 for: sanitizedRequest,

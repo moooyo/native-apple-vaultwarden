@@ -233,4 +233,22 @@ struct CSVTransferTests {
             Issue.record("Unexpected error: \(error)")
         }
     }
+
+    @Test("CSV formula protection escapes CRLF- and LF-prefixed formulas")
+    func csvFormulaProtectionEscapesCRLFPrefix() throws {
+        let crlfCipher = PlaintextCipher(
+            type: .login,
+            name: "\r\n=CMD('calc')",
+            notes: "\n+1+1",
+            login: PlaintextLogin(username: "alice", password: "pw")
+        )
+        let exported = try CSVTransfer.exportBitwardenCSV(
+            ciphers: [crlfCipher],
+            folders: [],
+            protectFormulas: true
+        )
+        let csv = try #require(String(data: exported.data, encoding: .utf8))
+        #expect(csv.contains("\"'\r\n=CMD('calc')\""))
+        #expect(csv.contains("\"'\n+1+1\""))
+    }
 }

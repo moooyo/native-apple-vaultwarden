@@ -1836,6 +1836,7 @@ private struct MacVaultDetailColumnView: View {
                 viewModel: appState.sendModel,
                 accountID: account.id,
                 serverBaseURL: account.serverURL,
+                clipboardLifetime: clipboardLifetime,
                 createTrigger: appState.createSendTrigger
             )
 

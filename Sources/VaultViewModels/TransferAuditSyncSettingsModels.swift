@@ -102,6 +102,11 @@ public final class TransferViewModel {
         }
     }
 
+    /// Releases the in-memory export payload bytes once saved to disk.
+    public func clearExportPayload() {
+        lastExportPayload = nil
+    }
+
     public func clear() {
         importPassword = ""
         exportMasterPassword = ""

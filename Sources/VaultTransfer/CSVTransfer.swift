@@ -533,20 +533,20 @@ public enum CSVTransfer {
 
     private static func encodeField(_ rawValue: String, protectFormulas: Bool) -> String {
         var value = rawValue
-        if protectFormulas, let first = value.first, isFormulaPrefix(first) {
+        if protectFormulas, let firstScalar = value.unicodeScalars.first, isFormulaPrefix(firstScalar) {
             value = "'" + value
         }
         let needsQuoting = value.contains { ch in
-            ch == "," || ch == "\"" || ch == "\n" || ch == "\r"
+            ch == "," || ch == "\"" || ch == "\n" || ch == "\r" || ch == "\r\n"
         }
         guard needsQuoting else { return value }
         let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
         return "\"\(escaped)\""
     }
 
-    private static func isFormulaPrefix(_ character: Character) -> Bool {
-        character == "=" || character == "+" || character == "-"
-            || character == "@" || character == "\t" || character == "\r"
+    private static func isFormulaPrefix(_ scalar: UnicodeScalar) -> Bool {
+        scalar == "=" || scalar == "+" || scalar == "-"
+            || scalar == "@" || scalar == "\t" || scalar == "\r" || scalar == "\n"
     }
 
     private static func headerIndexMap(_ headerRow: [String]) -> [String: Int] {

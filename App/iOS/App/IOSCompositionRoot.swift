@@ -308,6 +308,10 @@ final class IOSCompositionRoot {
         transferModel?.clear()
         auditModel?.clear()
         syncModel?.clear()
+
+        let sendStagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-send-staging", isDirectory: true)
+        try? FileManager.default.removeItem(at: sendStagingRoot)
     }
 
     /// Triggers a single best-effort vault sync whenever an unlocked session generation begins

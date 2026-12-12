@@ -71,6 +71,15 @@ final class MacPlatformBridge: PlatformBridge {
             }
         }
 
+        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
+        if let fileSize = resourceValues.fileSize, fileSize > 32 * 1024 * 1024 {
+            throw NSError(
+                domain: "OpenVault.Transfer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: String(localized: "Import file exceeds the 32 MiB size limit.")]
+            )
+        }
+
         let data = try Data(contentsOf: url)
         return (data: data, fileName: url.lastPathComponent)
     }

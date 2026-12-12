@@ -1039,6 +1039,62 @@ struct VaultCoreTests {
         }
         #expect(reLoggedInfo.biometricEnabled == false)
     }
+
+    @Test("importVault strips foreign organizationID, collectionIDs, and unmapped folderID")
+    func importVaultStripsForeignOrgCollectionAndUnmappedFolder() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "importer@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let info) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let foreignJSON = """
+        {
+          "encrypted": false,
+          "folders": [],
+          "items": [
+            {
+              "id": "foreign-item-1",
+              "organizationId": "foreign-org-uuid",
+              "collectionIds": ["foreign-col-uuid"],
+              "folderId": "missing-folder-uuid",
+              "type": 1,
+              "name": "Imported Org Login",
+              "login": {
+                "username": "bob",
+                "password": "imported-password"
+              }
+            }
+          ]
+        }
+        """
+
+        let result = try await harness.container.importVault(
+            accountID: info.id,
+            data: Data(foreignJSON.utf8),
+            format: .bitwardenJSON,
+            password: nil,
+            destinationFolderID: nil
+        )
+        #expect(result.ciphers.count == 1)
+        #expect(result.ciphers[0].organizationID == nil)
+        #expect(result.ciphers[0].collectionIDs.isEmpty)
+        #expect(result.ciphers[0].folderID == nil)
+    }
 }
 
 // MARK: - Event Stream Test Helper

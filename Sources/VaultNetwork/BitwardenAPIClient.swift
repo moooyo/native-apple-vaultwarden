@@ -782,7 +782,13 @@ public actor BitwardenAPIClient {
             let validated = try environment.validateExternalURL(uploadURL)
             var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            let (data, response) = try await transport.uploadFile(request, fileURL: fileURL)
+            // External Azure Blob Storage uses Microsoft's TLS certificate chain, not the
+            // Bitwarden server's SPKI pin.
+            let (data, response) = try await transport.uploadFile(
+                request,
+                fileURL: fileURL,
+                applyServerPin: false
+            )
             try validateHTTPStatus(response, data: data)
         }
     }
@@ -882,7 +888,13 @@ public actor BitwardenAPIClient {
             let validated = try environment.validateExternalURL(uploadURL)
             var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            let (data, response) = try await transport.uploadFile(request, fileURL: fileURL)
+            // External Azure Blob Storage uses Microsoft's TLS certificate chain, not the
+            // Bitwarden server's SPKI pin.
+            let (data, response) = try await transport.uploadFile(
+                request,
+                fileURL: fileURL,
+                applyServerPin: false
+            )
             try validateHTTPStatus(response, data: data)
         }
     }

@@ -688,6 +688,7 @@ private struct IOSUnlockedWorkspace: View {
                         viewModel: sendModel,
                         accountID: account.id,
                         serverBaseURL: account.serverURL,
+                        clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                         createTrigger: sendCreateTrigger
                     )
                     .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
