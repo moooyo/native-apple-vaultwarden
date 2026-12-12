@@ -889,7 +889,8 @@ extension VaultContainer {
             do {
                 return try await keychain.unlockWithBiometrics(
                     reason: reason,
-                    accountID: accountID
+                    accountID: accountID,
+                    externalizedContext: externalizedContext
                 )
             } catch {
                 throw VaultCoreError.map(error)

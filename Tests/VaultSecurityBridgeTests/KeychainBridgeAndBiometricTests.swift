@@ -339,4 +339,65 @@ struct KeychainBridgeAndBiometricTests {
         #expect(restored.context.interactionNotAllowed == true)
     }
     #endif
+
+    @Test("KeychainBridge forwards externalizedContext to SecureEnclaveKeyStore.unwrap")
+    func keychainBridgeForwardsExternalizedContext() async throws {
+        final class CapturingSEStore: SecureEnclaveKeyStore, @unchecked Sendable {
+            private let inner = InMemorySecureEnclaveKeyStore()
+            private let lock = NSLock()
+            private var capturedContexts: [Data?] = []
+
+            func createBiometricKey(tag: String, accessGroup: String) throws {
+                try inner.createBiometricKey(tag: tag, accessGroup: accessGroup)
+            }
+            func hasKey(tag: String, accessGroup: String) -> Bool {
+                inner.hasKey(tag: tag, accessGroup: accessGroup)
+            }
+            func deleteKey(tag: String, accessGroup: String) {
+                inner.deleteKey(tag: tag, accessGroup: accessGroup)
+            }
+            func wrap(_ plaintext: Data, tag: String, accessGroup: String) throws -> Data {
+                try inner.wrap(plaintext, tag: tag, accessGroup: accessGroup)
+            }
+            func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data {
+                try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason, externalizedContext: nil)
+            }
+            func unwrap(
+                _ ciphertext: Data,
+                tag: String,
+                accessGroup: String,
+                reason: String,
+                externalizedContext: Data?
+            ) async throws -> Data {
+                lock.withLock { capturedContexts.append(externalizedContext) }
+                return try await inner.unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason)
+            }
+            func recordedContexts() -> [Data?] {
+                lock.withLock { capturedContexts }
+            }
+        }
+
+        let itemStore = InMemoryKeychainItemStore()
+        let seStore = CapturingSEStore()
+        let bridge = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "TEAM.dev.moooyo.openvault.shared", service: "dev.moooyo.openvault"),
+            itemStore: itemStore,
+            secureEnclave: seStore
+        )
+
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        try await bridge.enableBiometricUnlock(userKey: userKey, accountID: "acct-xpc")
+
+        let expectedContext = Data([0x01, 0x02, 0x03, 0x04])
+        let unlocked = try await bridge.unlockWithBiometrics(
+            reason: "Unlock via XPC",
+            accountID: "acct-xpc",
+            externalizedContext: expectedContext
+        )
+        defer { unlocked.erase() }
+
+        #expect(unlocked == userKey)
+        #expect(seStore.recordedContexts() == [expectedContext])
+    }
 }

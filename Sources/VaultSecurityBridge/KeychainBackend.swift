@@ -29,6 +29,26 @@ public protocol SecureEnclaveKeyStore: Sendable {
     func deleteKey(tag: String, accessGroup: String)
     func wrap(_ plaintext: Data, tag: String, accessGroup: String) throws -> Data
     func unwrap(_ ciphertext: Data, tag: String, accessGroup: String, reason: String) async throws -> Data
+    func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        externalizedContext: Data?
+    ) async throws -> Data
+}
+
+extension SecureEnclaveKeyStore {
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        externalizedContext: Data?
+    ) async throws -> Data {
+        _ = externalizedContext
+        return try await unwrap(ciphertext, tag: tag, accessGroup: accessGroup, reason: reason)
+    }
 }
 
 // MARK: - Data Protection Keychain Store (iOS + Signed macOS)
@@ -254,13 +274,29 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
         accessGroup: String,
         reason: String
     ) async throws -> Data {
-        let session = BiometricAuthSession(reason: reason)
+        try await unwrap(
+            ciphertext,
+            tag: tag,
+            accessGroup: accessGroup,
+            reason: reason,
+            externalizedContext: nil
+        )
+    }
+
+    public func unwrap(
+        _ ciphertext: Data,
+        tag: String,
+        accessGroup: String,
+        reason: String,
+        externalizedContext: Data?
+    ) async throws -> Data {
+        let session = BiometricAuthSession(reason: reason, externalizedContext: externalizedContext)
         defer { session.cancel() }
 
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             do {
-                try await session.evaluate()
+                try await session.evaluateIfNeeded()
                 try Task.checkCancellation()
 
                 let plaintext: Data = try await withCheckedThrowingContinuation { continuation in
@@ -303,15 +339,33 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     }
 
     private final class BiometricAuthSession: @unchecked Sendable {
-        let context = LAContext()
+        let context: LAContext
         private let reason: String
+        private let isPreAuthenticated: Bool
 
-        init(reason: String) {
+        init(reason: String, externalizedContext: Data? = nil) {
             self.reason = reason
-            context.touchIDAuthenticationAllowableReuseDuration = 0
+            #if os(macOS)
+            if let externalizedContext, !externalizedContext.isEmpty {
+                let request = MacTouchIDRequest(externalizedContext: externalizedContext)
+                self.context = request.context
+                self.isPreAuthenticated = true
+                return
+            }
+            #else
+            _ = externalizedContext
+            #endif
+            let fresh = LAContext()
+            fresh.touchIDAuthenticationAllowableReuseDuration = 0
+            self.context = fresh
+            self.isPreAuthenticated = false
         }
 
-        func evaluate() async throws {
+        func evaluateIfNeeded() async throws {
+            if isPreAuthenticated {
+                context.interactionNotAllowed = true
+                return
+            }
             guard try await context.evaluatePolicy(
                 .deviceOwnerAuthenticationWithBiometrics,
                 localizedReason: reason
@@ -596,11 +650,13 @@ public actor KeychainBridge {
         try itemStore.set(ciphertext, account: account, accessGroup: scope, biometryGated: false)
     }
 
-    /// Evaluates biometrics, unwraps the stored 64-byte `SymmetricCryptoKey`, and erases
-    /// all temporary plaintext buffers before returning.
+    /// Evaluates biometrics (or reuses a pre-authenticated cross-XPC `externalizedContext`),
+    /// unwraps the stored 64-byte `SymmetricCryptoKey`, and erases all temporary plaintext
+    /// buffers before returning.
     public func unlockWithBiometrics(
         reason: String,
-        accountID: String? = nil
+        accountID: String? = nil,
+        externalizedContext: Data? = nil
     ) async throws -> SymmetricCryptoKey {
         guard let secureEnclave else {
             throw SecurityBridgeError.unavailable
@@ -617,7 +673,8 @@ public actor KeychainBridge {
             ciphertext,
             tag: tag,
             accessGroup: scope,
-            reason: reason
+            reason: reason,
+            externalizedContext: externalizedContext
         )
         defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
