@@ -20,23 +20,69 @@ extension VaultContainer {
         let all = try await cachedAllSummaries(accountID: accountID)
         let scopedSummaries = Self.filterSummaries(all, by: scope)
 
-        // Compute active item count per folder from UI-safe summaries.
+        // Compute active item count per folder and hidden-scope counts in one pass.
         var activeCountByFolder: [String: Int] = [:]
-        for summary in all where summary.isActive {
-            if let folderID = summary.folderID {
-                activeCountByFolder[folderID, default: 0] += 1
+        var archivedCount = 0
+        var trashedCount = 0
+        for summary in all {
+            if summary.isActive {
+                if let folderID = summary.folderID {
+                    activeCountByFolder[folderID, default: 0] += 1
+                }
+            } else if summary.isArchived {
+                archivedCount += 1
+            } else if summary.isTrashed {
+                trashedCount += 1
             }
         }
 
+        let metadata = try await cachedSnapshotMetadata(accountID: accountID)
+        let outboxRows: [OutboxRow]
+        do {
+            outboxRows = try await database.outbox(accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let folders = metadata.folders.map { folder in
+            FolderSummary(
+                id: folder.id,
+                accountID: folder.accountID,
+                name: folder.name,
+                itemCount: activeCountByFolder[folder.id] ?? 0,
+                revisionDate: folder.revisionDate
+            )
+        }
+
+        let pendingOutboxCount = outboxRows.count
+        let outboxIssuesCount = outboxRows.filter { $0.issue != nil }.count
+
+        return VaultSnapshot(
+            accountID: accountID,
+            summaries: scopedSummaries,
+            folders: folders,
+            organizations: metadata.organizations,
+            collections: metadata.collections,
+            pendingOutboxCount: pendingOutboxCount,
+            outboxIssuesCount: outboxIssuesCount,
+            archivedCount: archivedCount,
+            trashedCount: trashedCount
+        )
+    }
+
+    private func cachedSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
+        if let cached = metadataCache[accountID] {
+            return cached
+        }
+
+        let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
         let folderRows: [FolderRow]
         let orgRows: [OrganizationRow]
         let collectionRows: [CollectionRow]
-        let outboxRows: [OutboxRow]
         do {
             folderRows = try await database.folders(accountID: accountID)
             orgRows = try await database.organizations(accountID: accountID)
             collectionRows = try await database.collections(accountID: accountID)
-            outboxRows = try await database.outbox(accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -55,15 +101,6 @@ extension VaultContainer {
         }
 
         let folders = rawFolders
-            .map { folder in
-                FolderSummary(
-                    id: folder.id,
-                    accountID: folder.accountID,
-                    name: folder.name,
-                    itemCount: activeCountByFolder[folder.id] ?? 0,
-                    revisionDate: folder.revisionDate
-                )
-            }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         let organizations = orgRows
@@ -104,18 +141,16 @@ extension VaultContainer {
         }
         collections.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        let pendingOutboxCount = outboxRows.count
-        let outboxIssuesCount = outboxRows.filter { $0.issue != nil }.count
-
-        return VaultSnapshot(
-            accountID: accountID,
-            summaries: scopedSummaries,
+        let metadata = SnapshotMetadataCache(
             folders: folders,
             organizations: organizations,
-            collections: collections,
-            pendingOutboxCount: pendingOutboxCount,
-            outboxIssuesCount: outboxIssuesCount
+            collections: collections
         )
+        if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
+           await keyring.isUnlocked(accountID: accountID) {
+            metadataCache[accountID] = metadata
+        }
+        return metadata
     }
 
     public func searchSummaries(
@@ -247,8 +282,14 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
-        let detail = try await decryptSingleRow(accountID: accountID, row: row)
-        guard let rawTOTP = detail.login?.totp,
+        let input = try Self.makeCipherRecordInput(from: row)
+        let rawTOTP: String?
+        do {
+            rawTOTP = try await keyring.decryptLoginTOTP(accountID: accountID, record: input)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        guard let rawTOTP,
               !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VaultCoreError.invalidInput("Cipher does not have a TOTP secret configured.")
         }
@@ -277,15 +318,36 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let all = try await cachedAllSummaries(accountID: accountID)
-        let totpSummaries = all.filter { $0.isActive && $0.hasTOTP }
+        let totpIDs = Set(all.lazy.filter { $0.isActive && $0.hasTOTP }.map(\.id))
+        guard !totpIDs.isEmpty else { return [] }
+
+        let activeRows: [CipherRow]
+        do {
+            activeRows = try await database.ciphers(accountID: accountID, scope: .active)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
 
         var snapshots: [TOTPCodeSnapshot] = []
-        snapshots.reserveCapacity(totpSummaries.count)
+        snapshots.reserveCapacity(totpIDs.count)
 
-        for summary in totpSummaries {
-            if let snapshot = try? await totpCode(accountID: accountID, cipherID: summary.id, at: date) {
-                snapshots.append(snapshot)
+        for row in activeRows where totpIDs.contains(row.id) {
+            guard let input = try? Self.makeCipherRecordInput(from: row),
+                  let rawTOTP = try? await keyring.decryptLoginTOTP(accountID: accountID, record: input),
+                  !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let config = try? TOTP.parse(rawTOTP) else {
+                continue
             }
+            let code = TOTP.code(for: config, at: date)
+            let remaining = TOTP.secondsRemaining(for: config, at: date)
+            snapshots.append(
+                TOTPCodeSnapshot(
+                    cipherID: row.id,
+                    code: code,
+                    secondsRemaining: remaining,
+                    period: config.period
+                )
+            )
         }
         return snapshots
     }
@@ -752,6 +814,7 @@ extension VaultContainer {
                 try await mutationCoordinator.run { [database] in
                     try await database.upsertFolders([row])
                 }
+                invalidateMetadataCache(accountID: accountID)
                 emit(.vaultChanged(accountID: accountID))
                 return FolderSummary(
                     id: response.id,
@@ -794,6 +857,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
         return FolderSummary(
             id: localID,
@@ -847,6 +911,7 @@ extension VaultContainer {
                 try await mutationCoordinator.run { [database] in
                     try await database.upsertFolders([row])
                 }
+                invalidateMetadataCache(accountID: accountID)
                 emit(.vaultChanged(accountID: accountID))
                 return FolderSummary(
                     id: response.id,
@@ -887,6 +952,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
         return FolderSummary(
             id: folderID,

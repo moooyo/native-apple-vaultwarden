@@ -79,10 +79,24 @@ struct VaultCoreTests {
         #expect(syncOutcome.skippedUnchanged == false)
         #expect(syncOutcome.syncedCiphers == 2)
 
-        // Summary-first snapshot.
+        // Summary-first snapshot includes hidden-scope counts and refreshes folder metadata after CRUD.
         let snapshot = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
         #expect(snapshot.summaries.count == 2)
+        #expect(snapshot.archivedCount == 0)
+        #expect(snapshot.trashedCount == 0)
         #expect(await harness.container.hasCachedSummaries(accountID: info.id) == true)
+
+        let createdFolder = try await harness.container.createFolder(accountID: info.id, name: "Engineering")
+        let afterCreate = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(afterCreate.folders.contains(where: { $0.id == createdFolder.id && $0.name == "Engineering" }))
+
+        _ = try await harness.container.renameFolder(accountID: info.id, folderID: createdFolder.id, name: "Platform")
+        let afterRename = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(afterRename.folders.contains(where: { $0.id == createdFolder.id && $0.name == "Platform" }))
+
+        try await harness.container.deleteFolder(accountID: info.id, folderID: createdFolder.id)
+        let afterDelete = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(!afterDelete.folders.contains(where: { $0.id == createdFolder.id }))
 
         let ghSummary = try #require(snapshot.summaries.first(where: { $0.id == "cipher-github" }))
         #expect(ghSummary.name == "GitHub Enterprise")

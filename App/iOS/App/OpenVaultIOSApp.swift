@@ -851,7 +851,7 @@ private struct IOSUnlockedWorkspace: View {
         .defaultAdaptableTabBarPlacement(.tabBar)
         .tabBarMinimizeBehavior(.onScrollDown)
         .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
-            await refreshSidebarHiddenCounts()
+            await refreshSidebarHiddenCounts(forceFetch: true)
         }
         .onChange(of: selectedTab) { _, destination in
             root.recordUserActivity()
@@ -1117,12 +1117,15 @@ private struct IOSUnlockedWorkspace: View {
         }
     }
 
-    private func refreshSidebarHiddenCounts() async {
-        if let archived = try? await core.vaultSnapshot(accountID: account.id, scope: .archived) {
-            sidebarArchivedCount = archived.summaries.count
+    private func refreshSidebarHiddenCounts(forceFetch: Bool = false) async {
+        if !forceFetch && vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
+            sidebarArchivedCount = vaultListModel.archivedCount
+            sidebarTrashedCount = vaultListModel.trashedCount
+            return
         }
-        if let trashed = try? await core.vaultSnapshot(accountID: account.id, scope: .trashed) {
-            sidebarTrashedCount = trashed.summaries.count
+        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
+            sidebarArchivedCount = snapshot.archivedCount
+            sidebarTrashedCount = snapshot.trashedCount
         }
     }
 
@@ -2110,11 +2113,14 @@ private struct IOSVaultTab: View {
     }
 
     private func refreshHiddenCounts() async {
-        if let archived = try? await core.vaultSnapshot(accountID: account.id, scope: .archived) {
-            archivedCount = archived.summaries.count
+        if vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: vaultListModel.scope) {
+            archivedCount = vaultListModel.archivedCount
+            trashedCount = vaultListModel.trashedCount
+            return
         }
-        if let trashed = try? await core.vaultSnapshot(accountID: account.id, scope: .trashed) {
-            trashedCount = trashed.summaries.count
+        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
+            archivedCount = snapshot.archivedCount
+            trashedCount = snapshot.trashedCount
         }
     }
 
@@ -2596,6 +2602,18 @@ private struct IOSFolderDetailView: View {
     }
 
     private func loadFolderItems() async {
+        if vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
+            folderItems = vaultListModel.recentActiveSummaries
+                .filter { $0.folderID == folderID }
+                .sorted { lhs, rhs in
+                    let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                    if cmp != .orderedSame {
+                        return cmp == .orderedAscending
+                    }
+                    return lhs.id < rhs.id
+                }
+            return
+        }
         isLoading = true
         defer { isLoading = false }
         if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {

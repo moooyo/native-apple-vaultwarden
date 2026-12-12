@@ -223,6 +223,8 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
     public let collections: [CollectionSummary]
     public let pendingOutboxCount: Int
     public let outboxIssuesCount: Int
+    public let archivedCount: Int
+    public let trashedCount: Int
 
     public init(
         accountID: String,
@@ -231,7 +233,9 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
         organizations: [OrganizationSummary],
         collections: [CollectionSummary],
         pendingOutboxCount: Int,
-        outboxIssuesCount: Int
+        outboxIssuesCount: Int,
+        archivedCount: Int = 0,
+        trashedCount: Int = 0
     ) {
         self.accountID = accountID
         self.summaries = summaries
@@ -240,6 +244,8 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
         self.collections = collections
         self.pendingOutboxCount = pendingOutboxCount
         self.outboxIssuesCount = outboxIssuesCount
+        self.archivedCount = archivedCount
+        self.trashedCount = trashedCount
     }
 }
 

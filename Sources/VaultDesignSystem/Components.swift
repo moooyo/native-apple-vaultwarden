@@ -368,12 +368,18 @@ public struct ColoredSecretText: View {
         return .symbol
     }
 
-    /// Builds a color-coded `AttributedString` distinguishing digits and symbols.
+    /// Builds a color-coded `AttributedString` distinguishing digits and symbols,
+    /// batching consecutive characters of the same class into runs to avoid per-character allocations.
     nonisolated public static func attributedSecret(_ secret: String) -> AttributedString {
         var result = AttributedString()
-        for character in secret {
-            var segment = AttributedString(String(character))
-            switch classify(character) {
+        var currentKind: SecretCharacterKind?
+        var runStart = secret.startIndex
+        var index = secret.startIndex
+
+        func flushRun(end: String.Index, kind: SecretCharacterKind) {
+            guard runStart < end else { return }
+            var segment = AttributedString(secret[runStart..<end])
+            switch kind {
             case .digit:
                 segment.foregroundColor = VaultTokens.Colors.secretDigit
             case .symbol:
@@ -383,21 +389,36 @@ public struct ColoredSecretText: View {
             }
             result.append(segment)
         }
+
+        while index < secret.endIndex {
+            let kind = classify(secret[index])
+            if let activeKind = currentKind, activeKind != kind {
+                flushRun(end: index, kind: activeKind)
+                runStart = index
+                currentKind = kind
+            } else if currentKind == nil {
+                runStart = index
+                currentKind = kind
+            }
+            index = secret.index(after: index)
+        }
+
+        if let activeKind = currentKind {
+            flushRun(end: secret.endIndex, kind: activeKind)
+        }
         return result
     }
 
     public var body: some View {
-        ZStack(alignment: .leading) {
-            Text(Self.attributedSecret(secret))
-                .environment(\.layoutDirection, .leftToRight)
-                .opacity(isRevealed ? 1 : 0)
-                .accessibilityHidden(!isRevealed)
-
-            Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
-                .foregroundStyle(.secondary)
-                .opacity(isRevealed ? 0 : 1)
-                .accessibilityLabel(Text("Hidden", bundle: .module))
-                .accessibilityHidden(isRevealed)
+        Group {
+            if isRevealed {
+                Text(Self.attributedSecret(secret))
+                    .environment(\.layoutDirection, .leftToRight)
+            } else {
+                Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text("Hidden", bundle: .module))
+            }
         }
         .font(font)
         .monospacedDigit()

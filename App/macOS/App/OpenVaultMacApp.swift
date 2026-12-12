@@ -173,8 +173,8 @@ final class MacAppState {
     var renamingFolder: FolderSummary?
     var renameFolderName: String = ""
     var deletingFolder: FolderSummary?
-    var archivedCount: Int = 0
-    var trashedCount: Int = 0
+    var archivedCount: Int { vaultListModel.archivedCount }
+    var trashedCount: Int { vaultListModel.trashedCount }
     var resultToastMessage: String?
     var editCommandTrigger: Int = 0
     var infoCommandTrigger: Int = 0
@@ -314,8 +314,6 @@ final class MacAppState {
         renamingFolder = nil
         deletingFolder = nil
         isSearchPresented = false
-        archivedCount = 0
-        trashedCount = 0
         resultToastTask?.cancel()
         resultToastMessage = nil
         recentActiveSummaries = []
@@ -336,7 +334,6 @@ final class MacAppState {
             timeoutMonitor.noteUnlocked(accountID: account.id)
             await settingsModel.loadStatus(for: account)
             await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
-            await refreshHiddenCounts(accountID: account.id)
             await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
             scheduleAutoSyncIfNeeded(for: account)
@@ -382,17 +379,14 @@ final class MacAppState {
                 accountID: accountID,
                 forceReload: true
             )
-            await self.refreshHiddenCounts(accountID: accountID)
             await self.refreshRecentActiveSummaries(accountID: accountID)
         }
     }
 
     func refreshHiddenCounts(accountID: String) async {
-        if let archived = try? await core.vaultSnapshot(accountID: accountID, scope: .archived) {
-            archivedCount = archived.summaries.count
-        }
-        if let trashed = try? await core.vaultSnapshot(accountID: accountID, scope: .trashed) {
-            trashedCount = trashed.summaries.count
+        // Hidden-scope counts are delivered with every VaultSnapshot; only fetch if no snapshot is loaded yet.
+        if !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: vaultListModel.scope) {
+            await vaultListModel.load(accountID: accountID)
         }
     }
 
@@ -579,6 +573,10 @@ final class MacAppState {
     }
 
     func refreshRecentActiveSummaries(accountID: String) async {
+        if vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: .active) {
+            recentActiveSummaries = vaultListModel.recentActiveSummaries
+            return
+        }
         if let active = try? await core.vaultSnapshot(accountID: accountID, scope: .active) {
             recentActiveSummaries = active.summaries
                 .sorted { lhs, rhs in
@@ -1009,7 +1007,6 @@ private struct MacRootSceneView: View {
             guard case .unlocked(let account) = appState.sessionModel.phase else { return }
             Task {
                 await appState.vaultListModel.load(accountID: account.id)
-                await appState.refreshHiddenCounts(accountID: account.id)
                 await appState.refreshRecentActiveSummaries(accountID: account.id)
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
@@ -1020,7 +1017,6 @@ private struct MacRootSceneView: View {
 // MARK: - 3-Column Native macOS Workspace (§7.4)
 
 private struct MacMainWorkspaceView: View {
-    @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Bindable var appState: MacAppState
@@ -1035,12 +1031,14 @@ private struct MacMainWorkspaceView: View {
 
     var body: some View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
+        let isBlurred = (!hasEntered || isFrostingForLock) && !reduceMotion && !reduceTransparency
+        let showFrostScrim = !hasEntered || isFrostingForLock
         @Bindable var vaultListModel = appState.vaultListModel
 
         Group {
             if isWorkspaceOnly {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarColumn
+                    MacSidebarColumnView(appState: appState, account: account)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
@@ -1049,7 +1047,11 @@ private struct MacMainWorkspaceView: View {
                             value: hasEntered
                         )
                 } detail: {
-                    detailColumn
+                    MacVaultDetailColumnView(
+                        appState: appState,
+                        account: account,
+                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                    )
                         .navigationSplitViewColumnWidth(min: 540, ideal: 960)
                         .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
                         .opacity(hasEntered ? 1 : 0)
@@ -1061,7 +1063,7 @@ private struct MacMainWorkspaceView: View {
                 }
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebarColumn
+                    MacSidebarColumnView(appState: appState, account: account)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
                         .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
                         .opacity(hasEntered ? 1 : 0)
@@ -1070,7 +1072,12 @@ private struct MacMainWorkspaceView: View {
                             value: hasEntered
                         )
                 } content: {
-                    listColumn
+                    MacVaultListColumnView(
+                        appState: appState,
+                        account: account,
+                        isConfirmingEmptyTrash: $isConfirmingEmptyTrash,
+                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                    )
                         .navigationSplitViewColumnWidth(min: 270, ideal: 300, max: 420)
                         .offset(y: (hasEntered || reduceMotion) ? 0 : 10)
                         .opacity(hasEntered ? 1 : 0)
@@ -1080,7 +1087,11 @@ private struct MacMainWorkspaceView: View {
                             value: hasEntered
                         )
                 } detail: {
-                    detailColumn
+                    MacVaultDetailColumnView(
+                        appState: appState,
+                        account: account,
+                        pendingPermanentDeleteID: $pendingPermanentDeleteID
+                    )
                         .navigationSplitViewColumnWidth(min: 420, ideal: 620)
                         .searchable(
                             text: $vaultListModel.searchQuery,
@@ -1098,12 +1109,14 @@ private struct MacMainWorkspaceView: View {
                 }
             }
         }
-        .blur(radius: ((!hasEntered || isFrostingForLock) && !reduceMotion && !reduceTransparency) ? 12 : 0)
+        .modifier(ConditionalBlurModifier(radius: isBlurred ? 12 : 0))
         .overlay {
-            Color(nsColor: .windowBackgroundColor)
-                .opacity((!hasEntered || isFrostingForLock) ? (reduceTransparency ? 1.0 : 0.46) : 0)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+            if showFrostScrim {
+                Color(nsColor: .windowBackgroundColor)
+                    .opacity(reduceTransparency ? 1.0 : 0.46)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
         }
         .animation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion), value: hasEntered)
         .animation(VaultMotion.macFrost(isLocked: true, reduceMotion: reduceMotion), value: isFrostingForLock)
@@ -1118,51 +1131,9 @@ private struct MacMainWorkspaceView: View {
                 hasEntered = true
             }
         }
-        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, newBannerID in
-            if newBannerID != nil {
-                appState.resultToastMessage = nil
-            }
-        }
         .overlay(alignment: .bottom) {
-            if let resultToast = appState.resultToastMessage {
-                VaultToastBanner(message: resultToast) {
-                    appState.resultToastMessage = nil
-                }
-                .id(resultToast)
-                .padding(.bottom, 24)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-            } else if let banner = appState.vaultListModel.undoBanner {
-                VaultToastBanner(
-                    message: appState.undoBannerMessage(banner.kind),
-                    undoTitle: appState.localized("Undo"),
-                    onUndo: {
-                        Task {
-                            try? await appState.vaultListModel.performUndo(accountID: account.id)
-                            await appState.refreshHiddenCounts(accountID: account.id)
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
-                        }
-                    },
-                    onDismiss: {
-                        appState.vaultListModel.dismissUndoBanner()
-                    }
-                )
-                .id(banner.id)
-                .padding(.bottom, 24)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-                .task(id: banner.id) {
-                    let duration: Duration = VaultAccessibility.isVoiceOverRunning
-                        ? .seconds(12)
-                        : VaultMotion.undoToastDuration
-                    try? await Task.sleep(for: duration)
-                    guard !Task.isCancelled else { return }
-                    if appState.vaultListModel.undoBanner?.id == banner.id {
-                        appState.vaultListModel.dismissUndoBanner()
-                    }
-                }
-            }
+            MacWorkspaceToastOverlay(appState: appState, account: account)
         }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.vaultListModel.undoBanner?.id)
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.resultToastMessage)
         // New Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
         .sheet(item: Binding(
             get: { appState.activeEditModel.map(EditSheetToken.init) },
@@ -1345,13 +1316,85 @@ private struct MacMainWorkspaceView: View {
         }
         .task(id: account.id) {
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
-            await appState.refreshHiddenCounts(accountID: account.id)
         }
     }
+}
 
-    // MARK: Sidebar Column (§1.1 #10, §7)
+/// Applies `.blur(radius:)` only when non-zero so resting views avoid an offscreen compositing pass.
+private struct ConditionalBlurModifier: ViewModifier {
+    let radius: CGFloat
 
-    private var sidebarColumn: some View {
+    func body(content: Content) -> some View {
+        if radius > 0 {
+            content.blur(radius: radius)
+        } else {
+            content
+        }
+    }
+}
+
+/// Isolated toast / undo banner overlay so transient feedback never re-evaluates workspace columns.
+private struct MacWorkspaceToastOverlay: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let appState: MacAppState
+    let account: AccountInfo
+
+    var body: some View {
+        Group {
+            if let resultToast = appState.resultToastMessage {
+                VaultToastBanner(message: resultToast) {
+                    appState.resultToastMessage = nil
+                }
+                .id(resultToast)
+                .padding(.bottom, 24)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+            } else if let banner = appState.vaultListModel.undoBanner {
+                VaultToastBanner(
+                    message: appState.undoBannerMessage(banner.kind),
+                    undoTitle: appState.localized("Undo"),
+                    onUndo: {
+                        Task {
+                            try? await appState.vaultListModel.performUndo(accountID: account.id)
+                            await appState.refreshRecentActiveSummaries(accountID: account.id)
+                        }
+                    },
+                    onDismiss: {
+                        appState.vaultListModel.dismissUndoBanner()
+                    }
+                )
+                .id(banner.id)
+                .padding(.bottom, 24)
+                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+                .task(id: banner.id) {
+                    let duration: Duration = VaultAccessibility.isVoiceOverRunning
+                        ? .seconds(12)
+                        : VaultMotion.undoToastDuration
+                    try? await Task.sleep(for: duration)
+                    guard !Task.isCancelled else { return }
+                    if appState.vaultListModel.undoBanner?.id == banner.id {
+                        appState.vaultListModel.dismissUndoBanner()
+                    }
+                }
+            }
+        }
+        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, newBannerID in
+            if newBannerID != nil {
+                appState.resultToastMessage = nil
+            }
+        }
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.vaultListModel.undoBanner?.id)
+        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.resultToastMessage)
+    }
+}
+
+// MARK: Sidebar Column (§1.1 #10, §7)
+
+private struct MacSidebarColumnView: View {
+    @Environment(\.openSettings) private var openSettings
+    @Bindable var appState: MacAppState
+    let account: AccountInfo
+
+    var body: some View {
         VStack(spacing: 0) {
             List(selection: $appState.sidebarSelection) {
                 Section {
@@ -1520,10 +1563,17 @@ private struct MacMainWorkspaceView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
     }
+}
 
-    // MARK: List Column (§7.4 — no Sync button in toolbar)
+// MARK: List Column (§7.4 — no Sync button in toolbar)
 
-    private var listColumn: some View {
+private struct MacVaultListColumnView: View {
+    let appState: MacAppState
+    let account: AccountInfo
+    @Binding var isConfirmingEmptyTrash: Bool
+    @Binding var pendingPermanentDeleteID: String?
+
+    var body: some View {
         @Bindable var vaultListModel = appState.vaultListModel
         let folderNamesByID: [String: String] = appState.sidebarSelection == .trash
             ? Dictionary(uniqueKeysWithValues: vaultListModel.folders.map { ($0.id, $0.name) })
@@ -1620,17 +1670,6 @@ private struct MacMainWorkspaceView: View {
         return appState.localized("Deleted \(dateText)")
     }
 
-    private func restoreToastMessage(for summary: CipherSummary?) -> String {
-        if let folderID = summary?.folderID,
-           let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
-            return appState.localized("Restored to \"\(folderName)\"")
-        }
-        if let name = summary?.name, !name.isEmpty {
-            return appState.localized("Restored \"\(name)\"")
-        }
-        return appState.localized("Restored item")
-    }
-
     private var listColumnTitle: Text {
         switch appState.sidebarSelection {
         case .folder(let folderID):
@@ -1654,8 +1693,8 @@ private struct MacMainWorkspaceView: View {
                         accountID: account.id,
                         cipherID: summary.id
                     )
-                    await appState.refreshHiddenCounts(accountID: account.id)
-                    appState.showResultToast(restoreToastMessage(for: summary))
+                    await appState.refreshRecentActiveSummaries(accountID: account.id)
+                    appState.showResultToast(macRestoreToastMessage(appState: appState, for: summary))
                 }
             }
             Button("Delete Permanently…", role: .destructive) {
@@ -1713,11 +1752,16 @@ private struct MacMainWorkspaceView: View {
             }
         }
     }
+}
 
-    // MARK: Detail Column
+// MARK: Detail Column
 
-    @ViewBuilder
-    private var detailColumn: some View {
+private struct MacVaultDetailColumnView: View {
+    let appState: MacAppState
+    let account: AccountInfo
+    @Binding var pendingPermanentDeleteID: String?
+
+    var body: some View {
         let clipboardLifetime = appState.settingsModel.clipboardLifetime.timeInterval
 
         switch appState.sidebarSelection {
@@ -1823,9 +1867,9 @@ private struct MacMainWorkspaceView: View {
                                 accountID: account.id,
                                 cipherID: selectedID
                             )
-                            await appState.refreshHiddenCounts(accountID: account.id)
+                            await appState.refreshRecentActiveSummaries(accountID: account.id)
                             appState.itemDetailModel.clear()
-                            appState.showResultToast(restoreToastMessage(for: selectedSummary))
+                            appState.showResultToast(macRestoreToastMessage(appState: appState, for: selectedSummary))
                         }
                     },
                     onDeletePermanently: {
@@ -1841,6 +1885,18 @@ private struct MacMainWorkspaceView: View {
             }
         }
     }
+}
+
+@MainActor
+private func macRestoreToastMessage(appState: MacAppState, for summary: CipherSummary?) -> String {
+    if let folderID = summary?.folderID,
+       let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
+        return appState.localized("Restored to \"\(folderName)\"")
+    }
+    if let name = summary?.name, !name.isEmpty {
+        return appState.localized("Restored \"\(name)\"")
+    }
+    return appState.localized("Restored item")
 }
 
 private struct EditSheetToken: Identifiable {
@@ -2275,12 +2331,17 @@ private struct MacMenuBarPopoverView: View {
     @Environment(\.openWindow) private var openWindow
     let appState: MacAppState
 
+    private struct CachedMenuBarTOTP {
+        let step: Int
+        let code: String
+    }
+
     @State private var quickQuery: String = ""
     @State private var quickResults: [CipherSummary] = []
     @State private var selectedRowID: String?
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
-    @State private var liveTOTPCodes: [String: String] = [:]
+    @State private var liveTOTPCodes: [String: CachedMenuBarTOTP] = [:]
 
     private var statusPillTitle: LocalizedStringKey {
         switch appState.sessionModel.phase {
@@ -2390,6 +2451,13 @@ private struct MacMenuBarPopoverView: View {
         .background(VaultTokens.Colors.subtleFill, in: Capsule())
         .padding(.horizontal, 10)
         .task(id: quickQuery) {
+            let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                quickResults = []
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
             await refreshQuickResults(accountID: account.id)
         }
 
@@ -2595,7 +2663,10 @@ private struct MacMenuBarPopoverView: View {
                 if summary.hasTOTP {
                     // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7)
                     let isCopied = copiedKey == "\(summary.id)-c"
-                    let formattedLiveCode = liveTOTPCodes[summary.id].map(formatSixDigitCode)
+                    let currentStep = Int(Date().timeIntervalSince1970) / 30
+                    let cachedTOTP = liveTOTPCodes[summary.id]
+                    let formattedLiveCode = (cachedTOTP?.step == currentStep ? cachedTOTP?.code : nil)
+                        .map(formatSixDigitCode)
                     Button {
                         copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
                         VaultAccessibility.announce(appState.localized("Copied verification code"))
@@ -2619,8 +2690,11 @@ private struct MacMenuBarPopoverView: View {
                     .help("Copy Verification Code")
                     .accessibilityLabel("Copy Verification Code")
                     .accessibilityValue(formattedLiveCode.map(Text.init) ?? Text("Code"))
-                    .task(id: "\(summary.id)-\(Int(Date().timeIntervalSince1970) / 30)") {
-                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
+                    .task(id: "\(summary.id)-\(currentStep)") {
+                        guard liveTOTPCodes[summary.id]?.step != currentStep else { return }
+                        try? await Task.sleep(for: .milliseconds(150))
+                        guard !Task.isCancelled else { return }
+                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id, step: currentStep)
                     }
                 }
             }
@@ -2679,13 +2753,16 @@ private struct MacMenuBarPopoverView: View {
         }
     }
 
-    private func loadLiveTOTP(accountID: String, cipherID: String) async {
+    private func loadLiveTOTP(accountID: String, cipherID: String, step: Int) async {
+        let now = Date()
         if let snapshot = try? await appState.core.totpCode(
             accountID: accountID,
             cipherID: cipherID,
-            at: Date()
+            at: now
         ) {
-            liveTOTPCodes[cipherID] = snapshot.code
+            let period = max(1, snapshot.period)
+            let resolvedStep = period == 30 ? step : (Int(now.timeIntervalSince1970) / period)
+            liveTOTPCodes[cipherID] = CachedMenuBarTOTP(step: resolvedStep, code: snapshot.code)
         }
     }
 

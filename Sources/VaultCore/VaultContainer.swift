@@ -125,10 +125,18 @@ public actor VaultContainer: VaultCoreServicing {
         let foldedIconDomain: String
     }
 
+    /// Cached decrypted folder, organization, and collection metadata per unlocked account.
+    struct SnapshotMetadataCache: Sendable {
+        let folders: [FolderSummary]
+        let organizations: [OrganizationSummary]
+        let collections: [CollectionSummary]
+    }
+
     /// In-memory UI-safe summary cache (`VaultScope.all`) per unlocked account.
     /// Strictly cleared on lock, sign-out, and mutated/invalidated via generation tokens.
     var summaryCache: [String: [CipherSummary]] = [:]
     var searchIndexCache: [String: [FoldedSearchSummary]] = [:]
+    var metadataCache: [String: SnapshotMetadataCache] = [:]
     var summaryCacheGenerations: [String: UInt64] = [:]
 
     /// Embedded SSH agent server state.
@@ -213,18 +221,26 @@ public actor VaultContainer: VaultCoreServicing {
 
     // MARK: - Summary Cache Management
 
+    func invalidateMetadataCache(accountID: String) {
+        metadataCache.removeValue(forKey: accountID)
+        summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+    }
+
     func invalidateSummaryCache(accountID: String) {
         summaryCache.removeValue(forKey: accountID)
         searchIndexCache.removeValue(forKey: accountID)
+        metadataCache.removeValue(forKey: accountID)
         summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
     }
 
     func clearAllSummaryCaches() {
         let keys = Set(summaryCache.keys)
             .union(searchIndexCache.keys)
+            .union(metadataCache.keys)
             .union(summaryCacheGenerations.keys)
         summaryCache.removeAll(keepingCapacity: false)
         searchIndexCache.removeAll(keepingCapacity: false)
+        metadataCache.removeAll(keepingCapacity: false)
         for accountID in keys {
             summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
         }

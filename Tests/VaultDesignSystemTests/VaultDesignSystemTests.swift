@@ -212,6 +212,16 @@ struct VaultDesignSystemTests {
         #expect(runs[1].foregroundColor == VaultTokens.Colors.secretDigit)
         #expect(runs[2].foregroundColor == VaultTokens.Colors.secretSymbol)
 
+        // Consecutive characters of the same class coalesce into single runs.
+        let coalesced = ColoredSecretText.attributedSecret("abc123!!!xyz")
+        let coalescedRuns = Array(coalesced.runs)
+        #expect(coalescedRuns.count == 4)
+        #expect(String(coalesced.characters) == "abc123!!!xyz")
+        #expect(coalescedRuns[0].foregroundColor == VaultTokens.Colors.secretLetter)
+        #expect(coalescedRuns[1].foregroundColor == VaultTokens.Colors.secretDigit)
+        #expect(coalescedRuns[2].foregroundColor == VaultTokens.Colors.secretSymbol)
+        #expect(coalescedRuns[3].foregroundColor == VaultTokens.Colors.secretLetter)
+
         #expect(ItemTileBadge.normalizedMonogram("  ab cd ") == "AB")
         #expect(ItemTileBadge.normalizedMonogram("x") == "X")
         #expect(ItemTileBadge.normalizedMonogram("   ") == nil)

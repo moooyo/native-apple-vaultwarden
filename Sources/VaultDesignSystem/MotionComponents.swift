@@ -455,33 +455,54 @@ public struct LargeTypePasswordPopover: View {
         return result
     }
 
+    /// Upper bound for per-character indexed grid cells; longer or multi-line secrets
+    /// (such as PEM SSH private keys) render in a bounded scrollable monospaced block.
+    nonisolated private static let maxGroupedCharacters = 128
+
+    private var usesScrollableBlock: Bool {
+        secret.count > Self.maxGroupedCharacters || secret.contains("\n")
+    }
+
     public var body: some View {
-        VaultFlowLayout(horizontalSpacing: 12, verticalSpacing: 10) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                HStack(spacing: 2) {
-                    ForEach(group) { cell in
-                        VStack(spacing: 1) {
-                            Text(String(cell.character))
-                                .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(color(for: cell.character))
-                            Text("\(cell.id)")
-                                .font(.system(size: 10, weight: .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+        Group {
+            if usesScrollableBlock {
+                ScrollView {
+                    Text(secret)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: 440, maxHeight: 240)
+            } else {
+                VaultFlowLayout(horizontalSpacing: 12, verticalSpacing: 10) {
+                    ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                        HStack(spacing: 2) {
+                            ForEach(group) { cell in
+                                VStack(spacing: 1) {
+                                    Text(String(cell.character))
+                                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(color(for: cell.character))
+                                    Text("\(cell.id)")
+                                        .font(.system(size: 10, weight: .regular))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(width: 22)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(
+                                    Text("Position \(cell.id): \(String(cell.character))", bundle: .module)
+                                )
+                            }
                         }
-                        .frame(width: 22)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(
-                            Text("Position \(cell.id): \(String(cell.character))", bundle: .module)
-                        )
                     }
                 }
+                .frame(maxWidth: 440, alignment: .leading)
             }
         }
         .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(maxWidth: 440, alignment: .leading)
         .privacySensitive()
     }
 
@@ -566,11 +587,33 @@ public struct FadingLongSecretText: View {
         self.onTruncationChanged = onTruncationChanged
     }
 
+    /// Maximum characters shaped/measured for a single-line row preview.
+    /// Any secret exceeding this length is already wider than any detail card and clipped offscreen.
+    nonisolated private static let maxSingleLinePreviewChars = 160
+
+    private var singleLinePreview: String {
+        let bounded = secret.count > Self.maxSingleLinePreviewChars
+            ? String(secret.prefix(Self.maxSingleLinePreviewChars))
+            : secret
+        if bounded.contains("\n") || bounded.contains("\r") {
+            return bounded
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        }
+        return bounded
+    }
+
+    private var exceedsPreviewCap: Bool {
+        secret.count > Self.maxSingleLinePreviewChars || secret.contains("\n")
+    }
+
     public var body: some View {
-        let shouldFade = isRevealed && isTruncated
+        let preview = singleLinePreview
+        let shouldFade = isRevealed && (isTruncated || exceedsPreviewCap)
 
         // Use a single-line height anchor with minWidth: 0 so a long secret never inflates
-        // the surrounding HStack width; render the full un-ellipsized text inside an overlay
+        // the surrounding HStack width; render the bounded un-ellipsized preview inside an overlay
         // clipped to the actual container bounds with a 40pt trailing fade when truncated (§7.4).
         Text(" ")
             .font(font)
@@ -579,7 +622,7 @@ public struct FadingLongSecretText: View {
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .leading) {
                 ColoredSecretText(
-                    secret,
+                    preview,
                     font: font,
                     isRevealed: isRevealed,
                     lineLimit: 1
@@ -603,18 +646,20 @@ public struct FadingLongSecretText: View {
                 }
             }
             .background {
-                // Off-layout intrinsic width measurer so long secrets never push row width
-                // and truncation is already known before hover or keyboard focus begins.
-                Text(secret)
-                    .font(font)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .hidden()
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                        intrinsicWidth = width
-                        updateTruncation()
-                    }
+                // Off-layout intrinsic width measurer bounded to `preview` so multi-KB secrets
+                // (e.g. RSA SSH private keys) never stall CoreText layout on the main thread.
+                if !exceedsPreviewCap {
+                    Text(preview)
+                        .font(font)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                            intrinsicWidth = width
+                            updateTruncation()
+                        }
+                }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                 containerWidth = width
@@ -626,7 +671,7 @@ public struct FadingLongSecretText: View {
     }
 
     private func updateTruncation() {
-        let truncated = containerWidth > 0 && intrinsicWidth > containerWidth + 2
+        let truncated = exceedsPreviewCap || (containerWidth > 0 && intrinsicWidth > containerWidth + 2)
         if truncated != isTruncated {
             isTruncated = truncated
             onTruncationChanged?(truncated)

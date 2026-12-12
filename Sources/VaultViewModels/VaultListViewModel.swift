@@ -61,8 +61,11 @@ public final class VaultListViewModel {
     public private(set) var pinnedCount: Int = 0
     public private(set) var codesCount: Int = 0
     public private(set) var unfiledCount: Int = 0
+    public private(set) var archivedCount: Int = 0
+    public private(set) var trashedCount: Int = 0
     public private(set) var typeCounts: [CipherType: Int] = [:]
     public private(set) var pinnedSummaries: [CipherSummary] = []
+    public private(set) var recentActiveSummaries: [CipherSummary] = []
 
     /// When enabled (e.g. iPad Vault list per §6.3), pinned items sort above unpinned items.
     public var sortPinnedFirst: Bool = false {
@@ -224,6 +227,8 @@ public final class VaultListViewModel {
             collections = snapshot.collections
             pendingOutboxCount = snapshot.pendingOutboxCount
             outboxIssuesCount = snapshot.outboxIssuesCount
+            archivedCount = snapshot.archivedCount
+            trashedCount = snapshot.trashedCount
             cachedSnapshotSummaries = snapshot.summaries
             loadedAccountID = accountID
             loadedScope = requestedScope
@@ -288,8 +293,11 @@ public final class VaultListViewModel {
         pinnedCount = 0
         codesCount = 0
         unfiledCount = 0
+        archivedCount = 0
+        trashedCount = 0
         typeCounts = [:]
         pinnedSummaries = []
+        recentActiveSummaries = []
         selectedCipherID = nil
         undoBanner = nil
         errorMessage = nil
@@ -543,6 +551,12 @@ public final class VaultListViewModel {
         pinnedSummaries = pinned
         codesCount = totpTotal
         unfiledCount = unfiledTotal
+        recentActiveSummaries = activeSummaries.sorted { lhs, rhs in
+            if lhs.revisionDate != rhs.revisionDate {
+                return lhs.revisionDate > rhs.revisionDate
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 
     private func recomputeDisplayedSummaries() {

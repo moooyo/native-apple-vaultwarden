@@ -648,6 +648,38 @@ public actor VaultKeyring {
         return summaries
     }
 
+    /// Decrypts only the login TOTP secret field for a single cipher record without decrypting
+    /// passwords, notes, URIs, passkeys, custom fields, attachments, or password history.
+    public func decryptLoginTOTP(
+        accountID: String,
+        record: CipherRecordInput
+    ) throws -> String? {
+        guard record.type == .login,
+              let blob = record.encBlob,
+              !blob.isEmpty else {
+            return nil
+        }
+
+        let payload: CipherPayload
+        do {
+            payload = try CipherPayload.decode(from: blob)
+        } catch {
+            throw VaultKeyringError.decryptionFailed
+        }
+
+        guard let encTOTP = payload.login?.totp else {
+            return nil
+        }
+
+        let context = try requireContext(for: accountID)
+        let baseKey = try resolveBaseKey(in: context, organizationID: record.organizationID)
+        let itemKey = try record.encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        defer { itemKey?.erase() }
+        let effectiveKey = itemKey ?? baseKey
+
+        return try Self.decryptText(encTOTP, using: effectiveKey)
+    }
+
     /// Performs full just-in-time decryption of a single cipher record, including all secret fields.
     public func decryptDetail(
         accountID: String,
