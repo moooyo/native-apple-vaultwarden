@@ -67,6 +67,147 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
     public func removeAll() async {}
 }
 
+/// Coordinates AutoFill credential identity publishing across multiple accounts sharing
+/// one underlying `CredentialIdentityPublishing` store (such as `ASCredentialIdentityStore`).
+///
+/// Ensures one account's first sync (`replaceAll`) or `signOut` (`removeAll`) never wipes
+/// another signed-in account's published identities.
+public actor MultiAccountIdentityCoordinator {
+    private let underlying: any CredentialIdentityPublishing
+    private var identitiesByAccount: [String: Set<PublishedCredentialIdentity>] = [:]
+    private var hasInitializedStore: Bool = false
+
+    public init(underlying: any CredentialIdentityPublishing) {
+        self.underlying = underlying
+    }
+
+    /// Returns a `CredentialIdentityPublishing` view scoped strictly to `accountID`.
+    public nonisolated func publisher(for accountID: String) -> any CredentialIdentityPublishing {
+        AccountScopedIdentityPublisher(accountID: accountID, coordinator: self)
+    }
+
+    func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async {
+        let newSet = Set(identities)
+        let oldSet = identitiesByAccount[accountID] ?? []
+        identitiesByAccount[accountID] = newSet
+
+        if !hasInitializedStore {
+            hasInitializedStore = true
+            let all = Self.sortedUnion(of: identitiesByAccount)
+            await underlying.replaceAll(all)
+            return
+        }
+
+        let otherUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
+        let added = newSet.subtracting(oldSet).subtracting(otherUnion)
+        let removed = oldSet.subtracting(newSet).subtracting(otherUnion)
+        guard !added.isEmpty || !removed.isEmpty else { return }
+        await underlying.applyIncremental(
+            add: Self.sorted(added),
+            remove: Self.sorted(removed)
+        )
+    }
+
+    func applyAccountIncremental(
+        _ accountID: String,
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async {
+        guard !add.isEmpty || !remove.isEmpty else { return }
+        var current = identitiesByAccount[accountID] ?? []
+        let oldSet = current
+        current.subtract(remove)
+        current.formUnion(add)
+        identitiesByAccount[accountID] = current
+
+        if !hasInitializedStore {
+            hasInitializedStore = true
+            await underlying.replaceAll(Self.sortedUnion(of: identitiesByAccount))
+            return
+        }
+
+        let otherUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
+        let effectiveAdded = current.subtracting(oldSet).subtracting(otherUnion)
+        let effectiveRemoved = oldSet.subtracting(current).subtracting(otherUnion)
+        guard !effectiveAdded.isEmpty || !effectiveRemoved.isEmpty else { return }
+        await underlying.applyIncremental(
+            add: Self.sorted(effectiveAdded),
+            remove: Self.sorted(effectiveRemoved)
+        )
+    }
+
+    /// Removes only `accountID`'s published identities, calling `removeAll()` only when no
+    /// other accounts retain identities in the shared store.
+    public func clearAccount(_ accountID: String) async {
+        let removedForAccount = identitiesByAccount.removeValue(forKey: accountID) ?? []
+        if identitiesByAccount.isEmpty {
+            hasInitializedStore = false
+            await underlying.removeAll()
+            return
+        }
+
+        let remainingUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
+        let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
+        guard !effectiveRemoved.isEmpty else { return }
+        await underlying.applyIncremental(
+            add: [],
+            remove: Self.sorted(effectiveRemoved)
+        )
+    }
+
+    private static func unionExcluding(
+        _ excludedAccountID: String,
+        from map: [String: Set<PublishedCredentialIdentity>]
+    ) -> Set<PublishedCredentialIdentity> {
+        var result = Set<PublishedCredentialIdentity>()
+        for (id, items) in map where id != excludedAccountID {
+            result.formUnion(items)
+        }
+        return result
+    }
+
+    private static func sortedUnion(
+        of map: [String: Set<PublishedCredentialIdentity>]
+    ) -> [PublishedCredentialIdentity] {
+        var result = Set<PublishedCredentialIdentity>()
+        for items in map.values {
+            result.formUnion(items)
+        }
+        return sorted(result)
+    }
+
+    private static func sorted(
+        _ set: Set<PublishedCredentialIdentity>
+    ) -> [PublishedCredentialIdentity] {
+        set.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
+            if lhs.serviceIdentifier != rhs.serviceIdentifier { return lhs.serviceIdentifier < rhs.serviceIdentifier }
+            if lhs.user != rhs.user { return lhs.user < rhs.user }
+            return lhs.recordIdentifier < rhs.recordIdentifier
+        }
+    }
+}
+
+private struct AccountScopedIdentityPublisher: CredentialIdentityPublishing {
+    let accountID: String
+    let coordinator: MultiAccountIdentityCoordinator
+
+    func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
+        await coordinator.replaceAccount(accountID, with: identities)
+    }
+
+    func applyIncremental(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async {
+        await coordinator.applyAccountIncremental(accountID, add: add, remove: remove)
+    }
+
+    func removeAll() async {
+        await coordinator.clearAccount(accountID)
+    }
+}
+
 /// Real `AuthenticationServices.ASCredentialIdentityStore` publisher supporting passwords,
 /// one-time codes, and FIDO2 passkeys with automatic incremental-update fallback.
 public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, Sendable {

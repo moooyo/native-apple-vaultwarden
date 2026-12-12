@@ -163,10 +163,13 @@ extension VaultContainer {
         }
 
         // Resolve canonical account identity and keys via /api/accounts/profile (falling back to JWT sub).
-        let provisionalAccountID = Self.extractJWTSubject(from: tokenResponse.accessToken)
+        // Use an isolated provisional auth key so a failed re-login never clobbers or revokes an
+        // already-active session's live `AuthMiddleware` grant for the same `accountID`.
+        let jwtSubject = Self.extractJWTSubject(from: tokenResponse.accessToken)
             ?? UUID().uuidString.lowercased()
+        let provisionalAuthKey = "__signin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
-            accountID: provisionalAccountID,
+            accountID: provisionalAuthKey,
             sessionID: UUID(),
             generation: 0,
             issuedAt: now()
@@ -176,33 +179,30 @@ extension VaultContainer {
             expiresIn: TimeInterval(tokenResponse.expiresIn)
         )
         await authMiddleware.installGrant(
-            accountID: provisionalAccountID,
+            accountID: provisionalAuthKey,
             lease: provisionalLease,
             grant: accessGrant
         )
 
         let profile: ProfileResponse?
         do {
-            profile = try await client.profile(accountID: provisionalAccountID, lease: provisionalLease)
+            profile = try await client.profile(accountID: provisionalAuthKey, lease: provisionalLease)
         } catch let error as NetworkingError {
+            await authMiddleware.revoke(accountID: provisionalAuthKey)
             if case .httpStatus(404, _, _) = error {
                 profile = nil
             } else {
-                await authMiddleware.revoke(accountID: provisionalAccountID)
                 throw VaultCoreError.mapNetworkingError(error)
             }
         } catch {
-            await authMiddleware.revoke(accountID: provisionalAccountID)
+            await authMiddleware.revoke(accountID: provisionalAuthKey)
             throw VaultCoreError.map(error)
         }
+        await authMiddleware.revoke(accountID: provisionalAuthKey)
 
-        let accountID = profile?.id ?? provisionalAccountID
-        if accountID != provisionalAccountID {
-            await authMiddleware.revoke(accountID: provisionalAccountID)
-        }
+        let accountID = profile?.id ?? jwtSubject
 
         guard let protectedUserKey = tokenResponse.key ?? profile?.key else {
-            await authMiddleware.revoke(accountID: accountID)
             throw VaultCoreError.crypto("Server did not return a protected user key.")
         }
         let protectedPrivateKey = tokenResponse.privateKey ?? profile?.privateKey
@@ -240,7 +240,6 @@ extension VaultContainer {
                 protectedOrgKeys: protectedOrgKeys
             )
         } catch {
-            await authMiddleware.revoke(accountID: accountID)
             throw VaultCoreError.map(error)
         }
 
@@ -298,12 +297,22 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
+        // Clear any stale Secure Enclave biometric wrap from a prior session/key rotation
+        // so re-signing in never leaves an outdated biometric key active.
+        await keychain.disableBiometricUnlock(accountID: accountID)
+
         if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
-            try? await keychain.setSecret(
-                Data(refreshToken.utf8),
-                account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
-                biometryGated: false
-            )
+            do {
+                try await keychain.setSecret(
+                    Data(refreshToken.utf8),
+                    account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
+                    biometryGated: false
+                )
+            } catch {
+                try? await keychain.removeSecret(
+                    account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
+                )
+            }
         }
 
         let finalLease = AccountSessionLease(
@@ -643,7 +652,7 @@ extension VaultContainer {
         if let engineEntry = syncEngines.removeValue(forKey: accountID) {
             await engineEntry.engine.clearPublishedIdentities(accountID: accountID)
         } else {
-            await identityPublisher.removeAll()
+            await identityCoordinator.clearAccount(accountID)
         }
         apiClients.removeValue(forKey: accountID)
 
@@ -690,16 +699,17 @@ extension VaultContainer {
             throw NetworkingError.accessTokenUnavailable
         }
 
-        let storedKeychainData = try? await keychain.getSecret(
-            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
-        )
+        // Prefer SQLCipher's atomically CAS-updated `session.refreshToken` so a transient Keychain
+        // mirror write failure during token rotation can never replay a revoked older token.
         let refreshToken: String?
-        if let storedKeychainData,
-           let token = String(data: storedKeychainData, encoding: .utf8),
-           !token.isEmpty {
-            refreshToken = token
-        } else if let dbToken = session.refreshToken, !dbToken.isEmpty {
+        if let dbToken = session.refreshToken, !dbToken.isEmpty {
             refreshToken = dbToken
+        } else if let storedKeychainData = try? await keychain.getSecret(
+            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
+        ),
+                  let token = String(data: storedKeychainData, encoding: .utf8),
+                  !token.isEmpty {
+            refreshToken = token
         } else {
             refreshToken = nil
         }
@@ -728,11 +738,17 @@ extension VaultContainer {
                 expectedToken: session.refreshToken
             )
             if swapped == true {
-                try? await keychain.setSecret(
-                    Data(rotated.utf8),
-                    account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
-                    biometryGated: false
-                )
+                do {
+                    try await keychain.setSecret(
+                        Data(rotated.utf8),
+                        account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
+                        biometryGated: false
+                    )
+                } catch {
+                    try? await keychain.removeSecret(
+                        account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
+                    )
+                }
             }
         }
 

@@ -207,7 +207,7 @@ public actor SyncEngine {
         droppedMessages.append(contentsOf: orgKeyDrops)
 
         // Prepare storage rows, attachments, and blind indexes in memory outside DB locks.
-        let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+        var isUnlocked = await keyring.isUnlocked(accountID: accountID)
         var preparedCiphersByID: [String: (response: CipherResponse, row: CipherRow, payload: CipherPayload)] = [:]
         preparedCiphersByID.reserveCapacity(validCiphers.count)
         var attachmentsByCipherID: [String: [AttachmentRow]] = [:]
@@ -229,17 +229,22 @@ public actor SyncEngine {
             attachmentsByCipherID[cipher.id] = Self.makeAttachmentRows(from: cipher, accountID: accountID)
 
             if isUnlocked {
-                if let entries = try? await keyring.computeCipherBlindIndexes(
-                    accountID: accountID,
-                    payload: payload,
-                    encCipherKey: cipher.key,
-                    organizationID: cipher.organizationId
-                ) {
+                do {
+                    let entries = try await keyring.computeCipherBlindIndexes(
+                        accountID: accountID,
+                        payload: payload,
+                        encCipherKey: cipher.key,
+                        organizationID: cipher.organizationId
+                    )
                     blindIndexesByCipherID[cipher.id] = entries.map {
                         BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash)
                     }
-                } else {
-                    blindIndexesByCipherID[cipher.id] = []
+                } catch VaultKeyringError.locked {
+                    // Keyring locked mid-sync: stop writing blind indexes so existing SQLCipher
+                    // blind indexes are preserved rather than wiped to empty.
+                    isUnlocked = false
+                } catch {
+                    // Preserve existing blind indexes if a transient or missing-key error occurs.
                 }
             }
         }
@@ -454,8 +459,12 @@ public actor SyncEngine {
                     } else {
                         remoteAdvanced = false
                     }
-                    let remoteHidden = remote.response.deletedDate != nil || remote.response.archivedDate != nil
-                    if remoteAdvanced || remoteHidden {
+                    // Only treat remote trash/archive as a conflict when the cipher was NOT already
+                    // trashed/archived locally before the offline edit.
+                    let localRow = try? await database.cipher(id: row.entityID, accountID: accountID)
+                    let remoteBecameDeleted = remote.response.deletedDate != nil && localRow?.deletedDate == nil
+                    let remoteBecameArchived = remote.response.archivedDate != nil && localRow?.archivedDate == nil
+                    if remoteAdvanced || remoteBecameDeleted || remoteBecameArchived {
                         _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
                     }
                 } else if !suppressOmissionDeletes {
@@ -1222,6 +1231,7 @@ public actor SyncEngine {
         }
 
         let isFirstInit = !initializedIdentityAccounts.contains(accountID)
+        let hadOtherAccounts = publishedIdentitiesByCipher.keys.contains { $0 != accountID }
         let oldByCipher = publishedIdentitiesByCipher[accountID] ?? [:]
 
         publishedIdentitiesByCipher[accountID] = newByCipher
@@ -1229,7 +1239,7 @@ public actor SyncEngine {
 
         let newSet = Set(newByCipher.values.flatMap { $0 })
 
-        if isFirstInit {
+        if isFirstInit && !hadOtherAccounts {
             await identityPublisher.replaceAll(Self.sortedIdentities(newSet))
             return
         }
@@ -1539,15 +1549,19 @@ public actor SyncEngine {
         guard await keyring.isUnlocked(accountID: accountID) else {
             return nil
         }
-        guard let rawEntries = try? await keyring.computeCipherBlindIndexes(
-            accountID: accountID,
-            payload: payload,
-            encCipherKey: encCipherKey,
-            organizationID: organizationID
-        ) else {
-            return []
+        do {
+            let rawEntries = try await keyring.computeCipherBlindIndexes(
+                accountID: accountID,
+                payload: payload,
+                encCipherKey: encCipherKey,
+                organizationID: organizationID
+            )
+            return rawEntries.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
+        } catch {
+            // Return `nil` (rather than `[]`) on lock/missing-key errors so existing blind indexes
+            // in SQLCipher are preserved rather than wiped.
+            return nil
         }
-        return rawEntries.map { BlindIndexEntry(scope: $0.scope, tokenHash: $0.tokenHash) }
     }
 
     // MARK: - Static Classification, Conversion & Reconciliation Helpers

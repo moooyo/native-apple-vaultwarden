@@ -632,6 +632,10 @@ public actor PasskeyRegistrationHandoff {
                     continue
                 }
                 marker = parsed
+            } catch SecurityBridgeError.storageUnavailable {
+                // Transient I/O failure (e.g. iOS Data Protection file inaccessible while locked):
+                // skip without quarantining so valid pending passkeys survive.
+                continue
             } catch {
                 try quarantineEntry(
                     id: id,

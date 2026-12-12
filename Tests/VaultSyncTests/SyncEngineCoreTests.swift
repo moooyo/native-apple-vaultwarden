@@ -438,4 +438,41 @@ struct SyncEngineCoreTests {
             _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: wrongLease)
         }
     }
+
+    @Test("MultiAccountIdentityCoordinator preserves other accounts across first sync and sign-out")
+    func multiAccountIdentityCoordinatorIsolation() async {
+        let spy = FakeCredentialIdentityPublisher()
+        let coordinator = MultiAccountIdentityCoordinator(underlying: spy)
+        let pubA = coordinator.publisher(for: "acct-a")
+        let pubB = coordinator.publisher(for: "acct-b")
+
+        let idA = PublishedCredentialIdentity(
+            recordIdentifier: "rec-a",
+            kind: .password,
+            serviceIdentifier: "alpha.example",
+            user: "alice"
+        )
+        let idB = PublishedCredentialIdentity(
+            recordIdentifier: "rec-b",
+            kind: .password,
+            serviceIdentifier: "beta.example",
+            user: "bob"
+        )
+
+        // Account A first sync initializes store with A.
+        await pubA.replaceAll([idA])
+        #expect(await spy.currentStore == Set([idA]))
+
+        // Account B first sync must add B incrementally without wiping A.
+        await pubB.replaceAll([idB])
+        #expect(await spy.currentStore == Set([idA, idB]))
+
+        // Signing out Account A removes only A, leaving B intact.
+        await coordinator.clearAccount("acct-a")
+        #expect(await spy.currentStore == Set([idB]))
+
+        // Signing out the last remaining account clears the store.
+        await coordinator.clearAccount("acct-b")
+        #expect(await spy.currentStore.isEmpty)
+    }
 }

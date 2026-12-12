@@ -102,6 +102,7 @@ public actor VaultContainer: VaultCoreServicing {
     let passkeyHandoff: PasskeyRegistrationHandoff?
     let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
     let identityPublisher: any CredentialIdentityPublishing
+    let identityCoordinator: MultiAccountIdentityCoordinator
     let sshApprovalPrompter: any SSHApprovalPrompter
     let authMiddleware: AuthMiddleware
     let mutationCoordinator: VaultMutationCoordinator
@@ -172,6 +173,7 @@ public actor VaultContainer: VaultCoreServicing {
         self.passkeyHandoff = passkeyHandoff
         self.localBiometricWrapper = localBiometricWrapper
         self.identityPublisher = identityPublisher
+        self.identityCoordinator = MultiAccountIdentityCoordinator(underlying: identityPublisher)
         self.sshApprovalPrompter = sshApprovalPrompter
         self.authMiddleware = authMiddleware
         self.mutationCoordinator = mutationCoordinator
@@ -357,7 +359,7 @@ public actor VaultContainer: VaultCoreServicing {
             database: database,
             keyring: keyring,
             mutationCoordinator: mutationCoordinator,
-            identityPublisher: identityPublisher,
+            identityPublisher: identityCoordinator.publisher(for: accountID),
             now: now
         )
         syncEngines[accountID] = (environment, engine)

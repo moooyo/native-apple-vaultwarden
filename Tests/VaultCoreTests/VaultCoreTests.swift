@@ -986,6 +986,59 @@ struct VaultCoreTests {
         #expect(stillParked.count == 1)
         #expect(stillParked[0].issue == OutboxIssue.accountKeyChanged)
     }
+
+    @Test("Re-signing in clears stale Keychain biometric unlock and failed re-login preserves live session")
+    func reSignInClearsStaleBiometricsAndFailedReLoginPreservesLiveSession() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "relogin@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let firstOutcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let info) = firstOutcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        try await harness.container.enableBiometricUnlock(accountID: info.id)
+        #expect(try await harness.container.activeAccount()?.biometricEnabled == true)
+
+        // Failed re-login (wrong password) must NOT break the currently active session's sync.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.signIn(
+                LoginRequest(
+                    serverURL: harness.server.baseURLString,
+                    email: accountFixture.email,
+                    password: "WrongPassword!"
+                )
+            )
+        }
+        let syncAfterFailedReLogin = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        #expect(syncAfterFailedReLogin.skippedUnchanged == false)
+
+        // Successful re-login must clear prior biometric Keychain wrapping so old keys cannot persist.
+        let secondOutcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let reLoggedInfo) = secondOutcome else {
+            Issue.record("Expected authenticated outcome on re-login")
+            return
+        }
+        #expect(reLoggedInfo.biometricEnabled == false)
+    }
 }
 
 // MARK: - Event Stream Test Helper
