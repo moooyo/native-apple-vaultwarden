@@ -165,4 +165,7 @@ public enum BlindIndexScope: String, Codable, Sendable, Equatable, Hashable, Cas
     case etldPlusOne
     case rpID
     case credentialID
+    /// Sentinel tag marking login ciphers that own at least one `.regex` URI match rule
+    /// without storing plaintext regex patterns in the blind-index table.
+    case regexURI
 }

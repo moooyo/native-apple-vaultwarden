@@ -1095,6 +1095,64 @@ struct VaultCoreTests {
         #expect(result.ciphers[0].collectionIDs.isEmpty)
         #expect(result.ciphers[0].folderID == nil)
     }
+
+    @Test("drainPasskeyHandoffs persists staged signCount updates into cipher counter and acknowledges handoff")
+    func drainPasskeyHandoffsPersistsStagedSignCount() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "signcount@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let info) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let credID = Data("drained-cred-id".utf8)
+        let credIDB64URL = Base64URL.encode(credID)
+        let createdSummary = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Strict Passkey Login",
+                login: PlaintextLogin(
+                    username: "alice@example.com",
+                    passkeys: [
+                        PlaintextPasskey(
+                            credentialID: credIDB64URL,
+                            rpID: "strict.example.com",
+                            userName: "alice@example.com",
+                            counter: "5"
+                        ),
+                    ]
+                )
+            )
+        )
+
+        try await harness.passkeyHandoff.recordSignCount(
+            accountID: info.id,
+            cipherID: createdSummary.id,
+            credentialID: credID,
+            signCount: 8
+        )
+
+        let drained = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
+        #expect(drained == 1)
+
+        let updated = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
+        #expect(updated.login?.passkeys.first?.counter == "8")
+        #expect(await harness.passkeyHandoff.pendingSignCount(accountID: info.id, credentialID: credID) == 0)
+    }
 }
 
 // MARK: - Event Stream Test Helper

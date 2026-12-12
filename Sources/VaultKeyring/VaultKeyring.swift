@@ -427,8 +427,18 @@ public actor VaultKeyring {
 
         if let uris = login.uris {
             for uriEntry in uris {
-                guard let encURI = uriEntry.uri else { continue }
+                guard uriEntry.match != .never, let encURI = uriEntry.uri else { continue }
                 let rawURI = try Self.decryptText(encURI, using: effectiveKey)
+                if uriEntry.match == .regex {
+                    if !rawURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        appendToken(scope: .regexURI, normalizedValue: BlindIndex.regexSentinelValue)
+                    }
+                    if let normalized = BlindIndex.normalizeDomain(rawURI) {
+                        appendToken(scope: .domain, normalizedValue: normalized.host)
+                        appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                    }
+                    continue
+                }
                 guard let normalized = BlindIndex.normalizeDomain(rawURI) else { continue }
                 appendToken(scope: .domain, normalizedValue: normalized.host)
                 appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
@@ -1435,6 +1445,9 @@ public actor VaultKeyring {
         case .rpID:
             return BlindIndex.normalizeRPID(raw)
         case .credentialID:
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .regexURI:
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }

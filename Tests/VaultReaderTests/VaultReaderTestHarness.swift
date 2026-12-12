@@ -336,7 +336,18 @@ struct VaultReaderTestFixture {
         try await writerDB.upsertCiphers([row])
 
         var entries: [BlindIndexEntry] = []
-        for uriEntry in uris {
+        for uriEntry in uris where uriEntry.match != .never {
+            if uriEntry.match == .regex, !uriEntry.uri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                entries.append(
+                    BlindIndexEntry(
+                        scope: .regexURI,
+                        tokenHash: blindKey.token(
+                            scope: BlindIndexScope.regexURI.rawValue,
+                            value: BlindIndex.regexSentinelValue
+                        )
+                    )
+                )
+            }
             if let norm = BlindIndex.normalizeDomain(uriEntry.uri) {
                 entries.append(
                     BlindIndexEntry(

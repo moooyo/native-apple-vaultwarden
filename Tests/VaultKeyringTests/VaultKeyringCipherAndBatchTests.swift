@@ -1002,4 +1002,36 @@ struct VaultKeyringCipherAndBatchTests {
         let legacyDetail = try await keyring.decryptDetail(accountID: "acct-att", record: legacyRecord)
         #expect(legacyDetail.attachments.map { $0.fileName } == ["legacy.pdf"])
     }
+
+    @Test("computeCipherBlindIndexes tags .regex URIs with .regexURI sentinel and skips .never URIs")
+    func computeCipherBlindIndexesHandlesRegexAndNeverURIs() async throws {
+        let (keyring, _) = try await Self.makeUnlockedKeyring(accountID: "acct-regex")
+        let plain = PlaintextCipher(
+            id: "c-regex",
+            type: .login,
+            name: "Regex Login",
+            login: PlaintextLogin(
+                username: "alice",
+                password: "pw",
+                uris: [
+                    PlaintextUri(uri: #"^https://[a-z]+\.corp\.example\.com/login$"#, match: .regex),
+                    PlaintextUri(uri: "https://never.example.com", match: .never),
+                ]
+            )
+        )
+        let encrypted = try await keyring.encryptCipher(accountID: "acct-regex", plaintext: plain)
+        let entries = try await keyring.computeCipherBlindIndexes(
+            accountID: "acct-regex",
+            payload: encrypted.payload,
+            encCipherKey: encrypted.encCipherKey,
+            organizationID: nil
+        )
+        let expectedSentinel = try await keyring.blindTokens(
+            accountID: "acct-regex",
+            scope: .regexURI,
+            values: [BlindIndex.regexSentinelValue]
+        )
+        #expect(entries.contains { $0.scope == .regexURI && $0.tokenHash == expectedSentinel[0] })
+        #expect(!entries.contains { $0.scope == .domain })
+    }
 }

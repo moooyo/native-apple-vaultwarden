@@ -432,4 +432,38 @@ struct PasskeyRegistrationHandoffTests {
         let snapshot = try await handoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
         #expect(snapshot.registrations == [original])
     }
+
+    @Test("Sign-count write-back enforces monotonicity, account isolation, and CAS acknowledgement")
+    func signCountWriteBackMonotonicityAndCAS() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-signcount-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keychain = KeychainBridge(configuration: .unavailable)
+        let handoff = PasskeyRegistrationHandoff(directoryURL: dir, keychain: keychain)
+
+        let credA = Data("cred-a".utf8)
+        let credB = Data("cred-b".utf8)
+
+        try await handoff.recordSignCount(accountID: "acct-1", cipherID: "c-1", credentialID: credA, signCount: 6)
+        // Lower values never regress the persisted counter.
+        try await handoff.recordSignCount(accountID: "acct-1", cipherID: "c-1", credentialID: credA, signCount: 4)
+        #expect(await handoff.pendingSignCount(accountID: "acct-1", credentialID: credA) == 6)
+
+        // Account isolation: acct-2 cannot see acct-1's counters.
+        try await handoff.recordSignCount(accountID: "acct-2", cipherID: "c-2", credentialID: credB, signCount: 10)
+        #expect(try await handoff.pendingSignCounts(accountID: "acct-1").map { $0.signCount } == [6])
+        #expect(try await handoff.pendingSignCounts(accountID: "acct-2").map { $0.signCount } == [10])
+
+        // Concurrent bump to 7 before host app acknowledges 6: CAS retains 7!
+        try await handoff.recordSignCount(accountID: "acct-1", cipherID: "c-1", credentialID: credA, signCount: 7)
+        try await handoff.acknowledgeSignCount(accountID: "acct-1", credentialID: credA, drainedSignCount: 6)
+        #expect(await handoff.pendingSignCount(accountID: "acct-1", credentialID: credA) == 7)
+
+        // Acknowledging 7 cleans up the staged file while leaving acct-2 untouched.
+        try await handoff.acknowledgeSignCount(accountID: "acct-1", credentialID: credA, drainedSignCount: 7)
+        #expect(await handoff.pendingSignCount(accountID: "acct-1", credentialID: credA) == 0)
+        #expect(await handoff.pendingSignCount(accountID: "acct-2", credentialID: credB) == 10)
+    }
 }

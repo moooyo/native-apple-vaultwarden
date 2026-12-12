@@ -84,6 +84,10 @@ public struct BlindIndexKey: Sendable, Equatable {
 
 /// Domain and WebAuthn RP ID normalization helpers for blind-index lookups.
 public enum BlindIndex {
+    /// Fixed sentinel value hashed under `BlindIndexScope.regexURI` to tag login ciphers
+    /// containing `.regex` URI rules for bounded O(1) discovery in read-only extensions.
+    public static let regexSentinelValue = "__regex__"
+
     private static let multiLabelPublicSuffixes: Set<String> = [
         // UK
         "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",

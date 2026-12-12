@@ -1461,6 +1461,66 @@ extension VaultContainer {
             await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
         }
 
+        // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.
+        let signCountUpdates = (try? await handoff.pendingSignCounts(accountID: accountID)) ?? []
+        for update in signCountUpdates {
+            guard let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: update.cipherID) else {
+                // Cipher no longer exists locally: clean up stale counter entry.
+                try? await handoff.acknowledgeSignCount(
+                    accountID: accountID,
+                    credentialID: update.credentialID,
+                    drainedSignCount: update.signCount
+                )
+                continue
+            }
+
+            guard var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
+                  var login = detail.login else {
+                continue
+            }
+
+            let targetBase64URL = update.credentialIDBase64URL
+            guard let passkeyIndex = login.passkeys.firstIndex(where: { passkey in
+                guard let raw = passkey.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else {
+                    return false
+                }
+                if raw == targetBase64URL { return true }
+                if let decoded = Base64URL.decode(raw) ?? Data(base64Encoded: raw) {
+                    return decoded == update.credentialID
+                }
+                return false
+            }) else {
+                try? await handoff.acknowledgeSignCount(
+                    accountID: accountID,
+                    credentialID: update.credentialID,
+                    drainedSignCount: update.signCount
+                )
+                continue
+            }
+
+            let existingCounter = login.passkeys[passkeyIndex].counter
+                .flatMap { UInt32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+
+            if existingCounter < update.signCount {
+                login.passkeys[passkeyIndex].counter = String(update.signCount)
+                detail.login = login
+                do {
+                    _ = try await updateCipher(accountID: accountID, cipher: detail)
+                    drainedCount += 1
+                } catch {
+                    // Retain the staged signCount file for the next drain pass.
+                    continue
+                }
+            }
+
+            try? await handoff.acknowledgeSignCount(
+                accountID: accountID,
+                credentialID: update.credentialID,
+                drainedSignCount: update.signCount
+            )
+        }
+
         return drainedCount
     }
 

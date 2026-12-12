@@ -812,4 +812,98 @@ struct VaultReaderTests {
         }
         #expect(await urlReader.isUnlocked == false)
     }
+
+    @Test("Regex URI blind-index discovery matches full URLs and bare hostnames without leaking unrelated items")
+    func regexURIDiscoveryAndMatching() async throws {
+        let fixture = try await VaultReaderTestFixture()
+
+        try await fixture.insertLogin(
+            id: "cipher-regex-corp",
+            name: "Corp SSO",
+            username: "alice@corp.example.com",
+            password: "corp-password",
+            uris: [PlaintextUri(uri: #"^https://[a-z]+\.corp\.example\.com(/login)?$"#, match: .regex)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-other",
+            name: "Other Site",
+            username: "other",
+            password: "other-password",
+            uris: [PlaintextUri(uri: "https://unrelated.example.org", match: .domain)]
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Regex URI lookup")
+
+        let urlMatches = try await fixture.reader.candidates(
+            forDomain: "https://sso.corp.example.com/login",
+            kind: .password
+        )
+        #expect(urlMatches.map(\.cipherID) == ["cipher-regex-corp"])
+
+        let bareHostMatches = try await fixture.reader.candidates(
+            forDomain: "sso.corp.example.com",
+            kind: .password
+        )
+        #expect(bareHostMatches.map(\.cipherID) == ["cipher-regex-corp"])
+
+        let nonMatches = try await fixture.reader.candidates(
+            forDomain: "https://evil.example.com/login",
+            kind: .password
+        )
+        #expect(nonMatches.isEmpty)
+        await fixture.cleanup()
+    }
+
+    @Test("Consecutive read-only passkey assertions advance non-zero signCount monotonically via handoff")
+    func consecutiveReadOnlyAssertionsAdvanceSignCount() async throws {
+        let fixture = try await VaultReaderTestFixture()
+
+        let credID = Data("signcount-cred-1".utf8)
+        let userHandle = Data("signcount-user-1".utf8)
+        let (passkey, _) = try VaultReaderTestFixture.makePasskey(
+            rpID: "strict.example.org",
+            rpName: "Strict RP",
+            userName: "carol@example.org",
+            userHandle: userHandle,
+            credentialID: credID,
+            algorithm: .es256,
+            counter: 5
+        )
+        try await fixture.insertLogin(
+            id: "cipher-pk-counter",
+            name: "Strict RP Login",
+            username: "carol@example.org",
+            passkeys: [passkey]
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Monotonic signCount assertions")
+
+        let challenge1 = Data(SHA256.hash(data: Data("challenge-1".utf8)))
+        let first = try await fixture.reader.assertPasskey(
+            recordIdentifier: nil,
+            rpID: "strict.example.org",
+            credentialID: credID,
+            clientDataHash: challenge1
+        )
+        #expect(first.nextSignCount == 6)
+
+        // Second assertion while SQLCipher is still read-only (still holding counter = 5)
+        // must advance to 7 instead of replaying 6.
+        let challenge2 = Data(SHA256.hash(data: Data("challenge-2".utf8)))
+        let second = try await fixture.reader.assertPasskey(
+            recordIdentifier: nil,
+            rpID: "strict.example.org",
+            credentialID: credID,
+            clientDataHash: challenge2
+        )
+        #expect(second.nextSignCount == 7)
+
+        let staged = try await fixture.handoff.pendingSignCounts(accountID: fixture.accountID)
+        #expect(staged.count == 1)
+        #expect(staged[0].cipherID == "cipher-pk-counter")
+        #expect(staged[0].signCount == 7)
+        await fixture.cleanup()
+    }
 }

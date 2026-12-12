@@ -336,6 +336,7 @@ final class MacAppState {
             await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
             await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
+            _ = try? await core.drainPasskeyHandoffs(accountID: account.id)
             scheduleAutoSyncIfNeeded(for: account)
 
         case .locked(let account):
@@ -380,6 +381,7 @@ final class MacAppState {
                 forceReload: true
             )
             await self.refreshRecentActiveSummaries(accountID: accountID)
+            _ = try? await self.core.drainPasskeyHandoffs(accountID: accountID)
         }
     }
 

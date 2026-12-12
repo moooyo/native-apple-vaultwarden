@@ -175,7 +175,7 @@ public actor VaultReader {
 
         var ranked: [RankedCandidate] = []
 
-        // 1. O(1) blind-indexed password and one-time code discovery.
+        // 1. O(1) blind-indexed password and one-time code discovery (including `.regex` URI rules).
         if (wantPassword || wantOTP), let normalized = BlindIndex.normalizeDomain(domain) {
             let domainTokens = try await computeBlindTokens(
                 accountID: accountID,
@@ -187,9 +187,15 @@ public actor VaultReader {
                 scope: .etldPlusOne,
                 values: [normalized.registrableDomain]
             )
+            let regexTokens = try await computeBlindTokens(
+                accountID: accountID,
+                scope: .regexURI,
+                values: [BlindIndex.regexSentinelValue]
+            )
 
             let exactRows: [CipherRow]
             let registrableRows: [CipherRow]
+            let regexRows: [CipherRow]
             do {
                 exactRows = try await database.ciphersMatchingBlindTokens(
                     accountID: accountID,
@@ -203,19 +209,30 @@ public actor VaultReader {
                     tokenHashes: etldTokens,
                     scopeFilter: .active
                 )
+                regexRows = try await database.ciphersMatchingBlindTokens(
+                    accountID: accountID,
+                    scope: .regexURI,
+                    tokenHashes: regexTokens,
+                    scopeFilter: .active
+                )
             } catch {
                 throw Self.mapStorageError(error)
             }
 
             var seenRowIDs = Set<String>()
             var matchedRows: [CipherRow] = []
-            matchedRows.reserveCapacity(exactRows.count + registrableRows.count)
+            matchedRows.reserveCapacity(exactRows.count + registrableRows.count + min(regexRows.count, 200))
             for row in exactRows where row.type == CipherType.login.rawValue {
                 if seenRowIDs.insert(row.id).inserted {
                     matchedRows.append(row)
                 }
             }
             for row in registrableRows where row.type == CipherType.login.rawValue {
+                if seenRowIDs.insert(row.id).inserted {
+                    matchedRows.append(row)
+                }
+            }
+            for row in regexRows.prefix(200) where row.type == CipherType.login.rawValue {
                 if seenRowIDs.insert(row.id).inserted {
                     matchedRows.append(row)
                 }
@@ -851,16 +868,30 @@ public actor VaultReader {
                 }
                 defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
-                let storedSignCount = Self.parseSignCount(passkey.counter)
-                return try Self.signPasskeyAssertion(
+                let dbSignCount = Self.parseSignCount(passkey.counter)
+                let stagedSignCount = await passkeyHandoff.pendingSignCount(
+                    accountID: accountID,
+                    credentialID: passkeyCredID
+                )
+                let effectiveSignCount = max(dbSignCount, stagedSignCount)
+                let assertion = try Self.signPasskeyAssertion(
                     rpID: normalizedRPID,
                     credentialID: passkeyCredID,
                     userHandle: userHandle,
                     pkcs8PrivateKeyDER: keyDER,
-                    storedSignCount: storedSignCount,
+                    storedSignCount: effectiveSignCount,
                     clientDataHash: clientDataHash,
                     userVerified: userVerified
                 )
+                if assertion.nextSignCount > 0 {
+                    try? await passkeyHandoff.recordSignCount(
+                        accountID: accountID,
+                        cipherID: row.id,
+                        credentialID: passkeyCredID,
+                        signCount: assertion.nextSignCount
+                    )
+                }
+                return assertion
             }
         }
 
@@ -1805,12 +1836,21 @@ public actor VaultReader {
                 }
 
             case .regex:
-                guard let regex = try? NSRegularExpression(pattern: entry.rawURI) else { continue }
-                let target = queryRaw.contains("://") ? queryRaw : queryNormalized.host
-                let range = NSRange(target.startIndex..<target.endIndex, in: target)
-                if regex.firstMatch(in: target, range: range) != nil {
-                    let host = entry.normalized?.host ?? queryNormalized.host
-                    return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
+                guard !entry.rawURI.isEmpty,
+                      entry.rawURI.count <= 512,
+                      queryRaw.count <= 2048,
+                      let regex = try? NSRegularExpression(pattern: entry.rawURI) else {
+                    continue
+                }
+                let candidates: [String] = queryRaw.contains("://")
+                    ? [queryRaw]
+                    : [queryNormalized.host, "https://\(queryNormalized.host)"]
+                for target in candidates {
+                    let range = NSRange(target.startIndex..<target.endIndex, in: target)
+                    if regex.firstMatch(in: target, range: range) != nil {
+                        let host = entry.normalized?.host ?? queryNormalized.host
+                        return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
+                    }
                 }
             }
         }

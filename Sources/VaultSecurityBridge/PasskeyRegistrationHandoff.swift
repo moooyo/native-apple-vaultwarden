@@ -5,6 +5,34 @@ import VaultCrypto
 import VaultKeyring
 import VaultProtocol
 
+/// Monotonic WebAuthn `signCount` update staged by the read-only AutoFill extension so
+/// consecutive assertions never reuse an old counter before the host app drains into SQLCipher.
+public struct StagedPasskeySignCount: Codable, Sendable, Equatable {
+    public let accountTag: String
+    public let cipherID: String
+    public let credentialID: Data
+    public let signCount: UInt32
+    public let updatedAt: Date
+
+    public init(
+        accountTag: String,
+        cipherID: String,
+        credentialID: Data,
+        signCount: UInt32,
+        updatedAt: Date = Date()
+    ) {
+        self.accountTag = accountTag
+        self.cipherID = cipherID
+        self.credentialID = credentialID
+        self.signCount = signCount
+        self.updatedAt = updatedAt
+    }
+
+    public var credentialIDBase64URL: String {
+        Base64URL.encode(credentialID)
+    }
+}
+
 /// Plaintext FIDO2/WebAuthn passkey registration staged by the AutoFill extension for
 /// asynchronous durable import by the main app (and immediate merging by `VaultReader`).
 public struct StagedPasskeyRegistration: Codable, Sendable, Equatable {
@@ -299,6 +327,78 @@ public struct HandoffQueueFiles: Sendable {
             published = true
 
             // Flush the directory entry rename to durable storage.
+            guard Darwin.fsync(dirFD) == 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+        }
+    }
+
+    /// Atomically writes `marker` to a temp file, calls `fsync`, and replaces `name` via `renameat`
+    /// followed by directory `fsync`. Used for monotonic `.signcount` updates.
+    public func replaceMarker(_ marker: Data, named name: String) throws {
+        guard marker.count <= Self.maximumMarkerBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        _ = try withDirectory(create: true) { dirFD in
+            try requireLiveDirectory(dirFD)
+
+            let temp = ".tmp.\(UUID().uuidString.lowercased())"
+            let fd = openat(
+                dirFD,
+                temp,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600
+            )
+            guard fd >= 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+
+            var closed = false
+            var published = false
+            defer {
+                if !closed { Darwin.close(fd) }
+                if !published { _ = unlinkat(dirFD, temp, 0) }
+            }
+
+            guard fchmod(fd, 0o600) == 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+
+            let written = marker.withUnsafeBytes { buffer -> Int in
+                guard let base = buffer.baseAddress else { return 0 }
+                var total = 0
+                while total < buffer.count {
+                    let n = Darwin.write(fd, base.advanced(by: total), buffer.count - total)
+                    if n <= 0 { return -1 }
+                    total += n
+                }
+                return total
+            }
+            guard written == marker.count else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            guard Darwin.fsync(fd) == 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            guard Darwin.close(fd) == 0 else {
+                closed = true
+                throw SecurityBridgeError.storageUnavailable
+            }
+            closed = true
+
+            #if os(iOS)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: directoryURL.appendingPathComponent(temp).path
+            )
+            #endif
+
+            try requireLiveDirectory(dirFD)
+            guard renameat(dirFD, temp, dirFD, name) == 0 else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            published = true
+
             guard Darwin.fsync(dirFD) == 0 else {
                 throw SecurityBridgeError.storageUnavailable
             }
@@ -747,6 +847,103 @@ public actor PasskeyRegistrationHandoff {
             newlyQuarantinedIDs: newlyQuarantined,
             unreadableCount: unreadableCount
         )
+    }
+
+    // MARK: - Sign-Count Write-Back (Read-Only Extension -> Host App)
+
+    /// Returns the highest staged `signCount` recorded by the AutoFill extension for
+    /// `(accountID, credentialID)`, or `0` if none is pending.
+    public func pendingSignCount(accountID: String, credentialID: Data) -> UInt32 {
+        guard !accountID.isEmpty, !credentialID.isEmpty else { return 0 }
+        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
+        guard let data = try? files.read(name),
+              let record = try? Self.decodeSignCount(data),
+              record.accountTag == Self.accountTag(for: accountID),
+              record.credentialID == credentialID else {
+            return 0
+        }
+        return record.signCount
+    }
+
+    /// Monotonically records a non-zero `signCount` update for `(accountID, cipherID, credentialID)`
+    /// in the shared App Group handoff directory so subsequent assertions in the read-only
+    /// extension continue advancing even before the host app drains into SQLCipher.
+    public func recordSignCount(
+        accountID: String,
+        cipherID: String,
+        credentialID: Data,
+        signCount: UInt32
+    ) throws {
+        guard !accountID.isEmpty, !cipherID.isEmpty, !credentialID.isEmpty, signCount > 0 else {
+            return
+        }
+        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
+        let existing = pendingSignCount(accountID: accountID, credentialID: credentialID)
+        let effective = max(existing, signCount)
+        let record = StagedPasskeySignCount(
+            accountTag: Self.accountTag(for: accountID),
+            cipherID: cipherID,
+            credentialID: credentialID,
+            signCount: effective,
+            updatedAt: now()
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(record)
+        try files.replaceMarker(data, named: name)
+    }
+
+    /// Lists all pending `signCount` updates belonging to `accountID` for host-app drain.
+    public func pendingSignCounts(accountID: String) throws -> [StagedPasskeySignCount] {
+        guard !accountID.isEmpty else { return [] }
+        let expectedTag = Self.accountTag(for: accountID)
+        let names = try files.names().filter { $0.hasSuffix(".signcount") }.sorted()
+
+        var results: [StagedPasskeySignCount] = []
+        for name in names {
+            guard let data = try? files.read(name),
+                  let record = try? Self.decodeSignCount(data),
+                  record.accountTag == expectedTag,
+                  record.signCount > 0 else {
+                continue
+            }
+            results.append(record)
+        }
+        return results
+    }
+
+    /// Removes the staged `signCount` file ONLY if its persisted `signCount <= drainedSignCount`
+    /// (CAS protection so a concurrent assertion in the AutoFill extension is never discarded).
+    public func acknowledgeSignCount(
+        accountID: String,
+        credentialID: Data,
+        drainedSignCount: UInt32
+    ) throws {
+        guard !accountID.isEmpty, !credentialID.isEmpty else { return }
+        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
+        guard let data = try files.read(name) else { return }
+        if let current = try? Self.decodeSignCount(data),
+           current.accountTag == Self.accountTag(for: accountID),
+           current.credentialID == credentialID,
+           current.signCount > drainedSignCount {
+            return
+        }
+        try files.remove(name)
+    }
+
+    private static func signCountFileName(accountID: String, credentialID: Data) -> String {
+        var input = Data(accountTag(for: accountID).utf8)
+        input.append(0x3A) // ':'
+        input.append(credentialID)
+        let digest = SHA256.hash(data: input)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(hex).signcount"
+    }
+
+    private static func decodeSignCount(_ data: Data) throws -> StagedPasskeySignCount {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(StagedPasskeySignCount.self, from: data)
     }
 
     // MARK: - Acknowledgement & Quarantine Maintenance
