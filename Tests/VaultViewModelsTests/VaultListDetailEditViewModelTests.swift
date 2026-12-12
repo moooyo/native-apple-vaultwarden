@@ -232,6 +232,55 @@ struct VaultListViewModelTests {
         #expect(vm.summaries.isEmpty)
         #expect(vm.isLoading == false)
     }
+
+    @Test("applyFilters batches updates and restoreCachedSnapshotIfAvailable avoids core roundtrips")
+    func applyFiltersAndRestoreCachedSnapshotWithoutCoreCalls() async {
+        let mock = MockVaultCoreService()
+        let login = MockFixtures.summary(id: "c1", type: .login, name: "GitHub", folderID: "f1", favorite: true)
+        let card = MockFixtures.summary(id: "c2", type: .card, name: "Visa", folderID: nil, favorite: false)
+
+        actor CallCounter {
+            var snapshots = 0
+            func incrementSnapshots() { snapshots += 1 }
+        }
+        let counter = CallCounter()
+        await mock.setSnapshotHandler { accountID, _ in
+            await counter.incrementSnapshots()
+            return VaultSnapshot(
+                accountID: accountID,
+                summaries: [login, card],
+                folders: [FolderSummary(id: "f1", accountID: accountID, name: "Work", itemCount: 1)],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
+        }
+        await mock.setSearchResults([login])
+
+        let vm = VaultListViewModel(core: mock)
+        await vm.load(accountID: "acct-1")
+        #expect(await counter.snapshots == 1)
+        #expect(vm.hasLoadedSnapshot(accountID: "acct-1", scope: .active))
+        #expect(!vm.hasLoadedSnapshot(accountID: "acct-1", scope: .trashed))
+
+        // Batch filter switch to unfiled items works in-memory.
+        vm.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil, unfiledOnly: true)
+        #expect(vm.summaries.map(\.id) == ["c2"])
+
+        // Perform a search, then clear and restore cached snapshot without hitting core again.
+        vm.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil)
+        vm.searchQuery = "github"
+        await vm.search(accountID: "acct-1")
+        #expect(vm.summaries.map(\.id) == ["c1"])
+        #expect(await mock.searchCalls.count == 1)
+
+        vm.searchQuery = ""
+        await vm.restoreCachedSnapshotIfAvailable(accountID: "acct-1")
+        #expect(vm.summaries.map(\.id) == ["c1", "c2"])
+        #expect(await counter.snapshots == 1)
+        #expect(await mock.searchCalls.count == 1)
+    }
 }
 
 @Suite("ItemDetailViewModel Tests")
@@ -296,6 +345,87 @@ struct ItemDetailViewModelTests {
         #expect(vm.revealedFields.isEmpty)
         #expect(vm.revealedValues.isEmpty)
         #expect(vm.currentTOTP == nil)
+    }
+
+    @Test("Same-account switch keeps previous cipher non-nil during load while hiding secrets and deduping TOTP refreshes")
+    func itemSwitchPreservesPlaceholderAndDedupesTOTP() async throws {
+        let mock = MockVaultCoreService()
+        let gate = AsyncGate()
+
+        let cipher1 = PlaintextCipher(
+            id: "c1",
+            type: .login,
+            name: "GitHub",
+            login: PlaintextLogin(username: "octocat", password: "pw1", totp: "JBSWY3DPEHPK3PXP")
+        )
+        let cipher2 = PlaintextCipher(
+            id: "c2",
+            type: .login,
+            name: "GitLab",
+            login: PlaintextLogin(username: "tanuki", password: "pw2", totp: "JBSWY3DPEHPK3PXP")
+        )
+
+        actor TOTPCounter {
+            var calls = 0
+            func inc() { calls += 1 }
+        }
+        let totpCounter = TOTPCounter()
+
+        await mock.setDetailHandler { _, cipherID in
+            if cipherID == "c1" { return cipher1 }
+            if cipherID == "c2" {
+                await gate.enterAndWaitForRelease()
+                return cipher2
+            }
+            throw VaultCoreError.invalidInput("Cipher not found.")
+        }
+        await mock.setSecret("revealed-pw1", cipherID: "c1", field: .password)
+        await mock.setTOTPCodeHandler { _, cipherID, date in
+            await totpCounter.inc()
+            let step = Int(date.timeIntervalSince1970) / 30
+            return TOTPCodeSnapshot(cipherID: cipherID, code: String(format: "%06d", step), secondsRemaining: 30, period: 30)
+        }
+
+        let vm = ItemDetailViewModel(core: mock)
+        let t0 = Date(timeIntervalSince1970: 600) // step 20
+        _ = await vm.load(accountID: "acct-1", cipherID: "c1", at: t0)
+        #expect(vm.cipher?.id == "c1")
+        #expect(await totpCounter.calls == 1)
+
+        // Same-window refreshTOTPIfNeeded does not call core again.
+        await vm.refreshTOTPIfNeeded(at: Date(timeIntervalSince1970: 615))
+        #expect(await totpCounter.calls == 1)
+
+        // Crossing into step 21 refreshes TOTP once.
+        await vm.refreshTOTPIfNeeded(at: Date(timeIntervalSince1970: 630))
+        #expect(await totpCounter.calls == 2)
+        #expect(vm.currentTOTP?.code == "000021")
+
+        // Reveal secret, then begin switching to c2: secrets clear immediately while c1 stays visible until c2 arrives.
+        _ = try await vm.revealSecret(.password)
+        #expect(vm.isRevealed(.password))
+
+        let switchTask = Task {
+            await vm.load(accountID: "acct-1", cipherID: "c2", at: Date(timeIntervalSince1970: 635))
+        }
+        await gate.waitUntilStarted()
+
+        #expect(vm.revealedFields.isEmpty)
+        #expect(vm.revealedValues.isEmpty)
+        #expect(vm.cipher?.id == "c1")
+        #expect(vm.isLoading == true)
+
+        await gate.release()
+        _ = await switchTask.value
+        #expect(vm.cipher?.id == "c2")
+        #expect(vm.currentTOTP?.cipherID == "c2")
+        #expect(vm.isLoading == false)
+
+        // Switching to a missing item clears stale cipher so error UI renders cleanly.
+        _ = await vm.load(accountID: "acct-1", cipherID: "missing")
+        #expect(vm.cipher == nil)
+        #expect(vm.currentTOTP == nil)
+        #expect(vm.errorMessage != nil)
     }
 }
 

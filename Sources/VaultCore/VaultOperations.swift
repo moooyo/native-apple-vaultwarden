@@ -127,56 +127,55 @@ extension VaultContainer {
     ) async throws -> [CipherSummary] {
         try await requireUnlocked(accountID: accountID)
 
-        let all = try await cachedAllSummaries(accountID: accountID)
-        var filtered = Self.filterSummaries(all, by: scope)
-
-        if let typeFilter {
-            filtered = filtered.filter { $0.type == typeFilter }
-        }
-        if let folderID {
-            filtered = filtered.filter { $0.folderID == folderID }
-        }
-
-        let tokens = query
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = trimmed
             .split(whereSeparator: \.isWhitespace)
             .map { Self.foldForSearch(String($0)) }
             .filter { !$0.isEmpty }
 
         guard !tokens.isEmpty else {
+            let all = try await cachedAllSummaries(accountID: accountID)
+            var filtered = Self.filterSummaries(all, by: scope)
+            if let typeFilter {
+                filtered = filtered.filter { $0.type == typeFilter }
+            }
+            if let folderID {
+                filtered = filtered.filter { $0.folderID == folderID }
+            }
             return filtered.sorted(by: Self.defaultSummaryOrder)
         }
 
+        let indexed = try await cachedSearchIndex(accountID: accountID)
+        let foldedFullQuery = Self.foldForSearch(trimmed)
+
         var scored: [(summary: CipherSummary, rank: Int)] = []
-        scored.reserveCapacity(filtered.count)
+        scored.reserveCapacity(indexed.count)
 
-        let foldedFullQuery = Self.foldForSearch(query.trimmingCharacters(in: .whitespacesAndNewlines))
-
-        for summary in filtered {
-            let foldedName = Self.foldForSearch(summary.name)
-            let foldedSubtitle = summary.subtitle.map(Self.foldForSearch) ?? ""
-            let foldedDomains = summary.domains.map(Self.foldForSearch)
-            let foldedIconDomain = summary.iconDomain.map(Self.foldForSearch) ?? ""
+        for entry in indexed {
+            let summary = entry.summary
+            guard Self.matchesScope(summary, scope: scope) else { continue }
+            if let typeFilter, summary.type != typeFilter { continue }
+            if let folderID, summary.folderID != folderID { continue }
 
             let matchesAllTokens = tokens.allSatisfy { token in
-                foldedName.contains(token)
-                    || foldedSubtitle.contains(token)
-                    || foldedIconDomain.contains(token)
-                    || foldedDomains.contains(where: { $0.contains(token) })
+                entry.foldedName.contains(token)
+                    || entry.foldedSubtitle.contains(token)
+                    || entry.foldedIconDomain.contains(token)
+                    || entry.foldedDomains.contains(where: { $0.contains(token) })
             }
             guard matchesAllTokens else { continue }
 
             var rank = 0
-            if foldedName == foldedFullQuery {
+            if entry.foldedName == foldedFullQuery {
                 rank += 100
-            } else if foldedName.hasPrefix(foldedFullQuery) {
+            } else if entry.foldedName.hasPrefix(foldedFullQuery) {
                 rank += 60
-            } else if foldedName.contains(foldedFullQuery) {
+            } else if entry.foldedName.contains(foldedFullQuery) {
                 rank += 40
             }
-            if foldedDomains.contains(where: { $0 == foldedFullQuery || $0.hasPrefix(foldedFullQuery) }) {
+            if entry.foldedDomains.contains(where: { $0 == foldedFullQuery || $0.hasPrefix(foldedFullQuery) }) {
                 rank += 30
-            } else if foldedSubtitle.contains(foldedFullQuery) {
+            } else if entry.foldedSubtitle.contains(foldedFullQuery) {
                 rank += 20
             }
             if summary.favorite {
@@ -1526,8 +1525,33 @@ extension VaultContainer {
         if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
             summaryCache[accountID] = summaries
+            searchIndexCache.removeValue(forKey: accountID)
         }
         return summaries
+    }
+
+    func cachedSearchIndex(accountID: String) async throws -> [FoldedSearchSummary] {
+        if let cached = searchIndexCache[accountID] {
+            return cached
+        }
+
+        let summaries = try await cachedAllSummaries(accountID: accountID)
+        let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
+        let index = summaries.map { summary in
+            FoldedSearchSummary(
+                summary: summary,
+                foldedName: Self.foldForSearch(summary.name),
+                foldedSubtitle: summary.subtitle.map(Self.foldForSearch) ?? "",
+                foldedDomains: summary.domains.map(Self.foldForSearch),
+                foldedIconDomain: summary.iconDomain.map(Self.foldForSearch) ?? ""
+            )
+        }
+
+        if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
+           await keyring.isUnlocked(accountID: accountID) {
+            searchIndexCache[accountID] = index
+        }
+        return index
     }
 
     func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
@@ -1811,6 +1835,19 @@ extension VaultContainer {
             return summaries.filter(\.isTrashed)
         case .all:
             return summaries
+        }
+    }
+
+    private static func matchesScope(_ summary: CipherSummary, scope: VaultScope) -> Bool {
+        switch scope {
+        case .active:
+            summary.isActive
+        case .archived:
+            summary.isArchived
+        case .trashed:
+            summary.isTrashed
+        case .all:
+            true
         }
     }
 

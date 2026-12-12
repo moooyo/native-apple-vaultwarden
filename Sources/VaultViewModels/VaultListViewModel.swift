@@ -80,14 +80,14 @@ public final class VaultListViewModel {
     public var scope: VaultScope = .active
     public var typeFilter: CipherType? {
         didSet {
-            if oldValue != typeFilter {
+            if !isBatchUpdatingFilters && oldValue != typeFilter {
                 recomputeDisplayedSummaries()
             }
         }
     }
     public var folderFilter: String? {
         didSet {
-            if oldValue != folderFilter {
+            if !isBatchUpdatingFilters && oldValue != folderFilter {
                 if folderFilter != nil {
                     unfiledOnly = false
                 }
@@ -97,7 +97,7 @@ public final class VaultListViewModel {
     }
     public var unfiledOnly: Bool = false {
         didSet {
-            if oldValue != unfiledOnly {
+            if !isBatchUpdatingFilters && oldValue != unfiledOnly {
                 if unfiledOnly {
                     folderFilter = nil
                 }
@@ -107,21 +107,21 @@ public final class VaultListViewModel {
     }
     public var favoritesOnly: Bool = false {
         didSet {
-            if oldValue != favoritesOnly {
+            if !isBatchUpdatingFilters && oldValue != favoritesOnly {
                 recomputeDisplayedSummaries()
             }
         }
     }
     public var codesOnly: Bool = false {
         didSet {
-            if oldValue != codesOnly {
+            if !isBatchUpdatingFilters && oldValue != codesOnly {
                 recomputeDisplayedSummaries()
             }
         }
     }
     public var sortOrder: VaultSortOrder = .name {
         didSet {
-            if oldValue != sortOrder {
+            if !isBatchUpdatingFilters && oldValue != sortOrder {
                 recomputeDisplayedSummaries()
             }
         }
@@ -134,11 +134,58 @@ public final class VaultListViewModel {
 
     private let core: any VaultCoreServicing
     private var rawSummaries: [CipherSummary] = []
+    private var cachedSnapshotSummaries: [CipherSummary] = []
+    private var loadedAccountID: String?
+    private var loadedScope: VaultScope?
     private var isSearchResult: Bool = false
+    private var isBatchUpdatingFilters: Bool = false
     private var requestID: UInt64 = 0
 
     public init(core: any VaultCoreServicing) {
         self.core = core
+    }
+
+    /// Updates scope and all list filters in one pass so displayed summaries are filtered and sorted once.
+    public func applyFilters(
+        scope: VaultScope? = nil,
+        typeFilter: CipherType?,
+        folderFilter: String?,
+        unfiledOnly: Bool = false,
+        favoritesOnly: Bool = false,
+        codesOnly: Bool = false
+    ) {
+        isBatchUpdatingFilters = true
+        if let scope {
+            self.scope = scope
+        }
+        self.typeFilter = typeFilter
+        self.folderFilter = unfiledOnly ? nil : folderFilter
+        self.unfiledOnly = folderFilter != nil ? false : unfiledOnly
+        self.favoritesOnly = favoritesOnly
+        self.codesOnly = codesOnly
+        isBatchUpdatingFilters = false
+        recomputeDisplayedSummaries()
+    }
+
+    /// Returns `true` when an in-memory snapshot for `(accountID, scope)` is already loaded.
+    public func hasLoadedSnapshot(accountID: String, scope: VaultScope) -> Bool {
+        loadedAccountID == accountID && loadedScope == scope
+    }
+
+    /// Restores the locally cached snapshot for `(accountID, scope)` without an XPC roundtrip
+    /// (for example when clearing a search query back to empty), falling back to `load(accountID:)`.
+    public func restoreCachedSnapshotIfAvailable(accountID: String) async {
+        if hasLoadedSnapshot(accountID: accountID, scope: scope) {
+            guard isSearchResult else { return }
+            requestID &+= 1
+            rawSummaries = cachedSnapshotSummaries
+            isSearchResult = false
+            errorMessage = nil
+            isLoading = false
+            recomputeDisplayedSummaries()
+        } else {
+            await load(accountID: accountID)
+        }
     }
 
     /// Loads the vault snapshot for `scope` and applies unified `core.searchSummaries(...)`
@@ -146,11 +193,12 @@ public final class VaultListViewModel {
     public func load(accountID: String) async {
         requestID &+= 1
         let currentRequestID = requestID
+        let requestedScope = scope
         isLoading = true
         errorMessage = nil
 
         do {
-            let snapshot = try await core.vaultSnapshot(accountID: accountID, scope: scope)
+            let snapshot = try await core.vaultSnapshot(accountID: accountID, scope: requestedScope)
             let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             let loadedSummaries: [CipherSummary]
             let fromSearch: Bool
@@ -159,7 +207,7 @@ public final class VaultListViewModel {
                 loadedSummaries = try await core.searchSummaries(
                     accountID: accountID,
                     query: trimmedQuery,
-                    scope: scope,
+                    scope: requestedScope,
                     typeFilter: typeFilter,
                     folderID: folderFilter
                 )
@@ -176,7 +224,10 @@ public final class VaultListViewModel {
             collections = snapshot.collections
             pendingOutboxCount = snapshot.pendingOutboxCount
             outboxIssuesCount = snapshot.outboxIssuesCount
-            if scope == .active {
+            cachedSnapshotSummaries = snapshot.summaries
+            loadedAccountID = accountID
+            loadedScope = requestedScope
+            if requestedScope == .active {
                 recomputeActiveCounts(from: snapshot.summaries)
             }
             rawSummaries = loadedSummaries
@@ -224,6 +275,9 @@ public final class VaultListViewModel {
     public func clear() {
         requestID &+= 1
         rawSummaries = []
+        cachedSnapshotSummaries = []
+        loadedAccountID = nil
+        loadedScope = nil
         summaries = []
         folders = []
         organizations = []

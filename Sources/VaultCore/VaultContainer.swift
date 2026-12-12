@@ -116,9 +116,19 @@ public actor VaultContainer: VaultCoreServicing {
     var apiClients: [String: (environment: ServerEnvironment, client: BitwardenAPIClient)] = [:]
     var syncEngines: [String: (environment: ServerEnvironment, engine: SyncEngine)] = [:]
 
+    /// Pre-folded UI-safe search index entry derived from `CipherSummary`.
+    struct FoldedSearchSummary: Sendable {
+        let summary: CipherSummary
+        let foldedName: String
+        let foldedSubtitle: String
+        let foldedDomains: [String]
+        let foldedIconDomain: String
+    }
+
     /// In-memory UI-safe summary cache (`VaultScope.all`) per unlocked account.
     /// Strictly cleared on lock, sign-out, and mutated/invalidated via generation tokens.
     var summaryCache: [String: [CipherSummary]] = [:]
+    var searchIndexCache: [String: [FoldedSearchSummary]] = [:]
     var summaryCacheGenerations: [String: UInt64] = [:]
 
     /// Embedded SSH agent server state.
@@ -205,12 +215,16 @@ public actor VaultContainer: VaultCoreServicing {
 
     func invalidateSummaryCache(accountID: String) {
         summaryCache.removeValue(forKey: accountID)
+        searchIndexCache.removeValue(forKey: accountID)
         summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
     }
 
     func clearAllSummaryCaches() {
-        let keys = Set(summaryCache.keys).union(summaryCacheGenerations.keys)
+        let keys = Set(summaryCache.keys)
+            .union(searchIndexCache.keys)
+            .union(summaryCacheGenerations.keys)
         summaryCache.removeAll(keepingCapacity: false)
+        searchIndexCache.removeAll(keepingCapacity: false)
         for accountID in keys {
             summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
         }

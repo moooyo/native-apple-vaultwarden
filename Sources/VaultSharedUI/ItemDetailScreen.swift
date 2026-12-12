@@ -205,6 +205,8 @@ public struct ItemDetailScreen: View {
             showPasswordHistory = false
             isEditingInPlace = false
             showItemInfoPopover = false
+            copiedNoteBadge = false
+            dismissToast()
             inPlaceError = nil
             await viewModel.load(accountID: accountID, cipherID: cipherID)
         }
@@ -2182,7 +2184,8 @@ private struct DetailLiveTOTPRow: View {
 
     var body: some View {
         TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
-            let tickSecond = Int(context.date.timeIntervalSince1970)
+            let period = Int64(max(1, viewModel.currentTOTP?.period ?? 30))
+            let stepBucket = Int64(floor(context.date.timeIntervalSince1970)) / period
             Group {
                 #if os(macOS)
                 let isHighlighted = isHovering || isRowFocused
@@ -2249,8 +2252,8 @@ private struct DetailLiveTOTPRow: View {
                 }
                 #endif
             }
-            .task(id: tickSecond) {
-                await viewModel.refreshTOTP(at: context.date)
+            .task(id: "\(viewModel.cipherID ?? "")::\(stepBucket)") {
+                await viewModel.refreshTOTPIfNeeded(at: context.date)
             }
         }
     }

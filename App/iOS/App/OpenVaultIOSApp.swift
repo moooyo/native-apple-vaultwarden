@@ -1087,30 +1087,27 @@ private struct IOSUnlockedWorkspace: View {
                 preserveFiltersOnNextVaultSwitch = false
                 return
             }
-            vaultListModel.scope = .active
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            vaultListModel.favoritesOnly = false
-            vaultListModel.codesOnly = false
+            vaultListModel.applyFilters(
+                scope: .active,
+                typeFilter: nil,
+                folderFilter: nil
+            )
         case .type(let cipherType):
-            vaultListModel.scope = .active
-            vaultListModel.typeFilter = cipherType
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            vaultListModel.favoritesOnly = false
-            vaultListModel.codesOnly = false
+            vaultListModel.applyFilters(
+                scope: .active,
+                typeFilter: cipherType,
+                folderFilter: nil
+            )
             if let selected = vaultListModel.selectedCipherID,
                !vaultListModel.summaries.contains(where: { $0.id == selected }) {
                 vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
             }
         case .folder(let folderID):
-            vaultListModel.scope = .active
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = folderID
-            vaultListModel.unfiledOnly = false
-            vaultListModel.favoritesOnly = false
-            vaultListModel.codesOnly = false
+            vaultListModel.applyFilters(
+                scope: .active,
+                typeFilter: nil,
+                folderFilter: folderID
+            )
             if let selected = vaultListModel.selectedCipherID,
                !vaultListModel.summaries.contains(where: { $0.id == selected }) {
                 vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
@@ -1298,7 +1295,6 @@ private struct IOSVaultTab: View {
                                 await reloadVaultAndCounts()
                             }
                         )
-                        .id(selectedID)
                     } else {
                         ContentUnavailableView(
                             "Select an Item",
@@ -2160,6 +2156,7 @@ private struct IOSSearchTab: View {
     @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
+    @State private var lastLoadedSearchRevision: UInt64?
     @State private var resultToastMessage: String?
     @State private var resultToastTask: Task<Void, Never>?
 
@@ -2270,15 +2267,24 @@ private struct IOSSearchTab: View {
                 )
             }
             .task(id: account.id) {
+                lastLoadedSearchRevision = sessionModel.vaultChangeRevision
                 await searchModel.load(accountID: account.id)
             }
             .task(id: searchKey) {
                 onActivity()
                 let trimmed = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
-                    searchModel.clear()
-                    await searchModel.load(accountID: account.id)
+                    if lastLoadedSearchRevision != sessionModel.vaultChangeRevision {
+                        lastLoadedSearchRevision = sessionModel.vaultChangeRevision
+                        await searchModel.load(accountID: account.id)
+                    } else {
+                        await searchModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
+                    }
                     return
+                }
+                if !trimmed.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
                 }
                 await searchModel.search(accountID: account.id)
             }

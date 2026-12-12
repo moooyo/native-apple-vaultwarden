@@ -377,7 +377,11 @@ final class MacAppState {
                   current.id == accountID else {
                 return
             }
-            await self.applySidebarSelection(self.sidebarSelection ?? .allItems, accountID: accountID)
+            await self.applySidebarSelection(
+                self.sidebarSelection ?? .allItems,
+                accountID: accountID,
+                forceReload: true
+            )
             await self.refreshHiddenCounts(accountID: accountID)
             await self.refreshRecentActiveSummaries(accountID: accountID)
         }
@@ -392,67 +396,60 @@ final class MacAppState {
         }
     }
 
-    func applySidebarSelection(_ destination: MacSidebarDestination, accountID: String) async {
+    func applySidebarSelection(
+        _ destination: MacSidebarDestination,
+        accountID: String,
+        forceReload: Bool = false
+    ) async {
+        func syncList(
+            scope: VaultScope,
+            typeFilter: CipherType? = nil,
+            folderFilter: String? = nil,
+            unfiledOnly: Bool = false,
+            favoritesOnly: Bool = false
+        ) async {
+            vaultListModel.applyFilters(
+                scope: scope,
+                typeFilter: typeFilter,
+                folderFilter: folderFilter,
+                unfiledOnly: unfiledOnly,
+                favoritesOnly: favoritesOnly
+            )
+            let hasSearchQuery = !vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if forceReload || !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: scope) {
+                await vaultListModel.load(accountID: accountID)
+            } else if hasSearchQuery {
+                await vaultListModel.search(accountID: accountID)
+            } else {
+                await vaultListModel.restoreCachedSnapshotIfAvailable(accountID: accountID)
+            }
+        }
+
         switch destination {
         case .allItems:
-            vaultListModel.scope = .active
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .active)
 
         case .favorites:
-            vaultListModel.scope = .active
-            vaultListModel.favoritesOnly = true
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .active, favoritesOnly: true)
 
         case .type(let cipherType):
-            vaultListModel.scope = .active
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = cipherType
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .active, typeFilter: cipherType)
 
         case .folder(let folderID):
-            vaultListModel.scope = .active
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = folderID
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .active, folderFilter: folderID)
 
         case .unfiled:
-            vaultListModel.scope = .active
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = true
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .active, unfiledOnly: true)
 
         case .archive:
-            vaultListModel.scope = .archived
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .archived)
 
         case .trash:
-            vaultListModel.scope = .trashed
-            vaultListModel.favoritesOnly = false
-            vaultListModel.typeFilter = nil
-            vaultListModel.folderFilter = nil
-            vaultListModel.unfiledOnly = false
-            await vaultListModel.load(accountID: accountID)
+            await syncList(scope: .trashed)
 
         case .codes:
             vaultListModel.selectedCipherID = nil
-            if vaultListModel.summaries.isEmpty {
+            if forceReload || !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: .active) {
                 await vaultListModel.load(accountID: accountID)
             }
             await codesModel.load(accountID: accountID)
@@ -1336,10 +1333,15 @@ private struct MacMainWorkspaceView: View {
                 await appState.applySidebarSelection(destination, accountID: account.id)
             }
         }
-        .onChange(of: appState.vaultListModel.searchQuery) { _, _ in
-            Task {
-                await appState.vaultListModel.search(accountID: account.id)
+        .task(id: "\(account.id)::\(appState.vaultListModel.searchQuery)") {
+            let trimmed = appState.vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                await appState.vaultListModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
+                return
             }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            await appState.vaultListModel.search(accountID: account.id)
         }
         .task(id: account.id) {
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
@@ -1523,6 +1525,9 @@ private struct MacMainWorkspaceView: View {
 
     private var listColumn: some View {
         @Bindable var vaultListModel = appState.vaultListModel
+        let folderNamesByID: [String: String] = appState.sidebarSelection == .trash
+            ? Dictionary(uniqueKeysWithValues: vaultListModel.folders.map { ($0.id, $0.name) })
+            : [:]
 
         return List(selection: Binding(
             get: { vaultListModel.selectedCipherID },
@@ -1538,7 +1543,7 @@ private struct MacMainWorkspaceView: View {
                     summary: summary,
                     showUsername: appState.settingsModel.showUsernamesInList,
                     showWebsiteIcons: appState.settingsModel.showWebsiteIcons,
-                    subtitleOverride: trashSubtitle(for: summary)
+                    subtitleOverride: trashSubtitle(for: summary, folderNamesByID: folderNamesByID)
                 )
                     .tag(summary.id)
                     .contextMenu {
@@ -1603,13 +1608,13 @@ private struct MacMainWorkspaceView: View {
         }
     }
 
-    private func trashSubtitle(for summary: CipherSummary) -> String? {
+    private func trashSubtitle(for summary: CipherSummary, folderNamesByID: [String: String]) -> String? {
         guard summary.isTrashed else { return nil }
         let effectiveDate = summary.deletedDate ?? summary.revisionDate
         let activeLocale = appState.localeOverride ?? .current
         let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
         if let folderID = summary.folderID,
-           let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
+           let folderName = folderNamesByID[folderID] {
             return appState.localized("Deleted \(dateText) · Was in \(folderName)")
         }
         return appState.localized("Deleted \(dateText)")
@@ -1827,7 +1832,6 @@ private struct MacMainWorkspaceView: View {
                         pendingPermanentDeleteID = selectedID
                     }
                 )
-                .id(selectedID)
             } else {
                 ContentUnavailableView(
                     "Select an Item",

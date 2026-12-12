@@ -43,128 +43,114 @@ public struct CodesScreen: View {
 
     public var body: some View {
         @Bindable var viewModel = viewModel
+        let entries = viewModel.filteredEntries
 
-        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
-            let tickSecond = Int(context.date.timeIntervalSince1970)
-            let entries = viewModel.filteredEntries
-
-            Group {
-                if viewModel.isLoading && viewModel.entries.isEmpty {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if entries.isEmpty {
-                    emptyStateView
+        Group {
+            if viewModel.isLoading && viewModel.entries.isEmpty {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if entries.isEmpty {
+                emptyStateView
+            } else {
+                #if os(macOS)
+                macCodesWorkspace(entries: entries)
+                #else
+                if horizontalSizeClass == .compact {
+                    compactPhoneList(entries: entries)
                 } else {
-                    #if os(macOS)
-                    macCodesWorkspace(entries: entries, at: context.date)
-                    #else
-                    if horizontalSizeClass == .compact {
-                        compactPhoneList(entries: entries, at: context.date)
-                    } else {
-                        regularGrid(entries: entries, at: context.date)
-                    }
-                    #endif
+                    regularGrid(entries: entries)
                 }
+                #endif
             }
-            .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-            #if os(macOS)
-            .searchable(
-                text: $viewModel.searchQuery,
-                prompt: Text("Search verification codes", bundle: .module)
-            )
-            #endif
-            .navigationTitle(Text("Codes", bundle: .module))
-            .toolbar {
-                if let onAddCodeLogin {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(action: onAddCodeLogin) {
-                            Label {
-                                Text("New Login with Code", bundle: .module)
-                            } icon: {
-                                Image(systemName: "plus")
-                            }
+        }
+        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+        #if os(macOS)
+        .searchable(
+            text: $viewModel.searchQuery,
+            prompt: Text("Search verification codes", bundle: .module)
+        )
+        #endif
+        .navigationTitle(Text("Codes", bundle: .module))
+        .toolbar {
+            if let onAddCodeLogin {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onAddCodeLogin) {
+                        Label {
+                            Text("New Login with Code", bundle: .module)
+                        } icon: {
+                            Image(systemName: "plus")
                         }
-                        .accessibilityLabel(Text("New Login with Code", bundle: .module))
                     }
+                    .accessibilityLabel(Text("New Login with Code", bundle: .module))
                 }
             }
-            .vaultHaptic(.lightImpact, trigger: copyTrigger)
-            .task(id: accountID) {
-                await viewModel.load(accountID: accountID, at: Date())
-                if selectedEntryID == nil {
-                    selectedEntryID = viewModel.entries.first?.id
-                }
+        }
+        .vaultHaptic(.lightImpact, trigger: copyTrigger)
+        .onChange(of: selectedEntryID) { _, _ in
+            copiedDetailCode = false
+        }
+        .task(id: accountID) {
+            await viewModel.load(accountID: accountID, at: Date())
+            if selectedEntryID == nil {
+                selectedEntryID = viewModel.entries.first?.id
             }
-            .task(id: tickSecond) {
-                guard !viewModel.entries.isEmpty else { return }
-                await viewModel.tick(accountID: accountID, at: context.date)
+
+            // Refresh codes only on RFC 6238 period boundaries instead of every second.
+            while !Task.isCancelled {
+                let now = Date()
+                let nextBoundary = viewModel.nextBoundaryDate(after: now)
+                let waitSeconds = max(0.05, nextBoundary.timeIntervalSince(now) + 0.05)
+                try? await Task.sleep(for: .seconds(waitSeconds))
+                guard !Task.isCancelled else { break }
+                guard !viewModel.entries.isEmpty else { continue }
+                await viewModel.tick(accountID: accountID, at: Date())
             }
         }
     }
 
     // MARK: - Clock-Synchronized Remaining Seconds
 
-    private func synchronizedRemaining(for snapshot: TOTPCodeSnapshot, at date: Date) -> TimeInterval {
+    fileprivate static func synchronizedRemaining(for snapshot: TOTPCodeSnapshot, at date: Date) -> TimeInterval {
         let period = max(1, snapshot.period)
         let elapsed = date.timeIntervalSince1970.truncatingRemainder(dividingBy: Double(period))
-        let remaining = Double(period) - elapsed
+        let normalizedElapsed = elapsed < 0 ? elapsed + Double(period) : elapsed
+        let remaining = Double(period) - normalizedElapsed
         return max(0, min(Double(period), remaining))
     }
 
     // MARK: - iPhone List (§5.8)
 
     #if !os(macOS)
-    private func compactPhoneList(entries: [TOTPEntry], at date: Date) -> some View {
+    private func compactPhoneList(entries: [TOTPEntry]) -> some View {
         List {
             if let error = viewModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.load(accountID: accountID, at: date) }
+                        Task { await viewModel.load(accountID: accountID, at: Date()) }
                     }
                 }
             }
 
             Section {
                 ForEach(entries) { entry in
-                    let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
-                    let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
                     let formatted = OTPRingMath.formattedCode(entry.snapshot.code)
-                    let wholeSeconds = max(0, Int(ceil(remaining)))
 
                     Button {
                         copyCode(entry)
                     } label: {
                         let isAccessibility = dynamicTypeSize.isAccessibilitySize
-                        let codeCluster = HStack(spacing: 8) {
-                            if copiedCipherID == entry.id {
-                                InlineCopyBadge(
-                                    isPresented: Binding(
-                                        get: { copiedCipherID == entry.id },
-                                        set: { presented in
-                                            if !presented && copiedCipherID == entry.id {
-                                                copiedCipherID = nil
-                                            }
-                                        }
-                                    ),
-                                    trigger: copyTrigger
-                                )
-                            } else {
-                                Text(formatted)
-                                    .font(VaultTokens.Typography.monospacedCode)
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
-                                    .environment(\.layoutDirection, .leftToRight)
-                                    .privacySensitive()
-                            }
-
-                            OTPRingCountdown(
-                                secondsRemaining: remaining,
-                                period: TimeInterval(entry.snapshot.period),
-                                size: 26
-                            )
-                        }
+                        let codeCluster = PhoneCodeRowLiveCluster(
+                            snapshot: entry.snapshot,
+                            isCopied: Binding(
+                                get: { copiedCipherID == entry.id },
+                                set: { presented in
+                                    if !presented && copiedCipherID == entry.id {
+                                        copiedCipherID = nil
+                                    }
+                                }
+                            ),
+                            copyTrigger: copyTrigger
+                        )
 
                         Group {
                             if isAccessibility {
@@ -228,9 +214,7 @@ public struct CodesScreen: View {
                         entry.summary.subtitle.flatMap { $0.isEmpty ? nil : Text("\(entry.summary.name), \($0)") }
                             ?? Text(entry.summary.name)
                     )
-                    .accessibilityValue(
-                        Text("\(formatted), \(wholeSeconds)s", bundle: .module)
-                    )
+                    .accessibilityValue(Text(formatted))
                     .accessibilityHint(Text("Tap to copy", bundle: .module))
                 }
             }
@@ -241,7 +225,7 @@ public struct CodesScreen: View {
 
     // MARK: - iPad Adaptive Card Grid (§6.4)
 
-    private func regularGrid(entries: [TOTPEntry], at date: Date) -> some View {
+    private func regularGrid(entries: [TOTPEntry]) -> some View {
         let columns: [GridItem] = dynamicTypeSize.isAccessibilitySize
             ? [GridItem(.flexible())]
             : [GridItem(.adaptive(minimum: 280), spacing: VaultTokens.Spacing.md)]
@@ -250,7 +234,7 @@ public struct CodesScreen: View {
             VStack(spacing: VaultTokens.Spacing.md) {
                 if let error = viewModel.errorMessage {
                     ErrorBannerView(message: error) {
-                        Task { await viewModel.load(accountID: accountID, at: date) }
+                        Task { await viewModel.load(accountID: accountID, at: Date()) }
                     }
                 }
 
@@ -259,7 +243,7 @@ public struct CodesScreen: View {
                     spacing: VaultTokens.Spacing.md
                 ) {
                     ForEach(entries) { entry in
-                        codeCard(for: entry, at: date)
+                        codeCard(for: entry)
                     }
                 }
             }
@@ -270,17 +254,12 @@ public struct CodesScreen: View {
     // MARK: - macOS List + Large Selected Code Inspector (§7.6)
 
     #if os(macOS)
-    private func macCodesWorkspace(entries: [TOTPEntry], at date: Date) -> some View {
+    private func macCodesWorkspace(entries: [TOTPEntry]) -> some View {
         let activeEntry = entries.first(where: { $0.id == selectedEntryID }) ?? entries.first
 
         return HStack(spacing: 0) {
             List(selection: $selectedEntryID) {
                 ForEach(entries) { entry in
-                    let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
-                    let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-                    let formatted = OTPRingMath.formattedCode(entry.snapshot.code)
-                    let wholeSeconds = max(0, Int(ceil(remaining)))
-
                     HStack(spacing: 10) {
                         ItemTileBadge(
                             symbolName: entry.summary.type.symbolName,
@@ -303,32 +282,17 @@ public struct CodesScreen: View {
 
                         Spacer(minLength: 6)
 
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if copiedCipherID == entry.id {
-                                InlineCopyBadge(
-                                    isPresented: Binding(
-                                        get: { copiedCipherID == entry.id },
-                                        set: { presented in
-                                            if !presented && copiedCipherID == entry.id {
-                                                copiedCipherID = nil
-                                            }
-                                        }
-                                    )
-                                )
-                            } else {
-                                Text(formatted)
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
-                                    .environment(\.layoutDirection, .leftToRight)
-                                    .privacySensitive()
-                            }
-
-                            Text("\(wholeSeconds)s", bundle: .module)
-                                .font(.system(size: 11))
-                                .monospacedDigit()
-                                .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
-                        }
+                        MacCodeRowLiveCluster(
+                            snapshot: entry.snapshot,
+                            isCopied: Binding(
+                                get: { copiedCipherID == entry.id },
+                                set: { presented in
+                                    if !presented && copiedCipherID == entry.id {
+                                        copiedCipherID = nil
+                                    }
+                                }
+                            )
+                        )
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
@@ -348,9 +312,6 @@ public struct CodesScreen: View {
                             }
                         }
                     }
-                    .onTapGesture(count: 2) {
-                        copyCode(entry)
-                    }
                 }
             }
             .listStyle(.inset)
@@ -359,7 +320,7 @@ public struct CodesScreen: View {
             Divider()
 
             if let entry = activeEntry {
-                macSelectedCodeDetail(entry: entry, at: date)
+                macSelectedCodeDetail(entry: entry)
             } else {
                 ContentUnavailableView {
                     Label {
@@ -375,13 +336,8 @@ public struct CodesScreen: View {
         }
     }
 
-    private func macSelectedCodeDetail(entry: TOTPEntry, at date: Date) -> some View {
-        let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
-        let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
-        let formatted = OTPRingMath.formattedCode(entry.snapshot.code)
-        let wholeSeconds = max(0, Int(ceil(remaining)))
-
-        return ScrollView {
+    private func macSelectedCodeDetail(entry: TOTPEntry) -> some View {
+        ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(spacing: 16) {
                     ItemTileBadge(
@@ -406,52 +362,16 @@ public struct CodesScreen: View {
                     Spacer()
                 }
 
-                ConcentricRectangleCard {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .center) {
-                            Text(formatted)
-                                .font(.system(size: 34, weight: .bold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
-                                .environment(\.layoutDirection, .leftToRight)
-                                .privacySensitive()
-                                .accessibilityLabel(Text("Verification code", bundle: .module))
-                                .accessibilityValue(Text(formatted))
-
-                            Spacer()
-
-                            InlineCopyBadge(isPresented: $copiedDetailCode, trigger: detailCopyTrigger)
-
-                            Button {
-                                platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
-                                detailCopyTrigger &+= 1
-                                copiedDetailCode = true
-                            } label: {
-                                Label {
-                                    Text("Copy", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "doc.on.doc")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.regular)
-                        }
-
-                        HStack {
-                            Text("Refreshes in \(wholeSeconds)s", bundle: .module)
-                                .font(.system(size: 12, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
-                            Spacer()
-                        }
-
-                        OTPCountdownBar(
-                            secondsRemaining: remaining,
-                            period: TimeInterval(entry.snapshot.period)
-                        )
-                        .accessibilityHidden(true)
+                MacSelectedCodeLiveCard(
+                    snapshot: entry.snapshot,
+                    copiedDetailCode: $copiedDetailCode,
+                    detailCopyTrigger: $detailCopyTrigger,
+                    onCopy: {
+                        platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
+                        detailCopyTrigger &+= 1
+                        copiedDetailCode = true
                     }
-                }
+                )
 
                 ConcentricRectangleCard {
                     VStack(alignment: .leading, spacing: 12) {
@@ -540,8 +460,7 @@ public struct CodesScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func codeCard(for entry: TOTPEntry, at date: Date) -> some View {
-        let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
+    private func codeCard(for entry: TOTPEntry) -> some View {
         let isCopied = copiedCipherID == entry.id
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
 
@@ -628,14 +547,7 @@ public struct CodesScreen: View {
                     }
                 }
 
-                VerificationCodeField(
-                    code: entry.snapshot.code,
-                    secondsRemaining: remaining,
-                    period: TimeInterval(entry.snapshot.period),
-                    font: VaultTokens.Typography.monospacedCode,
-                    useCircularCountdown: true,
-                    onCopy: nil
-                )
+                CardCodeLiveField(snapshot: entry.snapshot)
             }
             .contentShape(Rectangle())
             }
@@ -645,7 +557,7 @@ public struct CodesScreen: View {
                     ?? Text(entry.summary.name)
             )
             .accessibilityValue(
-                Text("\(OTPRingMath.formattedCode(entry.snapshot.code)), \(max(0, Int(ceil(remaining))))s", bundle: .module)
+                Text(OTPRingMath.formattedCode(entry.snapshot.code))
             )
             .accessibilityHint(Text("Tap to copy", bundle: .module))
         }
@@ -655,5 +567,153 @@ public struct CodesScreen: View {
         platformBridge.copySecret(entry.snapshot.code, lifetime: clipboardLifetime)
         copyTrigger &+= 1
         copiedCipherID = entry.id
+    }
+}
+
+// MARK: - Scoped Live Countdown Subviews
+
+#if os(macOS)
+private struct MacCodeRowLiveCluster: View {
+    let snapshot: TOTPCodeSnapshot
+    @Binding var isCopied: Bool
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
+            let remaining = CodesScreen.synchronizedRemaining(for: snapshot, at: context.date)
+            let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+            let formatted = OTPRingMath.formattedCode(snapshot.code)
+            let wholeSeconds = max(0, Int(ceil(remaining)))
+
+            VStack(alignment: .trailing, spacing: 2) {
+                if isCopied {
+                    InlineCopyBadge(isPresented: $isCopied)
+                } else {
+                    Text(formatted)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .privacySensitive()
+                }
+
+                Text("\(wholeSeconds)s", bundle: .module)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
+            }
+        }
+    }
+}
+
+private struct MacSelectedCodeLiveCard: View {
+    let snapshot: TOTPCodeSnapshot
+    @Binding var copiedDetailCode: Bool
+    @Binding var detailCopyTrigger: Int
+    let onCopy: () -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
+            let remaining = CodesScreen.synchronizedRemaining(for: snapshot, at: context.date)
+            let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+            let formatted = OTPRingMath.formattedCode(snapshot.code)
+            let wholeSeconds = max(0, Int(ceil(remaining)))
+
+            ConcentricRectangleCard {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .center) {
+                        Text(formatted)
+                            .font(.system(size: 34, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .privacySensitive()
+                            .accessibilityLabel(Text("Verification code", bundle: .module))
+                            .accessibilityValue(Text(formatted))
+
+                        Spacer()
+
+                        InlineCopyBadge(isPresented: $copiedDetailCode, trigger: detailCopyTrigger)
+
+                        Button(action: onCopy) {
+                            Label {
+                                Text("Copy", bundle: .module)
+                            } icon: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                    }
+
+                    HStack {
+                        Text("Refreshes in \(wholeSeconds)s", bundle: .module)
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
+                        Spacer()
+                    }
+
+                    OTPCountdownBar(
+                        secondsRemaining: remaining,
+                        period: TimeInterval(snapshot.period)
+                    )
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+}
+#else
+private struct PhoneCodeRowLiveCluster: View {
+    let snapshot: TOTPCodeSnapshot
+    @Binding var isCopied: Bool
+    let copyTrigger: Int
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
+            let remaining = CodesScreen.synchronizedRemaining(for: snapshot, at: context.date)
+            let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
+            let formatted = OTPRingMath.formattedCode(snapshot.code)
+
+            HStack(spacing: 8) {
+                if isCopied {
+                    InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
+                } else {
+                    Text(formatted)
+                        .font(VaultTokens.Typography.monospacedCode)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .privacySensitive()
+                }
+
+                OTPRingCountdown(
+                    secondsRemaining: remaining,
+                    period: TimeInterval(snapshot.period),
+                    size: 26
+                )
+            }
+        }
+    }
+}
+#endif
+
+private struct CardCodeLiveField: View {
+    let snapshot: TOTPCodeSnapshot
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
+            let remaining = CodesScreen.synchronizedRemaining(for: snapshot, at: context.date)
+            VerificationCodeField(
+                code: snapshot.code,
+                secondsRemaining: remaining,
+                period: TimeInterval(snapshot.period),
+                font: VaultTokens.Typography.monospacedCode,
+                useCircularCountdown: true,
+                onCopy: nil
+            )
+        }
     }
 }

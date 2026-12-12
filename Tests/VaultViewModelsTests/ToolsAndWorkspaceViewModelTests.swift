@@ -77,6 +77,60 @@ struct CodesViewModelTests {
         #expect(vm.entries.isEmpty)
         #expect(vm.lastUpdatedAt == nil)
     }
+
+    @Test("tick(at:) skips core.activeTOTPCodes within the same TOTP period and refreshes on boundary crossing")
+    func tickSkipsRedundantCoreCallsWithinSamePeriod() async {
+        let mock = MockVaultCoreService()
+        let gh = MockFixtures.summary(id: "c1", name: "GitHub", hasTOTP: true)
+        let custom15 = MockFixtures.summary(id: "c2", name: "Short Period", hasTOTP: true)
+
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: [gh, custom15],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            ),
+            for: .active
+        )
+
+        actor CallCounter {
+            var count = 0
+            func increment() { count += 1 }
+        }
+        let counter = CallCounter()
+
+        await mock.setActiveTOTPHandler { _, date in
+            await counter.increment()
+            let t = Int(date.timeIntervalSince1970)
+            return [
+                TOTPCodeSnapshot(cipherID: "c1", code: String(format: "%06d", t / 30), secondsRemaining: 30 - (t % 30), period: 30),
+                TOTPCodeSnapshot(cipherID: "c2", code: String(format: "%06d", t / 15), secondsRemaining: 15 - (t % 15), period: 15),
+            ]
+        }
+
+        let vm = CodesViewModel(core: mock)
+        let t0 = Date(timeIntervalSince1970: 300) // 30s step 10, 15s step 20
+        await vm.load(accountID: "acct-1", at: t0)
+        #expect(await counter.count == 1)
+
+        // Earliest boundary across 30s and 15s periods is 315.
+        #expect(vm.nextBoundaryDate(after: t0) == Date(timeIntervalSince1970: 315))
+
+        // Within the same period for both entries (301..314) -> zero core calls.
+        await vm.tick(at: Date(timeIntervalSince1970: 301))
+        await vm.tick(at: Date(timeIntervalSince1970: 314))
+        #expect(await counter.count == 1)
+        #expect(vm.lastUpdatedAt == t0)
+
+        // Crossing the 15s boundary at 315 triggers a single refresh.
+        await vm.tick(at: Date(timeIntervalSince1970: 315))
+        #expect(await counter.count == 2)
+        #expect(vm.lastUpdatedAt == Date(timeIntervalSince1970: 315))
+    }
 }
 
 @Suite("GeneratorViewModel Tests")

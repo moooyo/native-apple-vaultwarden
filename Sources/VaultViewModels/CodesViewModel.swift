@@ -73,18 +73,49 @@ public final class CodesViewModel {
         }
     }
 
-    /// Deterministically refreshes all TOTP codes for the loaded account at `date`.
+    /// Returns `true` when at least one active entry has crossed a TOTP period boundary since `lastUpdatedAt`.
+    public func needsRefresh(at date: Date) -> Bool {
+        guard let lastUpdatedAt, !entries.isEmpty else { return true }
+        let lastSecond = Int64(floor(lastUpdatedAt.timeIntervalSince1970))
+        let currentSecond = Int64(floor(date.timeIntervalSince1970))
+        return entries.contains { entry in
+            let period = Int64(max(1, entry.snapshot.period))
+            return (currentSecond / period) != (lastSecond / period)
+        }
+    }
+
+    /// Computes the earliest upcoming RFC 6238 period boundary across all loaded entries after `date`.
+    public func nextBoundaryDate(after date: Date) -> Date {
+        let periods = Set(entries.map { max(1, $0.snapshot.period) })
+        let activePeriods = periods.isEmpty ? [30] : Array(periods)
+        let nowSeconds = floor(date.timeIntervalSince1970)
+        var earliest = Double.greatestFiniteMagnitude
+        for period in activePeriods {
+            let p = Double(period)
+            let nextStep = (floor(nowSeconds / p) + 1) * p
+            if nextStep < earliest {
+                earliest = nextStep
+            }
+        }
+        return Date(timeIntervalSince1970: earliest)
+    }
+
+    /// Deterministically refreshes all TOTP codes for the loaded account at `date`
+    /// whenever a TOTP period boundary has been crossed (or an earlier refresh errored).
     public func tick(at date: Date) async {
         guard let accountID = activeAccountID else { return }
         await tick(accountID: accountID, at: date)
     }
 
-    /// Deterministically refreshes all TOTP codes for `accountID` at `date`.
+    /// Deterministically refreshes all TOTP codes for `accountID` at `date`
+    /// whenever a TOTP period boundary has been crossed (or an earlier refresh errored).
     public func tick(accountID: String, at date: Date) async {
         if summariesByID.isEmpty || activeAccountID != accountID {
             await load(accountID: accountID, at: date)
             return
         }
+
+        guard errorMessage != nil || needsRefresh(at: date) else { return }
 
         requestID &+= 1
         let currentRequestID = requestID
