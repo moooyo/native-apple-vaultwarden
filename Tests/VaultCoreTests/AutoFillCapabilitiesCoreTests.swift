@@ -283,7 +283,7 @@ struct AutoFillCapabilitiesCoreTests {
 
         let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
 
-        // 1. Confirmed update of existing login -> should update password and keep old one in passwordHistory.
+        // 1. Confirmed update of existing login -> should update password AND modified username and keep old password in passwordHistory.
         try await harness.passwordSaveHandoff.stageConfirmed(
             StagedPasswordSave(
                 accountID: account.id,
@@ -292,7 +292,7 @@ struct AutoFillCapabilitiesCoreTests {
                 targetCipherID: existingSummary.id,
                 title: "Existing Service",
                 serviceIdentifier: "existing.example",
-                username: "alice@existing.example",
+                username: "alice-updated@existing.example",
                 password: "RotatedPassword!222"
             ),
             keyring: harness.keyring,
@@ -352,8 +352,9 @@ struct AutoFillCapabilitiesCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
         #expect(drained == 3)
 
-        // Existing item updated + old password preserved in history.
+        // Existing item updated (both password AND username) + old password preserved in history.
         let updatedDetail = try await harness.container.cipherDetail(accountID: account.id, cipherID: existingSummary.id)
+        #expect(updatedDetail.login?.username == "alice-updated@existing.example")
         #expect(updatedDetail.login?.password == "RotatedPassword!222")
         #expect(updatedDetail.passwordHistory.first?.password == "OldPassword!111")
 
@@ -370,5 +371,95 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(remaining.confirmed.isEmpty)
         #expect(remaining.drafts.count == 1)
         #expect(remaining.drafts[0].sessionID == "sess-fresh-draft")
+    }
+
+    @Test("Independent biometric AutoFill rejects local-only biometricEnvelope without shared Keychain key; passkey drain skips trashed target")
+    func independentBiometricRequiresSharedKeychainAndPasskeyDrainSkipsTrashedTarget() async throws {
+        // 1. Local profile uses SQLCipher `biometricEnvelope` (no shared Keychain biometric key) -> must reject independent mode.
+        let localHarness = try VaultCoreTestHarness(runtimeProfile: .local)
+        defer { localHarness.cleanup() }
+        let localAccount = try localHarness.server.addAccount(
+            email: "local-only@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let localOutcome = try await localHarness.container.signIn(
+            LoginRequest(
+                serverURL: localHarness.server.baseURLString,
+                email: localAccount.email,
+                password: localAccount.password
+            )
+        )
+        guard case .authenticated(let localInfo) = localOutcome else {
+            Issue.record("Expected authenticated local account")
+            return
+        }
+        try await localHarness.container.enableBiometricUnlock(accountID: localInfo.id)
+        await #expect(throws: VaultCoreError.biometricUnavailable) {
+            try await localHarness.container.setAutoFillIndependentBiometric(true, accountID: localInfo.id)
+        }
+
+        // 2. Signed profile: if a conditional passkey's target cipher was trashed before drain,
+        // drain must create a new active login rather than resurrecting the trashed row.
+        let signedHarness = try VaultCoreTestHarness(runtimeProfile: .signed)
+        defer { signedHarness.cleanup() }
+        let signedAccount = try signedHarness.server.addAccount(
+            email: "trashed-target@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let signedOutcome = try await signedHarness.container.signIn(
+            LoginRequest(
+                serverURL: signedHarness.server.baseURLString,
+                email: signedAccount.email,
+                password: signedAccount.password
+            )
+        )
+        guard case .authenticated(let signedInfo) = signedOutcome else {
+            Issue.record("Expected authenticated signed account")
+            return
+        }
+
+        let target = try await signedHarness.container.createCipher(
+            accountID: signedInfo.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Soon Trashed",
+                login: PlaintextLogin(
+                    username: "alice@trashed.example",
+                    password: "pw",
+                    uris: [PlaintextUri(uri: "https://trashed.example", match: .domain)]
+                )
+            )
+        )
+        try await signedHarness.container.trashCipher(accountID: signedInfo.id, cipherID: target.id)
+
+        let condKey = try CredentialKey.generate(algorithm: .es256)
+        let leaseRecord = try #require(try await signedHarness.autoFillLease.activeLease(expectedAccountID: signedInfo.id))
+        try await signedHarness.passkeyHandoff.stageWriteOnly(
+            StagedPasskeyRegistration(
+                accountID: signedInfo.id,
+                cipherID: target.id,
+                rpId: "trashed.example",
+                rpName: "Trashed Example",
+                userName: "alice@trashed.example",
+                userHandle: Data("uh-trashed".utf8),
+                credentialID: Data("cred-trashed-fallback".utf8),
+                algorithm: COSEAlgorithm.es256.rawValue,
+                pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
+            ),
+            lease: signedHarness.autoFillLease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        let drained = try await signedHarness.container.drainPasskeyHandoffs(accountID: signedInfo.id)
+        #expect(drained == 1)
+
+        // Original trashed row remains trashed; a new active login holds the passkey.
+        let trashedSnap = try await signedHarness.container.vaultSnapshot(accountID: signedInfo.id, scope: .trashed)
+        #expect(trashedSnap.summaries.contains { $0.id == target.id })
+
+        let activeSnap = try await signedHarness.container.vaultSnapshot(accountID: signedInfo.id, scope: .active)
+        #expect(activeSnap.summaries.contains { $0.id != target.id && $0.hasPasskey })
     }
 }

@@ -284,6 +284,8 @@ public actor VaultReader {
                 }
             }
 
+            var emittedPasswordCipherIDs = Set<String>()
+
             for row in matchedRows {
                 guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
                     continue
@@ -301,6 +303,7 @@ public actor VaultReader {
                 let fallbackUser = Self.effectiveUser(username: metadata.username, title: metadata.title)
 
                 if wantPassword && metadata.hasPassword {
+                    emittedPasswordCipherIDs.insert(row.id)
                     let recordID = CredentialRecordIdentifier.encode(
                         accountID: accountID,
                         cipherID: row.id,
@@ -375,8 +378,8 @@ public actor VaultReader {
                         continue
                     }
                     let backingID = staged.targetCipherID ?? staged.id
-                    if staged.targetCipherID != nil && seenRowIDs.contains(backingID) {
-                        // Already represented by the DB row; fillPassword will serve the newer staged password.
+                    if staged.targetCipherID != nil && emittedPasswordCipherIDs.contains(backingID) {
+                        // Already represented by an emitted DB password row; fillPassword serves the newer staged password.
                         continue
                     }
                     let dedupKey = "\(backingID)|\(staged.username)"
@@ -608,6 +611,12 @@ public actor VaultReader {
                 )
             }
 
+            await appendConfirmedPasswordSaveSearchCandidates(
+                accountID: accountID,
+                loweredQuery: nil,
+                into: &ranked
+            )
+
             return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
         }
 
@@ -749,6 +758,12 @@ public actor VaultReader {
             )
         }
 
+        await appendConfirmedPasswordSaveSearchCandidates(
+            accountID: accountID,
+            loweredQuery: loweredQuery,
+            into: &ranked
+        )
+
         return Array(Self.sortRankedCandidates(ranked).prefix(boundedLimit))
     }
 
@@ -782,11 +797,17 @@ public actor VaultReader {
             serviceIdentifier: serviceIdentifier,
             user: user
         ) {
+            let otp = await computeStagedPasswordTOTP(
+                targetCipherID: staged.targetCipherID,
+                accountID: session.accountID,
+                includeTOTP: includeTOTP,
+                at: date
+            )
             return FilledPasswordCredential(
                 cipherID: staged.targetCipherID ?? staged.id,
                 username: staged.username,
                 password: staged.password,
-                oneTimeCode: nil
+                oneTimeCode: otp
             )
         }
 
@@ -830,14 +851,12 @@ public actor VaultReader {
             serviceIdentifier: nil,
             user: nil
         ) {
-            var otp: String?
-            if includeTOTP,
-               let targetID = staged.targetCipherID,
-               let (_, detail) = try? await loadActiveLoginDetail(cipherID: targetID, accountID: session.accountID),
-               let rawTOTP = detail.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawTOTP.isEmpty {
-                otp = try? TOTP.code(for: rawTOTP, at: date)
-            }
+            let otp = await computeStagedPasswordTOTP(
+                targetCipherID: staged.targetCipherID,
+                accountID: session.accountID,
+                includeTOTP: includeTOTP,
+                at: date
+            )
             return FilledPasswordCredential(
                 cipherID: staged.targetCipherID ?? staged.id,
                 username: staged.username,
@@ -1217,7 +1236,9 @@ public actor VaultReader {
         guard let targetRow = try? await database.cipher(id: resolvedCipherID, accountID: accountID),
               targetRow.deletedDate == nil,
               targetRow.archivedDate == nil,
-              targetRow.type == CipherType.login.rawValue else {
+              targetRow.type == CipherType.login.rawValue,
+              targetRow.edit,
+              targetRow.reprompt == 0 else {
             return nil
         }
 
@@ -1239,14 +1260,22 @@ public actor VaultReader {
         }
         let queriedRPIDSet = Set(queriedRPIDs)
 
-        // Check if the filled login itself already carries a passkey for this RP hierarchy.
-        if let targetMeta = await extractLoginDisplayMetadata(row: targetRow, accountID: accountID) {
-            let alreadyHasPasskey = targetMeta.passkeys.contains { pk in
-                pk.isDiscoverable && queriedRPIDSet.contains(pk.rpID)
-            }
-            if alreadyHasPasskey {
-                return nil
-            }
+        // Require that the filled login actually owns a matching URI for `domain` (preventing
+        // cross-domain manual-search fills from attaching a passkey to an unrelated login) and
+        // does not already carry a passkey for this RP hierarchy.
+        guard let targetMeta = await extractLoginDisplayMetadata(row: targetRow, accountID: accountID),
+              Self.bestMatchingURI(
+                in: targetMeta.uris,
+                queryRaw: domain,
+                queryNormalized: normalizedDomain
+              ) != nil else {
+            return nil
+        }
+        let alreadyHasPasskey = targetMeta.passkeys.contains { pk in
+            pk.isDiscoverable && queriedRPIDSet.contains(pk.rpID)
+        }
+        if alreadyHasPasskey {
+            return nil
         }
 
         // Gather all existing credential IDs across active vault items and pending handoffs
@@ -1392,7 +1421,8 @@ public actor VaultReader {
         }
 
         let eligibleRows = activeRows.filter { row in
-            guard let rowCategory = Self.textInsertableCategory(for: row.type) else {
+            guard row.reprompt == 0,
+                  let rowCategory = Self.textInsertableCategory(for: row.type) else {
                 return false
             }
             if let category, rowCategory != category {
@@ -1467,6 +1497,7 @@ public actor VaultReader {
         guard let row,
               row.deletedDate == nil,
               row.archivedDate == nil,
+              row.reprompt == 0,
               Self.textInsertableCategory(for: row.type) != nil else {
             throw VaultReaderError.notFound
         }
@@ -1488,6 +1519,77 @@ public actor VaultReader {
     }
 
     // MARK: - Password Save Handoff & Text-Insert Helpers
+
+    private func computeStagedPasswordTOTP(
+        targetCipherID: String?,
+        accountID: String,
+        includeTOTP: Bool,
+        at date: Date
+    ) async -> String? {
+        guard includeTOTP,
+              let targetID = targetCipherID,
+              let (_, detail) = try? await loadActiveLoginDetail(cipherID: targetID, accountID: accountID),
+              let rawTOTP = detail.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawTOTP.isEmpty else {
+            return nil
+        }
+        return try? TOTP.code(for: rawTOTP, at: date)
+    }
+
+    private func appendConfirmedPasswordSaveSearchCandidates(
+        accountID: String,
+        loweredQuery: String?,
+        into ranked: inout [RankedCandidate]
+    ) async {
+        let confirmed = await loadConfirmedPasswordSaves(accountID: accountID)
+        guard !confirmed.isEmpty else { return }
+
+        var emittedPasswordIDs = Set<String>(
+            ranked.filter { $0.candidate.kind == .password }.map(\.candidate.cipherID)
+        )
+        for staged in confirmed.reversed() {
+            let backingID = staged.targetCipherID ?? staged.id
+            guard emittedPasswordIDs.insert(backingID).inserted else { continue }
+            let host = BlindIndex.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier
+            let displayTitle = staged.title.isEmpty ? host : staged.title
+            if let loweredQuery {
+                let matches = displayTitle.lowercased().contains(loweredQuery)
+                    || staged.username.lowercased().contains(loweredQuery)
+                    || host.lowercased().contains(loweredQuery)
+                guard matches else { continue }
+            }
+            let effectiveUser = Self.effectiveUser(username: staged.username, title: displayTitle)
+            let recordID = CredentialRecordIdentifier.encode(
+                accountID: accountID,
+                cipherID: backingID,
+                kind: .password,
+                serviceIdentifier: host,
+                user: effectiveUser
+            )
+            let exact = loweredQuery.map { displayTitle.lowercased() == $0 || host.lowercased() == $0 } ?? false
+            ranked.append(
+                RankedCandidate(
+                    candidate: CredentialCandidate(
+                        id: recordID,
+                        cipherID: backingID,
+                        accountID: accountID,
+                        kind: .password,
+                        title: displayTitle,
+                        username: staged.username.isEmpty ? nil : staged.username,
+                        domain: host,
+                        rpID: nil,
+                        credentialID: nil,
+                        hasTOTP: false,
+                        isPendingHandoff: true,
+                        recentlyUsed: true,
+                        isExactDomainMatch: exact
+                    ),
+                    isExactMatch: exact,
+                    recentRank: 0
+                )
+            )
+        }
+    }
 
     private func loadConfirmedPasswordSaves(accountID: String) async -> [StagedPasswordSave] {
         guard let passwordSaveHandoff else { return [] }
@@ -1674,17 +1776,17 @@ public actor VaultReader {
                         value: login.password,
                         isSensitive: true
                     )
-                }
-                if let rawTOTP = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !rawTOTP.isEmpty,
-                   let code = try? TOTP.code(for: rawTOTP, at: date) {
-                    appendIfNonEmpty(
-                        id: "login.totp",
-                        label: "Verification Code",
-                        value: code,
-                        displayValue: code,
-                        isSensitive: false
-                    )
+                    if let rawTOTP = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !rawTOTP.isEmpty,
+                       let code = try? TOTP.code(for: rawTOTP, at: date) {
+                        appendIfNonEmpty(
+                            id: "login.totp",
+                            label: "Verification Code",
+                            value: code,
+                            displayValue: code,
+                            isSensitive: false
+                        )
+                    }
                 }
                 for (idx, uri) in login.uris.enumerated() {
                     appendIfNonEmpty(
@@ -1721,7 +1823,9 @@ public actor VaultReader {
                 }
                 appendIfNonEmpty(id: "card.expMonth", label: "Expiration Month", value: card.expMonth)
                 appendIfNonEmpty(id: "card.expYear", label: "Expiration Year", value: card.expYear)
-                appendIfNonEmpty(id: "card.code", label: "Security Code", value: card.code, isSensitive: true)
+                if canViewSecrets {
+                    appendIfNonEmpty(id: "card.code", label: "Security Code", value: card.code, isSensitive: true)
+                }
             }
 
         case .identity:

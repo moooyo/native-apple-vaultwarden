@@ -95,6 +95,18 @@ struct AutoFillBatch2BridgeTests {
                 keyring: keyring
             )
         }
+        // Account without a provisioned write-only keypair throws `.notFound`;
+        // a different account with its own keypair throws `.invalidHandoffEnvelope` (keyID/AAD mismatch).
+        await #expect(throws: SecurityBridgeError.notFound) {
+            _ = try await box.open(
+                sealed,
+                accountID: "acct-b",
+                purpose: "passkey-registration",
+                entryID: "entry-1",
+                keyring: keyring
+            )
+        }
+        try await box.ensureKeyPair(accountID: "acct-b", keyring: keyring)
         await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
             _ = try await box.open(
                 sealed,
@@ -385,6 +397,130 @@ struct AutoFillBatch2BridgeTests {
         await queue.clearAccount(accountID: "acct-a")
         #expect((try await queue.pendingEvents(accountID: "acct-a", keyring: keyring)).updates.isEmpty)
         #expect((try await queue.pendingEvents(accountID: "acct-b", keyring: keyring)).updates.count == 1)
+    }
+
+    @Test("Transient Keychain errors during writeOnlyBox.open never quarantine or delete staged passkeys, passwords, or updates")
+    func transientKeychainErrorsPreserveStagedWriteOnlyEntries() async throws {
+        let dir = try makeTempDir("transient-kc")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = FlakyKeychainItemStore()
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.group", service: "test.openvault"),
+            itemStore: store,
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        let box = AutoFillWriteOnlyBox(keychain: keychain)
+        let passkeyHandoff = PasskeyRegistrationHandoff(
+            directoryURL: dir.appendingPathComponent("pk"),
+            keychain: keychain,
+            writeOnlyBox: box
+        )
+        let passwordHandoff = PasswordSaveHandoff(
+            directoryURL: dir.appendingPathComponent("pw"),
+            keychain: keychain,
+            writeOnlyBox: box
+        )
+        let updateQueue = AutoFillCredentialUpdateQueue(
+            directoryURL: dir.appendingPathComponent("upd"),
+            keychain: keychain,
+            writeOnlyBox: box
+        )
+
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
+        try await box.ensureKeyPair(accountID: "acct-1", keyring: keyring)
+
+        try await passkeyHandoff.stageWriteOnly(
+            StagedPasskeyRegistration(
+                accountID: "acct-1",
+                rpId: "example.com",
+                userName: "alice",
+                userHandle: Data("uh".utf8),
+                credentialID: Data("cred-transient".utf8),
+                pkcs8PrivateKeyBase64URL: Base64URL.encode(Data("pkcs8-bytes".utf8))
+            )
+        )
+        try await passwordHandoff.stageDraftWriteOnly(
+            StagedPasswordSave(
+                accountID: "acct-1",
+                sessionID: "sess-transient",
+                state: .draft,
+                title: "example.com",
+                serviceIdentifier: "example.com",
+                username: "alice",
+                password: "GeneratedTransient!1"
+            )
+        )
+        _ = try await updateQueue.enqueue(
+            .unknownPasskey(rpID: "example.com", credentialID: Data("c1".utf8), reportedAt: Date()),
+            accountID: "acct-1"
+        )
+
+        // Simulate transient locked-device Keychain error when reading the write-only private key!
+        store.failAccount = OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: "acct-1")
+
+        let pkDuringOutage = try await passkeyHandoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
+        #expect(pkDuringOutage.registrations.isEmpty)
+        #expect(pkDuringOutage.quarantinedCount == 0)
+        #expect(pkDuringOutage.unreadableCount == 1)
+
+        let pwDuringOutage = try await passwordHandoff.pendingEntries(accountID: "acct-1", keyring: keyring)
+        #expect(pwDuringOutage.drafts.isEmpty)
+        #expect(pwDuringOutage.quarantinedCount == 0)
+        #expect(pwDuringOutage.unreadableCount == 1)
+
+        let updDuringOutage = try await updateQueue.pendingEvents(accountID: "acct-1", keyring: keyring)
+        #expect(updDuringOutage.updates.isEmpty)
+        #expect(updDuringOutage.quarantinedCount == 0)
+        #expect(updDuringOutage.unreadableCount == 1)
+
+        // Once Keychain recovers, ALL THREE staged items must decrypt intact!
+        store.failAccount = nil
+
+        let pkRecovered = try await passkeyHandoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
+        #expect(pkRecovered.registrations.count == 1)
+        #expect(pkRecovered.quarantinedCount == 0)
+
+        let pwRecovered = try await passwordHandoff.pendingEntries(accountID: "acct-1", keyring: keyring)
+        #expect(pwRecovered.drafts.count == 1)
+        #expect(pwRecovered.quarantinedCount == 0)
+
+        let updRecovered = try await updateQueue.pendingEvents(accountID: "acct-1", keyring: keyring)
+        #expect(updRecovered.updates.count == 1)
+        #expect(updRecovered.quarantinedCount == 0)
+    }
+}
+
+private final class FlakyKeychainItemStore: KeychainItemStore, @unchecked Sendable {
+    private let inner = InMemoryKeychainItemStore()
+    private let lock = NSLock()
+    private var _failAccount: String?
+
+    var failAccount: String? {
+        get { lock.withLock { _failAccount } }
+        set { lock.withLock { _failAccount = newValue } }
+    }
+
+    func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try inner.set(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
+
+    func add(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        try inner.add(data, account: account, accessGroup: accessGroup, biometryGated: biometryGated)
+    }
+
+    func get(account: String, accessGroup: String) async throws -> Data? {
+        if failAccount == account {
+            throw SecurityBridgeError.unexpected(-25308) // errSecInteractionNotAllowed
+        }
+        return try await inner.get(account: account, accessGroup: accessGroup)
+    }
+
+    func remove(account: String, accessGroup: String) throws {
+        try inner.remove(account: account, accessGroup: accessGroup)
     }
 }
 

@@ -182,6 +182,7 @@ final class MacAppState {
     var recentActiveSummaries: [CipherSummary] = []
 
     private var resultToastTask: Task<Void, Never>?
+    private var activeObserver: (any NSObjectProtocol)?
 
     init() {
         let clipboard = MacClipboard()
@@ -235,6 +236,28 @@ final class MacAppState {
         }
         settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
             self?.timeoutMonitor.notePolicyChanged()
+        }
+        self.activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.drainAutoFillHandoffsOnForeground()
+            }
+        }
+    }
+
+    private func drainAutoFillHandoffsOnForeground() async {
+        guard case .unlocked(let account) = sessionModel.phase else { return }
+        let drained = (try? await core.drainPasskeyHandoffs(accountID: account.id)) ?? 0
+        if drained > 0 {
+            await applySidebarSelection(
+                sidebarSelection ?? .allItems,
+                accountID: account.id,
+                forceReload: true
+            )
+            await refreshRecentActiveSummaries(accountID: account.id)
         }
     }
 

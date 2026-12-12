@@ -300,9 +300,13 @@ public actor AutoFillCredentialUpdateQueue {
                 )
             } catch VaultKeyringError.locked {
                 throw VaultKeyringError.locked
-            } catch {
+            } catch SecurityBridgeError.invalidHandoffEnvelope {
                 try? files.quarantine(name, to: "\(id).quarantine")
                 try? await keychain.removeSecret(account: Self.secretAccount(for: id))
+                continue
+            } catch {
+                // Transient Keychain error: preserve pending report for the next drain pass.
+                unreadableCount += 1
                 continue
             }
             defer { decrypted.withUnsafeMutableBytes(SecureBytes.erase) }

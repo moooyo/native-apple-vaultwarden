@@ -1350,6 +1350,10 @@ extension VaultContainer {
                 let nowISO = BitwardenJSON.formatISO8601Date(now())
 
                 if let existingRow,
+                   existingRow.deletedDate == nil,
+                   existingRow.archivedDate == nil,
+                   existingRow.type == CipherType.login.rawValue,
+                   existingRow.edit,
                    var existingDetail = try? await decryptSingleRow(accountID: accountID, row: existingRow) {
                     var login = existingDetail.login ?? PlaintextLogin(username: registration.userName)
                     if !login.passkeys.contains(where: { $0.credentialID == passkey.credentialID }) {
@@ -1562,14 +1566,41 @@ extension VaultContainer {
         let entriesToImport = snapshot.confirmed + eligibleDrafts
 
         var importedCount = 0
+        var temporaryIdentitiesToRemove: [PublishedCredentialIdentity] = []
         for entry in entriesToImport {
             let saved = await importStagedPasswordSave(entry, accountID: accountID)
             if saved {
                 importedCount += 1
-            }
-            if saved || entry.state == .draft {
+                if entry.state == .confirmed && entry.targetCipherID == nil {
+                    let normalizedHost = BlindIndex.normalizeDomain(entry.serviceIdentifier)?.host
+                        ?? entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedUser = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let effectiveUser = trimmedUser.isEmpty
+                        ? (effectiveTitle.isEmpty ? normalizedHost : effectiveTitle)
+                        : trimmedUser
+                    let tempRecordID = CredentialRecordIdentifier.encode(
+                        accountID: accountID,
+                        cipherID: entry.id,
+                        kind: .password,
+                        serviceIdentifier: normalizedHost,
+                        user: effectiveUser
+                    )
+                    temporaryIdentitiesToRemove.append(
+                        PublishedCredentialIdentity(
+                            recordIdentifier: tempRecordID,
+                            kind: .password,
+                            serviceIdentifier: normalizedHost,
+                            user: effectiveUser,
+                            rank: 10
+                        )
+                    )
+                }
                 try? await queue.acknowledge(id: entry.id)
             }
+        }
+        if !temporaryIdentitiesToRemove.isEmpty {
+            await identityPublisher.applyIncremental(add: [], remove: temporaryIdentitiesToRemove)
         }
         return importedCount
     }
@@ -1588,6 +1619,7 @@ extension VaultContainer {
            let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: targetID),
            existingRow.deletedDate == nil,
            existingRow.archivedDate == nil,
+           existingRow.edit,
            var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
            detail.type == .login {
             var login = detail.login ?? PlaintextLogin()
@@ -1599,7 +1631,7 @@ extension VaultContainer {
                 )
                 detail.passwordHistory = Array(history.prefix(5))
             }
-            if !trimmedUser.isEmpty, (login.username?.isEmpty ?? true) {
+            if !trimmedUser.isEmpty {
                 login.username = trimmedUser
             }
             login.password = entry.password

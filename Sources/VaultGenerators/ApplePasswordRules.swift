@@ -289,20 +289,28 @@ public struct ApplePasswordRules: Sendable, Equatable {
             throw PasswordGeneratorError.noCharacterSetsSelected
         }
         let targetLength = resolvedLength(preferred: preferredLength)
-        let allowedSet = Set(pool)
+        let rawAllowedSet: Set<Character>? = allowedCharacters.map(Set.init)
+        let poolSet = Set(pool)
 
         var requiredPools: [[Character]] = []
         if requiredCharacterClasses.isEmpty {
             // Default strong policy: include each standard class that intersects the allowed pool.
             for standard in [Self.lowerCharacters, Self.upperCharacters, Self.digitCharacters, Self.defaultSpecialCharacters] {
-                let filtered = standard.filter { allowedSet.contains($0) }
+                let filtered = standard.filter { poolSet.contains($0) }
                 if !filtered.isEmpty {
                     requiredPools.append(filtered)
                 }
             }
         } else {
             for req in requiredCharacterClasses {
-                let filtered = req.filter { allowedSet.contains($0) }
+                // When `allowed:` is omitted, allow all characters in `req` (not narrowed to defaultSpecialCharacters).
+                // When `allowed:` is specified, intersect with the raw allowed set (preserving explicitly required spaces).
+                let filtered: [Character]
+                if let rawAllowedSet {
+                    filtered = req.filter { rawAllowedSet.contains($0) }
+                } else {
+                    filtered = req
+                }
                 if !filtered.isEmpty {
                     requiredPools.append(filtered)
                 }

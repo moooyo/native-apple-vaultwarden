@@ -651,7 +651,7 @@ extension VaultContainer {
 
         if enabled {
             if let targetAccountID {
-                let hasBio = await hasBiometricUnlock(accountID: targetAccountID)
+                let hasBio = await hasSharedKeychainBiometricUnlock(accountID: targetAccountID)
                 guard hasBio else {
                     throw VaultCoreError.biometricUnavailable
                 }
@@ -693,7 +693,7 @@ extension VaultContainer {
         await conditionalTicketStore.clear()
         let keepIndependentLease: Bool
         if autoFillAccessMode == .independentBiometric {
-            keepIndependentLease = await hasBiometricUnlock(accountID: accountID)
+            keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
         } else {
             keepIndependentLease = false
         }
@@ -716,7 +716,7 @@ extension VaultContainer {
         if autoFillAccessMode == .independentBiometric,
            let current = try? await autoFillLease.currentRecord(),
            current.mode == .independentBiometric {
-            keepIndependentLease = await hasBiometricUnlock(accountID: current.accountID)
+            keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: current.accountID)
         }
         if !keepIndependentLease {
             try? await autoFillLease.revoke()
@@ -1053,15 +1053,11 @@ extension VaultContainer {
         throw VaultCoreError.biometricUnavailable
     }
 
-    private func hasBiometricUnlock(accountID: String) async -> Bool {
-        if await keychain.isBiometricUnlockEnabled(accountID: accountID) {
-            return true
-        }
-        if let session = try? await database.session(accountID: accountID),
-           session.biometricEnvelope?.isEmpty == false {
-            return true
-        }
-        return false
+    /// Independent biometric AutoFill runs inside `OpenVaultAutoFill.appex`, which can ONLY
+    /// unwrap the Secure Enclave biometric key stored in the shared Data Protection Keychain
+    /// (never the main-app-only SQLCipher `biometricEnvelope`).
+    private func hasSharedKeychainBiometricUnlock(accountID: String) async -> Bool {
+        await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }
 
     private func publishAutoFillLeaseIfAvailable(
@@ -1071,7 +1067,7 @@ extension VaultContainer {
         let effectiveMode: AutoFillAccessMode
         let effectiveLifetime: TimeInterval?
         if autoFillAccessMode == .independentBiometric,
-           await hasBiometricUnlock(accountID: accountID) {
+           await hasSharedKeychainBiometricUnlock(accountID: accountID) {
             effectiveMode = .independentBiometric
             effectiveLifetime = nil
         } else {

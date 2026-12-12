@@ -238,8 +238,10 @@ public actor AutoFillWriteOnlyBox {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        guard let privateRecord = try await loadPrivateKeyRecord(accountID: accountID),
-              privateRecord.keyID == envelope.keyID,
+        guard let privateRecord = try await loadPrivateKeyRecord(accountID: accountID) else {
+            throw SecurityBridgeError.notFound
+        }
+        guard privateRecord.keyID == envelope.keyID,
               let sealedPrivateEnc = try? EncString(parsing: privateRecord.sealedPrivateKeyWire) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }

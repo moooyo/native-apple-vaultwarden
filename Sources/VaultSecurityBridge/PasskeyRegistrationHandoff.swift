@@ -861,7 +861,7 @@ public actor PasskeyRegistrationHandoff {
                     )
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
-                } catch {
+                } catch SecurityBridgeError.invalidHandoffEnvelope {
                     let attempts = incrementFailure(for: id)
                     if attempts >= corruptQuarantineThreshold {
                         try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
@@ -869,6 +869,11 @@ public actor PasskeyRegistrationHandoff {
                     } else {
                         unreadableCount += 1
                     }
+                    continue
+                } catch {
+                    // Transient Keychain/storage error (e.g. locked device) or temporarily missing key:
+                    // never quarantine or delete a valid staged passkey.
+                    unreadableCount += 1
                     continue
                 }
             } else {

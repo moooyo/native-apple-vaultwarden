@@ -1235,5 +1235,163 @@ struct VaultReaderTests {
         )
         #expect(filled.username == "alice@newsite.example.org")
         #expect(filled.password == "BrandNewStrongPassword!99")
+
+        // Also immediately discoverable via manual picker `searchCandidates`!
+        let searched = try await readerWithSaves.searchCandidates(query: "Fresh Account")
+        #expect(searched.contains { $0.kind == .password && $0.isPendingHandoff && $0.title == "Fresh Account" })
+    }
+
+    @Test("Hardening regressions: reprompt & card CVV/TOTP viewPassword guards, cross-domain upgrade rejection, passkey-only save visibility, and staged TOTP copy")
+    func reviewHardeningRegressions() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let nowStr = BitwardenJSON.formatISO8601Date(Date())
+        let pwHandoffDir = fixture.tempDir.appendingPathComponent("pw-hardening", isDirectory: true)
+        let pwHandoff = PasswordSaveHandoff(directoryURL: pwHandoffDir, keychain: fixture.keychain)
+        let reader = VaultReader(
+            database: fixture.readerDB,
+            keychain: fixture.keychain,
+            lease: fixture.lease,
+            passkeyHandoff: fixture.handoff,
+            passwordSaveHandoff: pwHandoff
+        )
+
+        // 1. Reprompt-protected login (must be excluded from textInsertableItems/Fields AND conditional upgrade).
+        let repromptPayload = CipherPayload(
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("vip@bank.example", using: fixture.userKey),
+                password: try SymmetricCrypto.encrypt("VaultSecret!1", using: fixture.userKey),
+                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://bank.example", using: fixture.userKey), match: .domain)]
+            )
+        )
+        // 2. Restricted card (`viewPassword == false`, must hide `card.code`) + restricted login with TOTP (`viewPassword == false`, must hide `login.totp`).
+        let restrictedCardPayload = CipherPayload(
+            card: CardModel(
+                cardholderName: try SymmetricCrypto.encrypt("Org Holder", using: fixture.userKey),
+                brand: try SymmetricCrypto.encrypt("Visa", using: fixture.userKey),
+                number: try SymmetricCrypto.encrypt("4111222233334444", using: fixture.userKey),
+                code: try SymmetricCrypto.encrypt("888", using: fixture.userKey)
+            )
+        )
+        let restrictedTotpPayload = CipherPayload(
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("orguser", using: fixture.userKey),
+                password: try SymmetricCrypto.encrypt("OrgPass!", using: fixture.userKey),
+                totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: fixture.userKey),
+                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://org.example", using: fixture.userKey), match: .domain)]
+            )
+        )
+        // 3. Passkey-only login (no password yet) on `passkeyonly.example` for testing immediate visibility after Save Password.
+        let pkOnlyPayload = CipherPayload(
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("pkuser@passkeyonly.example", using: fixture.userKey),
+                password: nil,
+                totp: try SymmetricCrypto.encrypt("JBSWY3DPEHPK3PXP", using: fixture.userKey),
+                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://passkeyonly.example", using: fixture.userKey), match: .domain)]
+            )
+        )
+
+        try await fixture.writerDB.upsertCiphers([
+            CipherRow(
+                id: "login-reprompt",
+                accountID: fixture.accountID,
+                type: CipherType.login.rawValue,
+                reprompt: 1,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Reprompt Bank", using: fixture.userKey).stringValue,
+                encBlob: try repromptPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "card-no-view-pw",
+                accountID: fixture.accountID,
+                type: CipherType.card.rawValue,
+                viewPassword: false,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Org Restricted Card", using: fixture.userKey).stringValue,
+                encBlob: try restrictedCardPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "login-no-view-pw-totp",
+                accountID: fixture.accountID,
+                type: CipherType.login.rawValue,
+                edit: false,
+                viewPassword: false,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Org Restricted TOTP", using: fixture.userKey).stringValue,
+                encBlob: try restrictedTotpPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "login-pk-only",
+                accountID: fixture.accountID,
+                type: CipherType.login.rawValue,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey).stringValue,
+                encBlob: try pkOnlyPayload.encodedJSON()
+            ),
+        ])
+
+        let blindKey = BlindIndexKey(derivingFrom: fixture.userKey)
+        defer { blindKey.erase() }
+        try await fixture.writerDB.replaceBlindIndexes(
+            accountID: fixture.accountID,
+            cipherID: "login-pk-only",
+            entries: [
+                BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
+                BlindIndexEntry(scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
+            ]
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await reader.unlockWithBiometrics(reason: "Unlock for hardening test")
+
+        // A. Reprompt items excluded from ProvidesTextToInsert (both stages).
+        let insertable = try await reader.textInsertableItems()
+        #expect(!insertable.contains { $0.cipherID == "login-reprompt" })
+        await #expect(throws: VaultReaderError.notFound) {
+            _ = try await reader.textInsertableFields(cipherID: "login-reprompt")
+        }
+
+        // B. `viewPassword == false` hides `card.code` (CVV) AND `login.totp`.
+        let cardFields = try await reader.textInsertableFields(cipherID: "card-no-view-pw")
+        #expect(cardFields.contains { $0.id == "card.holder" })
+        #expect(!cardFields.contains { $0.id == "card.code" })
+
+        let orgLoginFields = try await reader.textInsertableFields(cipherID: "login-no-view-pw-totp")
+        #expect(!orgLoginFields.contains { $0.id == "login.password" })
+        #expect(!orgLoginFields.contains { $0.id == "login.totp" })
+
+        // C. `conditionalPasskeyUpgradeContext` rejects reprompt, read-only (`edit == false`), AND cross-domain mismatch!
+        #expect(try await reader.conditionalPasskeyUpgradeContext(cipherID: "login-reprompt", domain: "bank.example", username: "vip@bank.example") == nil)
+        #expect(try await reader.conditionalPasskeyUpgradeContext(cipherID: "login-no-view-pw-totp", domain: "org.example", username: "orguser") == nil)
+        #expect(try await reader.conditionalPasskeyUpgradeContext(cipherID: "login-pk-only", domain: "unrelated.example", username: "pkuser@passkeyonly.example") == nil)
+
+        // D. Saving a password onto a passkey-only login makes it immediately visible in `candidates(forDomain:)`
+        // AND `fillPassword(recordIdentifier:includeTOTP: true)` computes TOTP!
+        let saved = try await reader.stageConfirmedPasswordSave(
+            sessionID: "sess-pk-only",
+            targetCipherID: "login-pk-only",
+            title: "Passkey Only Login",
+            serviceIdentifier: "passkeyonly.example",
+            username: "pkuser@passkeyonly.example",
+            password: "AddedPassword!777"
+        )
+        let domainMatches = try await reader.candidates(forDomain: "passkeyonly.example", kind: .password)
+        #expect(domainMatches.count == 1)
+        #expect(domainMatches[0].cipherID == "login-pk-only")
+
+        let directFill = try await reader.fillPassword(
+            recordIdentifier: saved.recordIdentifier,
+            serviceIdentifier: "passkeyonly.example",
+            user: "pkuser@passkeyonly.example",
+            includeTOTP: true
+        )
+        #expect(directFill.password == "AddedPassword!777")
+        #expect(directFill.oneTimeCode != nil)
+        #expect(directFill.oneTimeCode?.count == 6)
     }
 }

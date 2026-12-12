@@ -69,4 +69,25 @@ struct ApplePasswordRulesTests {
             #expect(rules.satisfies(pw))
         }
     }
+
+    @Test("Preserves custom required character classes when allowed is omitted and when space is explicitly required")
+    func customRequiredClassesWithoutAllowedAndExplicitSpace() throws {
+        let noAllowed = ApplePasswordRules.parse(
+            "minlength: 14; required: lower; required: upper; required: digit; required: [.~/];"
+        )
+        for _ in 0..<20 {
+            let pw = try noAllowed.generateStrong()
+            #expect(noAllowed.satisfies(pw), "Failed custom required class: \(pw)")
+            #expect(pw.contains { $0 == "." || $0 == "~" || $0 == "/" })
+        }
+
+        let explicitSpace = ApplePasswordRules.parse(
+            "minlength: 12; allowed: lower, [ ]; required: lower; required: [ ];"
+        )
+        for _ in 0..<10 {
+            let pw = try explicitSpace.generateStrong()
+            #expect(explicitSpace.satisfies(pw), "Failed explicit required space: \(pw)")
+            #expect(pw.contains(" "))
+        }
+    }
 }

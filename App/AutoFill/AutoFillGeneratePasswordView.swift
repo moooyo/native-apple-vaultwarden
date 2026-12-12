@@ -94,9 +94,9 @@ struct AutoFillGeneratePasswordView: View {
                                 regenerate()
                             }
                     } else {
-                        let minLen = max(rules.minLength ?? 8, 5)
-                        let maxLen = min(rules.maxLength ?? 64, 128)
-                        let range = minLen...max(minLen, maxLen)
+                        let maxLen = max(1, min(rules.maxLength ?? 64, 128))
+                        let minLen = min(max(rules.minLength ?? 8, 5), maxLen)
+                        let range = minLen...maxLen
                         Stepper("Length: \(preferredLength)", value: $preferredLength, in: range)
                             .onChange(of: preferredLength) { _, _ in
                                 regenerate()

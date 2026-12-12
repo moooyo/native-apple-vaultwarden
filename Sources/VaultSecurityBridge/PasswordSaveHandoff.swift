@@ -325,9 +325,13 @@ public actor PasswordSaveHandoff {
                     )
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
-                } catch {
+                } catch SecurityBridgeError.invalidHandoffEnvelope {
                     try? files.quarantine(name, to: "\(id).quarantine")
                     try? await keychain.removeSecret(account: Self.secretAccount(for: id))
+                    continue
+                } catch {
+                    // Transient Keychain error (e.g. device locked): keep staged password intact for retry.
+                    unreadableCount += 1
                     continue
                 }
             } else {

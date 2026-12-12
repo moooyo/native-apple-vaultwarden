@@ -370,14 +370,42 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
 
     private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
-        Task { [environment] in
-            let lease = await environment.makeLease()
-            guard let activeLease = try? await lease.activeLease(),
-                  let queue = try? await environment.makeCredentialUpdateQueue() else {
+        // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
+        // counterpart. Hold an OS activity assertion and wait (bounded) off the main actor
+        // so the system does not suspend or terminate the extension before atomic staging finishes.
+        let semaphore = DispatchSemaphore(value: 0)
+        let env = self.environment
+        let work: @Sendable () -> Void = {
+            Task.detached(priority: .userInitiated) {
+                defer { semaphore.signal() }
+                let lease = await env.makeLease()
+                guard let activeLease = try? await lease.activeLease(),
+                      let queue = try? await env.makeCredentialUpdateQueue() else {
+                    return
+                }
+                _ = try? await queue.enqueue(event, accountID: activeLease.accountID)
+            }
+        }
+        #if os(iOS)
+        ProcessInfo.processInfo.performExpiringActivity(
+            withReason: "Enqueue OpenVault AutoFill credential update report"
+        ) { expired in
+            if expired {
+                semaphore.signal()
                 return
             }
-            _ = try? await queue.enqueue(event, accountID: activeLease.accountID)
+            work()
         }
+        _ = semaphore.wait(timeout: .now() + .milliseconds(2500))
+        #else
+        let token = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated,
+            reason: "Enqueue OpenVault AutoFill credential update report"
+        )
+        defer { ProcessInfo.processInfo.endActivity(token) }
+        work()
+        _ = semaphore.wait(timeout: .now() + .milliseconds(2500))
+        #endif
     }
 
     // MARK: - Manual Credential Pickers (Password, Passkey, One-Time Code)
@@ -398,15 +426,18 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         for serviceIdentifiers: [ASCredentialServiceIdentifier],
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
-        var domains = Self.extractIdentifiers(from: serviceIdentifiers)
         let rpID = requestParameters.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let domains: [String]
         if !rpID.isEmpty {
-            domains.removeAll { $0.caseInsensitiveCompare(rpID) == .orderedSame }
-            domains.insert(rpID, at: 0)
+            // Restrict passkey discovery strictly to the requested Relying Party so cross-RP
+            // serviceIdentifiers can never surface unselectable passkeys.
+            domains = [rpID]
+        } else {
+            domains = Self.extractIdentifiers(from: serviceIdentifiers)
         }
         currentKindFilter = .passkey
         currentServiceIdentifiers = domains
-        currentDomain = rpID.isEmpty ? (domains.first ?? "") : rpID
+        currentDomain = domains.first ?? ""
         currentPasskeyRequest = nil
         currentPasskeyRequestParameters = requestParameters
         loadPickerCandidates(domains: domains, kind: .passkey)
@@ -769,12 +800,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         let view = AutoFillTextInsertView(
             onLoadItems: { [weak self] query, category in
                 guard let self else { return [] }
-                let reader = try await self.environment.makeReader()
-                if await !reader.isUnlocked {
-                    _ = try await reader.unlockWithBiometrics(
-                        reason: String(localized: "Unlock OpenVault to insert text from your vault.")
-                    )
-                }
+                let reader = try await self.environment.ensureUnlocked(
+                    reason: String(localized: "Unlock OpenVault to insert text from your vault.")
+                )
                 return try await reader.textInsertableItems(
                     query: query,
                     category: category,
@@ -935,9 +963,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                                     username: chosenUser,
                                     password: password
                                 )
+                                let publishedUser = result.staged.username.isEmpty
+                                    ? result.staged.title
+                                    : result.staged.username
                                 await Self.publishSavedPasswordIdentityBestEffort(
                                     serviceIdentifier: result.normalizedServiceIdentifier,
-                                    username: chosenUser.isEmpty ? result.staged.title : chosenUser,
+                                    username: publishedUser,
                                     recordIdentifier: result.recordIdentifier
                                 )
                                 await self.environment.lockAndReset()
@@ -1022,7 +1053,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     ) async {
         let store = ASCredentialIdentityStore.shared
         let state = await store.state()
-        guard state.isEnabled else { return }
+        guard state.isEnabled, state.supportsIncrementalUpdates else { return }
 
         let serviceType: ASCredentialServiceIdentifier.IdentifierType =
             serviceIdentifier.contains("://") ? .URL : .domain
