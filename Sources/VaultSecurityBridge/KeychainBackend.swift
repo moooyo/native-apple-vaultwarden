@@ -206,7 +206,9 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
     public init() {}
 
     public func createBiometricKey(tag: String, accessGroup: String) throws {
-        if hasKey(tag: tag, accessGroup: accessGroup) { return }
+        // Always rotate the Secure Enclave key on enrollment so re-enabling biometrics after
+        // adding/removing a fingerprint never wraps under a permanently invalidated .biometryCurrentSet key.
+        deleteKey(tag: tag, accessGroup: accessGroup)
 
         var acError: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
@@ -299,7 +301,7 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
                 try await session.evaluateIfNeeded()
                 try Task.checkCancellation()
 
-                let plaintext: Data = try await withCheckedThrowingContinuation { continuation in
+                var plaintext: Data = try await withCheckedThrowingContinuation { continuation in
                     DispatchQueue.global(qos: .userInitiated).async {
                         continuation.resume(with: Result {
                             let privateKey = try fetchPrivateKey(
@@ -325,7 +327,10 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
                         })
                     }
                 }
-                try Task.checkCancellation()
+                if Task.isCancelled {
+                    plaintext.withUnsafeMutableBytes(SecureBytes.erase)
+                    throw SecurityBridgeError.userCanceled
+                }
                 return plaintext
             } catch {
                 if Task.isCancelled {
@@ -344,19 +349,11 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
         private let isPreAuthenticated: Bool
 
         init(reason: String, externalizedContext: Data? = nil) {
-            self.reason = reason
-            #if os(macOS)
-            if let externalizedContext, !externalizedContext.isEmpty {
-                let request = MacTouchIDRequest(externalizedContext: externalizedContext)
-                self.context = request.context
-                self.isPreAuthenticated = true
-                return
-            }
-            #else
             _ = externalizedContext
-            #endif
+            self.reason = reason
             let fresh = LAContext()
             fresh.touchIDAuthenticationAllowableReuseDuration = 0
+            fresh.localizedFallbackTitle = "Use Master Password"
             self.context = fresh
             self.isPreAuthenticated = false
         }
@@ -446,7 +443,9 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
             return .userCanceled
         case errSecItemNotFound:
             return .notFound
-        case errSecInteractionNotAllowed, errSecMissingEntitlement, errSecNotAvailable, errSecAuthFailed:
+        case errSecAuthFailed:
+            return .authenticationFailed
+        case errSecInteractionNotAllowed, errSecMissingEntitlement, errSecNotAvailable:
             return .unavailable
         default:
             return .unexpected(status)

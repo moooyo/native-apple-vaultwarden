@@ -264,50 +264,28 @@ struct VaultCoreTests {
         #expect(info.kdfParallelism == 1)
         #expect(info.isKdfBelowRecommendation == false)
 
-        // Enable biometrics -> lock -> unlock with biometrics (passing externalizedContext on macOS).
+        // Enable biometrics -> lock -> unlock with biometrics (Core-owned Option A Touch ID).
         try await harness.container.enableBiometricUnlock(accountID: info.id)
         let updatedAccount = try #require(try await harness.container.activeAccount())
         #expect(updatedAccount.biometricEnabled == true)
 
         await harness.container.lock(accountID: info.id)
 
-        let fakeExternalized = Data("xpc-touchid-externalized-context".utf8)
         let bioUnlocked = try await harness.container.unlockWithBiometrics(
             accountID: info.id,
             reason: "Unlock OpenVault",
-            externalizedContext: fakeExternalized
+            externalizedContext: nil
         )
         #expect(bioUnlocked.isUnlocked == true)
 
         #if os(macOS)
-        #expect(harness.touchIDWrapper.receivedExternalizedContexts == [fakeExternalized])
+        #expect(harness.touchIDWrapper.receivedExternalizedContexts.isEmpty)
         #endif
 
         // Disable biometrics cleans up envelope/key.
         try await harness.container.disableBiometricUnlock(accountID: info.id)
         let afterDisable = try #require(try await harness.container.activeAccount())
         #expect(afterDisable.biometricEnabled == false)
-
-        // Pre-verified same-PID biometric unlock validates 64-byte non-zero key and unlocks vault.
-        await harness.container.lock(accountID: info.id)
-        await #expect(throws: VaultCoreError.biometricFailed) {
-            _ = try await harness.container.unlockWithPreverifiedBiometricUserKey(
-                accountID: info.id,
-                userKeyData: Data(repeating: 0, count: 64)
-            )
-        }
-        await #expect(throws: VaultCoreError.biometricFailed) {
-            _ = try await harness.container.unlockWithPreverifiedBiometricUserKey(
-                accountID: info.id,
-                userKeyData: Data(repeating: 0x11, count: 32)
-            )
-        }
-        let preverifiedKeyBytes = account.userKey.withCombinedBytes { Data($0) }
-        let preverifiedUnlocked = try await harness.container.unlockWithPreverifiedBiometricUserKey(
-            accountID: info.id,
-            userKeyData: preverifiedKeyBytes
-        )
-        #expect(preverifiedUnlocked.isUnlocked == true)
     }
 
     // MARK: - 2. Multi-Account Isolation & Switching

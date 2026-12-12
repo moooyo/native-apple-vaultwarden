@@ -22,11 +22,8 @@ public protocol OpenVaultCoreXPCProtocol {
         reply: @escaping @Sendable (String?) -> Void
     )
 
-    func unlockWithPreverifiedBiometricUserKey(
-        _ accountID: String,
-        userKeyData: Data,
-        reply: @escaping @Sendable (Data?, String?) -> Void
-    )
+    /// Cancels an in-flight core-owned biometric authentication dialog (`LAContext.invalidate()`).
+    func cancelBiometricAuth(_ requestID: String)
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void)
 }

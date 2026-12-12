@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if os(macOS)
+import LocalAuthentication
+#endif
 import Testing
 import VaultCrypto
 @testable import VaultSecurityBridge
@@ -317,26 +320,19 @@ struct KeychainBridgeAndBiometricTests {
     }
 
     #if os(macOS)
-    @Test("MacTouchIDRequest externalizedContext mode roundtrips context and is non-interactive")
-    func macTouchIDRequestExternalizedContext() async throws {
-        let sourceRequest = MacTouchIDRequest(embedded: false)
-        defer { sourceRequest.cancel() }
+    @Test("MacTouchIDRequest preAuthenticated mode marks context non-interactive without prompting")
+    func macTouchIDRequestPreAuthenticatedContext() async throws {
+        let preAuth = MacTouchIDRequest(context: LAContext(), preAuthenticated: true)
+        defer { preAuth.cancel() }
 
-        let token = try #require(sourceRequest.externalizedContext)
-        #expect(!token.isEmpty)
-
-        let restored = MacTouchIDRequest(externalizedContext: token)
-        defer { restored.cancel() }
-
-        #expect(restored.isPreAuthenticated == true)
-        #expect(restored.isEmbedded == false)
-        #expect(restored.context.interactionNotAllowed == true)
-        #expect(restored.context.touchIDAuthenticationAllowableReuseDuration == 0)
-        #expect(restored.externalizedContext == token)
+        #expect(preAuth.isPreAuthenticated == true)
+        #expect(preAuth.isEmbedded == false)
+        #expect(preAuth.context.interactionNotAllowed == true)
+        #expect(preAuth.context.touchIDAuthenticationAllowableReuseDuration == 0)
 
         // Pre-authenticated request returns immediately without prompting.
-        try await restored.evaluate(reason: "Ignored", fallbackTitle: "")
-        #expect(restored.context.interactionNotAllowed == true)
+        try await preAuth.evaluate(reason: "Ignored", fallbackTitle: "")
+        #expect(preAuth.context.interactionNotAllowed == true)
     }
     #endif
 

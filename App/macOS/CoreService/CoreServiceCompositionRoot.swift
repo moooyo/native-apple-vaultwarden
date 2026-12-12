@@ -366,6 +366,10 @@ actor CoreServiceCompositionRoot {
         shuttingDownFlag.withLock { $0 = true }
     }
 
+    nonisolated var activeClientPID: pid_t? {
+        clientRegistry.activeClient()?.processIdentifier
+    }
+
     nonisolated func registerClient(_ client: XPCClientHandle) {
         clientRegistry.register(client)
     }

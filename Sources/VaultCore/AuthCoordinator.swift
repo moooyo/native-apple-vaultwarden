@@ -501,51 +501,6 @@ extension VaultContainer {
         )
     }
 
-    /// Unlocks `accountID` using a 64-byte `SymmetricCryptoKey` already unwrapped inside the
-    /// same-PID macOS UI process that evaluated embedded `LAAuthenticationView` Touch ID.
-    public func unlockWithPreverifiedBiometricUserKey(
-        accountID: String,
-        userKeyData: consuming Data
-    ) async throws -> AccountInfo {
-        var mutableBytes = consume userKeyData
-        defer { mutableBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        guard mutableBytes.count == 64, !mutableBytes.allSatisfy({ $0 == 0 }) else {
-            throw VaultCoreError.biometricFailed
-        }
-
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let session = try await requireSessionRow(accountID: accountID)
-        let (_, _, _, protectedPrivateKey, protectedOrgKeys) =
-            try await loadUnlockMaterials(for: accountRow)
-
-        let userKey: SymmetricCryptoKey
-        do {
-            userKey = try SymmetricCryptoKey(combined: mutableBytes)
-        } catch {
-            throw VaultCoreError.biometricFailed
-        }
-        defer { userKey.erase() }
-
-        let generation: UInt64
-        do {
-            generation = try await keyring.unlock(
-                accountID: accountID,
-                userKey: userKey,
-                protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: protectedOrgKeys
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        return try await finishUnlock(
-            accountRow: accountRow,
-            session: session,
-            generation: generation
-        )
-    }
-
     public func enableBiometricUnlock(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let session = try await requireSessionRow(accountID: accountID)
@@ -589,22 +544,7 @@ extension VaultContainer {
             do {
                 try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
             } catch {
-                // Fall back to local biometric wrapper when provided (e.g. macOS XPC handoff).
-                if let wrapper = localBiometricWrapper {
-                    let binding = Self.biometricBinding(accountID: accountID, sessionID: session.sessionID)
-                    do {
-                        let envelope = try wrapper.wrap(userKey, binding: binding)
-                        _ = try await database.setBiometricEnvelope(
-                            envelope,
-                            accountID: accountID,
-                            sessionID: session.sessionID
-                        )
-                    } catch {
-                        throw VaultCoreError.map(error)
-                    }
-                } else {
-                    throw VaultCoreError.map(error)
-                }
+                throw VaultCoreError.map(error)
             }
         }
 
@@ -1020,16 +960,6 @@ extension VaultContainer {
         if let envelope = localEnvelope, let wrapper = localBiometricWrapper {
             let binding = Self.biometricBinding(accountID: accountID, sessionID: sessionID)
             do {
-                #if os(macOS)
-                if let externalizedContext,
-                   let touchIDWrapper = wrapper as? any MacTouchIDKeyWrapping {
-                    return try await touchIDWrapper.unwrap(
-                        envelope,
-                        binding: binding,
-                        externalizedContext: externalizedContext
-                    )
-                }
-                #endif
                 return try await wrapper.unwrap(
                     envelope,
                     binding: binding,

@@ -324,110 +324,34 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         reason: String,
         externalizedContext: Data?
     ) async throws -> AccountInfo {
-        #if OPENVAULT_SIGNED_PROFILE
-        if var rawUserKey = try await MacBiometricAuth.unwrapSignedBiometricUserKey(
-            accountID: accountID,
-            token: externalizedContext
-        ) {
-            defer {
-                rawUserKey.withUnsafeMutableBytes { buf in
-                    if let base = buf.baseAddress, buf.count > 0 {
-                        _ = memset_s(base, buf.count, 0, buf.count)
-                    }
-                }
-            }
-            return try await sendPreverifiedBiometricUnlock(
-                accountID: accountID,
-                userKeyData: rawUserKey
-            )
-        }
-        // Under the signed profile, non-nil `externalizedContext` is a 16-byte in-process
-        // UUID token rather than a serialized `LAContext`. Never forward an expired/missing
-        // token over XPC as `externalizedContext`.
-        if externalizedContext != nil {
-            throw VaultCoreError.biometricFailed
-        }
-        #endif
-
-        switch try await send(
-            .unlockWithBiometrics(
-                accountID: accountID,
-                reason: reason,
-                externalizedContext: externalizedContext
-            )
-        ) {
-        case .account(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("unlockWithBiometrics")
-        }
-    }
-
-    #if OPENVAULT_SIGNED_PROFILE
-    private func sendPreverifiedBiometricUnlock(
-        accountID: String,
-        userKeyData: Data
-    ) async throws -> AccountInfo {
-        let connectionBox = ensureConnection()
-        try await ensureBootstrapped(on: connectionBox)
-
-        let responseData: Data = try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            let resumeOnce: @Sendable (Result<Data, Error>) -> Void = { result in
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    if alreadyResumed { return false }
-                    alreadyResumed = true
-                    return true
-                }
-                guard shouldResume else { return }
-                continuation.resume(with: result)
-            }
-
-            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
-                resumeOnce(
-                    .failure(
-                        VaultCoreError.storage(
-                            "XPC transport error: \(LogRedaction.redact(error.localizedDescription))"
-                        )
-                    )
+        let authRequestID = UUID()
+        return try await withTaskCancellationHandler {
+            switch try await send(
+                .unlockWithBiometrics(
+                    accountID: accountID,
+                    reason: reason,
+                    externalizedContext: externalizedContext,
+                    authRequestID: authRequestID
                 )
-            }) as? OpenVaultCoreXPCProtocol else {
-                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
-                return
+            ) {
+            case .account(let value):
+                return value
+            default:
+                throw Self.unexpectedResponseError("unlockWithBiometrics")
             }
-
-            proxy.unlockWithPreverifiedBiometricUserKey(accountID, userKeyData: userKeyData) { data, errorMessage in
-                if let errorMessage {
-                    resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
-                    return
-                }
-                guard let data else {
-                    resumeOnce(.failure(VaultCoreError.storage("Empty XPC response payload.")))
-                    return
-                }
-                resumeOnce(.success(data))
-            }
-        }
-
-        let envelope: XPCResponseEnvelope
-        do {
-            envelope = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: responseData)
-        } catch {
-            throw VaultCoreError.storage(
-                "Failed to decode XPC response: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
-
-        switch envelope {
-        case .account(let value):
-            return value
-        case .error(let coreError):
-            throw coreError
-        default:
-            throw Self.unexpectedResponseError("unlockWithPreverifiedBiometricUserKey")
+        } onCancel: {
+            self.sendCancelBiometricAuth(requestID: authRequestID)
         }
     }
-    #endif
+
+    private func sendCancelBiometricAuth(requestID: UUID) {
+        let connectionBox = state.withLock { $0.connectionBox }
+        guard let proxy = connectionBox?.connection.remoteObjectProxyWithErrorHandler({ _ in })
+            as? OpenVaultCoreXPCProtocol else {
+            return
+        }
+        proxy.cancelBiometricAuth(requestID.uuidString)
+    }
 
     func enableBiometricUnlock(accountID: String) async throws {
         _ = try await send(.enableBiometricUnlock(accountID: accountID))
@@ -1044,10 +968,15 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             }
         }
 
-        var passphrase = try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists)
-        defer { LocalDatabaseKeyLoader.erase(&passphrase) }
+        // Use a single NSMutableData buffer so wiping after XPC transmission zeroes the exact
+        // backing storage in place without triggering Swift Data Copy-on-Write duplication.
+        let mutablePassphrase = NSMutableData(data: try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists))
+        defer {
+            if mutablePassphrase.length > 0 {
+                _ = memset_s(mutablePassphrase.mutableBytes, mutablePassphrase.length, 0, mutablePassphrase.length)
+            }
+        }
 
-        let keyToSend = passphrase
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let finished = OSAllocatedUnfairLock(initialState: false)
             let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
@@ -1064,7 +993,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
                 return
             }
-            proxy.bootstrapWithDatabasePassphrase(keyToSend) { errorMessage in
+            proxy.bootstrapWithDatabasePassphrase(mutablePassphrase as Data) { errorMessage in
                 if let errorMessage {
                     resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
                 } else {

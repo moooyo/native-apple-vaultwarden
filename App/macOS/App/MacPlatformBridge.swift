@@ -1,19 +1,17 @@
 import AppKit
 import Foundation
-import LocalAuthentication
 import UniformTypeIdentifiers
 import VaultCoreAPI
 import VaultProtocol
 import VaultSharedUI
 
 /// macOS L4 implementation of `PlatformBridge`, injecting privacy-hardened pasteboard,
-/// cross-XPC biometric context evaluation, AppKit file panels, and build-profile flags
+/// Option A Core-owned biometric delegation, AppKit file panels, and build-profile flags
 /// into shared L3 `VaultSharedUI` views.
 @MainActor
 final class MacPlatformBridge: PlatformBridge {
     let clipboard: MacClipboard
     let supportsSSHAgent: Bool = true
-    let supportsEmbeddedTouchIDView: Bool = true
 
     #if OPENVAULT_SIGNED_PROFILE
     let runtimeProfile: CoreRuntimeProfile = .signed
@@ -35,20 +33,12 @@ final class MacPlatformBridge: PlatformBridge {
         clipboard.copyPlaintext(value)
     }
 
+    /// Under Option A, `OpenVaultCore.xpc` owns Touch ID presentation and Secure Enclave
+    /// unwrapping directly so `OpenVault.app` requires zero Keychain entitlements and never
+    /// touches unlock key material.
     func evaluateBiometricsForUnlock(reason: String) async throws -> Data? {
-        try await MacBiometricAuth.evaluateForUnlock(reason: reason)
-    }
-
-    func evaluateBiometricsForUnlock(
-        embeddedContext: LAContext,
-        reason: String,
-        onFallbackToSystemDialog: @escaping @MainActor () -> Void
-    ) async throws -> Data? {
-        try await MacBiometricAuth.evaluateForUnlock(
-            embeddedContext: embeddedContext,
-            reason: reason,
-            onFallbackToSystemDialog: onFallbackToSystemDialog
-        )
+        _ = reason
+        return nil
     }
 
     func pickImportFile() async throws -> (data: Data, fileName: String)? {

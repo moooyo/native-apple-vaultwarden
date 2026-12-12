@@ -31,7 +31,12 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
     )
     case requestPasswordHint(serverURL: String, identityURL: String?, apiURL: String?, email: String)
     case unlockWithMasterPassword(accountID: String, password: String)
-    case unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?)
+    case unlockWithBiometrics(
+        accountID: String,
+        reason: String,
+        externalizedContext: Data?,
+        authRequestID: UUID? = nil
+    )
     case enableBiometricUnlock(accountID: String)
     case disableBiometricUnlock(accountID: String)
     case lock(accountID: String)
@@ -207,7 +212,7 @@ public enum XPCRequestDispatcher {
                         password: password
                     )
                 )
-            case .unlockWithBiometrics(let accountID, let reason, let externalizedContext):
+            case .unlockWithBiometrics(let accountID, let reason, let externalizedContext, _):
                 return .account(
                     try await service.unlockWithBiometrics(
                         accountID: accountID,

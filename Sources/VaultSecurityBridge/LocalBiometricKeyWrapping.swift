@@ -166,7 +166,7 @@ public final class MacTouchIDRequest: @unchecked Sendable {
         self.context.touchIDAuthenticationAllowableReuseDuration = 0
     }
 
-    /// Wraps an already-constructed `LAContext` (for example one delivered over `NSXPCConnection`).
+    /// Wraps an already-constructed `LAContext`.
     public init(context: LAContext, preAuthenticated: Bool = true) {
         self.context = context
         self.isEmbedded = false
@@ -176,53 +176,6 @@ public final class MacTouchIDRequest: @unchecked Sendable {
         if preAuthenticated {
             self.context.interactionNotAllowed = true
         }
-    }
-
-    /// Reconstructs a pre-authenticated `LAContext` from an externalized context blob
-    /// sent over XPC after the UI process completed Touch ID evaluation.
-    public init(externalizedContext: Data) {
-        let restored = Self.makeContext(externalizedContext: externalizedContext) ?? LAContext()
-        self.context = restored
-        self.isEmbedded = false
-        self.isPreAuthenticated = true
-        self.hasEvaluated = true
-        self.context.touchIDAuthenticationAllowableReuseDuration = 0
-        self.context.interactionNotAllowed = true
-    }
-
-    /// Externalized authentication context suitable for XPC handoff after successful evaluation.
-    public var externalizedContext: Data? {
-        Self.readExternalizedContext(context)
-    }
-
-    private static func makeContext(externalizedContext data: Data) -> LAContext? {
-        guard !data.isEmpty else { return nil }
-        let allocSel = NSSelectorFromString("alloc")
-        let initSel = NSSelectorFromString("initWithExternalizedContext:")
-        guard let metaClass = object_getClass(LAContext.self),
-              let allocMethod = class_getInstanceMethod(metaClass, allocSel),
-              let initMethod = class_getInstanceMethod(LAContext.self, initSel) else {
-            return nil
-        }
-        typealias AllocFn = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
-        typealias InitFn = @convention(c) (Unmanaged<AnyObject>, Selector, NSData) -> Unmanaged<AnyObject>?
-        let allocFn = unsafeBitCast(method_getImplementation(allocMethod), to: AllocFn.self)
-        let initFn = unsafeBitCast(method_getImplementation(initMethod), to: InitFn.self)
-        guard let raw = allocFn(LAContext.self, allocSel),
-              let initialized = initFn(raw, initSel, data as NSData) else {
-            return nil
-        }
-        return initialized.takeRetainedValue() as? LAContext
-    }
-
-    private static func readExternalizedContext(_ context: LAContext) -> Data? {
-        let sel = NSSelectorFromString("externalizedContext")
-        guard context.responds(to: sel),
-              let value = context.perform(sel)?.takeUnretainedValue() as? Data,
-              !value.isEmpty else {
-            return nil
-        }
-        return value
     }
 
     public static var isAvailable: Bool {
@@ -304,12 +257,6 @@ public protocol MacTouchIDKeyWrapping: LocalBiometricKeyWrapping {
         fallbackTitle: String,
         request: MacTouchIDRequest
     ) async throws -> SymmetricCryptoKey
-
-    func unwrap(
-        _ envelope: Data,
-        binding: Data,
-        externalizedContext: Data
-    ) async throws -> SymmetricCryptoKey
 }
 
 /// System Secure Enclave P-256 KeyAgreement wrapper for macOS Touch ID (direct or via XPC handoff).
@@ -324,7 +271,7 @@ public struct SystemLocalBiometricKeyWrapper: MacTouchIDKeyWrapping {
         try Self.requireTouchID(context)
         guard let access = SecAccessControlCreateWithFlags(
             nil,
-            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
             [.privateKeyUsage, .biometryCurrentSet],
             nil
         ) else {
@@ -372,31 +319,6 @@ public struct SystemLocalBiometricKeyWrapper: MacTouchIDKeyWrapping {
                 binding: binding,
                 reason: reason,
                 fallbackTitle: fallbackTitle,
-                request: request
-            )
-        } catch is CancellationError {
-            throw SecurityBridgeError.userCanceled
-        }
-    }
-
-    /// Unwraps using a pre-authenticated `externalizedContext` received from the UI process over XPC.
-    /// Never prompts interactively (`interactionNotAllowed = true`).
-    public func unwrap(
-        _ envelope: Data,
-        binding: Data,
-        externalizedContext: Data
-    ) async throws -> SymmetricCryptoKey {
-        guard !externalizedContext.isEmpty else {
-            throw SecurityBridgeError.authenticationFailed
-        }
-        let request = MacTouchIDRequest(externalizedContext: externalizedContext)
-        defer { request.cancel() }
-        do {
-            return try await unwrap(
-                envelope,
-                binding: binding,
-                reason: "",
-                fallbackTitle: "",
                 request: request
             )
         } catch is CancellationError {

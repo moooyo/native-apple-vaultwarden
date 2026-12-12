@@ -1,7 +1,4 @@
 import Foundation
-#if os(macOS)
-import LocalAuthentication
-#endif
 import SwiftUI
 import VaultCoreAPI
 import VaultProtocol
@@ -17,22 +14,9 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Copies a non-secret share link or identifier.
     func copyPlaintext(_ value: String)
 
-    /// Evaluates local biometrics and optionally returns an `LAContext.externalizedContext`
-    /// token for cross-XPC Secure Enclave unwrapping on macOS.
+    /// Evaluates platform biometrics when the UI process participates in authentication, or
+    /// returns `nil` when Core owns biometric presentation directly (macOS Option A).
     func evaluateBiometricsForUnlock(reason: String) async throws -> Data?
-
-    #if os(macOS)
-    /// Whether this bridge supports macOS embedded `LAAuthenticationView` passive Touch ID.
-    var supportsEmbeddedTouchIDView: Bool { get }
-
-    /// Evaluates biometrics using an `LAContext` paired with `LAAuthenticationView`,
-    /// automatically falling back to a fresh system dialog if macOS rejects embedded presentation (`-1007`).
-    func evaluateBiometricsForUnlock(
-        embeddedContext: LAContext,
-        reason: String,
-        onFallbackToSystemDialog: @escaping @MainActor () -> Void
-    ) async throws -> Data?
-    #endif
 
     /// Whether this platform shell supports the local macOS SSH agent UI.
     var supportsSSHAgent: Bool { get }
@@ -52,21 +36,6 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Presents a file picker for Send file upload and returns a security-scoped URL.
     func pickSendFileURL() async throws -> URL?
 }
-
-#if os(macOS)
-public extension PlatformBridge {
-    var supportsEmbeddedTouchIDView: Bool { false }
-
-    func evaluateBiometricsForUnlock(
-        embeddedContext: LAContext,
-        reason: String,
-        onFallbackToSystemDialog: @escaping @MainActor () -> Void
-    ) async throws -> Data? {
-        onFallbackToSystemDialog()
-        return try await evaluateBiometricsForUnlock(reason: reason)
-    }
-}
-#endif
 
 /// Default no-op bridge for previews and headless tests.
 @MainActor

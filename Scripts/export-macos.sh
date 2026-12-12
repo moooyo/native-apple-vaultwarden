@@ -124,8 +124,10 @@ fi
 HAS_MANUAL_PROFILES=0
 if [[ -n "$MACOS_APP_PROFILE" || -n "$MACOS_AUTOFILL_PROFILE" || -n "$MACOS_CORE_PROFILE" ]]; then
   HAS_MANUAL_PROFILES=1
-  if [[ "$PROFILE" == "signed" ]] && [[ -z "$MACOS_APP_PROFILE" || -z "$MACOS_AUTOFILL_PROFILE" || -z "$MACOS_CORE_PROFILE" ]]; then
-    echo "Manual macOS signing requires all 3 profiles: OPENVAULT_MACOS_APP_PROFILE, OPENVAULT_MACOS_AUTOFILL_PROFILE, and OPENVAULT_MACOS_CORE_PROFILE." >&2
+  # Under Option A, OpenVault.app holds only unrestricted entitlements (app-sandbox + user-selected files),
+  # so OPENVAULT_MACOS_APP_PROFILE is optional while Core and AutoFill profiles remain required.
+  if [[ "$PROFILE" == "signed" ]] && [[ -z "$MACOS_AUTOFILL_PROFILE" || -z "$MACOS_CORE_PROFILE" ]]; then
+    echo "Manual macOS signing requires OPENVAULT_MACOS_AUTOFILL_PROFILE and OPENVAULT_MACOS_CORE_PROFILE (OPENVAULT_MACOS_APP_PROFILE is optional)." >&2
     exit 1
   fi
 fi

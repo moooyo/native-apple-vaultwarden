@@ -302,8 +302,6 @@ private struct SSHApprovalPanelView: View {
     @State private var passwordFailCount: Int = 0
     @State private var authTask: Task<Void, Never>?
     @State private var clearTask: Task<Void, Never>?
-    @State private var embeddedTouchIDContext: LAContext?
-    @State private var embeddedTouchIDFallbackActive = false
     @FocusState private var isPasswordFocused: Bool
     @FocusState private var isPanelFocused: Bool
 
@@ -457,7 +455,7 @@ private struct SSHApprovalPanelView: View {
         }
         .frame(width: 400, height: 444)
         .scaleEffect(isClosing && !reduceMotion ? 0.96 : 1.0)
-        .opacity(isClosing ? 0 : 1)
+        .opacity(isClosing ? 0 : (phase == .verifying ? 0.65 : 1))
         .animation(
             VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.sshApprovalCloseDuration),
             value: isClosing
@@ -469,8 +467,9 @@ private struct SSHApprovalPanelView: View {
             handleKeyPress(press)
         }
         .onAppear {
+            // Option A non-overlapping flow: let the user inspect peer, host, and key details first
+            // before explicitly initiating the system Touch ID modal (tap Touch ID or press Return).
             isPanelFocused = true
-            startBiometricApproval()
         }
         .onChange(of: timeoutSignal.didTimeOut) { _, timedOut in
             if timedOut {
@@ -480,6 +479,7 @@ private struct SSHApprovalPanelView: View {
         .onDisappear {
             authTask?.cancel()
             clearTask?.cancel()
+            passwordDraft = ""
         }
     }
 
@@ -619,31 +619,18 @@ private struct SSHApprovalPanelView: View {
     }
 
     private var touchIDIndicator: some View {
-        let showEmbeddedView = !embeddedTouchIDFallbackActive
-            && phase != .approved
-            && !isClosing
-            && embeddedTouchIDContext != nil
+        ZStack {
+            Image(systemName: "touchid")
+                .font(.system(size: 42, weight: .light))
+                .foregroundStyle(Color.pink)
+                .opacity((phase == .verifying || phase == .approved) ? 0 : 1)
+                .scaleEffect((phase == .verifying || phase == .approved) && !reduceMotion ? 0.86 : 1)
+                .vaultShake(trigger: failCount)
 
-        return ZStack {
-            if showEmbeddedView, let ctx = embeddedTouchIDContext {
-                MacEmbeddedTouchIDView(context: ctx, controlSize: .regular)
-                    .id(ObjectIdentifier(ctx))
-                    .frame(width: 64, height: 64)
-                    .vaultShake(trigger: failCount)
+            if phase == .verifying {
+                ProgressView()
+                    .controlSize(.regular)
                     .transition(.opacity)
-            } else {
-                Image(systemName: "touchid")
-                    .font(.system(size: 42, weight: .light))
-                    .foregroundStyle(Color.pink)
-                    .opacity((phase == .verifying || phase == .approved) ? 0 : 1)
-                    .scaleEffect((phase == .verifying || phase == .approved) && !reduceMotion ? 0.86 : 1)
-                    .vaultShake(trigger: failCount)
-
-                if phase == .verifying {
-                    ProgressView()
-                        .controlSize(.regular)
-                        .transition(.opacity)
-                }
             }
 
             if phase == .approved {
@@ -655,7 +642,6 @@ private struct SSHApprovalPanelView: View {
         }
         .frame(width: 64, height: 64)
         .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: phase)
-        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.20), value: showEmbeddedView)
         .accessibilityLabel(statusTitle)
     }
 
@@ -741,11 +727,6 @@ private struct SSHApprovalPanelView: View {
 
     // MARK: - Authentication & Transitions
 
-    private func invalidateEmbeddedTouchID() {
-        embeddedTouchIDContext?.invalidate()
-        embeddedTouchIDContext = nil
-    }
-
     private func startBiometricApproval() {
         guard phase != .approved && !isClosing else { return }
         guard Date() < deadline else {
@@ -754,50 +735,21 @@ private struct SSHApprovalPanelView: View {
         }
 
         authTask?.cancel()
-        invalidateEmbeddedTouchID()
 
         let reason = localizedString(
             "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
         )
-        let useEmbedded = !embeddedTouchIDFallbackActive
-            && MacBiometricAuth.canEvaluateEmbeddedBiometrics(for: .deviceOwnerAuthenticationWithBiometricsOrCompanion)
-        let activeContext: LAContext? = useEmbedded ? MacBiometricAuth.makeFreshContext() : nil
-        embeddedTouchIDContext = activeContext
 
         authTask = Task { @MainActor in
-            if activeContext == nil {
-                phase = .verifying
-            }
-            defer {
-                if let ctx = activeContext, embeddedTouchIDContext === ctx {
-                    embeddedTouchIDContext = nil
-                }
-            }
+            phase = .verifying
             do {
-                let externalizedContext: Data?
-                if let ctx = activeContext {
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    externalizedContext = try await MacBiometricAuth.evaluateForSSHApproval(
-                        embeddedContext: ctx,
-                        reason: reason,
-                        onFallbackToSystemDialog: {
-                            embeddedTouchIDFallbackActive = true
-                            embeddedTouchIDContext = nil
-                            phase = .verifying
-                        }
-                    )
-                } else {
-                    externalizedContext = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
-                }
-                guard !Task.isCancelled else { return }
-                guard Date() < deadline else {
-                    dismissWithAnimation { onDeny() }
-                    return
-                }
                 if request.isVaultLocked, let onUnlockWithBiometrics {
-                    phase = .verifying
-                    try await onUnlockWithBiometrics(request.accountID, reason, externalizedContext)
+                    // Commit approval timer before starting unlock so slow biometric/KDF completion
+                    // never unlocks the vault while timing out and denying the SSH request.
+                    onApprovalCommitted()
+                    try await onUnlockWithBiometrics(request.accountID, reason, nil)
+                } else {
+                    try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
                 }
                 guard !Task.isCancelled else { return }
                 completeApproval()
@@ -806,6 +758,11 @@ private struct SSHApprovalPanelView: View {
                 switch coreError {
                 case .biometricCanceled:
                     phase = .waiting
+                case .biometricFallbackToPassword:
+                    phase = .waiting
+                    if request.isVaultLocked {
+                        revealPasswordInput(initialCharacter: nil)
+                    }
                 case .biometricUnavailable:
                     phase = .waiting
                     if request.isVaultLocked {
@@ -816,15 +773,6 @@ private struct SSHApprovalPanelView: View {
                 default:
                     failCount &+= 1
                     phase = .failed
-                    // Automatic retry on embedded Touch ID mismatch without resetting the idle deadline (§7.14).
-                    if !embeddedTouchIDFallbackActive && Date() < deadline && !showPasswordField {
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(350))
-                            if phase == .failed && !isClosing && Date() < deadline && !showPasswordField {
-                                startBiometricApproval()
-                            }
-                        }
-                    }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -841,8 +789,6 @@ private struct SSHApprovalPanelView: View {
             return
         }
         authTask?.cancel()
-        invalidateEmbeddedTouchID()
-        embeddedTouchIDFallbackActive = true
         let reason = localizedString(
             "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
         )
@@ -850,7 +796,7 @@ private struct SSHApprovalPanelView: View {
         authTask = Task { @MainActor in
             phase = .verifying
             do {
-                _ = try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
                 guard !Task.isCancelled else { return }
                 guard Date() < deadline else {
                     dismissWithAnimation { onDeny() }
@@ -882,20 +828,17 @@ private struct SSHApprovalPanelView: View {
         }
 
         authTask?.cancel()
-        invalidateEmbeddedTouchID()
 
         authTask = Task { @MainActor in
             phase = .verifying
+            onApprovalCommitted()
             do {
                 guard let onUnlockWithMasterPassword else {
                     throw VaultCoreError.invalidCredentials
                 }
                 try await onUnlockWithMasterPassword(request.accountID, enteredPassword)
                 guard !Task.isCancelled else { return }
-                guard Date() < deadline else {
-                    dismissWithAnimation { onDeny() }
-                    return
-                }
+                passwordDraft = ""
                 completeApproval()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -927,13 +870,14 @@ private struct SSHApprovalPanelView: View {
 
     private func completeApproval() {
         onApprovalCommitted()
+        passwordDraft = ""
         let chosen = selectedDuration.dto
         phase = .approved
+        // Deliver approval immediately so SSH handshake doesn't stall behind the dismissal animation.
+        onApprove(chosen)
         Task { @MainActor in
             try? await Task.sleep(for: VaultMotion.sshApprovalDwellDuration)
-            dismissWithAnimation {
-                onApprove(chosen)
-            }
+            dismissWithAnimation {}
         }
     }
 
@@ -941,7 +885,7 @@ private struct SSHApprovalPanelView: View {
         guard !isClosing else { return }
         isClosing = true
         authTask?.cancel()
-        invalidateEmbeddedTouchID()
+        passwordDraft = ""
         Task { @MainActor in
             if !reduceMotion {
                 try? await Task.sleep(for: .milliseconds(280))
@@ -975,7 +919,6 @@ private struct SSHApprovalPanelView: View {
         } else {
             // Cancel active Touch ID only before opening macOS system password authentication dialog.
             authTask?.cancel()
-            invalidateEmbeddedTouchID()
             phase = .waiting
             triggerSystemAuthenticationFallback()
         }

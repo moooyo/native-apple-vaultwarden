@@ -4,14 +4,18 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>OpenVault</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIconName</key>
+	<string>OpenVault</string>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>$(PRODUCT_NAME)</string>
+	<string>OpenVault</string>
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
@@ -20,6 +24,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>OpenVaultAppGroupID</key>
 	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultDevelopmentTeam</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
+	<key>OpenVaultHostBundleID</key>
+	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
 	<key>OpenVaultKeychainService</key>

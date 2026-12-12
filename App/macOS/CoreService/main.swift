@@ -34,6 +34,7 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
+    private let activeBiometricTasks = OSAllocatedUnfairLock<[UUID: Task<Void, Never>]>(initialState: [:])
 
     init(
         compositionRoot: CoreServiceCompositionRoot,
@@ -62,22 +63,35 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
             return
         }
 
-        Task { [compositionRoot] in
-            let decodedRequest: XPCRequestEnvelope
-            do {
-                decodedRequest = try XPCWireCodec.decode(
-                    XPCRequestEnvelope.self,
-                    from: requestData
-                )
-            } catch {
-                if let transferredHandle {
-                    try? transferredHandle.handle.close()
+        let decodedRequest: XPCRequestEnvelope
+        do {
+            decodedRequest = try XPCWireCodec.decode(
+                XPCRequestEnvelope.self,
+                from: requestData
+            )
+        } catch {
+            if let transferredHandle {
+                try? transferredHandle.handle.close()
+            }
+            reply(
+                nil,
+                "Invalid XPC request envelope: \(LogRedaction.redact(error.localizedDescription))"
+            )
+            return
+        }
+
+        let biometricRequestID: UUID?
+        if case .unlockWithBiometrics(_, _, _, let reqID) = decodedRequest {
+            biometricRequestID = reqID
+        } else {
+            biometricRequestID = nil
+        }
+
+        let task = Task { [compositionRoot, activeBiometricTasks] in
+            defer {
+                if let biometricRequestID {
+                    activeBiometricTasks.withLock { _ = $0.removeValue(forKey: biometricRequestID) }
                 }
-                reply(
-                    nil,
-                    "Invalid XPC request envelope: \(LogRedaction.redact(error.localizedDescription))"
-                )
-                return
             }
 
             var stagedFileURL: URL?
@@ -142,6 +156,9 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
             )
             Self.replyEncoded(response, to: reply)
         }
+        if let biometricRequestID {
+            activeBiometricTasks.withLock { $0[biometricRequestID] = task }
+        }
     }
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void) {
@@ -168,31 +185,10 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         }
     }
 
-    func unlockWithPreverifiedBiometricUserKey(
-        _ accountID: String,
-        userKeyData: Data,
-        reply: @escaping @Sendable (Data?, String?) -> Void
-    ) {
-        let keyBuffer = ZeroizingKeyBuffer(copying: userKeyData)
-        Task { [compositionRoot] in
-            defer { keyBuffer.erase() }
-            do {
-                let container = try await compositionRoot.container()
-                let ownedKey = keyBuffer.copyToOwnedData()
-                let account = try await container.unlockWithPreverifiedBiometricUserKey(
-                    accountID: accountID,
-                    userKeyData: consume ownedKey
-                )
-                Self.replyEncoded(.account(account), to: reply)
-            } catch let coreError as VaultCoreError {
-                Self.replyEncoded(.error(coreError), to: reply)
-            } catch {
-                Self.replyEncoded(
-                    .error(.storage(LogRedaction.redact(error.localizedDescription))),
-                    to: reply
-                )
-            }
-        }
+    func cancelBiometricAuth(_ requestID: String) {
+        guard let uuid = UUID(uuidString: requestID) else { return }
+        let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }
+        task?.cancel()
     }
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
@@ -412,6 +408,25 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
             )
             return false
         }
+
+        // Enforce single host PID while a primary host connection is active.
+        if let activeClient = compositionRoot.activeClientPID,
+           activeClient != newConnection.processIdentifier {
+            logger.error(
+                "Rejected XPC connection from secondary PID \(newConnection.processIdentifier) while host PID \(activeClient) is active"
+            )
+            return false
+        }
+
+        #if OPENVAULT_SIGNED_PROFILE
+        if let hostBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String,
+           let teamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String,
+           !hostBundleID.isEmpty, !hostBundleID.contains("$("),
+           !teamID.isEmpty, !teamID.contains("$(") {
+            let requirement = "anchor apple generic and identifier \"\(hostBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+            newConnection.setCodeSigningRequirement(requirement)
+        }
+        #endif
 
         let clientHandle = XPCClientHandle(connection: newConnection)
         let exportedObject = XPCServiceExportedObject(
