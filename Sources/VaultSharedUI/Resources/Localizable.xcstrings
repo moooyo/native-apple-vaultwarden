@@ -8402,6 +8402,40 @@
           }
         }
       }
+    },
+    "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用于分域名 Bitwarden 或自托管部署的可选覆盖项。留空将自动从服务器 URL 推导端点。"
+          }
+        }
+      }
+    },
+    "Syncing vault…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing vault…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步密码库…"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

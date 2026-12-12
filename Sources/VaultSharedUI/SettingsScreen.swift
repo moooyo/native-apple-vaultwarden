@@ -141,6 +141,7 @@ public struct SettingsScreen: View {
             }
 
             accountSection
+            customEndpointsSection(settingsModel: settingsModel)
             securitySection(settingsModel: settingsModel)
             autoFillSection
             if platformBridge.supportsSSHAgent {
@@ -179,6 +180,7 @@ public struct SettingsScreen: View {
                             Section { ErrorBannerView(message: error) }
                         }
                         accountSection
+                        customEndpointsSection(settingsModel: settingsModel)
                         sessionSection
                     }
                     .formStyle(.grouped)
@@ -340,6 +342,48 @@ public struct SettingsScreen: View {
             return host
         }
         return rawURL
+    }
+
+    // MARK: - Custom Server Endpoints Section
+
+    @ViewBuilder
+    private func customEndpointsSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+
+        Section {
+            TextField(
+                text: $settingsModel.customIdentityURL,
+                prompt: Text("Identity URL (Optional)", bundle: .module)
+            ) {
+                Text("Identity URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+
+            TextField(
+                text: $settingsModel.customAPIURL,
+                prompt: Text("API URL (Optional)", bundle: .module)
+            ) {
+                Text("API URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+        } header: {
+            Text("Custom Server Endpoints", bundle: .module)
+        } footer: {
+            Text(
+                "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
+                bundle: .module
+            )
+        }
     }
 
     // MARK: - Security Section

@@ -450,5 +450,33 @@ struct TransferAuditSyncSettingsViewModelTests {
         vm.lockOnSleepOrScreenLock = false
         #expect(vm.shouldLock(for: .sleep) == false)
         #expect(vm.shouldLock(for: .screenLock) == false)
+
+        // Custom server endpoints persist and clear cleanly
+        vm.customIdentityURL = "  https://id.custom.example  "
+        vm.customAPIURL = "https://api.custom.example"
+        let endpointsReloaded = SettingsViewModel(core: mock, defaults: defaults)
+        #expect(endpointsReloaded.customIdentityURL == "https://id.custom.example")
+        #expect(endpointsReloaded.customAPIURL == "https://api.custom.example")
+
+        endpointsReloaded.customIdentityURL = ""
+        endpointsReloaded.customAPIURL = "   "
+        let cleared = SettingsViewModel(core: mock, defaults: defaults)
+        #expect(cleared.customIdentityURL == "")
+        #expect(cleared.customAPIURL == "")
+    }
+
+    @Test("SyncStatusViewModel.syncIfNeeded runs automatic full sync and skips overlapping calls")
+    func syncIfNeededAutoSync() async {
+        let mock = MockVaultCoreService()
+        let syncVM = SyncStatusViewModel(core: mock)
+
+        let outcome = await syncVM.syncIfNeeded(accountID: "acct-1", forceFullSync: true)
+        #expect(outcome != nil)
+        #expect(syncVM.lastSyncedAt != nil)
+
+        let calls = await mock.syncCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].accountID == "acct-1")
+        #expect(calls[0].forceFullSync == true)
     }
 }

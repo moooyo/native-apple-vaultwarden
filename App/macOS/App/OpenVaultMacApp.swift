@@ -159,6 +159,8 @@ final class MacAppState {
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
+    private var autoSyncTask: Task<Void, Never>?
+    private var lastAutoSyncedGeneration: UUID?
 
     // Shared UI command & sheet state driven from menu bar shortcuts and main workspace.
     var sidebarSelection: MacSidebarDestination? = .allItems
@@ -288,6 +290,9 @@ final class MacAppState {
         clipboard.clearIfOwned()
 
         cachedUnlockModel = nil
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        lastAutoSyncedGeneration = nil
         activeEditModel = nil
         transferSheetMode = nil
         isPresentingNewFolderAlert = false
@@ -319,14 +324,47 @@ final class MacAppState {
             await refreshHiddenCounts(accountID: account.id)
             await refreshRecentActiveSummaries(accountID: account.id)
             await syncModel.loadOutbox(accountID: account.id)
+            scheduleAutoSyncIfNeeded(for: account)
 
         case .locked(let account):
+            autoSyncTask?.cancel()
+            autoSyncTask = nil
+            lastAutoSyncedGeneration = nil
             _ = unlockViewModel(for: account)
             await settingsModel.loadStatus(for: account)
 
         case .signedOut, .loading:
+            autoSyncTask?.cancel()
+            autoSyncTask = nil
+            lastAutoSyncedGeneration = nil
             cachedUnlockModel = nil
             await settingsModel.loadStatus(for: nil)
+        }
+    }
+
+    private func scheduleAutoSyncIfNeeded(for account: AccountInfo) {
+        let generation = sessionModel.contentGeneration
+        guard lastAutoSyncedGeneration != generation else { return }
+        lastAutoSyncedGeneration = generation
+        autoSyncTask?.cancel()
+
+        let forceFullSync = (account.lastSyncedAt == nil)
+        let accountID = account.id
+        autoSyncTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.syncModel.syncIfNeeded(
+                accountID: accountID,
+                forceFullSync: forceFullSync
+            )
+            guard !Task.isCancelled,
+                  outcome != nil,
+                  case .unlocked(let current) = self.sessionModel.phase,
+                  current.id == accountID else {
+                return
+            }
+            await self.applySidebarSelection(self.sidebarSelection ?? .allItems, accountID: accountID)
+            await self.refreshHiddenCounts(accountID: accountID)
+            await self.refreshRecentActiveSummaries(accountID: accountID)
         }
     }
 
@@ -1475,8 +1513,8 @@ private struct MacMainWorkspaceView: View {
         }
         .listStyle(.inset)
         .overlay {
-            if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
-                ProgressView("Loading items…")
+            if (vaultListModel.isLoading || appState.syncModel.isSyncing) && vaultListModel.summaries.isEmpty {
+                ProgressView(appState.syncModel.isSyncing ? "Syncing vault…" : "Loading items…")
             } else if vaultListModel.summaries.isEmpty {
                 ContentUnavailableView(
                     vaultListModel.searchQuery.isEmpty ? LocalizedStringKey("No Items") : LocalizedStringKey("No Matching Items"),
@@ -1813,7 +1851,7 @@ private struct MacSettingsSceneView: View {
                             Label("AutoFill", systemImage: "key.fill")
                         }
                 }
-                .frame(width: 720, height: 370)
+                .frame(width: 720, height: 430)
                 .task(id: account.id) {
                     await appState.settingsModel.loadStatus(for: account)
                     await appState.syncModel.loadOutbox(accountID: account.id)
@@ -1829,18 +1867,55 @@ private struct MacSettingsSceneView: View {
                     Text("Signing out removes the locally cached vault and encryption keys for \(account.email) from this Mac.")
                 }
             } else {
-                ContentUnavailableView(
-                    "No Account Signed In",
-                    systemImage: "gearshape",
-                    description: Text("Sign in to your OpenVault account to configure security, sync, and vault settings.")
-                )
-                .frame(width: 560, height: 320)
+                signedOutSettingsPane
+                    .frame(width: 560, height: 320)
             }
         }
         .background(
             MacSettingsWindowConfigurator()
                 .allowsHitTesting(false)
         )
+    }
+
+    private var signedOutSettingsPane: some View {
+        @Bindable var settings = appState.settingsModel
+        return Form {
+            customServerEndpointsSection
+
+            Section("General") {
+                Picker("Language", selection: $settings.language) {
+                    Text("System").tag(AppLanguage.system)
+                    Text("English").tag(AppLanguage.english)
+                    Text("简体中文").tag(AppLanguage.simplifiedChinese)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var customServerEndpointsSection: some View {
+        @Bindable var settings = appState.settingsModel
+        return Section {
+            TextField(
+                "Identity URL",
+                text: $settings.customIdentityURL,
+                prompt: Text("Identity URL (Optional)")
+            )
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+
+            TextField(
+                "API URL",
+                text: $settings.customAPIURL,
+                prompt: Text("API URL (Optional)")
+            )
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+        } header: {
+            Text("Custom Server Endpoints")
+        } footer: {
+            Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
+        }
     }
 
     private var generalPane: some View {
@@ -1889,6 +1964,8 @@ private struct MacSettingsSceneView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+
+            customServerEndpointsSection
 
             Section {
                 HStack {

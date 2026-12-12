@@ -60,6 +60,8 @@ final class IOSCompositionRoot {
     private var scenePhases: [UUID: ScenePhase] = [:]
     private var bootstrapTask: Task<Void, Never>?
     private var lifecycleTask: Task<Void, Never>?
+    private var autoSyncTask: Task<Void, Never>?
+    private var lastAutoSyncedGeneration: UUID?
 
     init() {}
 
@@ -299,10 +301,33 @@ final class IOSCompositionRoot {
 
     /// Clears all decrypted/cached shared UI state across ViewModels on lock, sign-out, or account switch.
     func clearUnlockedViewModels() {
+        autoSyncTask?.cancel()
+        autoSyncTask = nil
+        lastAutoSyncedGeneration = nil
         generatorModel?.clear()
         transferModel?.clear()
         auditModel?.clear()
         syncModel?.clear()
+    }
+
+    /// Triggers a single best-effort vault sync whenever an unlocked session generation begins
+    /// (full sync on fresh sign-in when `lastSyncedAt == nil`, lightweight revision check on unlock).
+    func autoSyncIfNeeded(for account: AccountInfo, generation: UUID) {
+        guard lastAutoSyncedGeneration != generation,
+              let syncModel else {
+            return
+        }
+        lastAutoSyncedGeneration = generation
+        autoSyncTask?.cancel()
+
+        let forceFullSync = (account.lastSyncedAt == nil)
+        let accountID = account.id
+        autoSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await syncModel.syncIfNeeded(accountID: accountID, forceFullSync: forceFullSync)
+            guard !Task.isCancelled else { return }
+            await self.drainPasskeyHandoffsIfUnlocked(accountID: accountID)
+        }
     }
 
     /// Best-effort drain of AutoFill-staged passkey registrations for an unlocked account.

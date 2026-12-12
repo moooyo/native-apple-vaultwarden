@@ -329,6 +329,44 @@ struct LoginViewModelTests {
         vm.twoFactorCode = "ccccccbcgujhdgvkjhef"
         #expect(vm.canSubmit == true)
     }
+
+    @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")
+    func usesCustomEndpointsFromSettings() async {
+        let mock = MockVaultCoreService()
+        let defaults = ephemeralDefaults()
+        let settings = SettingsViewModel(core: mock, defaults: defaults)
+        settings.customIdentityURL = "https://id.settings.example"
+        settings.customAPIURL = "https://api.settings.example"
+
+        let vm = LoginViewModel(core: mock, defaults: defaults)
+        vm.serverURL = "https://vault.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "Secret123!"
+
+        _ = await vm.submit()
+        _ = await vm.requestPasswordHint(email: "alice@example.com")
+
+        let firstSignIn = await mock.signInRequests
+        #expect(firstSignIn.count == 1)
+        #expect(firstSignIn[0].identityURL == "https://id.settings.example")
+        #expect(firstSignIn[0].apiURL == "https://api.settings.example")
+
+        let firstHint = await mock.passwordHintRequests
+        #expect(firstHint.count == 1)
+        #expect(firstHint[0].identityURL == "https://id.settings.example")
+        #expect(firstHint[0].apiURL == "https://api.settings.example")
+
+        // Clearing custom endpoints in Settings immediately stops sending overrides.
+        settings.customIdentityURL = "   "
+        settings.customAPIURL = ""
+        vm.password = "Secret123!"
+        _ = await vm.submit()
+
+        let updatedSignIns = await mock.signInRequests
+        #expect(updatedSignIns.count == 2)
+        #expect(updatedSignIns[1].identityURL == nil)
+        #expect(updatedSignIns[1].apiURL == nil)
+    }
 }
 
 @Suite("UnlockViewModel Tests")

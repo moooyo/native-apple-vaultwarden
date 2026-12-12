@@ -72,6 +72,8 @@ public enum OpenVaultConstants {
         public static let clipboardTimeout = "openvault.security.clipboardTimeout"
         public static let autoLockPolicy = "openvault.security.autoLockPolicy"
         public static let timeoutAction = "openvault.security.timeoutAction"
+        public static let customIdentityURL = "openvault.server.customIdentityURL"
+        public static let customAPIURL = "openvault.server.customAPIURL"
 
         public static var defaults: UserDefaults {
             UserDefaults(suiteName: OpenVaultConstants.appGroupID) ?? .standard

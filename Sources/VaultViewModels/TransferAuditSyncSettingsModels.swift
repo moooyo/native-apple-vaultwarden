@@ -224,6 +224,13 @@ public final class SyncStatusViewModel {
         }
     }
 
+    /// Best-effort automatic vault sync that skips overlapping in-flight syncs.
+    @discardableResult
+    public func syncIfNeeded(accountID: String, forceFullSync: Bool = false) async -> SyncOutcome? {
+        guard !isSyncing else { return nil }
+        return try? await sync(accountID: accountID, forceFullSync: forceFullSync)
+    }
+
     /// Loads pending and conflicted outbox rows for `accountID`.
     public func loadOutbox(accountID: String) async {
         do {
@@ -436,6 +443,32 @@ public final class SettingsViewModel {
         }
     }
 
+    public var customIdentityURL: String {
+        didSet {
+            if oldValue != customIdentityURL {
+                let trimmed = customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    defaults.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
+                } else {
+                    defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
+                }
+            }
+        }
+    }
+
+    public var customAPIURL: String {
+        didSet {
+            if oldValue != customAPIURL {
+                let trimmed = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    defaults.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
+                } else {
+                    defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
+                }
+            }
+        }
+    }
+
     public private(set) var biometricEnabled: Bool = false
     public private(set) var sshAgentStatus: SSHAgentStatus?
     public private(set) var isUpdatingBiometrics: Bool = false
@@ -523,6 +556,9 @@ public final class SettingsViewModel {
         } else {
             self.appearance = .system
         }
+
+        self.customIdentityURL = defaults.string(forKey: OpenVaultConstants.Preference.customIdentityURL) ?? ""
+        self.customAPIURL = defaults.string(forKey: OpenVaultConstants.Preference.customAPIURL) ?? ""
     }
 
     // MARK: - Core-Backed Security Toggles

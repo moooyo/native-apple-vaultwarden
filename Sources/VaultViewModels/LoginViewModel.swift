@@ -93,8 +93,8 @@ public final class LoginViewModel {
 
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
         let isTwoFactorStep = twoFactorChallenge != nil
 
         let capturedPassword: String
@@ -144,8 +144,8 @@ public final class LoginViewModel {
 
         let request = LoginRequest(
             serverURL: trimmedServer,
-            identityURL: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
-            apiURL: trimmedAPI.isEmpty ? nil : trimmedAPI,
+            identityURL: effectiveIdentity,
+            apiURL: effectiveAPI,
             email: trimmedEmail,
             password: capturedPassword,
             twoFactorProvider: isTwoFactorStep ? twoFactorProvider : nil,
@@ -230,8 +230,8 @@ public final class LoginViewModel {
         guard !isRequestingPasswordHint else { return false }
 
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
         let trimmedEmail = (overrideEmail ?? email).trimmingCharacters(in: .whitespacesAndNewlines)
 
         errorMessage = nil
@@ -252,8 +252,8 @@ public final class LoginViewModel {
         do {
             try await core.requestPasswordHint(
                 serverURL: trimmedServer,
-                identityURL: trimmedIdentity.isEmpty ? nil : trimmedIdentity,
-                apiURL: trimmedAPI.isEmpty ? nil : trimmedAPI,
+                identityURL: effectiveIdentity,
+                apiURL: effectiveAPI,
                 email: trimmedEmail
             )
             if email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -304,6 +304,26 @@ public final class LoginViewModel {
     }
 
     // MARK: - Helpers
+
+    private func resolvedIdentityURL() -> String? {
+        let explicit = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        let configured = defaults?.string(forKey: OpenVaultConstants.Preference.customIdentityURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return configured.isEmpty ? nil : configured
+    }
+
+    private func resolvedAPIURL() -> String? {
+        let explicit = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return explicit
+        }
+        let configured = defaults?.string(forKey: OpenVaultConstants.Preference.customAPIURL)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return configured.isEmpty ? nil : configured
+    }
 
     private func recordRecentServer(_ url: String) {
         var updated = recentServers.filter { $0.caseInsensitiveCompare(url) != .orderedSame }

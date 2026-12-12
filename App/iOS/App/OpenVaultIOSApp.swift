@@ -55,12 +55,19 @@ private struct IOSWorkspaceCommandActions {
     let lockVault: () -> Void
 }
 
+@MainActor
+private struct IOSAuthSettingsCommandAction {
+    let openSettings: () -> Void
+}
+
 private extension FocusedValues {
     @Entry var iosWorkspaceCommands: IOSWorkspaceCommandActions?
+    @Entry var iosAuthSettingsCommand: IOSAuthSettingsCommandAction?
 }
 
 private struct OpenVaultIOSCommands: Commands {
     @FocusedValue(\.iosWorkspaceCommands) private var workspaceCommands
+    @FocusedValue(\.iosAuthSettingsCommand) private var authSettingsCommand
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -93,10 +100,14 @@ private struct OpenVaultIOSCommands: Commands {
 
         CommandGroup(replacing: .appSettings) {
             Button("Settings") {
-                workspaceCommands?.openSettings()
+                if let workspaceCommands {
+                    workspaceCommands.openSettings()
+                } else {
+                    authSettingsCommand?.openSettings()
+                }
             }
             .keyboardShortcut(",", modifiers: .command)
-            .disabled(workspaceCommands == nil)
+            .disabled(workspaceCommands == nil && authSettingsCommand == nil)
         }
 
         CommandMenu("Vault") {
@@ -320,6 +331,7 @@ private struct IOSSessionRouterView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var displayedPhase: SessionPhase?
     @State private var unlockDelayTask: Task<Void, Never>?
+    @State private var isShowingSignedOutSettings: Bool = false
 
     private var activePhase: SessionPhase {
         displayedPhase ?? sessionModel.phase
@@ -336,6 +348,17 @@ private struct IOSSessionRouterView: View {
                 IOSCenteredAuthContainer(maxWidth: horizontalSizeClass == .regular ? 420 : .infinity) {
                     IOSLoginHostView(core: core) {
                         root.recordUserActivity()
+                    }
+                }
+                .focusedSceneValue(
+                    \.iosAuthSettingsCommand,
+                    IOSAuthSettingsCommandAction {
+                        isShowingSignedOutSettings = true
+                    }
+                )
+                .sheet(isPresented: $isShowingSignedOutSettings) {
+                    IOSSignedOutSettingsSheet(settingsModel: settingsModel) {
+                        isShowingSignedOutSettings = false
                     }
                 }
                 .transition(.opacity)
@@ -376,6 +399,9 @@ private struct IOSSessionRouterView: View {
             if displayedPhase == nil {
                 displayedPhase = sessionModel.phase
             }
+            if case .unlocked(let account) = sessionModel.phase {
+                root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
+            }
         }
         .onChange(of: sessionModel.phase) { oldPhase, newPhase in
             unlockDelayTask?.cancel()
@@ -398,6 +424,7 @@ private struct IOSSessionRouterView: View {
             switch newPhase {
             case .unlocked(let account):
                 root.recordUserActivity()
+                root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
                 Task {
                     await settingsModel.loadStatus(for: account)
                     await root.drainPasskeyHandoffsIfUnlocked(accountID: account.id)
@@ -442,6 +469,51 @@ private struct IOSLoginHostView: View {
 
     var body: some View {
         LoginScreen(viewModel: viewModel, onAuthenticated: onAuthenticated)
+    }
+}
+
+private struct IOSSignedOutSettingsSheet: View {
+    @Bindable var settingsModel: SettingsViewModel
+    let onDismiss: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(
+                        "Identity URL",
+                        text: $settingsModel.customIdentityURL,
+                        prompt: Text("Identity URL (Optional)")
+                    )
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+
+                    TextField(
+                        "API URL",
+                        text: $settingsModel.customAPIURL,
+                        prompt: Text("API URL (Optional)")
+                    )
+                    .textContentType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                } header: {
+                    Text("Custom Server Endpoints")
+                } footer: {
+                    Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", action: onDismiss)
+                }
+            }
+        }
+        .presentationSizing(.form)
     }
 }
 
@@ -1699,7 +1771,7 @@ private struct IOSVaultTab: View {
             }
 
             Section {
-                if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
+                if (vaultListModel.isLoading || syncModel.isSyncing) && vaultListModel.summaries.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, alignment: .center)
                 } else if vaultListModel.summaries.isEmpty {

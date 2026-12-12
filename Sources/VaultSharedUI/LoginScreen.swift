@@ -17,7 +17,6 @@ public struct LoginScreen: View {
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
 
-    @State private var showAdvancedEndpoints = false
     @State private var showPassword = false
     @State private var isPresentingOtherServerAlert = false
     @State private var otherServerDraft = ""
@@ -574,32 +573,6 @@ public struct LoginScreen: View {
                 .accessibilityIdentifier("login-password-hint-button")
             }
             .padding(.top, 2)
-
-            DisclosureGroup(isExpanded: $showAdvancedEndpoints) {
-                VStack(spacing: 8) {
-                    TextField(
-                        text: $viewModel.identityURL,
-                        prompt: Text("Identity URL (Optional)", bundle: .module)
-                    ) {
-                        Text("Identity URL", bundle: .module)
-                    }
-                    .textFieldStyle(.roundedBorder)
-
-                    TextField(
-                        text: $viewModel.apiURL,
-                        prompt: Text("API URL (Optional)", bundle: .module)
-                    ) {
-                        Text("API URL", bundle: .module)
-                    }
-                    .textFieldStyle(.roundedBorder)
-                }
-                .padding(.top, 6)
-            } label: {
-                Text("Custom Server Endpoints", bundle: .module)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.top, 4)
         }
     }
 
@@ -763,44 +736,6 @@ public struct LoginScreen: View {
                             )
                         }
                     }
-
-                    DisclosureGroup(isExpanded: $showAdvancedEndpoints) {
-                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                            TextField(
-                                text: $viewModel.identityURL,
-                                prompt: Text("Identity URL (Optional)", bundle: .module)
-                            ) {
-                                Text("Identity URL", bundle: .module)
-                            }
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.URL)
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
-                            #endif
-
-                            TextField(
-                                text: $viewModel.apiURL,
-                                prompt: Text("API URL (Optional)", bundle: .module)
-                            ) {
-                                Text("API URL", bundle: .module)
-                            }
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.URL)
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
-                            #endif
-                        }
-                        .padding(.top, VaultTokens.Spacing.xs)
-                    } label: {
-                        Text("Custom Server Endpoints", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .tint(.secondary)
                 }
             }
 
