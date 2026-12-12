@@ -49,6 +49,7 @@ public actor SignalRClient {
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var continuation: AsyncStream<PushNotification>.Continuation?
+    private var connectionGeneration: UInt64 = 0
 
     public init(
         environment: ServerEnvironment,
@@ -82,12 +83,15 @@ public actor SignalRClient {
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task
 
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
+
         let (stream, streamContinuation) = AsyncStream<PushNotification>.makeStream()
         self.continuation = streamContinuation
 
         streamContinuation.onTermination = { [weak self] _ in
             Task { [weak self] in
-                await self?.disconnect()
+                await self?.disconnectIfCurrent(generation: generation)
             }
         }
 
@@ -105,6 +109,7 @@ public actor SignalRClient {
 
     /// Cleanly disconnects the active WebSocket session and finishes the notification stream.
     public func disconnect() {
+        connectionGeneration &+= 1
         receiveTask?.cancel()
         receiveTask = nil
 
@@ -113,6 +118,13 @@ public actor SignalRClient {
 
         continuation?.finish()
         continuation = nil
+    }
+
+    private func disconnectIfCurrent(generation: UInt64) {
+        guard connectionGeneration == generation else {
+            return
+        }
+        disconnect()
     }
 
     // MARK: - Frame Parsing
@@ -367,7 +379,10 @@ public actor SignalRClient {
             return .ignored
         }
 
-        let folded = Dictionary(uniqueKeysWithValues: json.map { ($0.key.lowercased(), $0.value) })
+        let folded = Dictionary(
+            json.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         // Handshake response has no "type" field: `{}` or `{"error":"..."}`.
         guard let frameType = folded["type"] as? Int else {
@@ -407,7 +422,10 @@ public actor SignalRClient {
         guard let dict = argument as? [String: Any] else {
             return nil
         }
-        let folded = Dictionary(uniqueKeysWithValues: dict.map { ($0.key.lowercased(), $0.value) })
+        let folded = Dictionary(
+            dict.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
         guard let rawType = folded["type"] as? Int else {
             return nil
         }
@@ -473,7 +491,10 @@ public actor SignalRClient {
 
     private static func extractEntityID(from payload: [String: Any]?) -> String? {
         guard let payload else { return nil }
-        let folded = Dictionary(uniqueKeysWithValues: payload.map { ($0.key.lowercased(), $0.value) })
+        let folded = Dictionary(
+            payload.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
         if let id = folded["id"] as? String, !id.isEmpty {
             return id
         }

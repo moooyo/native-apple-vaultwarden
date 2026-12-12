@@ -148,7 +148,10 @@ public enum SignalRMessagePack {
                 break
             }
 
-            let slice = buffer.subdata(in: payloadStart..<payloadEnd)
+            let base = buffer.startIndex
+            let sliceStart = buffer.index(base, offsetBy: payloadStart)
+            let sliceEnd = buffer.index(base, offsetBy: payloadEnd)
+            let slice = buffer.subdata(in: sliceStart..<sliceEnd)
             if let decoded = decode(slice) {
                 values.append(decoded)
             }
@@ -159,7 +162,9 @@ public enum SignalRMessagePack {
             if offset >= buffer.count {
                 buffer.removeAll(keepingCapacity: true)
             } else {
-                buffer.removeSubrange(0..<offset)
+                let base = buffer.startIndex
+                let removeEnd = buffer.index(base, offsetBy: offset)
+                buffer.removeSubrange(base..<removeEnd)
             }
         }
         return values

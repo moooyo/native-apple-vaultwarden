@@ -105,7 +105,8 @@ public enum PasswordGenerator: Sendable {
 
         let requiredDigits = options.includeDigits ? options.minDigits : 0
         let requiredSymbols = options.includeSymbols ? options.minSymbols : 0
-        guard requiredDigits + requiredSymbols <= options.length else {
+        guard requiredDigits <= options.length,
+              requiredSymbols <= options.length - requiredDigits else {
             throw PasswordGeneratorError.invalidMinimumCount
         }
 

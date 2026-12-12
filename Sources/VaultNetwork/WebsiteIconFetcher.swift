@@ -67,6 +67,7 @@ public actor WebsiteIconFetcher {
     ]
 
     private struct InFlightFetch {
+        let id: UUID
         let downloadTask: Task<Void, Never>
         var waiters: [UUID: CheckedContinuation<Data?, Never>]
     }
@@ -242,9 +243,9 @@ public actor WebsiteIconFetcher {
             return nil
         }
 
-        // Reject hex/octal IPv4 encodings or any OS-recognized IPv4/IPv6 literal.
+        // Reject hex/octal/shorthand IPv4 encodings (`inet_aton`) and strict IPv4/IPv6 literals (`inet_pton`).
         var ipv4Addr = in_addr()
-        if inet_pton(AF_INET, host, &ipv4Addr) == 1 {
+        if inet_pton(AF_INET, host, &ipv4Addr) == 1 || inet_aton(host, &ipv4Addr) != 0 {
             return nil
         }
         var ipv6Addr = in6_addr()
@@ -350,13 +351,15 @@ public actor WebsiteIconFetcher {
             return
         }
 
+        let fetchID = UUID()
         let downloadTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
             let result = await self.performDownloadAndSanitize(host: host)
-            await self.finishInFlight(host: host, result: result)
+            await self.finishInFlight(host: host, fetchID: fetchID, result: result)
         }
 
         inFlight[host] = InFlightFetch(
+            id: fetchID,
             downloadTask: downloadTask,
             waiters: [waiterID: continuation]
         )
@@ -381,10 +384,11 @@ public actor WebsiteIconFetcher {
         continuation.resume(returning: nil)
     }
 
-    private func finishInFlight(host: String, result: Data?) {
-        guard let entry = inFlight.removeValue(forKey: host) else {
+    private func finishInFlight(host: String, fetchID: UUID, result: Data?) {
+        guard let current = inFlight[host], current.id == fetchID else {
             return
         }
+        let entry = inFlight.removeValue(forKey: host) ?? current
         if let result, enabled {
             cacheInsert(host: host, data: result)
         }

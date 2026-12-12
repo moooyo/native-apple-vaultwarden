@@ -1301,7 +1301,10 @@ public actor BitwardenAPIClient {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        let folded = Dictionary(uniqueKeysWithValues: json.map { ($0.key.lowercased(), $0.value) })
+        let folded = Dictionary(
+            json.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
         guard let rawProviders = folded["twofactorproviders"] as? [Any], !rawProviders.isEmpty else {
             return nil
         }
@@ -1348,16 +1351,25 @@ public actor BitwardenAPIClient {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
-        let folded = Dictionary(uniqueKeysWithValues: json.map { ($0.key.lowercased(), $0.value) })
+        let folded = Dictionary(
+            json.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return (folded["error"] as? String)?.lowercased() == "invalid_grant"
     }
 
     private static func extractErrorMessage(from data: Data) -> String? {
         guard !data.isEmpty else { return nil }
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let folded = Dictionary(uniqueKeysWithValues: json.map { ($0.key.lowercased(), $0.value) })
+            let folded = Dictionary(
+                json.map { ($0.key.lowercased(), $0.value) },
+                uniquingKeysWith: { first, _ in first }
+            )
             if let errorModel = folded["errormodel"] as? [String: Any] {
-                let modelFolded = Dictionary(uniqueKeysWithValues: errorModel.map { ($0.key.lowercased(), $0.value) })
+                let modelFolded = Dictionary(
+                    errorModel.map { ($0.key.lowercased(), $0.value) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 if let msg = modelFolded["message"] as? String, !msg.isEmpty {
                     return msg
                 }

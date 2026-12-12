@@ -317,4 +317,53 @@ struct AuthMiddlewareTests {
             )
         }
     }
+
+    @Test("registerLease with matching lease preserves in-flight single-flight refresh")
+    func registerMatchingLeasePreservesInFlightRefresh() async throws {
+        let base = ContinuousClock.now
+        let middleware = AuthMiddleware(now: { base })
+        let lease = AccountSessionLease(accountID: "acct-sf", sessionID: UUID(), generation: 1)
+        await middleware.registerLease(accountID: "acct-sf", lease: lease)
+
+        let refreshStarted = AsyncStream<Void>.makeStream()
+        let allowFinish = AsyncStream<Void>.makeStream()
+        let callCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let task1 = Task {
+            try await middleware.validBearer(
+                accountID: "acct-sf",
+                expectedLease: lease,
+                refreshHandler: { _, _ in
+                    callCount.withLock { $0 += 1 }
+                    refreshStarted.continuation.yield()
+                    for await _ in allowFinish.stream { break }
+                    return AccessGrant(token: "single-flight-token", expiresIn: 300, now: base)
+                }
+            )
+        }
+
+        for await _ in refreshStarted.stream { break }
+
+        // Re-registering the same lease while refresh is in flight must not orphan or duplicate it.
+        await middleware.registerLease(accountID: "acct-sf", lease: lease)
+
+        let task2 = Task {
+            try await middleware.validBearer(
+                accountID: "acct-sf",
+                expectedLease: lease,
+                refreshHandler: { _, _ in
+                    callCount.withLock { $0 += 1 }
+                    return AccessGrant(token: "duplicate-should-not-run", expiresIn: 300, now: base)
+                }
+            )
+        }
+
+        try await Task.sleep(for: .milliseconds(25))
+        allowFinish.continuation.yield()
+        allowFinish.continuation.finish()
+
+        #expect(try await task1.value == "single-flight-token")
+        #expect(try await task2.value == "single-flight-token")
+        #expect(callCount.withLock { $0 } == 1)
+    }
 }

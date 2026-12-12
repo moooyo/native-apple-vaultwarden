@@ -141,4 +141,20 @@ struct PasswordGeneratorTests {
         #expect(PasswordGenerator.strengthLevel(for: strongPassword) == .veryStrong)
         #expect(PasswordGenerator.strengthLevel(for: strongPassword).rawValue == 4)
     }
+
+    @Test("Overflowing minDigits + minSymbols throws invalidMinimumCount instead of trapping")
+    func overflowingMinimumCountsThrows() {
+        let options = PasswordOptions(
+            length: 16,
+            includeLowercase: true,
+            includeUppercase: true,
+            includeDigits: true,
+            includeSymbols: true,
+            minDigits: Int.max,
+            minSymbols: 1
+        )
+        #expect(throws: PasswordGeneratorError.invalidMinimumCount) {
+            _ = try PasswordGenerator.generate(options: options)
+        }
+    }
 }

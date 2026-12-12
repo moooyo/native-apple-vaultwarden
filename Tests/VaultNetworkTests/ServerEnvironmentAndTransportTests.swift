@@ -348,6 +348,20 @@ struct ServerEnvironmentAndTransportTests {
         }
         #expect(cached == nil)
     }
+
+    @Test("ServerEnvironment rejects percent-encoded dot-dot traversal and encodes non-ASCII path segments")
+    func serverEnvironmentRejectsEncodedDotDotAndEncodesUnicode() throws {
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/%2e%2e/admin")!)
+        }
+        #expect(throws: NetworkingError.invalidServerURL) {
+            _ = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/%2E%2E/admin")!)
+        }
+
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/caf%C3%A9")!)
+        let url = try env.apiURL(pathComponents: ["alive"])
+        #expect(url.absoluteString == "https://vault.example.com/caf%C3%A9/api/alive")
+    }
 }
 
 private final class DummyAuthChallengeSender: NSObject, URLAuthenticationChallengeSender {

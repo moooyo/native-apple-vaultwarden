@@ -250,10 +250,15 @@ public enum PasswordStrengthEvaluator {
             )
         }
 
-        // Core alphabetic word + trivial digit/symbol suffix/prefix (e.g. "Password123!", "Welcome2025!").
+        // Core alphabetic/leetspeak word + trivial digit/symbol suffix/prefix
+        // (e.g. "Password123!", "P@ssw0rd123!", "W3lc0me2025!").
+        // Strip digit/symbol affixes BEFORE leetspeak normalization as well so trailing
+        // digits/punctuation like "123!" or "2025!" do not turn into letters ("i2ei").
         let strippedRaw = stripAffixDigitsAndSymbols(lowered)
+        let strippedRawLeet = normalizeLeetspeak(strippedRaw)
         let strippedLeet = stripAffixDigitsAndSymbols(leetNormalized)
         if (!strippedRaw.isEmpty && commonPasswords.contains(strippedRaw) && length < 16)
+            || (!strippedRawLeet.isEmpty && commonPasswords.contains(strippedRawLeet) && length < 16)
             || (!strippedLeet.isEmpty && commonPasswords.contains(strippedLeet) && length < 16)
         {
             return PatternAnalysis(

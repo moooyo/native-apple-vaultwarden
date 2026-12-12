@@ -74,9 +74,15 @@ public actor AuthMiddleware {
 
     /// Registers a session lease for `accountID` without an initial access grant,
     /// allowing the next authenticated call to fetch a grant via the refresh handler.
+    ///
+    /// Idempotent when `accountID` already holds a matching lease so an active grant
+    /// or single-flight refresh is never clobbered or orphaned.
     public func registerLease(accountID: String, lease: AccountSessionLease) {
         guard lease.accountID == accountID else { return }
-        if let existing = grants[accountID], !existing.lease.matches(lease) {
+        if let existing = grants[accountID] {
+            if existing.lease.matches(lease) {
+                return
+            }
             existing.inFlightRefresh?.task.cancel()
         }
         grants[accountID] = AccountAuthState(lease: lease, grant: nil, inFlightRefresh: nil)
@@ -89,7 +95,7 @@ public actor AuthMiddleware {
         grant: AccessGrant
     ) {
         guard lease.accountID == accountID else { return }
-        if let existing = grants[accountID], !existing.lease.matches(lease) {
+        if let existing = grants[accountID] {
             existing.inFlightRefresh?.task.cancel()
         }
         grants[accountID] = AccountAuthState(

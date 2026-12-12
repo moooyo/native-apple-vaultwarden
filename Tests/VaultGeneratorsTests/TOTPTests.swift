@@ -168,5 +168,9 @@ struct TOTPTests {
         #expect(TOTP.secondsRemaining(for: standard, at: Date(timeIntervalSince1970: 30)) == 30)
         #expect(TOTP.secondsRemaining(for: standard, at: .distantPast) >= 1)
         #expect(TOTP.secondsRemaining(for: standard, at: .distantFuture) >= 1)
+
+        let maxPeriodConfig = TOTPConfiguration(secret: Self.sha1Secret, digits: 6, period: Int.max)
+        #expect(TOTP.secondsRemaining(for: maxPeriodConfig, at: Date(timeIntervalSince1970: -0.5)) == 1)
+        #expect(TOTP.secondsRemaining(for: maxPeriodConfig, at: Date(timeIntervalSince1970: 0)) == Int.max)
     }
 }

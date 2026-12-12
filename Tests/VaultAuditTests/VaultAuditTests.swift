@@ -257,6 +257,12 @@ struct VaultAuditTests {
         #expect(datePattern.isWeak)
         #expect(datePattern.reasons.contains(.commonPattern))
 
+        for leetAffixed in ["P@ssw0rd123!", "P@ssw0rd2025!", "W3lc0me2025!"] {
+            let result = PasswordStrengthEvaluator.evaluate(password: leetAffixed)
+            #expect(result.isWeak, "Expected \(leetAffixed) to be flagged as weak")
+            #expect(result.reasons.contains(.commonPattern))
+        }
+
         let strong = PasswordStrengthEvaluator.evaluate(
             password: "K9#vM2$pQ7!xL4@nR8",
             username: "jordan@example.org"

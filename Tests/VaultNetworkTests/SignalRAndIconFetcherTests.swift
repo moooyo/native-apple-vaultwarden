@@ -419,4 +419,30 @@ struct SignalRAndIconFetcherTests {
         let r2 = await waiter2.value
         #expect(r2 != nil)
     }
+
+    @Test("SignalR JSON parser survives case-colliding keys and MessagePack handles non-zero startIndex slices")
+    func signalRCaseCollisionAndMessagePackSlice() {
+        let collidingJSON = #"{"type":1,"Type":99,"target":"ReceiveMessage","arguments":[{"type":5,"Type":0,"payload":{"id":"a","ID":"b"}}]}"# + "\u{1E}"
+        let parsed = SignalRClient.parseFrames(collidingJSON)
+        #expect(parsed.count <= 1)
+
+        let payload = SignalRMessagePack.encode(.array([.uint(6)]))
+        var framed = Data([0xAA, 0xBB, 0xCC])
+        framed.append(UInt8(payload.count))
+        framed.append(payload)
+        var slice = framed.dropFirst(3)
+        #expect(slice.startIndex == 3)
+        let drained = SignalRMessagePack.drainFrames(from: &slice)
+        #expect(drained == [.array([.uint(6)])])
+        #expect(slice.isEmpty)
+    }
+
+    @Test("WebsiteIconFetcher rejects hexadecimal and shorthand IPv4 literals")
+    func iconFetcherRejectsHexAndShorthandIPv4() {
+        #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "http://127.0.0.0x1") == nil)
+        #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "http://10.0.0.0x1") == nil)
+        #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "http://0x7f000001") == nil)
+        #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "http://127.1") == nil)
+        #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "https://github.com") == "github.com")
+    }
 }

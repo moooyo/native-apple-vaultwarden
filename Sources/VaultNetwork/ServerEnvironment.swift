@@ -248,7 +248,7 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         // Normalize scheme to lowercase and trim trailing slashes on path.
         components.scheme = rawScheme
         var path = components.percentEncodedPath
-        if path.contains("..") {
+        if path.contains("..") || components.path.contains("..") {
             throw NetworkingError.invalidServerURL
         }
         while path.hasSuffix("/") {
@@ -320,11 +320,10 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         return url
     }
 
-    private static let pathSegmentAllowed: CharacterSet = {
-        var set = CharacterSet.alphanumerics
-        set.insert(charactersIn: "-._~")
-        return set
-    }()
+    /// Strictly RFC 3986 ASCII unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
+    private static let pathSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
 
     private static func encodePathSegment(_ segment: String) -> String {
         segment.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? segment
