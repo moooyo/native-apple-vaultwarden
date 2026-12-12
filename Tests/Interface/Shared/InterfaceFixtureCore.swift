@@ -391,7 +391,13 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return .authenticated(account)
     }
 
-    public func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {}
+    public func sendTwoFactorEmailCode(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String,
+        password: String
+    ) async throws {}
 
     public func requestPasswordHint(
         serverURL: String,

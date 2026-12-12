@@ -194,6 +194,9 @@ public struct SettingsScreen: View {
                     .formStyle(.grouped)
                 case .security:
                     Form {
+                        if let error = settingsModel.errorMessage {
+                            Section { ErrorBannerView(message: error) }
+                        }
                         securitySection(settingsModel: settingsModel)
                     }
                     .formStyle(.grouped)
@@ -438,10 +441,12 @@ public struct SettingsScreen: View {
                     get: { settingsModel.biometricEnabled },
                     set: { enabled in
                         Task {
-                            _ = try? await settingsModel.setBiometricEnabled(
+                            if (try? await settingsModel.setBiometricEnabled(
                                 enabled,
                                 accountID: account.id
-                            )
+                            )) != nil {
+                                await sessionModel.refreshAccounts()
+                            }
                         }
                     }
                 )

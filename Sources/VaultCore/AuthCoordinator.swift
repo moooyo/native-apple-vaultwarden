@@ -344,6 +344,8 @@ extension VaultContainer {
 
     public func sendTwoFactorEmailCode(
         serverURL: String,
+        identityURL: String? = nil,
+        apiURL: String? = nil,
         email: String,
         password: String
     ) async throws {
@@ -352,7 +354,11 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Email and master password are required.")
         }
 
-        let environment = try makeServerEnvironment(serverURL: serverURL)
+        let environment = try makeServerEnvironment(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL
+        )
         let client = apiClientFactory(environment, authMiddleware)
 
         let prelogin: PreloginResponse

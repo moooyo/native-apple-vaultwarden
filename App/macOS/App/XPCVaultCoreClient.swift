@@ -385,9 +385,21 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {
+    func sendTwoFactorEmailCode(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String,
+        password: String
+    ) async throws {
         _ = try await send(
-            .sendTwoFactorEmailCode(serverURL: serverURL, email: email, password: password)
+            .sendTwoFactorEmailCode(
+                serverURL: serverURL,
+                identityURL: identityURL,
+                apiURL: apiURL,
+                email: email,
+                password: password
+            )
         )
     }
 

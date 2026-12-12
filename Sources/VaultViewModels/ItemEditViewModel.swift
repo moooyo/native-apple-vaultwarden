@@ -124,6 +124,9 @@ public final class ItemEditViewModel {
     private let preservedCollectionIDs: [String]
     private let preservedEdit: Bool
     private let preservedViewPassword: Bool
+
+    /// Whether the active account has organization permission to view/reveal passwords and hidden secrets.
+    public var canViewPassword: Bool { preservedViewPassword }
     private let preservedUsesPerItemKey: Bool
     private let preservedPasskeys: [PlaintextPasskey]
     private let preservedPasswordRevisionDate: Date?
@@ -326,7 +329,7 @@ public final class ItemEditViewModel {
                 type: field.type,
                 name: trimmedFieldName.isEmpty ? nil : trimmedFieldName,
                 value: field.value.isEmpty ? nil : field.value,
-                linkedID: field.linkedID
+                linkedID: field.type == .linked ? field.linkedID : nil
             )
         }
 

@@ -24,7 +24,22 @@ public enum UsernameStrategy: String, Codable, Sendable, Equatable, Hashable, Ca
 @Observable
 public final class GeneratorViewModel {
     public var mode: GeneratorMode = .password
-    public var passwordOptions: PasswordOptions = PasswordOptions()
+    public var passwordOptions: PasswordOptions = PasswordOptions() {
+        didSet {
+            var clamped = passwordOptions
+            let length = max(0, clamped.length)
+            if clamped.includeDigits {
+                clamped.minDigits = min(max(0, clamped.minDigits), length)
+            }
+            if clamped.includeSymbols {
+                let usedByDigits = clamped.includeDigits ? clamped.minDigits : 0
+                clamped.minSymbols = min(max(0, clamped.minSymbols), max(0, length - usedByDigits))
+            }
+            if clamped != passwordOptions {
+                passwordOptions = clamped
+            }
+        }
+    }
     public var passphraseOptions: PassphraseOptions = PassphraseOptions()
 
     public var usernameStrategy: UsernameStrategy = .randomWord
@@ -166,6 +181,9 @@ public final class GeneratorViewModel {
                 return value
             }
         } catch {
+            generatedValue = ""
+            entropyBits = 0
+            strengthLevel = .veryWeak
             errorMessage = error.localizedDescription
             return ""
         }
@@ -235,7 +253,7 @@ public final class GeneratorViewModel {
         }
     }
 
-    /// Clears transient generated output and cached history (e.g. on vault lock).
+    /// Clears transient generated output, username inputs, and cached history (e.g. on vault lock/account switch).
     public func clear() {
         generatedValue = ""
         entropyBits = 0
@@ -243,6 +261,10 @@ public final class GeneratorViewModel {
         history = []
         isLoadingHistory = false
         errorMessage = nil
+        usernameBaseEmail = ""
+        usernameCatchAllDomain = ""
+        lastPlusTag = nil
+        lastCatchAllLocalPart = nil
     }
 
     // MARK: - Private Helpers

@@ -25,6 +25,7 @@ public final class TransferViewModel {
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
+    private var generation: UInt64 = 0
 
     public init(core: any VaultCoreServicing) {
         self.core = core
@@ -44,8 +45,13 @@ public final class TransferViewModel {
             throw error
         }
 
+        let opGeneration = generation
         isImporting = true
-        defer { isImporting = false }
+        defer {
+            if generation == opGeneration {
+                isImporting = false
+            }
+        }
 
         do {
             let result = try await core.importVault(
@@ -55,10 +61,14 @@ public final class TransferViewModel {
                 password: capturedPassword.isEmpty ? nil : capturedPassword,
                 destinationFolderID: destinationFolderID
             )
-            lastImportResult = result
+            if generation == opGeneration {
+                lastImportResult = result
+            }
             return result
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -84,8 +94,13 @@ public final class TransferViewModel {
             throw error
         }
 
+        let opGeneration = generation
         isExporting = true
-        defer { isExporting = false }
+        defer {
+            if generation == opGeneration {
+                isExporting = false
+            }
+        }
 
         do {
             let payload = try await core.exportVault(
@@ -94,10 +109,15 @@ public final class TransferViewModel {
                 format: selectedExportFormat,
                 exportPassword: capturedExportPassword.isEmpty ? nil : capturedExportPassword
             )
+            guard generation == opGeneration else {
+                throw VaultCoreError.locked
+            }
             lastExportPayload = payload
             return payload
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -108,9 +128,13 @@ public final class TransferViewModel {
     }
 
     public func clear() {
+        generation &+= 1
         importPassword = ""
         exportMasterPassword = ""
         exportEncryptionPassword = ""
+        destinationFolderID = nil
+        isImporting = false
+        isExporting = false
         lastImportResult = nil
         lastExportPayload = nil
         errorMessage = nil
@@ -124,12 +148,14 @@ public final class TransferViewModel {
 @Observable
 public final class AuditViewModel {
     public private(set) var report: VaultHealthReport?
+    public private(set) var auditedAccountID: String?
     public private(set) var lastUpgradeSummary: CipherKeyUpgradeSummary?
     public private(set) var isAnalyzing: Bool = false
     public private(set) var isUpgradingKeys: Bool = false
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
+    private var generation: UInt64 = 0
 
     public init(core: any VaultCoreServicing) {
         self.core = core
@@ -138,16 +164,27 @@ public final class AuditViewModel {
     /// Runs offline vault health diagnostics for `accountID`.
     @discardableResult
     public func runAudit(accountID: String) async -> VaultHealthReport? {
+        let opGeneration = generation
         isAnalyzing = true
         errorMessage = nil
-        defer { isAnalyzing = false }
+        defer {
+            if generation == opGeneration {
+                isAnalyzing = false
+            }
+        }
 
         do {
             let generated = try await core.healthReport(accountID: accountID)
+            guard generation == opGeneration else {
+                return nil
+            }
             report = generated
+            auditedAccountID = accountID
             return generated
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             return nil
         }
     }
@@ -155,25 +192,41 @@ public final class AuditViewModel {
     /// Upgrades legacy user-keyed ciphers to per-item keys and refreshes the health report.
     @discardableResult
     public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
+        let opGeneration = generation
         isUpgradingKeys = true
         errorMessage = nil
-        defer { isUpgradingKeys = false }
+        defer {
+            if generation == opGeneration {
+                isUpgradingKeys = false
+            }
+        }
 
         do {
             let summary = try await core.upgradeLegacyCipherKeys(accountID: accountID)
+            guard generation == opGeneration else {
+                return summary
+            }
             lastUpgradeSummary = summary
             if report != nil {
-                report = try? await core.healthReport(accountID: accountID)
+                let refreshed = try? await core.healthReport(accountID: accountID)
+                if generation == opGeneration {
+                    report = refreshed
+                    auditedAccountID = refreshed == nil ? nil : accountID
+                }
             }
             return summary
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     public func clear() {
+        generation &+= 1
         report = nil
+        auditedAccountID = nil
         lastUpgradeSummary = nil
         isAnalyzing = false
         isUpgradingKeys = false
@@ -205,6 +258,7 @@ public final class SyncStatusViewModel {
     }
 
     private let core: any VaultCoreServicing
+    private var generation: UInt64 = 0
 
     public init(core: any VaultCoreServicing) {
         self.core = core
@@ -213,18 +267,28 @@ public final class SyncStatusViewModel {
     /// Triggers a vault sync (incremental by default, or full when `forceFullSync` is `true`).
     @discardableResult
     public func sync(accountID: String, forceFullSync: Bool = false) async throws -> SyncOutcome {
+        let opGeneration = generation
         isSyncing = true
         errorMessage = nil
-        defer { isSyncing = false }
+        defer {
+            if generation == opGeneration {
+                isSyncing = false
+            }
+        }
 
         do {
             let outcome = try await core.sync(accountID: accountID, forceFullSync: forceFullSync)
+            guard generation == opGeneration else {
+                return outcome
+            }
             lastOutcome = outcome
             lastSyncedAt = Date()
             await loadOutbox(accountID: accountID)
             return outcome
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -238,10 +302,16 @@ public final class SyncStatusViewModel {
 
     /// Loads pending and conflicted outbox rows for `accountID`.
     public func loadOutbox(accountID: String) async {
+        let opGeneration = generation
         do {
-            pendingOutbox = try await core.pendingOutbox(accountID: accountID)
+            let rows = try await core.pendingOutbox(accountID: accountID)
+            if generation == opGeneration {
+                pendingOutbox = rows
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -251,9 +321,14 @@ public final class SyncStatusViewModel {
         outboxID: Int64,
         action: OutboxResolutionAction
     ) async throws {
+        let opGeneration = generation
         isResolvingOutbox = true
         errorMessage = nil
-        defer { isResolvingOutbox = false }
+        defer {
+            if generation == opGeneration {
+                isResolvingOutbox = false
+            }
+        }
 
         do {
             try await core.resolveOutboxIssue(
@@ -261,9 +336,14 @@ public final class SyncStatusViewModel {
                 outboxID: outboxID,
                 action: action
             )
-            pendingOutbox = try await core.pendingOutbox(accountID: accountID)
+            let rows = try await core.pendingOutbox(accountID: accountID)
+            if generation == opGeneration {
+                pendingOutbox = rows
+            }
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -271,21 +351,31 @@ public final class SyncStatusViewModel {
     /// Drains any pending AutoFill passkey registration handoffs into the vault.
     @discardableResult
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int {
+        let opGeneration = generation
         isDrainingPasskeys = true
         errorMessage = nil
-        defer { isDrainingPasskeys = false }
+        defer {
+            if generation == opGeneration {
+                isDrainingPasskeys = false
+            }
+        }
 
         do {
             let count = try await core.drainPasskeyHandoffs(accountID: accountID)
-            lastDrainedPasskeyCount = count
+            if generation == opGeneration {
+                lastDrainedPasskeyCount = count
+            }
             return count
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     public func clear() {
+        generation &+= 1
         isSyncing = false
         lastOutcome = nil
         lastSyncedAt = nil
@@ -368,6 +458,14 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != autoLockPolicy {
                 persistAutoLockPolicy()
+                if timeoutDuration(for: autoLockPolicy) == nil {
+                    timeoutDeadlines.removeAll()
+                } else {
+                    let now = ContinuousClock().now
+                    for accountID in Array(timeoutDeadlines.keys) {
+                        recordActivity(for: accountID, at: now)
+                    }
+                }
                 onAutoLockPolicyChanged?(autoLockPolicy)
             }
         }
@@ -673,7 +771,7 @@ public final class SettingsViewModel {
         for accountID: String,
         at now: ContinuousClock.Instant = ContinuousClock().now
     ) -> Bool {
-        guard let deadline = timeoutDeadlines[accountID] else {
+        guard timeoutDuration() != nil, let deadline = timeoutDeadlines[accountID] else {
             return false
         }
         return now >= deadline

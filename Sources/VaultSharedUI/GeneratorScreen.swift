@@ -164,6 +164,7 @@ public struct GeneratorScreen: View {
         .onChange(of: viewModel.usernameCatchAllDomain) { _, _ in
             viewModel.refreshUsernamePreservingRandomPart()
         }
+        #if os(macOS)
         .alert(
             Text("Clear Generator History?", bundle: .module),
             isPresented: $showClearHistoryConfirmation
@@ -182,6 +183,7 @@ public struct GeneratorScreen: View {
         } message: {
             Text("This removes all saved generated values stored locally on this device.", bundle: .module)
         }
+        #endif
     }
 
     private func generatorMainScroll(
@@ -416,18 +418,24 @@ public struct GeneratorScreen: View {
             }
 
             if viewModel.passwordOptions.includeDigits {
+                let effectiveMinSymbols = viewModel.passwordOptions.includeSymbols
+                    ? viewModel.passwordOptions.minSymbols
+                    : 0
                 Stepper(
                     value: $viewModel.passwordOptions.minDigits,
-                    in: 0...max(0, viewModel.passwordOptions.length - viewModel.passwordOptions.minSymbols)
+                    in: 0...max(0, viewModel.passwordOptions.length - effectiveMinSymbols)
                 ) {
                     Text("Minimum Numbers: \(viewModel.passwordOptions.minDigits)", bundle: .module)
                 }
             }
 
             if viewModel.passwordOptions.includeSymbols {
+                let effectiveMinDigits = viewModel.passwordOptions.includeDigits
+                    ? viewModel.passwordOptions.minDigits
+                    : 0
                 Stepper(
                     value: $viewModel.passwordOptions.minSymbols,
-                    in: 0...max(0, viewModel.passwordOptions.length - viewModel.passwordOptions.minDigits)
+                    in: 0...max(0, viewModel.passwordOptions.length - effectiveMinDigits)
                 ) {
                     Text("Minimum Symbols: \(viewModel.passwordOptions.minSymbols)", bundle: .module)
                 }
@@ -680,6 +688,24 @@ public struct GeneratorScreen: View {
                         Text("Done", bundle: .module)
                     }
                 }
+            }
+            .alert(
+                Text("Clear Generator History?", bundle: .module),
+                isPresented: $showClearHistoryConfirmation
+            ) {
+                Button(role: .cancel) {
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+                Button(role: .destructive) {
+                    Task {
+                        await viewModel.clearHistory(accountID: accountID)
+                    }
+                } label: {
+                    Text("Clear History", bundle: .module)
+                }
+            } message: {
+                Text("This removes all saved generated values stored locally on this device.", bundle: .module)
             }
         }
     }

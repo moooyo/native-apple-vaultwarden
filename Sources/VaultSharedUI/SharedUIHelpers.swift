@@ -529,12 +529,17 @@ extension KdfType {
 // MARK: - Reusable Internal Views
 
 /// Inline error callout with optional retry action.
-struct ErrorBannerView: View {
+public struct ErrorBannerView: View {
     @Environment(\.locale) private var locale
-    let message: String
-    var onRetry: (() -> Void)? = nil
+    public let message: String
+    public var onRetry: (() -> Void)?
 
-    var body: some View {
+    public init(message: String, onRetry: (() -> Void)? = nil) {
+        self.message = message
+        self.onRetry = onRetry
+    }
+
+    public var body: some View {
         let localizedMessage = VaultSharedStrings.localized(message, locale: locale)
 
         HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {

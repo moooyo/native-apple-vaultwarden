@@ -251,6 +251,18 @@ extension VaultContainer {
         field: SecretFieldKind
     ) async throws -> String {
         let detail = try await cipherDetail(accountID: accountID, cipherID: cipherID)
+        if !detail.viewPassword {
+            switch field {
+            case .password, .totp, .cardCode:
+                throw VaultCoreError.invalidInput("Password viewing is restricted by organization permissions.")
+            case .customField(let name):
+                if detail.fields.first(where: { $0.name == name })?.type == .hidden {
+                    throw VaultCoreError.invalidInput("Hidden field viewing is restricted by organization permissions.")
+                }
+            case .notes, .cardNumber, .sshPrivateKey:
+                break
+            }
+        }
         let value: String? = switch field {
         case .password:
             detail.login?.password

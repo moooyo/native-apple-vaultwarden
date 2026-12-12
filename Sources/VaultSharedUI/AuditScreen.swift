@@ -104,7 +104,7 @@ public struct AuditScreen: View {
             }
         }
         .task(id: accountID) {
-            if viewModel.report == nil {
+            if viewModel.report == nil || viewModel.auditedAccountID != accountID {
                 await viewModel.runAudit(accountID: accountID)
             }
         }

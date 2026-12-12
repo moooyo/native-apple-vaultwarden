@@ -93,7 +93,7 @@ actor MockVaultCoreService: VaultCoreServicing {
     // MARK: - Call Recording & Hooks
 
     var signInRequests: [LoginRequest] = []
-    var emailCodeRequests: [(serverURL: String, email: String, password: String)] = []
+    var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
     var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
     var createdCiphers: [PlaintextCipher] = []
@@ -282,8 +282,14 @@ actor MockVaultCoreService: VaultCoreServicing {
         return .authenticated(account)
     }
 
-    func sendTwoFactorEmailCode(serverURL: String, email: String, password: String) async throws {
-        emailCodeRequests.append((serverURL: serverURL, email: email, password: password))
+    func sendTwoFactorEmailCode(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String,
+        password: String
+    ) async throws {
+        emailCodeRequests.append((serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, email: email, password: password))
         if let emailCodeError {
             throw emailCodeError
         }

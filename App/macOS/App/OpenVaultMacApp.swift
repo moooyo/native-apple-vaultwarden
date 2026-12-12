@@ -2172,7 +2172,9 @@ private struct MacSettingsSceneView: View {
                         get: { settings.biometricEnabled },
                         set: { enabled in
                             Task {
-                                _ = try? await settings.setBiometricEnabled(enabled, accountID: account.id)
+                                if (try? await settings.setBiometricEnabled(enabled, accountID: account.id)) != nil {
+                                    await appState.sessionModel.refreshAccounts()
+                                }
                             }
                         }
                     )

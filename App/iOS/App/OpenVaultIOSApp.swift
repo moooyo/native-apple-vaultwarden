@@ -253,8 +253,11 @@ private struct IOSRootView: View {
 
             IOSPrivacyShield(isVisible: showPrivacyShield)
         }
+        .background(
+            IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield)
+                .allowsHitTesting(false)
+        )
         .environment(\.platformBridge, platformBridge)
-        .iosDocumentCoordinator(platformBridge)
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             root.updateScenePhase(newPhase, for: sceneID)
         }
@@ -266,7 +269,7 @@ private struct IOSRootView: View {
 
     @ViewBuilder
     private var content: some View {
-        if let error = root.bootstrapError, root.container == nil {
+        if let error = root.bootstrapError {
             IOSBootstrapErrorView(message: error) {
                 Task {
                     await root.retryBootstrap()
@@ -2069,8 +2072,12 @@ private struct IOSVaultTab: View {
         if folder.itemCount == 0 {
             // Empty folders delete immediately without confirmation (§5.7, §9.2)
             Task {
-                try? await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
-                showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
+                do {
+                    try await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
+                    showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
+                } catch {
+                    showResultToast(error.localizedDescription)
+                }
             }
         } else {
             deletingFolder = folder
@@ -2688,6 +2695,12 @@ private struct IOSHiddenItemsView: View {
 
     var body: some View {
         List {
+            if let error = viewModel.errorMessage ?? archivedViewModel.errorMessage {
+                Section {
+                    ErrorBannerView(message: error)
+                }
+            }
+
             if includeArchivedSection {
                 Section("Trash") {
                     if viewModel.isLoading && viewModel.summaries.isEmpty {
@@ -2773,12 +2786,16 @@ private struct IOSHiddenItemsView: View {
                         trashHapticTrigger &+= 1
                         dismiss()
                         Task {
-                            try? await archiveTargetModel.trashCipher(accountID: accountID, cipherID: cipherID)
-                            if let targetName {
-                                showToast(IOSLocalized.text("Moved \"\(targetName)\" to Trash", locale: locale))
+                            do {
+                                try await archiveTargetModel.trashCipher(accountID: accountID, cipherID: cipherID)
+                                if let targetName {
+                                    showToast(IOSLocalized.text("Moved \"\(targetName)\" to Trash", locale: locale))
+                                }
+                                await reloadHiddenLists()
+                                onMutated()
+                            } catch {
+                                showToast(error.localizedDescription)
                             }
-                            await reloadHiddenLists()
-                            onMutated()
                         }
                     },
                     onArchive: {
@@ -2786,12 +2803,16 @@ private struct IOSHiddenItemsView: View {
                         dismiss()
                         Task {
                             if !isTrashedItem {
-                                try? await archiveTargetModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
-                                if let targetName {
-                                    showToast(IOSLocalized.text("Unarchived \"\(targetName)\"", locale: locale))
+                                do {
+                                    try await archiveTargetModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+                                    if let targetName {
+                                        showToast(IOSLocalized.text("Unarchived \"\(targetName)\"", locale: locale))
+                                    }
+                                    await reloadHiddenLists()
+                                    onMutated()
+                                } catch {
+                                    showToast(error.localizedDescription)
                                 }
-                                await reloadHiddenLists()
-                                onMutated()
                             }
                         }
                     },
@@ -2805,10 +2826,14 @@ private struct IOSHiddenItemsView: View {
                         dismiss()
                         Task {
                             let restored = viewModel.summaries.first(where: { $0.id == cipherID })
-                            try? await viewModel.restoreCipher(accountID: accountID, cipherID: cipherID)
-                            showToast(restoreMessage(for: restored))
-                            await reloadHiddenLists()
-                            onMutated()
+                            do {
+                                try await viewModel.restoreCipher(accountID: accountID, cipherID: cipherID)
+                                showToast(restoreMessage(for: restored))
+                                await reloadHiddenLists()
+                                onMutated()
+                            } catch {
+                                showToast(error.localizedDescription)
+                            }
                         }
                     } : nil,
                     onDeletePermanently: isTrashedItem ? {
@@ -2845,10 +2870,14 @@ private struct IOSHiddenItemsView: View {
                 pendingDeleteCipher = nil
                 detailDismissSignal &+= 1
                 Task {
-                    try? await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
-                    showToast(IOSLocalized.text("Deleted permanently", locale: locale))
-                    await reloadHiddenLists()
-                    onMutated()
+                    do {
+                        try await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
+                        showToast(IOSLocalized.text("Deleted permanently", locale: locale))
+                        await reloadHiddenLists()
+                        onMutated()
+                    } catch {
+                        showToast(error.localizedDescription)
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {
@@ -2860,10 +2889,14 @@ private struct IOSHiddenItemsView: View {
         .alert("Empty Trash?", isPresented: $isConfirmingEmptyTrash) {
             Button("Empty Trash", role: .destructive) {
                 Task {
-                    _ = try? await viewModel.emptyTrash(accountID: accountID)
-                    showToast(IOSLocalized.text("Trash emptied", locale: locale))
-                    await reloadHiddenLists()
-                    onMutated()
+                    do {
+                        _ = try await viewModel.emptyTrash(accountID: accountID)
+                        showToast(IOSLocalized.text("Trash emptied", locale: locale))
+                        await reloadHiddenLists()
+                        onMutated()
+                    } catch {
+                        showToast(error.localizedDescription)
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -2907,15 +2940,19 @@ private struct IOSHiddenItemsView: View {
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task {
-                    if isTrashed {
-                        try? await model.restoreCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(restoreMessage(for: summary))
-                    } else {
-                        try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
+                    do {
+                        if isTrashed {
+                            try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(restoreMessage(for: summary))
+                        } else {
+                            try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
+                        }
+                        await reloadHiddenLists()
+                        onMutated()
+                    } catch {
+                        showToast(error.localizedDescription)
                     }
-                    await reloadHiddenLists()
-                    onMutated()
                 }
             } label: {
                 Label(
@@ -2937,10 +2974,14 @@ private struct IOSHiddenItemsView: View {
                 Button(role: .destructive) {
                     trashHapticTrigger &+= 1
                     Task {
-                        try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
-                        await reloadHiddenLists()
-                        onMutated()
+                        do {
+                            try await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
+                            await reloadHiddenLists()
+                            onMutated()
+                        } catch {
+                            showToast(error.localizedDescription)
+                        }
                     }
                 } label: {
                     Label("Trash", systemImage: "trash")
@@ -2950,15 +2991,19 @@ private struct IOSHiddenItemsView: View {
         .contextMenu {
             Button {
                 Task {
-                    if isTrashed {
-                        try? await model.restoreCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(restoreMessage(for: summary))
-                    } else {
-                        try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
+                    do {
+                        if isTrashed {
+                            try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(restoreMessage(for: summary))
+                        } else {
+                            try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
+                        }
+                        await reloadHiddenLists()
+                        onMutated()
+                    } catch {
+                        showToast(error.localizedDescription)
                     }
-                    await reloadHiddenLists()
-                    onMutated()
                 }
             } label: {
                 Label(
@@ -2978,10 +3023,14 @@ private struct IOSHiddenItemsView: View {
                 Button(role: .destructive) {
                     trashHapticTrigger &+= 1
                     Task {
-                        try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
-                        showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
-                        await reloadHiddenLists()
-                        onMutated()
+                        do {
+                            try await model.trashCipher(accountID: accountID, cipherID: summary.id)
+                            showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
+                            await reloadHiddenLists()
+                            onMutated()
+                        } catch {
+                            showToast(error.localizedDescription)
+                        }
                     }
                 } label: {
                     Label("Move to Trash", systemImage: "trash")

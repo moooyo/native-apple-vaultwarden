@@ -217,7 +217,9 @@ struct LoginViewModelTests {
         // Authenticator is prioritized over email when both exist.
         #expect(vm.twoFactorProvider == .authenticator)
 
-        // Switch to email provider and request email verification code.
+        // Switch to email provider and request email verification code with custom endpoints.
+        vm.identityURL = "https://id.custom.example"
+        vm.apiURL = "https://api.custom.example"
         vm.twoFactorProvider = .email
         await vm.requestEmailCode()
         #expect(vm.password == "")
@@ -225,6 +227,8 @@ struct LoginViewModelTests {
         let emailRequests = await mock.emailCodeRequests
         #expect(emailRequests.count == 1)
         #expect(emailRequests[0].email == "alice@example.com")
+        #expect(emailRequests[0].identityURL == "https://id.custom.example")
+        #expect(emailRequests[0].apiURL == "https://api.custom.example")
 
         // Submit valid 2FA code with rememberTwoFactor enabled.
         vm.twoFactorCode = "123456"

@@ -12,6 +12,7 @@ public struct ItemEditSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.locale) private var locale
+    @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -145,6 +146,12 @@ public struct ItemEditSheet: View {
                     Task { @MainActor in
                         isNameFieldFocused = true
                     }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase != .active {
+                    showLoginPassword = false
+                    showCardCode = false
                 }
             }
             .onChange(of: viewModel.type) { _, newType in
@@ -317,7 +324,7 @@ public struct ItemEditSheet: View {
 
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Group {
-                    if showLoginPassword {
+                    if showLoginPassword && viewModel.canViewPassword {
                         TextField(
                             text: $viewModel.loginPassword,
                             prompt: Text("Password", bundle: .module)
@@ -335,6 +342,7 @@ public struct ItemEditSheet: View {
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
                 .autocorrectionDisabled()
+                .disabled(!viewModel.canViewPassword)
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
@@ -344,41 +352,43 @@ public struct ItemEditSheet: View {
                     }
                 }
 
-                Button {
-                    showLoginPassword.toggle()
-                } label: {
-                    Image(systemName: showLoginPassword ? "eye.slash" : "eye")
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .foregroundStyle(.secondary)
-                        #if !os(macOS)
-                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                        #endif
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    showLoginPassword
-                        ? Text("Hide password", bundle: .module)
-                        : Text("Show password", bundle: .module)
-                )
-
-                Button {
-                    if let generated = try? PasswordGenerator.generate() {
-                        viewModel.loginPassword = generated
-                        VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
+                if viewModel.canViewPassword {
+                    Button {
+                        showLoginPassword.toggle()
+                    } label: {
+                        Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .foregroundStyle(.secondary)
+                            #if !os(macOS)
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            #endif
                     }
-                } label: {
-                    Image(systemName: "wand.and.stars")
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .foregroundStyle(Color.accentColor)
-                        #if !os(macOS)
-                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                        #endif
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        showLoginPassword
+                            ? Text("Hide password", bundle: .module)
+                            : Text("Show password", bundle: .module)
+                    )
+
+                    Button {
+                        if let generated = try? PasswordGenerator.generate() {
+                            viewModel.loginPassword = generated
+                            VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
+                        }
+                    } label: {
+                        Image(systemName: "wand.and.stars")
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .foregroundStyle(Color.accentColor)
+                            #if !os(macOS)
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Generate password", bundle: .module))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Generate password", bundle: .module))
             }
 
-            if !viewModel.loginPassword.isEmpty {
+            if !viewModel.loginPassword.isEmpty && viewModel.canViewPassword {
                 let bits = PasswordGenerator.entropyBits(for: viewModel.loginPassword)
                 let level = PasswordGenerator.strengthLevel(forEntropyBits: bits)
                 let style = PasswordStrengthStyle(score: level.rawValue)
@@ -536,7 +546,7 @@ public struct ItemEditSheet: View {
 
             HStack {
                 Group {
-                    if showCardCode {
+                    if showCardCode && viewModel.canViewPassword {
                         TextField(
                             text: $viewModel.cardCode,
                             prompt: Text("CVV", bundle: .module)
@@ -553,23 +563,26 @@ public struct ItemEditSheet: View {
                     }
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
+                .disabled(!viewModel.canViewPassword)
 
-                Button {
-                    showCardCode.toggle()
-                } label: {
-                    Image(systemName: showCardCode ? "eye.slash" : "eye")
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .foregroundStyle(.secondary)
-                        #if !os(macOS)
-                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
-                        #endif
+                if viewModel.canViewPassword {
+                    Button {
+                        showCardCode.toggle()
+                    } label: {
+                        Image(systemName: showCardCode ? "eye.slash" : "eye")
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .foregroundStyle(.secondary)
+                            #if !os(macOS)
+                            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                            #endif
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        showCardCode
+                            ? Text("Hide secret", bundle: .module)
+                            : Text("Reveal secret", bundle: .module)
+                    )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    showCardCode
-                        ? Text("Hide secret", bundle: .module)
-                        : Text("Reveal secret", bundle: .module)
-                )
             }
         } header: {
             Text("Card Details", bundle: .module)
@@ -758,8 +771,11 @@ public struct ItemEditSheet: View {
                             Text("Field Name", bundle: .module)
                         }
 
+                        let availableTypes: [FieldType] = field.type == .linked
+                            ? [.text, .hidden, .boolean, .linked]
+                            : [.text, .hidden, .boolean]
                         Picker(selection: $field.type) {
-                            ForEach([FieldType.text, .hidden, .boolean], id: \.self) { kind in
+                            ForEach(availableTypes, id: \.self) { kind in
                                 kind.labelText.tag(kind)
                             }
                         } label: {

@@ -1,11 +1,36 @@
 import SwiftUI
+import UIKit
 import VaultDesignSystem
 
-/// Opaque full-screen privacy shield covering the UI whenever the scene is inactive,
-/// backgrounded, or awaiting foreground SQLCipher reopen and monotonic auto-lock evaluation.
+/// Shared visual content rendered by both the fallback in-tree `IOSPrivacyShield`
+/// and the top-level `UIWindow` privacy overlay.
+private struct IOSPrivacyShieldContent: View {
+    var body: some View {
+        ZStack {
+            VaultTokens.Colors.groupedBackground
+                .ignoresSafeArea()
+
+            VStack(spacing: VaultTokens.Spacing.md) {
+                OpenVaultMark(size: 76)
+
+                Text("OpenVault")
+                    .font(VaultTokens.Typography.title)
+                    .foregroundStyle(.primary)
+            }
+            .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .allowsHitTesting(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Opaque full-screen privacy shield covering the root SwiftUI tree whenever the scene
+/// is inactive, backgrounded, or awaiting foreground SQLCipher reopen and auto-lock evaluation.
 ///
-/// Appears instantaneously (zero animation delay) so the OS app-switcher snapshot never
-/// captures unredacted vault content, and fades smoothly when dismissed.
+/// Paired with `IOSWindowPrivacyShieldOverlay` so presented `.sheet` and `.popover` modals
+/// are also covered in OS app-switcher snapshots.
 struct IOSPrivacyShield: View {
     let isVisible: Bool
 
@@ -14,24 +39,8 @@ struct IOSPrivacyShield: View {
     var body: some View {
         Group {
             if isVisible {
-                ZStack {
-                    VaultTokens.Colors.groupedBackground
-                        .ignoresSafeArea()
-
-                    VStack(spacing: VaultTokens.Spacing.md) {
-                        OpenVaultMark(size: 76)
-
-                        Text("OpenVault")
-                            .font(VaultTokens.Typography.title)
-                            .foregroundStyle(.primary)
-                    }
-                    .accessibilityHidden(true)
-                }
-                .contentShape(Rectangle())
-                .allowsHitTesting(true)
-                .accessibilityElement(children: .ignore)
-                .accessibilityHidden(true)
-                .transition(.opacity)
+                IOSPrivacyShieldContent()
+                    .transition(.opacity)
             }
         }
         .transaction { transaction in
@@ -39,6 +48,118 @@ struct IOSPrivacyShield: View {
                 transaction.animation = nil
             } else {
                 transaction.animation = VaultMotion.standard(reduceMotion: reduceMotion)
+            }
+        }
+    }
+}
+
+/// Dedicated high-`windowLevel` `UIWindow` overlay attached to the hosting `UIWindowScene`
+/// so modal `.sheet` and `.popover` controllers (such as `ItemEditSheet` or Generator History)
+/// are completely covered during `.inactive`/`.background` transitions and app-switcher snapshots.
+struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {
+    let isVisible: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    final class Coordinator {
+        var shieldWindow: UIWindow?
+        var currentScene: UIWindowScene?
+        var isCurrentlyVisible: Bool = false
+
+        @MainActor
+        func update(for hostView: UIView, isVisible: Bool, reduceMotion: Bool) {
+            guard let scene = hostView.window?.windowScene else {
+                return
+            }
+
+            if currentScene !== scene {
+                tearDown()
+                currentScene = scene
+            }
+
+            if isVisible {
+                let window: UIWindow
+                if let existing = shieldWindow {
+                    window = existing
+                } else {
+                    let created = UIWindow(windowScene: scene)
+                    created.windowLevel = .alert + 1
+                    created.backgroundColor = .clear
+                    let controller = UIHostingController(rootView: IOSPrivacyShieldContent())
+                    controller.view.backgroundColor = .clear
+                    created.rootViewController = controller
+                    shieldWindow = created
+                    window = created
+                }
+                window.layer.removeAllAnimations()
+                window.alpha = 1
+                window.isHidden = false
+                isCurrentlyVisible = true
+            } else if let window = shieldWindow, isCurrentlyVisible {
+                isCurrentlyVisible = false
+                if reduceMotion {
+                    window.isHidden = true
+                    window.alpha = 0
+                } else {
+                    UIView.animate(
+                        withDuration: 0.18,
+                        delay: 0,
+                        options: [.beginFromCurrentState, .curveEaseOut],
+                        animations: {
+                            window.alpha = 0
+                        },
+                        completion: { [weak self, weak window] _ in
+                            guard let self, let window, !self.isCurrentlyVisible else { return }
+                            window.isHidden = true
+                        }
+                    )
+                }
+            }
+        }
+
+        @MainActor
+        func tearDown() {
+            shieldWindow?.isHidden = true
+            shieldWindow?.rootViewController = nil
+            shieldWindow = nil
+            currentScene = nil
+            isCurrentlyVisible = false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> ShieldAnchorView {
+        let view = ShieldAnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowAttached = { [weak coordinator = context.coordinator] hostView in
+            coordinator?.update(for: hostView, isVisible: isVisible, reduceMotion: reduceMotion)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ShieldAnchorView, context: Context) {
+        uiView.onWindowAttached = { [weak coordinator = context.coordinator] hostView in
+            coordinator?.update(for: hostView, isVisible: isVisible, reduceMotion: reduceMotion)
+        }
+        context.coordinator.update(for: uiView, isVisible: isVisible, reduceMotion: reduceMotion)
+    }
+
+    static func dismantleUIView(_ uiView: ShieldAnchorView, coordinator: Coordinator) {
+        uiView.onWindowAttached = nil
+        coordinator.tearDown()
+    }
+
+    final class ShieldAnchorView: UIView {
+        var onWindowAttached: ((UIView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onWindowAttached?(self)
             }
         }
     }

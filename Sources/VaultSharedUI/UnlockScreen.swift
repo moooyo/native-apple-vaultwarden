@@ -142,8 +142,7 @@ public struct UnlockScreen: View {
         }
         .onChange(of: isBiometricAutoTriggerPaused) { _, paused in
             #if !os(macOS)
-            if !paused && scenePhase == .active && !viewModel.showPasswordInput && !viewModel.didUnlock {
-                viewModel.resetBiometricRetries()
+            if !paused && scenePhase == .active && !hasAttemptedAutoBiometrics && !viewModel.showPasswordInput && !viewModel.didUnlock {
                 startBiometricEvaluation(automatic: true)
             }
             #endif

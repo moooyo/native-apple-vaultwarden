@@ -65,7 +65,13 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
 
     // Auth & Unlock
     case signIn(request: LoginRequest)
-    case sendTwoFactorEmailCode(serverURL: String, email: String, password: String)
+    case sendTwoFactorEmailCode(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String,
+        password: String
+    )
     case requestPasswordHint(serverURL: String, identityURL: String?, apiURL: String?, email: String)
     case unlockWithMasterPassword(accountID: String, password: String)
     case unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?)
@@ -391,9 +397,11 @@ public enum XPCRequestDispatcher {
                 return .account(try await service.switchActiveAccount(accountID: accountID))
             case .signIn(let loginRequest):
                 return .loginOutcome(try await service.signIn(loginRequest))
-            case .sendTwoFactorEmailCode(let serverURL, let email, let password):
+            case .sendTwoFactorEmailCode(let serverURL, let identityURL, let apiURL, let email, let password):
                 try await service.sendTwoFactorEmailCode(
                     serverURL: serverURL,
+                    identityURL: identityURL,
+                    apiURL: apiURL,
                     email: email,
                     password: password
                 )

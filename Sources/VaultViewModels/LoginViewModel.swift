@@ -196,6 +196,8 @@ public final class LoginViewModel {
         guard !isRequestingEmailCode else { return }
 
         let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveIdentity = resolvedIdentityURL()
+        let effectiveAPI = resolvedAPIURL()
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectivePassword = !password.isEmpty ? password : (pendingTwoFactorPassword ?? "")
 
@@ -215,6 +217,8 @@ public final class LoginViewModel {
         do {
             try await core.sendTwoFactorEmailCode(
                 serverURL: trimmedServer,
+                identityURL: effectiveIdentity,
+                apiURL: effectiveAPI,
                 email: trimmedEmail,
                 password: effectivePassword
             )

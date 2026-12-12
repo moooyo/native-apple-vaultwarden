@@ -533,4 +533,99 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(calls[0].accountID == "acct-1")
         #expect(calls[0].forceFullSync == true)
     }
+
+    @Test("Transfer, Audit, Generator, Settings, and ItemEdit enforce clear fencing, timeout recomputation, option clamping, and linkedID hygiene")
+    func batch3ViewModelHardening() async throws {
+        // 1. TransferViewModel clear() fences in-flight export and clears destinationFolderID
+        let mock = MockVaultCoreService()
+        let gate = AsyncGate()
+        await mock.setExportHandler { _, _, _ in
+            await gate.enterAndWaitForRelease()
+            return TransferExportPayload(
+                data: Data("plaintext-secret".utf8),
+                suggestedFileExtension: "json",
+                isEncrypted: false,
+                excludedAttachmentsCount: 0,
+                excludedTrashCount: 0
+            )
+        }
+        let transferVM = TransferViewModel(core: mock)
+        transferVM.destinationFolderID = "folder-acct-a"
+        transferVM.exportMasterPassword = "MasterPassword123!"
+        let exportTask = Task { try await transferVM.exportVault(accountID: "acct-a") }
+        await gate.waitUntilStarted()
+        transferVM.clear()
+        #expect(transferVM.destinationFolderID == nil)
+        await gate.release()
+        _ = try? await exportTask.value
+        #expect(transferVM.lastExportPayload == nil)
+
+        // 2. AuditViewModel records auditedAccountID and clears it on clear()
+        let auditVM = AuditViewModel(core: mock)
+        _ = await auditVM.runAudit(accountID: "acct-a")
+        #expect(auditVM.auditedAccountID == "acct-a")
+        auditVM.clear()
+        #expect(auditVM.report == nil)
+        #expect(auditVM.auditedAccountID == nil)
+
+        // 3. SettingsViewModel changing autoLockPolicy clears stale deadlines
+        let defaults = UserDefaults(suiteName: "SettingsPolicyChange-\(UUID().uuidString)")!
+        let settingsVM = SettingsViewModel(core: mock, defaults: defaults)
+        let t0 = ContinuousClock.now
+        settingsVM.autoLockPolicy = .minutes(1)
+        settingsVM.recordActivity(for: "acct-1", at: t0)
+        #expect(settingsVM.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == true)
+        settingsVM.autoLockPolicy = .never
+        #expect(settingsVM.timeoutDeadline(for: "acct-1") == nil)
+        #expect(settingsVM.isSessionExpired(for: "acct-1", at: t0.advanced(by: .seconds(120))) == false)
+
+        // 4. GeneratorViewModel clamps minDigits/minSymbols on length shrink, clears stale output on error, and wipes username state on clear()
+        let genVM = GeneratorViewModel(core: mock)
+        genVM.passwordOptions = PasswordOptions(
+            length: 16,
+            includeLowercase: true,
+            includeUppercase: true,
+            includeDigits: true,
+            includeSymbols: true,
+            minDigits: 8,
+            minSymbols: 4
+        )
+        genVM.passwordOptions.length = 6
+        #expect(genVM.passwordOptions.minDigits + genVM.passwordOptions.minSymbols <= 6)
+        #expect(!genVM.generate().isEmpty)
+
+        genVM.passwordOptions = PasswordOptions(
+            length: 12,
+            includeLowercase: false,
+            includeUppercase: false,
+            includeDigits: false,
+            includeSymbols: false
+        )
+        #expect(genVM.generate().isEmpty)
+        #expect(genVM.generatedValue.isEmpty)
+        #expect(genVM.errorMessage != nil)
+
+        genVM.usernameBaseEmail = "alice@example.com"
+        genVM.usernameCatchAllDomain = "example.com"
+        genVM.clear()
+        #expect(genVM.usernameBaseEmail.isEmpty)
+        #expect(genVM.usernameCatchAllDomain.isEmpty)
+
+        // 5. ItemEditViewModel exposes canViewPassword and strips linkedID when changing away from .linked
+        let restrictedCipher = PlaintextCipher(
+            id: "org-1",
+            type: .login,
+            name: "Org Secret",
+            viewPassword: false,
+            login: PlaintextLogin(username: "ops", password: "hidden-password"),
+            fields: [PlaintextField(type: .linked, name: "Username", value: nil, linkedID: 100)]
+        )
+        let editVM = ItemEditViewModel(core: mock, existing: restrictedCipher)
+        #expect(editVM.canViewPassword == false)
+        editVM.fields[0].type = .text
+        editVM.fields[0].value = "custom"
+        let built = try editVM.buildPlaintextCipher()
+        #expect(built.fields.first?.type == .text)
+        #expect(built.fields.first?.linkedID == nil)
+    }
 }

@@ -1153,6 +1153,87 @@ struct VaultCoreTests {
         #expect(updated.login?.passkeys.first?.counter == "8")
         #expect(await harness.passkeyHandoff.pendingSignCount(accountID: info.id, credentialID: credID) == 0)
     }
+
+    @Test("revealSecret enforces viewPassword == false restriction on password, TOTP, cardCode, and hidden fields")
+    func revealSecretEnforcesViewPasswordPermission() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "restricted@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        )
+        guard case .authenticated(let info) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+        let created = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Restricted Org Login",
+                notes: "Visible note",
+                viewPassword: false,
+                login: PlaintextLogin(
+                    username: "ops@corp.example",
+                    password: "OrgPassword123!",
+                    totp: "JBSWY3DPEHPK3PXP"
+                ),
+                fields: [
+                    PlaintextField(type: .hidden, name: "API Secret", value: "top-secret"),
+                    PlaintextField(type: .text, name: "Env", value: "prod"),
+                ]
+            )
+        )
+
+        // Simulate server-enforced organization permission `viewPassword == false` in SQLCipher.
+        let storedRow = try #require(
+            try await harness.database.cipher(id: created.id, accountID: info.id)
+        )
+        let restrictedRow = CipherRow(
+            id: storedRow.id,
+            accountID: storedRow.accountID,
+            type: storedRow.type,
+            folderID: storedRow.folderID,
+            organizationID: storedRow.organizationID,
+            favorite: storedRow.favorite,
+            reprompt: storedRow.reprompt,
+            edit: storedRow.edit,
+            viewPassword: false,
+            revisionDate: storedRow.revisionDate,
+            creationDate: storedRow.creationDate,
+            deletedDate: storedRow.deletedDate,
+            archivedDate: storedRow.archivedDate,
+            encName: storedRow.encName,
+            encNotes: storedRow.encNotes,
+            encBlob: storedRow.encBlob,
+            encCipherKey: storedRow.encCipherKey
+        )
+        try await harness.database.upsertCiphers([restrictedRow])
+
+        // Notes and non-hidden custom fields remain accessible.
+        #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .notes) == "Visible note")
+        #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(name: "Env")) == "prod")
+
+        // Password, TOTP, and hidden custom fields must be rejected when viewPassword == false.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .password)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .totp)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(name: "API Secret"))
+        }
+    }
 }
 
 // MARK: - Event Stream Test Helper
