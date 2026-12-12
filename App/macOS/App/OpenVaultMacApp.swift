@@ -230,6 +230,12 @@ final class MacAppState {
             }
         )
         sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
+        sessionModel.onContentGenerationRotated = { [weak self] in
+            self?.handleContentGenerationChanged()
+        }
+        settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
+            self?.timeoutMonitor.notePolicyChanged()
+        }
     }
 
     var localeOverride: Locale? {
@@ -952,9 +958,6 @@ private struct MacRootSceneView: View {
                 displayedPhase = appState.sessionModel.phase
             }
         }
-        .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
-            appState.handleContentGenerationChanged()
-        }
         .onChange(of: appState.sessionModel.phase) { oldPhase, newPhase in
             unlockDelayTask?.cancel()
             let animateTransition = (controlActiveState == .key)
@@ -1015,9 +1018,6 @@ private struct MacRootSceneView: View {
             Task {
                 await appState.handlePhaseChanged()
             }
-        }
-        .onChange(of: appState.settingsModel.autoLockPolicy) { _, _ in
-            appState.timeoutMonitor.notePolicyChanged()
         }
         .onChange(of: appState.sessionModel.vaultChangeRevision) { _, _ in
             guard case .unlocked(let account) = appState.sessionModel.phase else { return }

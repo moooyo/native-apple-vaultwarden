@@ -144,11 +144,11 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         _ passphrase: Data,
         reply: @escaping @Sendable (String?) -> Void
     ) {
+        let keyBuffer = ZeroizingKeyBuffer(copying: passphrase)
         Task { [compositionRoot] in
-            var copy = passphrase
-            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            defer { keyBuffer.erase() }
             do {
-                try await compositionRoot.bootstrap(databasePassphrase: copy)
+                try await compositionRoot.bootstrap(databasePassphrase: keyBuffer)
                 reply(nil)
             } catch {
                 reply(LogRedaction.redact(error.localizedDescription))
@@ -161,14 +161,15 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         userKeyData: Data,
         reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
+        let keyBuffer = ZeroizingKeyBuffer(copying: userKeyData)
         Task { [compositionRoot] in
-            var copy = userKeyData
-            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            defer { keyBuffer.erase() }
             do {
                 let container = try await compositionRoot.container()
+                let ownedKey = keyBuffer.copyToOwnedData()
                 let account = try await container.unlockWithPreverifiedBiometricUserKey(
                     accountID: accountID,
-                    userKeyData: copy
+                    userKeyData: consume ownedKey
                 )
                 Self.replyEncoded(.account(account), to: reply)
             } catch let coreError as VaultCoreError {
@@ -183,6 +184,7 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
     }
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
+        compositionRoot.markShuttingDown()
         let weakConnection = WeakXPCConnection(connection)
 
         Task { [compositionRoot] in
@@ -386,6 +388,11 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
         _ listener: NSXPCListener,
         shouldAcceptNewConnection newConnection: NSXPCConnection
     ) -> Bool {
+        guard !compositionRoot.isShuttingDownNow else {
+            logger.notice("Rejected XPC connection while OpenVaultCore is shutting down for lock")
+            return false
+        }
+
         let expectedUID = Darwin.geteuid()
         guard newConnection.effectiveUserIdentifier == expectedUID else {
             logger.error(

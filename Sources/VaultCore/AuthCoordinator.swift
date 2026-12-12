@@ -498,9 +498,9 @@ extension VaultContainer {
     /// same-PID macOS UI process that evaluated embedded `LAAuthenticationView` Touch ID.
     public func unlockWithPreverifiedBiometricUserKey(
         accountID: String,
-        userKeyData: Data
+        userKeyData: consuming Data
     ) async throws -> AccountInfo {
-        var mutableBytes = userKeyData
+        var mutableBytes = consume userKeyData
         defer { mutableBytes.withUnsafeMutableBytes(SecureBytes.erase) }
 
         guard mutableBytes.count == 64, !mutableBytes.allSatisfy({ $0 == 0 }) else {

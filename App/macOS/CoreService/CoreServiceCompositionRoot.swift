@@ -257,6 +257,57 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
 
 // MARK: - Core Service Composition Root
 
+/// Owned, heap-allocated key buffer that wipes its backing memory with `SecureBytes.erase`
+/// on `deinit` and avoids Swift `Data` Copy-on-Write retention when crossing async boundaries.
+final class ZeroizingKeyBuffer: @unchecked Sendable {
+    private let storage: UnsafeMutableRawBufferPointer
+
+    var count: Int { storage.count }
+
+    init(copying data: Data) {
+        let count = data.count
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: max(1, count),
+            alignment: MemoryLayout<UInt64>.alignment
+        )
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: max(1, count))
+        self.storage = UnsafeMutableRawBufferPointer(start: raw, count: count)
+        if count > 0 {
+            data.withUnsafeBytes { source in
+                storage.copyMemory(from: source)
+            }
+        }
+    }
+
+    /// Materializes a fresh, uniquely-owned `Data` copy (refcount == 1) so the caller can
+    /// erase it in place without triggering Copy-on-Write reallocation.
+    func copyToOwnedData() -> Data {
+        var data = Data(count: storage.count)
+        if !storage.isEmpty {
+            data.withUnsafeMutableBytes { dest in
+                dest.copyMemory(from: UnsafeRawBufferPointer(storage))
+            }
+        }
+        return data
+    }
+
+    var isAllZeros: Bool {
+        for byte in storage where byte != 0 {
+            return false
+        }
+        return true
+    }
+
+    func erase() {
+        SecureBytes.erase(storage)
+    }
+
+    deinit {
+        SecureBytes.erase(storage)
+        storage.baseAddress?.deallocate()
+    }
+}
+
 /// The sole `#if OPENVAULT_SIGNED_PROFILE` composition root inside `OpenVaultCore.xpc`.
 ///
 /// Lazily initializes `VaultDatabase` and `VaultContainer` on first RPC, subscribes to
@@ -285,9 +336,18 @@ actor CoreServiceCompositionRoot {
     private var bootstrapTask: Task<VaultContainer, Error>?
     private var eventForwardingTask: Task<Void, Never>?
     private var isShuttingDown = false
+    private let shuttingDownFlag = OSAllocatedUnfairLock(initialState: false)
 
     init(clientRegistry: XPCClientRegistry = XPCClientRegistry()) {
         self.clientRegistry = clientRegistry
+    }
+
+    nonisolated var isShuttingDownNow: Bool {
+        shuttingDownFlag.withLock { $0 }
+    }
+
+    nonisolated func markShuttingDown() {
+        shuttingDownFlag.withLock { $0 = true }
     }
 
     nonisolated func registerClient(_ client: XPCClientHandle) {
@@ -313,26 +373,31 @@ actor CoreServiceCompositionRoot {
     /// Initializes the `VaultContainer` using a 32-byte SQLCipher passphrase supplied by the
     /// foreground host app (`local` profile). In the `signed` profile, the XPC service loads
     /// its key directly from the shared Data Protection Keychain.
-    func bootstrap(databasePassphrase: Data?) async throws {
+    func bootstrap(databasePassphrase: ZeroizingKeyBuffer?) async throws {
         _ = try await container(suppliedPassphrase: databasePassphrase)
     }
 
     /// Returns the initialized `VaultContainer`, coalescing concurrent cold-start RPCs
     /// onto a single bootstrap task.
-    func container(suppliedPassphrase: Data? = nil) async throws -> VaultContainer {
-        guard !isShuttingDown else {
+    func container(suppliedPassphrase: ZeroizingKeyBuffer? = nil) async throws -> VaultContainer {
+        guard !isShuttingDown, !isShuttingDownNow else {
             throw VaultCoreError.locked
         }
         if let activeContainer {
             return activeContainer
         }
         if let bootstrapTask {
-            return try await bootstrapTask.value
+            let initialized = try await bootstrapTask.value
+            guard !isShuttingDown, !isShuttingDownNow else {
+                throw VaultCoreError.locked
+            }
+            return initialized
         }
 
         let registry = clientRegistry
         let task = Task<VaultContainer, Error> {
-            try await Self.bootstrapContainer(
+            defer { suppliedPassphrase?.erase() }
+            return try await Self.bootstrapContainer(
                 clientRegistry: registry,
                 suppliedPassphrase: suppliedPassphrase
             )
@@ -341,7 +406,7 @@ actor CoreServiceCompositionRoot {
 
         do {
             let initialized = try await task.value
-            if isShuttingDown {
+            if isShuttingDown || isShuttingDownNow {
                 await Self.teardownContainer(initialized)
                 bootstrapTask = nil
                 throw VaultCoreError.locked
@@ -363,6 +428,7 @@ actor CoreServiceCompositionRoot {
     /// Locks every account, wipes key material, stops the SSH agent, checkpoints and closes
     /// SQLCipher cleanly, and cancels event forwarding in preparation for `exit(0)`.
     func shutdownForLock() async {
+        markShuttingDown()
         isShuttingDown = true
 
         if let task = bootstrapTask {
@@ -404,7 +470,7 @@ actor CoreServiceCompositionRoot {
 
     private static func bootstrapContainer(
         clientRegistry: XPCClientRegistry,
-        suppliedPassphrase: Data?
+        suppliedPassphrase: ZeroizingKeyBuffer?
     ) async throws -> VaultContainer {
         let profile = try makeProfileDependencies(clientRegistry: clientRegistry)
         let databaseURL = profile.dataDirectory.appendingPathComponent(
@@ -422,12 +488,12 @@ actor CoreServiceCompositionRoot {
         } else {
             guard let suppliedPassphrase,
                   suppliedPassphrase.count == DatabaseKeyProvider.keyLength,
-                  !suppliedPassphrase.allSatisfy({ $0 == 0 }) else {
+                  !suppliedPassphrase.isAllZeros else {
                 throw VaultCoreError.storage(
                     "Database passphrase must be bootstrapped by OpenVault.app before invoking core RPCs."
                 )
             }
-            passphrase = suppliedPassphrase
+            passphrase = suppliedPassphrase.copyToOwnedData()
         }
         defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
 

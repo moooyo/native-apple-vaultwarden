@@ -43,6 +43,11 @@ public final class AppSessionViewModel {
     public var lastError: String?
     public private(set) var vaultChangeRevision: UInt64 = 0
 
+    /// Optional hook invoked synchronously whenever `contentGeneration` rotates, allowing
+    /// app-lifetime coordinators (e.g. macOS when the main window is closed) to clear
+    /// decrypted ViewModels and clipboard state reliably.
+    @ObservationIgnored public var onContentGenerationRotated: (@MainActor () -> Void)?
+
     private let core: any VaultCoreServicing
     private var eventTask: Task<Void, Never>?
 
@@ -218,6 +223,7 @@ public final class AppSessionViewModel {
 
     private func rotateContentGeneration() {
         contentGeneration = UUID()
+        onContentGenerationRotated?()
     }
 
     private func upsertAccount(_ account: AccountInfo) {

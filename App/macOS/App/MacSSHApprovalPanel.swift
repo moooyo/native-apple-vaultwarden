@@ -51,6 +51,7 @@ final class MacSSHApprovalPresenter {
 
     private var activePanel: NSPanel?
     private var activeTimeoutTask: Task<Void, Never>?
+    private var activeRequestID: UUID?
     private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
     private var activeTimeoutTrigger: (() -> Void)?
     private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
@@ -76,6 +77,7 @@ final class MacSSHApprovalPresenter {
         let effectiveTimeout = min(request.remainingTimeoutSeconds, Self.defaultTimeoutSeconds)
 
         let deadline = Date().addingTimeInterval(effectiveTimeout)
+        let requestID = UUID()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<XPCSSHApprovalDecisionDTO, Never>) in
@@ -87,6 +89,7 @@ final class MacSSHApprovalPresenter {
                     continuation.resume(returning: decision)
                 }
 
+                self.activeRequestID = requestID
                 self.activeResolution = resolve
 
                 let panel = SSHApprovalNSPanel(
@@ -145,17 +148,18 @@ final class MacSSHApprovalPresenter {
                     } catch {
                         return
                     }
-                    guard !Task.isCancelled else { return }
-                    if let trigger = self?.activeTimeoutTrigger {
+                    guard !Task.isCancelled, let self, self.activeRequestID == requestID else { return }
+                    if let trigger = self.activeTimeoutTrigger {
                         trigger()
                     } else {
-                        self?.activeResolution?(.denied)
+                        self.activeResolution?(.denied)
                     }
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.activeResolution?(.denied)
+                guard let self, self.activeRequestID == requestID else { return }
+                self.activeResolution?(.denied)
             }
         }
     }
@@ -163,6 +167,7 @@ final class MacSSHApprovalPresenter {
     private func tearDownActivePanel() {
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        activeRequestID = nil
         activeTimeoutTrigger = nil
         activeResolution = nil
 

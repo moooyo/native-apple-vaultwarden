@@ -12,6 +12,10 @@ final class MacGlobalHotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var onLockVault: (@MainActor () -> Void)?
 
+    isolated deinit {
+        unregister()
+    }
+
     func registerLockVaultHotKey(handler: @escaping @MainActor () -> Void) {
         unregister()
         onLockVault = handler

@@ -360,10 +360,15 @@ public final class SettingsViewModel {
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
 
+    /// Optional hook invoked whenever `autoLockPolicy` changes, allowing app-lifetime
+    /// timeout monitors to recompute deadlines even when the main window is closed.
+    @ObservationIgnored public var onAutoLockPolicyChanged: (@MainActor (AutoLockPolicy) -> Void)?
+
     public var autoLockPolicy: AutoLockPolicy {
         didSet {
             if oldValue != autoLockPolicy {
                 persistAutoLockPolicy()
+                onAutoLockPolicyChanged?(autoLockPolicy)
             }
         }
     }

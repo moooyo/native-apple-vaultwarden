@@ -438,6 +438,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 userKeyData: rawUserKey
             )
         }
+        // Under the signed profile, non-nil `externalizedContext` is a 16-byte in-process
+        // UUID token rather than a serialized `LAContext`. Never forward an expired/missing
+        // token over XPC as `externalizedContext`.
+        if externalizedContext != nil {
+            throw VaultCoreError.biometricFailed
+        }
         #endif
 
         switch try await send(
@@ -530,7 +536,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
 
     func lock(accountID: String) async {
         _ = try? await send(.lock(accountID: accountID))
-        await shutdownAndInvalidateForLock()
+        // Only terminate OpenVaultCore.xpc when no other signed-in account remains unlocked;
+        // shutting down the process while another account is unlocked would lock all accounts.
+        let remainingAccounts = try? await accounts()
+        if remainingAccounts?.contains(where: \.isUnlocked) != true {
+            await shutdownAndInvalidateForLock()
+        }
     }
 
     func lockAll() async {
@@ -945,7 +956,24 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             connection.exportedObject = callbackObject
 
             connection.interruptionHandler = { [weak self] in
-                self?.logger.notice("XPC connection to OpenVaultCore was interrupted")
+                guard let self else { return }
+                let (wasActive, continuations) = self.state.withLock { inner -> (Bool, [AsyncStream<VaultSessionEvent>.Continuation]) in
+                    guard inner.connectionBox?.id == boxID else {
+                        return (false, [])
+                    }
+                    // Clear bootstrap tracking so the next RPC re-bootstraps the freshly
+                    // respawned XPC process (critical in the local profile).
+                    inner.bootstrappedConnectionID = nil
+                    return (true, Array(inner.eventContinuations.values))
+                }
+                self.logger.notice("XPC connection to OpenVaultCore was interrupted")
+                if wasActive {
+                    // A respawned XPC service starts locked; force the UI out of `.unlocked`
+                    // so stale decrypted state is never left on screen.
+                    for continuation in continuations {
+                        continuation.yield(.locked(accountID: ""))
+                    }
+                }
             }
 
             connection.invalidationHandler = { [weak self] in

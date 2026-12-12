@@ -108,12 +108,40 @@ final class MacPlatformBridge: PlatformBridge {
             }
         }
 
-        try data.write(to: url, options: [.atomic])
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o600)],
-            ofItemAtPath: url.path
-        )
+        try Self.writePrivateFile(data, to: url)
         return true
+    }
+
+    /// Writes `data` directly to `url` with strict owner-only (`0o600`) POSIX permissions
+    /// enforced before any plaintext bytes are written to disk.
+    private static func writePrivateFile(_ data: Data, to url: URL) throws {
+        let path = url.path
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        guard Darwin.fchmod(fd, mode_t(0o600)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+
+        _ = Darwin.fsync(fd)
     }
 
     func pickSendFileURL() async throws -> URL? {
