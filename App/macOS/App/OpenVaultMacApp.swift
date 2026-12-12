@@ -1331,103 +1331,106 @@ private struct MacMainWorkspaceView: View {
     // MARK: Sidebar Column (§1.1 #10, §7)
 
     private var sidebarColumn: some View {
-        List(selection: $appState.sidebarSelection) {
-            Section {
-                Label("All Items", systemImage: "tray.full.fill")
-                    .badge(appState.vaultListModel.totalActiveCount)
-                    .tag(MacSidebarDestination.allItems)
+        VStack(spacing: 0) {
+            List(selection: $appState.sidebarSelection) {
+                Section {
+                    Label("All Items", systemImage: "tray.full.fill")
+                        .badge(appState.vaultListModel.totalActiveCount)
+                        .tag(MacSidebarDestination.allItems)
 
-                Label {
-                    Text("Pinned")
-                } icon: {
-                    Image(systemName: "star.fill")
-                        .foregroundStyle(VaultTokens.Colors.pinned)
+                    Label {
+                        Text("Pinned")
+                    } icon: {
+                        Image(systemName: "star.fill")
+                            .foregroundStyle(VaultTokens.Colors.pinned)
+                    }
+                    .badge(appState.vaultListModel.pinnedCount)
+                    .tag(MacSidebarDestination.favorites)
+
+                    Label("Codes", systemImage: "clock.badge.checkmark.fill")
+                        .badge(appState.vaultListModel.codesCount)
+                        .tag(MacSidebarDestination.codes)
                 }
-                .badge(appState.vaultListModel.pinnedCount)
-                .tag(MacSidebarDestination.favorites)
 
-                Label("Codes", systemImage: "clock.badge.checkmark.fill")
-                    .badge(appState.vaultListModel.codesCount)
-                    .tag(MacSidebarDestination.codes)
-            }
-
-            Section("Types") {
-                ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
-                    Label(cipherType.macDisplayTitle, systemImage: cipherType.macSystemImage)
-                        .badge(appState.vaultListModel.count(for: cipherType))
-                        .tag(MacSidebarDestination.type(cipherType))
+                Section("Types") {
+                    ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
+                        Label(cipherType.macDisplayTitle, systemImage: cipherType.macSystemImage)
+                            .badge(appState.vaultListModel.count(for: cipherType))
+                            .tag(MacSidebarDestination.type(cipherType))
+                    }
                 }
-            }
 
-            Section {
-                ForEach(appState.vaultListModel.folders) { folder in
-                    Label(folder.name, systemImage: "folder.fill")
-                        .badge(folder.itemCount)
-                        .tag(MacSidebarDestination.folder(folder.id))
-                        .contextMenu {
-                            Button("Rename Folder…") {
-                                appState.renamingFolder = folder
-                                appState.renameFolderName = folder.name
-                            }
-                            Button("Delete Folder", role: .destructive) {
-                                if folder.itemCount == 0 {
-                                    Task {
-                                        try? await appState.vaultListModel.deleteFolder(
-                                            accountID: account.id,
-                                            folderID: folder.id
-                                        )
-                                        if appState.sidebarSelection == .folder(folder.id) {
-                                            appState.sidebarSelection = .allItems
+                Section {
+                    ForEach(appState.vaultListModel.folders) { folder in
+                        Label(folder.name, systemImage: "folder.fill")
+                            .badge(folder.itemCount)
+                            .tag(MacSidebarDestination.folder(folder.id))
+                            .contextMenu {
+                                Button("Rename Folder…") {
+                                    appState.renamingFolder = folder
+                                    appState.renameFolderName = folder.name
+                                }
+                                Button("Delete Folder", role: .destructive) {
+                                    if folder.itemCount == 0 {
+                                        Task {
+                                            try? await appState.vaultListModel.deleteFolder(
+                                                accountID: account.id,
+                                                folderID: folder.id
+                                            )
+                                            if appState.sidebarSelection == .folder(folder.id) {
+                                                appState.sidebarSelection = .allItems
+                                            }
                                         }
+                                    } else {
+                                        appState.deletingFolder = folder
                                     }
-                                } else {
-                                    appState.deletingFolder = folder
                                 }
                             }
-                        }
-                }
-
-                if appState.vaultListModel.unfiledCount > 0 {
-                    Label("Unfiled", systemImage: "tray")
-                        .badge(appState.vaultListModel.unfiledCount)
-                        .tag(MacSidebarDestination.unfiled)
-                }
-            } header: {
-                HStack {
-                    Text("Folders")
-                    Spacer()
-                    Button {
-                        appState.newFolderName = ""
-                        appState.isPresentingNewFolderAlert = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.caption)
                     }
-                    .buttonStyle(.plain)
-                    .help("New Folder")
+
+                    if appState.vaultListModel.unfiledCount > 0 {
+                        Label("Unfiled", systemImage: "tray")
+                            .badge(appState.vaultListModel.unfiledCount)
+                            .tag(MacSidebarDestination.unfiled)
+                    }
+                } header: {
+                    HStack {
+                        Text("Folders")
+                        Spacer()
+                        Button {
+                            appState.newFolderName = ""
+                            appState.isPresentingNewFolderAlert = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.plain)
+                        .help("New Folder")
+                    }
+                }
+
+                Section("Tools") {
+                    Label("Send", systemImage: "paperplane.fill")
+                        .tag(MacSidebarDestination.send)
+
+                    Label("Generator", systemImage: "wand.and.stars")
+                        .tag(MacSidebarDestination.generator)
+                }
+
+                Section("Hidden Items") {
+                    Label("Archive", systemImage: "archivebox.fill")
+                        .badge(appState.archivedCount)
+                        .tag(MacSidebarDestination.archive)
+
+                    Label("Trash", systemImage: "trash.fill")
+                        .badge(appState.trashedCount)
+                        .tag(MacSidebarDestination.trash)
                 }
             }
+            .listStyle(.sidebar)
 
-            Section("Tools") {
-                Label("Send", systemImage: "paperplane.fill")
-                    .tag(MacSidebarDestination.send)
+            Divider()
 
-                Label("Generator", systemImage: "wand.and.stars")
-                    .tag(MacSidebarDestination.generator)
-            }
-
-            Section("Hidden Items") {
-                Label("Archive", systemImage: "archivebox.fill")
-                    .badge(appState.archivedCount)
-                    .tag(MacSidebarDestination.archive)
-
-                Label("Trash", systemImage: "trash.fill")
-                    .badge(appState.trashedCount)
-                    .tag(MacSidebarDestination.trash)
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
             sidebarAccountFooter
         }
     }
