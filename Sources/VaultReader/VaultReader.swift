@@ -29,6 +29,7 @@ public actor VaultReader {
     private let keychain: KeychainBridge
     private let lease: LockFreeAutoFillLease
     private let passkeyHandoff: PasskeyRegistrationHandoff
+    private let passwordSaveHandoff: PasswordSaveHandoff?
 
     private var unlockedLease: AutoFillLeaseRecord?
 
@@ -38,13 +39,15 @@ public actor VaultReader {
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         lease: LockFreeAutoFillLease,
-        passkeyHandoff: PasskeyRegistrationHandoff
+        passkeyHandoff: PasskeyRegistrationHandoff,
+        passwordSaveHandoff: PasswordSaveHandoff? = nil
     ) {
         self.database = database
         self.keyring = keyring
         self.keychain = keychain
         self.lease = lease
         self.passkeyHandoff = passkeyHandoff
+        self.passwordSaveHandoff = passwordSaveHandoff
     }
 
     /// Opens the SQLCipher database at `databaseURL` strictly in `.readOnly` mode and
@@ -55,7 +58,8 @@ public actor VaultReader {
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         lease: LockFreeAutoFillLease,
-        passkeyHandoff: PasskeyRegistrationHandoff
+        passkeyHandoff: PasskeyRegistrationHandoff,
+        passwordSaveHandoff: PasswordSaveHandoff? = nil
     ) throws {
         let db: VaultDatabase
         do {
@@ -68,7 +72,8 @@ public actor VaultReader {
             keyring: keyring,
             keychain: keychain,
             lease: lease,
-            passkeyHandoff: passkeyHandoff
+            passkeyHandoff: passkeyHandoff,
+            passwordSaveHandoff: passwordSaveHandoff
         )
     }
 
@@ -353,6 +358,57 @@ public actor VaultReader {
                             ),
                             isExactMatch: uriMatch.isExactHost,
                             recentRank: recentRank
+                        )
+                    )
+                }
+            }
+
+            // Merge un-drained confirmed password saves so newly saved logins appear immediately
+            // in AutoFill before the host app drains them into SQLCipher.
+            if wantPassword {
+                let pendingPasswords = await loadConfirmedPasswordSaves(accountID: accountID)
+                var seenPendingKeys = Set<String>()
+                for staged in pendingPasswords.reversed() {
+                    guard let stagedNorm = BlindIndex.normalizeDomain(staged.serviceIdentifier),
+                          stagedNorm.host == normalized.host
+                            || stagedNorm.registrableDomain == normalized.registrableDomain else {
+                        continue
+                    }
+                    let backingID = staged.targetCipherID ?? staged.id
+                    if staged.targetCipherID != nil && seenRowIDs.contains(backingID) {
+                        // Already represented by the DB row; fillPassword will serve the newer staged password.
+                        continue
+                    }
+                    let dedupKey = "\(backingID)|\(staged.username)"
+                    guard seenPendingKeys.insert(dedupKey).inserted else { continue }
+                    let effectiveUser = Self.effectiveUser(username: staged.username, title: staged.title)
+                    let recordID = CredentialRecordIdentifier.encode(
+                        accountID: accountID,
+                        cipherID: backingID,
+                        kind: .password,
+                        serviceIdentifier: stagedNorm.host,
+                        user: effectiveUser
+                    )
+                    let isExact = stagedNorm.host == normalized.host
+                    ranked.append(
+                        RankedCandidate(
+                            candidate: CredentialCandidate(
+                                id: recordID,
+                                cipherID: backingID,
+                                accountID: accountID,
+                                kind: .password,
+                                title: staged.title.isEmpty ? stagedNorm.host : staged.title,
+                                username: staged.username.isEmpty ? nil : staged.username,
+                                domain: stagedNorm.host,
+                                rpID: nil,
+                                credentialID: nil,
+                                hasTOTP: false,
+                                isPendingHandoff: true,
+                                recentlyUsed: true,
+                                isExactDomainMatch: isExact
+                            ),
+                            isExactMatch: isExact,
+                            recentRank: 0
                         )
                     )
                 }
@@ -718,6 +774,22 @@ public actor VaultReader {
             throw VaultReaderError.invalidRecordIdentifier
         }
 
+        // Check un-drained confirmed password saves first so freshly saved/updated credentials
+        // work immediately before host-app drain.
+        if let staged = await matchingConfirmedPasswordSave(
+            accountID: session.accountID,
+            cipherOrEntryID: rawCipherID,
+            serviceIdentifier: serviceIdentifier,
+            user: user
+        ) {
+            return FilledPasswordCredential(
+                cipherID: staged.targetCipherID ?? staged.id,
+                username: staged.username,
+                password: staged.password,
+                oneTimeCode: nil
+            )
+        }
+
         let (row, detail) = try await loadActiveLoginDetail(
             cipherID: rawCipherID,
             accountID: session.accountID
@@ -751,6 +823,29 @@ public actor VaultReader {
         at date: Date = Date()
     ) async throws -> FilledPasswordCredential {
         let session = try await requireActiveSession()
+
+        if let staged = await matchingConfirmedPasswordSave(
+            accountID: session.accountID,
+            cipherOrEntryID: cipherID,
+            serviceIdentifier: nil,
+            user: nil
+        ) {
+            var otp: String?
+            if includeTOTP,
+               let targetID = staged.targetCipherID,
+               let (_, detail) = try? await loadActiveLoginDetail(cipherID: targetID, accountID: session.accountID),
+               let rawTOTP = detail.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTOTP.isEmpty {
+                otp = try? TOTP.code(for: rawTOTP, at: date)
+            }
+            return FilledPasswordCredential(
+                cipherID: staged.targetCipherID ?? staged.id,
+                username: staged.username,
+                password: staged.password,
+                oneTimeCode: otp
+            )
+        }
+
         let (row, detail) = try await loadActiveLoginDetail(
             cipherID: cipherID,
             accountID: session.accountID
@@ -1201,6 +1296,501 @@ public actor VaultReader {
             username: trimmedUser,
             existingCredentialIDs: Array(existingCredIDs)
         )
+    }
+
+    // MARK: - iOS Save Password Handoff (`SupportsSavePasswordCredentials`)
+
+    /// Stages a user-confirmed password save into `PasswordSaveHandoff` under the active unlocked
+    /// session and returns the staged entry paired with its v4 `ASCredentialIdentity.recordIdentifier`
+    /// so the extension can immediately publish it to `ASCredentialIdentityStore`.
+    public func stageConfirmedPasswordSave(
+        sessionID: String,
+        targetCipherID: String?,
+        title: String,
+        serviceIdentifier: String,
+        username: String,
+        password: String
+    ) async throws -> (staged: StagedPasswordSave, recordIdentifier: String, normalizedServiceIdentifier: String) {
+        let session = try await requireActiveSession()
+        guard let passwordSaveHandoff else {
+            throw VaultReaderError.storageError("Password save handoff queue unavailable.")
+        }
+
+        let trimmedService = serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedService.isEmpty, !password.isEmpty else {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTitle = trimmedTitle.isEmpty ? normalizedHost : trimmedTitle
+        let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let entry = StagedPasswordSave(
+            accountID: session.accountID,
+            sessionID: sessionID.isEmpty ? UUID().uuidString.lowercased() : sessionID,
+            state: .confirmed,
+            targetCipherID: targetCipherID,
+            title: effectiveTitle,
+            serviceIdentifier: normalizedHost,
+            username: trimmedUsername,
+            password: password
+        )
+
+        do {
+            try await passwordSaveHandoff.stageConfirmed(
+                entry,
+                keyring: keyring,
+                lease: lease,
+                expectedSessionID: session.sessionID
+            )
+        } catch SecurityBridgeError.authenticationFailed {
+            await lock()
+            throw VaultReaderError.leaseRevoked
+        } catch VaultKeyringError.locked {
+            await lock()
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.storageError(String(describing: error))
+        }
+
+        let backingID = targetCipherID ?? entry.id
+        let effectiveUser = Self.effectiveUser(username: trimmedUsername, title: effectiveTitle)
+        let recordID = CredentialRecordIdentifier.encode(
+            accountID: session.accountID,
+            cipherID: backingID,
+            kind: .password,
+            serviceIdentifier: normalizedHost,
+            user: effectiveUser
+        )
+        return (entry, recordID, normalizedHost)
+    }
+
+    // MARK: - iOS Text-to-Insert (`ProvidesTextToInsert`)
+
+    /// Stage 1: Lists display-only summaries of insertable vault items (Logins, Cards, Identities,
+    /// Secure Notes — strictly excluding SSH keys) without decrypting any secrets.
+    public func textInsertableItems(
+        query: String = "",
+        category: TextInsertableItemCategory? = nil,
+        limit: Int = 50
+    ) async throws -> [TextInsertableItemSummary] {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+        let boundedLimit = min(max(limit, 0), Self.maximumSearchLimit)
+        guard boundedLimit > 0 else { return [] }
+
+        let recentRanks = await recentCipherRanks(accountID: accountID)
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loweredQuery = trimmedQuery.lowercased()
+
+        let activeRows: [CipherRow]
+        do {
+            activeRows = try await database.ciphers(accountID: accountID, scope: .active)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        let eligibleRows = activeRows.filter { row in
+            guard let rowCategory = Self.textInsertableCategory(for: row.type) else {
+                return false
+            }
+            if let category, rowCategory != category {
+                return false
+            }
+            return true
+        }
+
+        var summaries: [(summary: TextInsertableItemSummary, recentRank: Int?)] = []
+        summaries.reserveCapacity(min(eligibleRows.count, boundedLimit))
+
+        var offset = 0
+        while offset < eligibleRows.count {
+            let end = min(offset + Self.searchBatchSize, eligibleRows.count)
+            for row in eligibleRows[offset..<end] {
+                guard let summary = await extractTextInsertableSummary(
+                    row: row,
+                    accountID: accountID,
+                    recentlyUsed: recentRanks[row.id] != nil
+                ) else {
+                    continue
+                }
+                if !loweredQuery.isEmpty {
+                    let matchesTitle = summary.title.lowercased().contains(loweredQuery)
+                    let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
+                    guard matchesTitle || matchesSubtitle else { continue }
+                }
+                summaries.append((summary, recentRanks[row.id]))
+            }
+            offset = end
+        }
+
+        summaries.sort { lhs, rhs in
+            switch (lhs.recentRank, rhs.recentRank) {
+            case let (l?, r?) where l != r:
+                return l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                break
+            }
+            let titleOrder = lhs.summary.title.localizedCaseInsensitiveCompare(rhs.summary.title)
+            if titleOrder != .orderedSame {
+                return titleOrder == .orderedAscending
+            }
+            return lhs.summary.cipherID < rhs.summary.cipherID
+        }
+
+        return Array(summaries.prefix(boundedLimit).map(\.summary))
+    }
+
+    /// Stage 2: Just-in-time decrypts a SINGLE chosen vault item into selectable text fields
+    /// for iOS `ProvidesTextToInsert`, strictly enforcing `viewPassword` and excluding SSH keys.
+    public func textInsertableFields(
+        cipherID: String,
+        at date: Date = Date()
+    ) async throws -> [TextInsertableField] {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+
+        let resolvedID: String
+        let row: CipherRow?
+        do {
+            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
+            row = try await database.cipher(id: resolvedID, accountID: accountID)
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        guard let row,
+              row.deletedDate == nil,
+              row.archivedDate == nil,
+              Self.textInsertableCategory(for: row.type) != nil else {
+            throw VaultReaderError.notFound
+        }
+
+        guard let recordInput = Self.makeCipherRecordInput(from: row) else {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        let detail: PlaintextCipher
+        do {
+            detail = try await keyring.decryptDetail(accountID: accountID, record: recordInput)
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.invalidCredentialMaterial
+        }
+
+        return Self.buildTextInsertableFields(from: detail, at: date)
+    }
+
+    // MARK: - Password Save Handoff & Text-Insert Helpers
+
+    private func loadConfirmedPasswordSaves(accountID: String) async -> [StagedPasswordSave] {
+        guard let passwordSaveHandoff else { return [] }
+        guard let snapshot = try? await passwordSaveHandoff.pendingEntries(
+            accountID: accountID,
+            keyring: keyring
+        ) else {
+            return []
+        }
+        return snapshot.confirmed
+    }
+
+    private func matchingConfirmedPasswordSave(
+        accountID: String,
+        cipherOrEntryID: String,
+        serviceIdentifier: String?,
+        user: String?
+    ) async -> StagedPasswordSave? {
+        let confirmed = await loadConfirmedPasswordSaves(accountID: accountID)
+        for staged in confirmed.reversed() {
+            let matchesID = staged.id == cipherOrEntryID || staged.targetCipherID == cipherOrEntryID
+            guard matchesID else { continue }
+            if let serviceIdentifier {
+                let stagedHost = BlindIndex.normalizeDomain(staged.serviceIdentifier)?.host ?? staged.serviceIdentifier.lowercased()
+                let queryHost = BlindIndex.normalizeDomain(serviceIdentifier)?.host ?? serviceIdentifier.lowercased()
+                guard stagedHost == queryHost else { continue }
+            }
+            if let user {
+                let effectiveUser = Self.effectiveUser(username: staged.username, title: staged.title)
+                guard user == staged.username || user == effectiveUser else { continue }
+            }
+            return staged
+        }
+        return nil
+    }
+
+    private static func textInsertableCategory(for rawType: Int) -> TextInsertableItemCategory? {
+        guard let type = CipherType(rawValue: rawType) else { return nil }
+        switch type {
+        case .login: return .login
+        case .card: return .card
+        case .identity: return .identity
+        case .secureNote: return .secureNote
+        case .sshKey: return nil
+        }
+    }
+
+    private func extractTextInsertableSummary(
+        row: CipherRow,
+        accountID: String,
+        recentlyUsed: Bool
+    ) async -> TextInsertableItemSummary? {
+        guard let category = Self.textInsertableCategory(for: row.type),
+              let rawName = row.encName,
+              let encName = try? EncString(parsing: rawName) else {
+            return nil
+        }
+
+        let cipherKey: SymmetricCryptoKey?
+        if let rawCipherKey = row.encCipherKey, !rawCipherKey.isEmpty {
+            guard let encKey = try? EncString(parsing: rawCipherKey),
+                  let unwrapped = try? await keyring.unwrapCipherKey(
+                    encKey,
+                    accountID: accountID,
+                    organizationID: row.organizationID
+                  ) else {
+                return nil
+            }
+            cipherKey = unwrapped
+        } else {
+            cipherKey = nil
+        }
+        defer { cipherKey?.erase() }
+
+        guard let title = try? await keyring.decryptString(
+            encName,
+            accountID: accountID,
+            organizationID: row.organizationID,
+            cipherKey: cipherKey
+        ) else {
+            return nil
+        }
+
+        let payload = row.encBlob.flatMap { $0.isEmpty ? nil : (try? CipherPayload.decode(from: $0)) }
+        var subtitle: String?
+
+        switch category {
+        case .login:
+            subtitle = await decryptOptionalString(
+                payload?.login?.username,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+        case .card:
+            // Non-secret metadata only: brand or cardholder name (NEVER card number or CVV).
+            let brand = await decryptOptionalString(
+                payload?.card?.brand,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+            let holder = await decryptOptionalString(
+                payload?.card?.cardholderName,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+            let parts = [brand, holder].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            subtitle = parts.isEmpty ? nil : parts.joined(separator: " · ")
+        case .identity:
+            let first = await decryptOptionalString(
+                payload?.identity?.firstName,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+            let last = await decryptOptionalString(
+                payload?.identity?.lastName,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+            let email = await decryptOptionalString(
+                payload?.identity?.email,
+                accountID: accountID,
+                organizationID: row.organizationID,
+                cipherKey: cipherKey
+            )
+            let fullName = [first, last].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+            subtitle = !fullName.isEmpty ? fullName : email
+        case .secureNote:
+            // Strictly never decrypt secure note body in stage-1 listing.
+            subtitle = nil
+        }
+
+        let normalizedSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TextInsertableItemSummary(
+            cipherID: row.id,
+            accountID: accountID,
+            category: category,
+            title: title,
+            subtitle: normalizedSubtitle?.isEmpty == true ? nil : normalizedSubtitle,
+            recentlyUsed: recentlyUsed
+        )
+    }
+
+    private static func buildTextInsertableFields(
+        from detail: PlaintextCipher,
+        at date: Date
+    ) -> [TextInsertableField] {
+        var fields: [TextInsertableField] = []
+        let canViewSecrets = detail.viewPassword
+
+        func appendIfNonEmpty(
+            id: String,
+            label: String,
+            value: String?,
+            displayValue: String? = nil,
+            isSensitive: Bool = false
+        ) {
+            guard let raw = value else { return }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            fields.append(
+                TextInsertableField(
+                    id: id,
+                    label: label,
+                    value: raw,
+                    displayValue: displayValue,
+                    isSensitive: isSensitive
+                )
+            )
+        }
+
+        switch detail.type {
+        case .login:
+            if let login = detail.login {
+                appendIfNonEmpty(id: "login.username", label: "Username", value: login.username)
+                if canViewSecrets {
+                    appendIfNonEmpty(
+                        id: "login.password",
+                        label: "Password",
+                        value: login.password,
+                        isSensitive: true
+                    )
+                }
+                if let rawTOTP = login.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawTOTP.isEmpty,
+                   let code = try? TOTP.code(for: rawTOTP, at: date) {
+                    appendIfNonEmpty(
+                        id: "login.totp",
+                        label: "Verification Code",
+                        value: code,
+                        displayValue: code,
+                        isSensitive: false
+                    )
+                }
+                for (idx, uri) in login.uris.enumerated() {
+                    appendIfNonEmpty(
+                        id: "login.uri.\(idx)",
+                        label: idx == 0 ? "Website" : "Website \(idx + 1)",
+                        value: uri.uri
+                    )
+                }
+            }
+
+        case .card:
+            if let card = detail.card {
+                appendIfNonEmpty(id: "card.holder", label: "Cardholder Name", value: card.cardholderName)
+                if let number = card.number?.trimmingCharacters(in: .whitespacesAndNewlines), !number.isEmpty {
+                    let digits = number.filter(\.isNumber)
+                    let masked = digits.count >= 4 ? "•••• \(digits.suffix(4))" : "••••••••"
+                    fields.append(
+                        TextInsertableField(
+                            id: "card.number",
+                            label: "Card Number",
+                            value: number,
+                            displayValue: masked,
+                            isSensitive: true
+                        )
+                    )
+                }
+                let month = card.expMonth?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let year = card.expYear?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !month.isEmpty && !year.isEmpty {
+                    let paddedMonth = month.count == 1 ? "0\(month)" : month
+                    let shortYear = year.count == 4 ? String(year.suffix(2)) : year
+                    let combined = "\(paddedMonth)/\(shortYear)"
+                    appendIfNonEmpty(id: "card.exp", label: "Expiration", value: combined)
+                }
+                appendIfNonEmpty(id: "card.expMonth", label: "Expiration Month", value: card.expMonth)
+                appendIfNonEmpty(id: "card.expYear", label: "Expiration Year", value: card.expYear)
+                appendIfNonEmpty(id: "card.code", label: "Security Code", value: card.code, isSensitive: true)
+            }
+
+        case .identity:
+            if let id = detail.identity {
+                let fullName = [id.firstName, id.middleName, id.lastName]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                appendIfNonEmpty(id: "id.fullName", label: "Full Name", value: fullName)
+                appendIfNonEmpty(id: "id.email", label: "Email", value: id.email)
+                appendIfNonEmpty(id: "id.phone", label: "Phone", value: id.phone)
+                appendIfNonEmpty(id: "id.username", label: "Username", value: id.username)
+                appendIfNonEmpty(id: "id.company", label: "Company", value: id.company)
+
+                let addressParts = [id.address1, id.address2, id.address3, id.city, id.state, id.postalCode, id.country]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if addressParts.count > 1 {
+                    appendIfNonEmpty(id: "id.fullAddress", label: "Full Address", value: addressParts.joined(separator: ", "))
+                }
+                appendIfNonEmpty(id: "id.address1", label: "Address 1", value: id.address1)
+                appendIfNonEmpty(id: "id.address2", label: "Address 2", value: id.address2)
+                appendIfNonEmpty(id: "id.city", label: "City", value: id.city)
+                appendIfNonEmpty(id: "id.state", label: "State / Province", value: id.state)
+                appendIfNonEmpty(id: "id.postalCode", label: "Postal Code", value: id.postalCode)
+                appendIfNonEmpty(id: "id.country", label: "Country", value: id.country)
+                appendIfNonEmpty(id: "id.ssn", label: "Social Security Number", value: id.ssn, isSensitive: true)
+                appendIfNonEmpty(id: "id.passport", label: "Passport Number", value: id.passportNumber, isSensitive: true)
+                appendIfNonEmpty(id: "id.license", label: "License Number", value: id.licenseNumber, isSensitive: true)
+            }
+
+        case .secureNote:
+            break
+
+        case .sshKey:
+            return []
+        }
+
+        // Notes (for Secure Notes or any item with notes).
+        if let notes = detail.notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let preview = notes.count > 40 ? String(notes.prefix(40)) + "…" : notes
+            fields.append(
+                TextInsertableField(
+                    id: "notes",
+                    label: "Notes",
+                    value: notes,
+                    displayValue: detail.type == .secureNote ? "••••••••" : preview,
+                    isSensitive: detail.type == .secureNote
+                )
+            )
+        }
+
+        // Custom fields (strictly honoring `viewPassword` for `.hidden` fields).
+        for (idx, field) in detail.fields.enumerated() {
+            if field.type == .hidden && !canViewSecrets { continue }
+            guard let value = field.value, !value.isEmpty else { continue }
+            let label = field.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveLabel = (label?.isEmpty == false) ? label! : "Custom Field \(idx + 1)"
+            fields.append(
+                TextInsertableField(
+                    id: "field.\(idx)",
+                    label: effectiveLabel,
+                    value: value,
+                    isSensitive: field.type == .hidden
+                )
+            )
+        }
+
+        return fields
     }
 
     // MARK: - Internal Session & Lease Helpers

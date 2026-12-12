@@ -532,6 +532,11 @@ final class IOSCompositionRoot {
                 directoryURL: handoffDirectory,
                 keychain: keychain
             )
+            let passwordSavesDirectory = dataDirectory.appendingPathComponent("password-save-handoff", isDirectory: true)
+            let passwordSaveHandoff = PasswordSaveHandoff(
+                directoryURL: passwordSavesDirectory,
+                keychain: keychain
+            )
             let updatesDirectory = dataDirectory.appendingPathComponent("credential-updates", isDirectory: true)
             let credentialUpdateQueue = AutoFillCredentialUpdateQueue(
                 directoryURL: updatesDirectory,
@@ -554,6 +559,7 @@ final class IOSCompositionRoot {
                 keychain: keychain,
                 autoFillLease: autoFillLease,
                 passkeyHandoff: passkeyHandoff,
+                passwordSaveHandoff: passwordSaveHandoff,
                 credentialUpdateQueue: credentialUpdateQueue,
                 localBiometricWrapper: nil,
                 identityPublisher: identityPublisher,

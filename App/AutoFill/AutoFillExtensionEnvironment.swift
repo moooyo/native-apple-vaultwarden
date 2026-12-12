@@ -57,6 +57,14 @@ actor AutoFillExtensionEnvironment {
         return AutoFillCredentialUpdateQueue(directoryURL: updatesDir, keychain: keychain)
     }
 
+    /// Lightweight password save handoff queue for iOS `SupportsSavePasswordCredentials` (no SQLCipher).
+    func makePasswordSaveHandoff() throws -> PasswordSaveHandoff {
+        let groupURL = try sharedGroupURL()
+        let keychain = sharedKeychain()
+        let savesDir = groupURL.appendingPathComponent("password-save-handoff", isDirectory: true)
+        return PasswordSaveHandoff(directoryURL: savesDir, keychain: keychain)
+    }
+
     func makeReader() async throws -> VaultReader {
         if let reader { return reader }
 
@@ -78,15 +86,18 @@ actor AutoFillExtensionEnvironment {
 
         let databaseURL = groupURL.appendingPathComponent("openvault.sqlite", isDirectory: false)
         let handoffDir = groupURL.appendingPathComponent("passkey-handoff", isDirectory: true)
+        let passwordSavesDir = groupURL.appendingPathComponent("password-save-handoff", isDirectory: true)
         let lease = LockFreeAutoFillLease(keychain: keychain)
         let handoff = PasskeyRegistrationHandoff(directoryURL: handoffDir, keychain: keychain)
+        let passwordSaves = PasswordSaveHandoff(directoryURL: passwordSavesDir, keychain: keychain)
 
         let created = try VaultReader(
             databaseURL: databaseURL,
             passphrase: mutablePassphrase,
             keychain: keychain,
             lease: lease,
-            passkeyHandoff: handoff
+            passkeyHandoff: handoff,
+            passwordSaveHandoff: passwordSaves
         )
         self.reader = created
         return created

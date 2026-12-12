@@ -1134,6 +1134,7 @@ struct VaultCoreTestHarness {
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
     let passkeyHandoff: PasskeyRegistrationHandoff
+    let passwordSaveHandoff: PasswordSaveHandoff
     let credentialUpdateQueue: AutoFillCredentialUpdateQueue
     let writeOnlyBox: AutoFillWriteOnlyBox
     #if os(macOS)
@@ -1174,6 +1175,12 @@ struct VaultCoreTestHarness {
         let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychainBridge)
         let handoff = PasskeyRegistrationHandoff(
             directoryURL: handoffDir,
+            keychain: keychainBridge,
+            writeOnlyBox: writeOnlyBox
+        )
+        let passwordSavesDir = tempDir.appendingPathComponent("password-save-handoff")
+        let passwordSaveHandoff = PasswordSaveHandoff(
+            directoryURL: passwordSavesDir,
             keychain: keychainBridge,
             writeOnlyBox: writeOnlyBox
         )
@@ -1223,6 +1230,7 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             autoFillLease: lease,
             passkeyHandoff: handoff,
+            passwordSaveHandoff: passwordSaveHandoff,
             credentialUpdateQueue: updatesQueue,
             writeOnlyBox: writeOnlyBox,
             localBiometricWrapper: wrapper,
@@ -1236,6 +1244,7 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             autoFillLease: lease,
             passkeyHandoff: handoff,
+            passwordSaveHandoff: passwordSaveHandoff,
             credentialUpdateQueue: updatesQueue,
             writeOnlyBox: writeOnlyBox,
             configuration: config,
@@ -1252,6 +1261,7 @@ struct VaultCoreTestHarness {
         self.keychain = keychainBridge
         self.autoFillLease = lease
         self.passkeyHandoff = handoff
+        self.passwordSaveHandoff = passwordSaveHandoff
         self.credentialUpdateQueue = updatesQueue
         self.writeOnlyBox = writeOnlyBox
         self.server = server

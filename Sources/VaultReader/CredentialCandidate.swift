@@ -186,3 +186,66 @@ public struct ConditionalPasskeyUpgradeContext: Sendable, Equatable {
         self.existingCredentialIDs = existingCredentialIDs
     }
 }
+
+/// Vault item category exposed to iOS `ProvidesTextToInsert` (excludes SSH keys by design).
+public enum TextInsertableItemCategory: String, Sendable, Equatable, Hashable, CaseIterable {
+    case login
+    case card
+    case identity
+    case secureNote
+}
+
+/// Stage-1 display-only summary for iOS `ProvidesTextToInsert`.
+/// Strictly carries zero passwords, card numbers, CVVs, SSNs, or note bodies.
+public struct TextInsertableItemSummary: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let cipherID: String
+    public let accountID: String
+    public let category: TextInsertableItemCategory
+    public let title: String
+    public let subtitle: String?
+    public let recentlyUsed: Bool
+
+    public init(
+        cipherID: String,
+        accountID: String,
+        category: TextInsertableItemCategory,
+        title: String,
+        subtitle: String? = nil,
+        recentlyUsed: Bool = false
+    ) {
+        self.id = cipherID
+        self.cipherID = cipherID
+        self.accountID = accountID
+        self.category = category
+        self.title = title
+        self.subtitle = subtitle
+        self.recentlyUsed = recentlyUsed
+    }
+}
+
+/// Stage-2 single-item JIT-decrypted field offered for iOS `ProvidesTextToInsert`.
+public struct TextInsertableField: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    /// Raw text inserted into the target field when tapped.
+    public let value: String
+    /// Masked or truncated display preview shown in the picker row.
+    public let displayValue: String
+    /// Whether this field carries sensitive secret material (masked in list UI).
+    public let isSensitive: Bool
+
+    public init(
+        id: String,
+        label: String,
+        value: String,
+        displayValue: String? = nil,
+        isSensitive: Bool = false
+    ) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.displayValue = displayValue ?? (isSensitive ? "••••••••" : value)
+        self.isSensitive = isSensitive
+    }
+}

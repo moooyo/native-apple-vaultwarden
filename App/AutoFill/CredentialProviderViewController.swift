@@ -2,6 +2,7 @@
 import SwiftUI
 import VaultCrypto
 import VaultFido2
+import VaultGenerators
 import VaultProtocol
 import VaultReader
 import VaultSecurityBridge
@@ -29,6 +30,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var currentKindFilter: CredentialCandidateKind?
     private var currentCandidates: [CredentialCandidate] = []
     private var hostingController: PlatformHostingController<AutoFillPickerView>?
+    #if os(iOS)
+    private var auxiliaryHostingController: UIViewController?
+    #endif
 
     deinit {
         activeTask?.cancel()
@@ -631,6 +635,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
 
         let host = PlatformHostingController(rootView: rootView)
+        #if os(iOS)
+        clearAuxiliaryHostingController()
+        #endif
         addChild(host)
         #if canImport(UIKit)
         host.view.translatesAutoresizingMaskIntoConstraints = false
@@ -754,4 +761,282 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("com.apple.is-remote-clipboard"))
         #endif
     }
+
+    // MARK: - iOS Text-to-Insert, Generate Password & Save Password
+
+    #if os(iOS)
+    override func prepareInterfaceForUserChoosingTextToInsert() {
+        let view = AutoFillTextInsertView(
+            onLoadItems: { [weak self] query, category in
+                guard let self else { return [] }
+                let reader = try await self.environment.makeReader()
+                if await !reader.isUnlocked {
+                    _ = try await reader.unlockWithBiometrics(
+                        reason: String(localized: "Unlock OpenVault to insert text from your vault.")
+                    )
+                }
+                return try await reader.textInsertableItems(
+                    query: query,
+                    category: category,
+                    limit: 100
+                )
+            },
+            onLoadFields: { [weak self] cipherID in
+                guard let self else { return [] }
+                let reader = try await self.environment.makeReader()
+                return try await reader.textInsertableFields(cipherID: cipherID)
+            },
+            onInsertText: { [weak self] text in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.environment.lockAndReset()
+                    self.extensionContext.completeRequest(withTextToInsert: text, completionHandler: nil)
+                }
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.environment.lockAndReset()
+                    self.cancelSilently(code: .userCanceled)
+                }
+            }
+        )
+        presentAuxiliarySwiftUIView(view)
+    }
+
+    override func performWithoutUserInteraction(
+        generatePasswordsRequest: ASGeneratePasswordsRequest
+    ) {
+        let rules = Self.mergedPasswordRules(from: generatePasswordsRequest)
+        let generated = rules.generateCandidates().map { candidate in
+            ASGeneratedPassword(
+                kind: Self.asGeneratedKind(candidate.kind),
+                value: candidate.value
+            )
+        }
+        guard !generated.isEmpty else {
+            cancelSilently(code: .failed)
+            return
+        }
+        extensionContext.completeGeneratePasswordRequest(results: generated, completionHandler: nil)
+    }
+
+    override func prepareInterface(
+        for generatePasswordsRequest: ASGeneratePasswordsRequest
+    ) {
+        let rules = Self.mergedPasswordRules(from: generatePasswordsRequest)
+        let serviceID = generatePasswordsRequest.serviceIdentifier.identifier
+        let generatorView = AutoFillGeneratePasswordView(
+            serviceIdentifier: serviceID,
+            rules: rules,
+            onUsePassword: { [weak self] kind, value in
+                guard let self else { return }
+                let result = ASGeneratedPassword(
+                    kind: Self.asGeneratedKind(kind),
+                    value: value
+                )
+                self.extensionContext.completeGeneratePasswordRequest(
+                    results: [result],
+                    completionHandler: nil
+                )
+            },
+            onCancel: { [weak self] in
+                self?.cancelSilently(code: .userCanceled)
+            }
+        )
+        presentAuxiliarySwiftUIView(generatorView)
+    }
+
+    override func performWithoutUserInteractionIfPossible(
+        savePasswordRequest: ASSavePasswordRequest
+    ) {
+        // User-initiated and form-submission saves require biometric confirmation UI.
+        guard savePasswordRequest.event == .generatedPasswordFilled else {
+            cancelSilently(code: .userInteractionRequired)
+            return
+        }
+
+        activeTask?.cancel()
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let lease = await environment.makeLease()
+                guard let activeLease = try await lease.activeLease() else {
+                    cancelSilently(code: .failed)
+                    return
+                }
+                let serviceID = savePasswordRequest.serviceIdentifier.identifier
+                let normalizedHost = BlindIndex.normalizeDomain(serviceID)?.host ?? serviceID
+                let title = savePasswordRequest.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let entry = StagedPasswordSave(
+                    accountID: activeLease.accountID,
+                    sessionID: savePasswordRequest.sessionID,
+                    state: .draft,
+                    targetCipherID: nil,
+                    title: (title?.isEmpty == false) ? title! : normalizedHost,
+                    serviceIdentifier: normalizedHost,
+                    username: savePasswordRequest.credential.user,
+                    password: savePasswordRequest.credential.password
+                )
+                let handoff = try await environment.makePasswordSaveHandoff()
+                try await handoff.stageDraftWriteOnly(
+                    entry,
+                    lease: lease,
+                    expectedSessionID: activeLease.sessionID
+                )
+                extensionContext.completeSavePasswordRequest(completionHandler: nil)
+            } catch {
+                cancelSilently(code: .failed)
+            }
+        }
+    }
+
+    override func prepareInterface(
+        for savePasswordRequest: ASSavePasswordRequest
+    ) {
+        let serviceID = savePasswordRequest.serviceIdentifier.identifier
+        let normalizedHost = BlindIndex.normalizeDomain(serviceID)?.host ?? serviceID
+        let initialTitle = savePasswordRequest.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? normalizedHost
+        let initialUser = savePasswordRequest.credential.user
+        let password = savePasswordRequest.credential.password
+
+        presentPicker(
+            candidates: [],
+            status: String(localized: "Unlocking OpenVault…"),
+            statusKind: .busy,
+            activeSearchQuery: ""
+        )
+
+        activeTask?.cancel()
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let reader = try await environment.makeReader()
+                _ = try await reader.unlockWithBiometrics(
+                    reason: String(localized: "Authenticate to save this password in OpenVault.")
+                )
+                let matches = (try? await reader.candidates(forDomain: normalizedHost, kind: .password)) ?? []
+
+                let saveView = AutoFillSavePasswordView(
+                    serviceIdentifier: normalizedHost,
+                    existingMatches: matches,
+                    initialTitle: initialTitle,
+                    initialUsername: initialUser,
+                    password: password,
+                    onSave: { [weak self] chosenTitle, chosenUser, targetCipherID in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            do {
+                                let result = try await reader.stageConfirmedPasswordSave(
+                                    sessionID: savePasswordRequest.sessionID,
+                                    targetCipherID: targetCipherID,
+                                    title: chosenTitle,
+                                    serviceIdentifier: normalizedHost,
+                                    username: chosenUser,
+                                    password: password
+                                )
+                                await Self.publishSavedPasswordIdentityBestEffort(
+                                    serviceIdentifier: result.normalizedServiceIdentifier,
+                                    username: chosenUser.isEmpty ? result.staged.title : chosenUser,
+                                    recordIdentifier: result.recordIdentifier
+                                )
+                                await self.environment.lockAndReset()
+                                self.extensionContext.completeSavePasswordRequest(completionHandler: nil)
+                            } catch {
+                                await self.environment.lockAndReset()
+                                self.cancelWithSystemError(for: error)
+                            }
+                        }
+                    },
+                    onCancel: { [weak self] in
+                        guard let self else { return }
+                        Task { @MainActor in
+                            await self.environment.lockAndReset()
+                            self.cancelSilently(code: .userCanceled)
+                        }
+                    }
+                )
+                presentAuxiliarySwiftUIView(saveView)
+            } catch {
+                await environment.lockAndReset()
+                cancelWithSystemError(for: error)
+            }
+        }
+    }
+
+    private func presentAuxiliarySwiftUIView<V: View>(_ rootView: V) {
+        if let hostingController {
+            hostingController.willMove(toParent: nil)
+            hostingController.view.removeFromSuperview()
+            hostingController.removeFromParent()
+            self.hostingController = nil
+        }
+        clearAuxiliaryHostingController()
+
+        let host = UIHostingController(rootView: rootView)
+        addChild(host)
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.topAnchor.constraint(equalTo: view.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        host.didMove(toParent: self)
+        auxiliaryHostingController = host
+    }
+
+    private func clearAuxiliaryHostingController() {
+        guard let auxiliaryHostingController else { return }
+        auxiliaryHostingController.willMove(toParent: nil)
+        auxiliaryHostingController.view.removeFromSuperview()
+        auxiliaryHostingController.removeFromParent()
+        self.auxiliaryHostingController = nil
+    }
+
+    private static func mergedPasswordRules(
+        from request: ASGeneratePasswordsRequest
+    ) -> ApplePasswordRules {
+        ApplePasswordRules.merging([
+            request.passwordFieldPasswordRules,
+            request.confirmPasswordFieldPasswordRules,
+            request.passwordRulesFromQuirks,
+        ])
+    }
+
+    private static func asGeneratedKind(
+        _ kind: ApplePasswordRules.CandidateKind
+    ) -> ASGeneratedPassword.Kind {
+        switch kind {
+        case .strong: return .strong
+        case .alphanumeric: return .alphanumeric
+        case .passphrase: return .passphrase
+        }
+    }
+
+    private static func publishSavedPasswordIdentityBestEffort(
+        serviceIdentifier: String,
+        username: String,
+        recordIdentifier: String
+    ) async {
+        let store = ASCredentialIdentityStore.shared
+        let state = await store.state()
+        guard state.isEnabled else { return }
+
+        let serviceType: ASCredentialServiceIdentifier.IdentifierType =
+            serviceIdentifier.contains("://") ? .URL : .domain
+        let service = ASCredentialServiceIdentifier(
+            identifier: serviceIdentifier,
+            type: serviceType
+        )
+        let identity = ASPasswordCredentialIdentity(
+            serviceIdentifier: service,
+            user: username,
+            recordIdentifier: recordIdentifier
+        )
+        identity.rank = 10
+        try? await store.saveCredentialIdentities([identity])
+    }
+    #endif
 }

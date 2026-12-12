@@ -245,4 +245,130 @@ struct AutoFillCapabilitiesCoreTests {
         )
         #expect(remaining.updates.isEmpty)
     }
+
+    @Test("drainPasskeyHandoffs imports confirmed password saves, records passwordHistory on updates, and promotes aged drafts")
+    func drainPasswordSaveHandoffsAndHistory() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "pw-drain@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        )
+        guard case .authenticated(let account) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let existingSummary = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: PlaintextCipher(
+                type: .login,
+                name: "Existing Service",
+                login: PlaintextLogin(
+                    username: "alice@existing.example",
+                    password: "OldPassword!111",
+                    uris: [PlaintextUri(uri: "https://existing.example", match: .domain)]
+                )
+            )
+        )
+
+        let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
+
+        // 1. Confirmed update of existing login -> should update password and keep old one in passwordHistory.
+        try await harness.passwordSaveHandoff.stageConfirmed(
+            StagedPasswordSave(
+                accountID: account.id,
+                sessionID: "sess-update",
+                state: .confirmed,
+                targetCipherID: existingSummary.id,
+                title: "Existing Service",
+                serviceIdentifier: "existing.example",
+                username: "alice@existing.example",
+                password: "RotatedPassword!222"
+            ),
+            keyring: harness.keyring,
+            lease: harness.autoFillLease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        // 2. Confirmed creation of a brand-new login.
+        try await harness.passwordSaveHandoff.stageConfirmed(
+            StagedPasswordSave(
+                accountID: account.id,
+                sessionID: "sess-new",
+                state: .confirmed,
+                targetCipherID: nil,
+                title: "Brand New Site",
+                serviceIdentifier: "brandnew.example",
+                username: "alice@brandnew.example",
+                password: "CreatedPassword!333"
+            ),
+            keyring: harness.keyring,
+            lease: harness.autoFillLease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        // 3. Aged unconfirmed draft (10 min old) -> promoted on drain so generated password isn't lost.
+        try await harness.passwordSaveHandoff.stageDraftWriteOnly(
+            StagedPasswordSave(
+                accountID: account.id,
+                sessionID: "sess-aged-draft",
+                state: .draft,
+                title: "Aged Draft Site",
+                serviceIdentifier: "aged.example",
+                username: "alice@aged.example",
+                password: "AgedDraftPassword!444",
+                createdAt: Date().addingTimeInterval(-600),
+                updatedAt: Date().addingTimeInterval(-600)
+            ),
+            lease: harness.autoFillLease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        // 4. Fresh unconfirmed draft (just now) -> NOT promoted yet so imminent confirmation can supersede it.
+        try await harness.passwordSaveHandoff.stageDraftWriteOnly(
+            StagedPasswordSave(
+                accountID: account.id,
+                sessionID: "sess-fresh-draft",
+                state: .draft,
+                title: "Fresh Draft Site",
+                serviceIdentifier: "fresh.example",
+                username: "alice@fresh.example",
+                password: "FreshDraftPassword!555"
+            ),
+            lease: harness.autoFillLease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
+        #expect(drained == 3)
+
+        // Existing item updated + old password preserved in history.
+        let updatedDetail = try await harness.container.cipherDetail(accountID: account.id, cipherID: existingSummary.id)
+        #expect(updatedDetail.login?.password == "RotatedPassword!222")
+        #expect(updatedDetail.passwordHistory.first?.password == "OldPassword!111")
+
+        // Brand-new login & aged draft created; fresh draft still parked in queue.
+        let snapshot = try await harness.container.vaultSnapshot(accountID: account.id, scope: .all)
+        #expect(snapshot.summaries.contains { $0.name == "Brand New Site" })
+        #expect(snapshot.summaries.contains { $0.name == "Aged Draft Site" })
+        #expect(!snapshot.summaries.contains { $0.name == "Fresh Draft Site" })
+
+        let remaining = try await harness.passwordSaveHandoff.pendingEntries(
+            accountID: account.id,
+            keyring: harness.keyring
+        )
+        #expect(remaining.confirmed.isEmpty)
+        #expect(remaining.drafts.count == 1)
+        #expect(remaining.drafts[0].sessionID == "sess-fresh-draft")
+    }
 }

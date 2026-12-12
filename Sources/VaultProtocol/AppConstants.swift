@@ -56,6 +56,7 @@ public enum OpenVaultConstants {
         public static let activeSessionID = "openvault.active-session-id"
         public static let biometricAccountID = "openvault.biometric-account-id"
         public static let passkeyRegistrationPrefix = "openvault.passkey-registration."
+        public static let passwordSavePrefix = "openvault.password-save."
         public static let credentialUpdatePrefix = "openvault.credential-update."
         public static let conditionalPasskeyUpgradeTicket = "openvault.autofill.conditional-passkey-ticket"
 

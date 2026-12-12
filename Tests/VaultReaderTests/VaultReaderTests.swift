@@ -1056,4 +1056,184 @@ struct VaultReaderTests {
         )
         #expect(postStageCtx == nil)
     }
+
+    // MARK: - 9. iOS ProvidesTextToInsert & Immediate Password Save Merge
+
+    @Test("textInsertableItems never decrypts secrets, excludes SSH keys, and textInsertableFields enforces viewPassword")
+    func textInsertableTwoStageAndViewPasswordEnforcement() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let poisonKey = try SymmetricCryptoKey.random()
+        defer { poisonKey.erase() }
+        let nowStr = BitwardenJSON.formatISO8601Date(Date())
+
+        // 1. Card with poisoned number & CVV: stage-1 listing must succeed without decrypting them.
+        let cardPayload = CipherPayload(
+            card: CardModel(
+                cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
+                brand: try SymmetricCrypto.encrypt("Visa", using: fixture.userKey),
+                number: try SymmetricCrypto.encrypt("4111111111114242", using: poisonKey),
+                expMonth: try SymmetricCrypto.encrypt("08", using: fixture.userKey),
+                expYear: try SymmetricCrypto.encrypt("2030", using: fixture.userKey),
+                code: try SymmetricCrypto.encrypt("999", using: poisonKey)
+            )
+        )
+        // 2. Real card for stage-2 JIT decrypt & masking check.
+        let readableCardPayload = CipherPayload(
+            card: CardModel(
+                cardholderName: try SymmetricCrypto.encrypt("Alice Smith", using: fixture.userKey),
+                brand: try SymmetricCrypto.encrypt("Mastercard", using: fixture.userKey),
+                number: try SymmetricCrypto.encrypt("5555 4444 3333 1234", using: fixture.userKey),
+                expMonth: try SymmetricCrypto.encrypt("9", using: fixture.userKey),
+                expYear: try SymmetricCrypto.encrypt("2029", using: fixture.userKey),
+                code: try SymmetricCrypto.encrypt("777", using: fixture.userKey)
+            )
+        )
+        // 3. Restricted login (`viewPassword == false`) with hidden custom field.
+        let restrictedLoginPayload = CipherPayload(
+            login: LoginModel(
+                username: try SymmetricCrypto.encrypt("restricted@corp.example", using: fixture.userKey),
+                password: try SymmetricCrypto.encrypt("TopSecretOrgPass!", using: fixture.userKey),
+                uris: [LoginUriModel(uri: try SymmetricCrypto.encrypt("https://corp.example", using: fixture.userKey), match: .domain)]
+            ),
+            fields: [
+                FieldModel(
+                    type: .text,
+                    name: try SymmetricCrypto.encrypt("Department", using: fixture.userKey),
+                    value: try SymmetricCrypto.encrypt("Security", using: fixture.userKey)
+                ),
+                FieldModel(
+                    type: .hidden,
+                    name: try SymmetricCrypto.encrypt("API Secret", using: fixture.userKey),
+                    value: try SymmetricCrypto.encrypt("sk-hidden-999", using: fixture.userKey)
+                ),
+            ]
+        )
+        // 4. SSH Key (must NEVER appear in ProvidesTextToInsert).
+        let sshPayload = CipherPayload(
+            sshKey: SshKeyModel(
+                privateKey: try SymmetricCrypto.encrypt("-----BEGIN OPENSSH PRIVATE KEY-----", using: fixture.userKey),
+                publicKey: try SymmetricCrypto.encrypt("ssh-ed25519 AAAA...", using: fixture.userKey),
+                keyFingerprint: try SymmetricCrypto.encrypt("SHA256:abc", using: fixture.userKey)
+            )
+        )
+
+        try await fixture.writerDB.upsertCiphers([
+            CipherRow(
+                id: "card-poison",
+                accountID: fixture.accountID,
+                type: CipherType.card.rawValue,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Poisoned Card", using: fixture.userKey).stringValue,
+                encBlob: try cardPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "card-real",
+                accountID: fixture.accountID,
+                type: CipherType.card.rawValue,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Corporate Card", using: fixture.userKey).stringValue,
+                encBlob: try readableCardPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "login-restricted",
+                accountID: fixture.accountID,
+                type: CipherType.login.rawValue,
+                viewPassword: false,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Restricted Corp Login", using: fixture.userKey).stringValue,
+                encBlob: try restrictedLoginPayload.encodedJSON()
+            ),
+            CipherRow(
+                id: "ssh-never-insert",
+                accountID: fixture.accountID,
+                type: CipherType.sshKey.rawValue,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: try SymmetricCrypto.encrypt("Prod SSH Key", using: fixture.userKey).stringValue,
+                encBlob: try sshPayload.encodedJSON()
+            ),
+        ])
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for text insert")
+
+        // Stage 1: lists cards & login cleanly (even with poisoned card number/CVV) and excludes SSH key.
+        let allItems = try await fixture.reader.textInsertableItems(query: "", category: nil, limit: 50)
+        #expect(allItems.contains { $0.cipherID == "card-poison" && $0.subtitle == "Visa · Alice Smith" })
+        #expect(allItems.contains { $0.cipherID == "card-real" })
+        #expect(allItems.contains { $0.cipherID == "login-restricted" })
+        #expect(!allItems.contains { $0.cipherID == "ssh-never-insert" })
+
+        let cardsOnly = try await fixture.reader.textInsertableItems(query: "Corporate", category: .card, limit: 50)
+        #expect(cardsOnly.count == 1)
+        #expect(cardsOnly[0].cipherID == "card-real")
+
+        // Stage 2 (Card): masks card number to last 4 digits and marks CVV sensitive.
+        let cardFields = try await fixture.reader.textInsertableFields(cipherID: "card-real")
+        let numberField = try #require(cardFields.first { $0.id == "card.number" })
+        #expect(numberField.value == "5555 4444 3333 1234")
+        #expect(numberField.displayValue == "•••• 1234")
+        #expect(numberField.isSensitive == true)
+        #expect(cardFields.contains { $0.id == "card.exp" && $0.value == "09/29" })
+        #expect(cardFields.contains { $0.id == "card.code" && $0.isSensitive == true })
+
+        // Stage 2 (Restricted Login): viewPassword == false omits password and hidden custom field!
+        let restrictedFields = try await fixture.reader.textInsertableFields(cipherID: "login-restricted")
+        #expect(restrictedFields.contains { $0.id == "login.username" && $0.value == "restricted@corp.example" })
+        #expect(restrictedFields.contains { $0.label == "Department" && $0.value == "Security" })
+        #expect(!restrictedFields.contains { $0.id == "login.password" })
+        #expect(!restrictedFields.contains { $0.value == "sk-hidden-999" })
+
+        // Stage 2 (SSH key): rejected with .notFound.
+        await #expect(throws: VaultReaderError.notFound) {
+            _ = try await fixture.reader.textInsertableFields(cipherID: "ssh-never-insert")
+        }
+    }
+
+    @Test("stageConfirmedPasswordSave makes newly saved credentials immediately AutoFillable before host drain")
+    func stagedPasswordSaveImmediatelyFillable() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let pwHandoffDir = fixture.tempDir.appendingPathComponent("password-save-handoff", isDirectory: true)
+        let pwHandoff = PasswordSaveHandoff(directoryURL: pwHandoffDir, keychain: fixture.keychain)
+        let readerWithSaves = VaultReader(
+            database: fixture.readerDB,
+            keychain: fixture.keychain,
+            lease: fixture.lease,
+            passkeyHandoff: fixture.handoff,
+            passwordSaveHandoff: pwHandoff
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await readerWithSaves.unlockWithBiometrics(reason: "Unlock for save")
+
+        let result = try await readerWithSaves.stageConfirmedPasswordSave(
+            sessionID: "ios-form-1",
+            targetCipherID: nil,
+            title: "Fresh Account",
+            serviceIdentifier: "https://newsite.example.org/signup",
+            username: "alice@newsite.example.org",
+            password: "BrandNewStrongPassword!99"
+        )
+        #expect(result.normalizedServiceIdentifier == "newsite.example.org")
+
+        // Immediately appears in domain discovery and can be filled by recordIdentifier!
+        let candidates = try await readerWithSaves.candidates(forDomain: "newsite.example.org", kind: .password)
+        #expect(candidates.count == 1)
+        #expect(candidates[0].isPendingHandoff == true)
+
+        let filled = try await readerWithSaves.fillPassword(
+            recordIdentifier: result.recordIdentifier,
+            serviceIdentifier: result.normalizedServiceIdentifier,
+            user: "alice@newsite.example.org"
+        )
+        #expect(filled.username == "alice@newsite.example.org")
+        #expect(filled.password == "BrandNewStrongPassword!99")
+    }
 }

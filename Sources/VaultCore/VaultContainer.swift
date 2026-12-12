@@ -100,6 +100,7 @@ public actor VaultContainer: VaultCoreServicing {
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
     let passkeyHandoff: PasskeyRegistrationHandoff?
+    let passwordSaveHandoff: PasswordSaveHandoff?
     let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
     let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
@@ -161,6 +162,7 @@ public actor VaultContainer: VaultCoreServicing {
         keychain: KeychainBridge,
         autoFillLease: LockFreeAutoFillLease? = nil,
         passkeyHandoff: PasskeyRegistrationHandoff? = nil,
+        passwordSaveHandoff: PasswordSaveHandoff? = nil,
         credentialUpdateQueue: AutoFillCredentialUpdateQueue? = nil,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
@@ -178,6 +180,7 @@ public actor VaultContainer: VaultCoreServicing {
         self.keychain = keychain
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
         self.passkeyHandoff = passkeyHandoff
+        self.passwordSaveHandoff = passwordSaveHandoff
         self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
         self.credentialUpdateQueue = credentialUpdateQueue
         self.conditionalTicketStore = conditionalTicketStore

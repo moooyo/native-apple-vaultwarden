@@ -747,6 +747,7 @@ extension VaultContainer {
         await conditionalTicketStore.clear()
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await credentialUpdateQueue?.clearAccount(accountID: accountID)
+        await passwordSaveHandoff?.clearAccount(accountID: accountID)
         try? await keychain.removeSecret(
             account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
         )

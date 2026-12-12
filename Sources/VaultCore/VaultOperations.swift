@@ -1543,7 +1543,89 @@ extension VaultContainer {
         // Drain relying-party credential update reports (`SupportsCredentialUpdate`).
         drainedCount += await drainCredentialUpdateReports(accountID: accountID)
 
+        // Drain password saves staged by iOS AutoFill (`SupportsSavePasswordCredentials`).
+        drainedCount += await drainPasswordSaveHandoffs(accountID: accountID)
+
         return drainedCount
+    }
+
+    private func drainPasswordSaveHandoffs(accountID: String) async -> Int {
+        guard let queue = passwordSaveHandoff else { return 0 }
+        guard let snapshot = try? await queue.pendingEntries(accountID: accountID, keyring: keyring) else {
+            return 0
+        }
+
+        // Import all user-confirmed saves immediately, plus unconfirmed generated-password drafts
+        // older than 5 minutes so SPA/interrupted submissions never lose a generated password.
+        let draftPromotionCutoff = now().addingTimeInterval(-300)
+        let eligibleDrafts = snapshot.drafts.filter { $0.updatedAt <= draftPromotionCutoff }
+        let entriesToImport = snapshot.confirmed + eligibleDrafts
+
+        var importedCount = 0
+        for entry in entriesToImport {
+            let saved = await importStagedPasswordSave(entry, accountID: accountID)
+            if saved {
+                importedCount += 1
+            }
+            if saved || entry.state == .draft {
+                try? await queue.acknowledge(id: entry.id)
+            }
+        }
+        return importedCount
+    }
+
+    private func importStagedPasswordSave(
+        _ entry: StagedPasswordSave,
+        accountID: String
+    ) async -> Bool {
+        let trimmedService = entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
+        let trimmedUser = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Explicit targetCipherID update (preserves history of previous password).
+        if let targetID = entry.targetCipherID,
+           !targetID.isEmpty,
+           let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: targetID),
+           existingRow.deletedDate == nil,
+           existingRow.archivedDate == nil,
+           var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
+           detail.type == .login {
+            var login = detail.login ?? PlaintextLogin()
+            if let oldPassword = login.password, !oldPassword.isEmpty, oldPassword != entry.password {
+                var history = detail.passwordHistory
+                history.insert(
+                    PlaintextPasswordHistory(password: oldPassword, lastUsedDate: entry.updatedAt),
+                    at: 0
+                )
+                detail.passwordHistory = Array(history.prefix(5))
+            }
+            if !trimmedUser.isEmpty, (login.username?.isEmpty ?? true) {
+                login.username = trimmedUser
+            }
+            login.password = entry.password
+            login.passwordRevisionDate = entry.updatedAt
+            detail.login = login
+            if !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               detail.name.isEmpty {
+                detail.name = entry.title
+            }
+            return (try? await updateCipher(accountID: accountID, cipher: detail)) != nil
+        }
+
+        // 2. Create a new login cipher (attaching normalized HTTPS URI).
+        let uriString = trimmedService.contains("://") ? trimmedService : "https://\(normalizedHost)"
+        let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = PlaintextCipher(
+            type: .login,
+            name: title.isEmpty ? normalizedHost : title,
+            login: PlaintextLogin(
+                username: trimmedUser.isEmpty ? nil : trimmedUser,
+                password: entry.password,
+                uris: [PlaintextUri(uri: uriString, match: .domain)],
+                passwordRevisionDate: entry.updatedAt
+            )
+        )
+        return (try? await createCipher(accountID: accountID, draft: draft)) != nil
     }
 
     private func drainCredentialUpdateReports(accountID: String) async -> Int {
