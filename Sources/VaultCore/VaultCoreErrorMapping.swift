@@ -45,6 +45,9 @@ extension VaultCoreError {
             }
             return .sshAgentError(LogRedaction.redact(sshError.errorDescription ?? String(describing: sshError)))
         }
+        if let patchError = error as? CipherPatchError {
+            return .invalidInput(LogRedaction.redact(patchError.errorDescription ?? String(describing: patchError)))
+        }
         if let totpError = error as? TOTPError {
             return .invalidInput(LogRedaction.redact("Invalid TOTP configuration: \(totpError)"))
         }

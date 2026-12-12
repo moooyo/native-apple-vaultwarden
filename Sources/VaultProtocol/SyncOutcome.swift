@@ -1,7 +1,7 @@
 import Foundation
 
 /// Summary of a completed `SyncEngine` synchronization cycle.
-public struct SyncOutcome: Sendable, Equatable {
+public struct SyncOutcome: Codable, Sendable, Equatable {
     /// `true` when `GET /api/accounts/revision-date` matched the cached `lastRevisionDate`
     /// and the local outbox was empty, avoiding a full `GET /api/sync` pull.
     public let skippedUnchanged: Bool

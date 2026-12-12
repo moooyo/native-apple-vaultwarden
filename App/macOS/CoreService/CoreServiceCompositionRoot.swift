@@ -341,6 +341,21 @@ actor CoreServiceCompositionRoot {
 
     init(clientRegistry: XPCClientRegistry = XPCClientRegistry()) {
         self.clientRegistry = clientRegistry
+        Self.sweepStagedFilesOnStartup()
+    }
+
+    private static func sweepStagedFilesOnStartup() {
+        let stagingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-xpc-staging", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: stagingDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+        for url in entries {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     nonisolated var isShuttingDownNow: Bool {

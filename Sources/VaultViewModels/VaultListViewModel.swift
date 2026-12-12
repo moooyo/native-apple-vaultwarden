@@ -305,13 +305,21 @@ public final class VaultListViewModel {
         isSearchResult = false
     }
 
-    /// Toggles the pinned (`favorite`) flag on `cipherID` and reloads the vault list.
+    /// Toggles the pinned (`favorite`) flag on `cipherID` via a minimal `CipherPatch` and reloads.
     public func toggleFavorite(accountID: String, cipherID: String) async throws {
         errorMessage = nil
         do {
-            var cipher = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
-            cipher.favorite.toggle()
-            _ = try await core.updateCipher(accountID: accountID, cipher: cipher)
+            let currentFavorite: Bool
+            if let summary = rawSummaries.first(where: { $0.id == cipherID })
+                ?? cachedSnapshotSummaries.first(where: { $0.id == cipherID }) {
+                currentFavorite = summary.favorite
+            } else {
+                currentFavorite = try await core.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
+            }
+            _ = try await core.patchCipher(
+                accountID: accountID,
+                patch: CipherPatch(cipherID: cipherID, favorite: !currentFavorite)
+            )
             await load(accountID: accountID)
         } catch {
             errorMessage = error.localizedDescription

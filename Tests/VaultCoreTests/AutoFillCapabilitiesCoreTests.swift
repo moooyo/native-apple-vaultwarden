@@ -4,6 +4,7 @@ import VaultCore
 import VaultCoreAPI
 import VaultCrypto
 import VaultFido2
+import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
 
@@ -102,7 +103,7 @@ struct AutoFillCapabilitiesCoreTests {
         let reportTime = Date(timeIntervalSince1970: 1_700_000_500)
         let createdSummary = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Example App",
                 login: PlaintextLogin(
@@ -212,7 +213,24 @@ struct AutoFillCapabilitiesCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
         #expect(drained >= 3)
 
-        let detail = try await harness.container.cipherDetail(accountID: account.id, cipherID: createdSummary.id)
+        let updatedRow = try #require(try await harness.database.cipher(id: createdSummary.id, accountID: account.id))
+        let updatedRecord = CipherRecordInput(
+            id: updatedRow.id,
+            accountID: updatedRow.accountID,
+            type: CipherType(rawValue: updatedRow.type) ?? .login,
+            folderID: updatedRow.folderID,
+            organizationID: updatedRow.organizationID,
+            favorite: updatedRow.favorite,
+            reprompt: updatedRow.reprompt,
+            edit: updatedRow.edit,
+            viewPassword: updatedRow.viewPassword,
+            revisionDate: BitwardenJSON.parseISO8601Date(updatedRow.revisionDate) ?? Date(),
+            encName: try EncString(parsing: try #require(updatedRow.encName)),
+            encNotes: updatedRow.encNotes.flatMap { try? EncString(parsing: $0) },
+            encBlob: updatedRow.encBlob,
+            encCipherKey: updatedRow.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        )
+        let detail = try await harness.keyring.decryptDetail(accountID: account.id, record: updatedRecord)
         let login = try #require(detail.login)
 
         // Original password MUST be preserved despite `.unusedPassword` report and conditional passkey upgrade.
@@ -270,7 +288,7 @@ struct AutoFillCapabilitiesCoreTests {
 
         let existingSummary = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Existing Service",
                 login: PlaintextLogin(
@@ -355,8 +373,8 @@ struct AutoFillCapabilitiesCoreTests {
         // Existing item updated (both password AND username) + old password preserved in history.
         let updatedDetail = try await harness.container.cipherDetail(accountID: account.id, cipherID: existingSummary.id)
         #expect(updatedDetail.login?.username == "alice-updated@existing.example")
-        #expect(updatedDetail.login?.password == "RotatedPassword!222")
-        #expect(updatedDetail.passwordHistory.first?.password == "OldPassword!111")
+        #expect(try await harness.container.revealSecret(accountID: account.id, cipherID: existingSummary.id, field: .password) == "RotatedPassword!222")
+        #expect(try await harness.container.revealSecret(accountID: account.id, cipherID: existingSummary.id, field: .passwordHistory(index: 0)) == "OldPassword!111")
 
         // Brand-new login & aged draft created; fresh draft still parked in queue.
         let snapshot = try await harness.container.vaultSnapshot(accountID: account.id, scope: .all)
@@ -422,7 +440,7 @@ struct AutoFillCapabilitiesCoreTests {
 
         let target = try await signedHarness.container.createCipher(
             accountID: signedInfo.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Soon Trashed",
                 login: PlaintextLogin(

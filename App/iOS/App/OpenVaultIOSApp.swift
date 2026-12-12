@@ -1179,14 +1179,14 @@ private enum IOSVaultRoute: Hashable {
 
 private enum IOSEditPresentation: Identifiable {
     case create(type: CipherType, folderID: String?)
-    case edit(PlaintextCipher)
+    case edit(CipherEditDraft)
 
     var id: String {
         switch self {
         case .create(let type, let folderID):
             return "create-\(type.rawValue)-\(folderID ?? "none")"
-        case .edit(let cipher):
-            return "edit-\(cipher.id ?? UUID().uuidString)"
+        case .edit(let draft):
+            return "edit-\(draft.cipherID)"
         }
     }
 }
@@ -1298,7 +1298,7 @@ private struct IOSVaultTab: View {
                                 }
                             },
                             onSaveInPlace: { updated in
-                                _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                                _ = try await core.patchCipher(accountID: account.id, patch: updated)
                                 await reloadVaultAndCounts()
                             }
                         )
@@ -1647,7 +1647,7 @@ private struct IOSVaultTab: View {
                 }
             },
             onSaveInPlace: { updated in
-                _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                _ = try await core.patchCipher(accountID: account.id, patch: updated)
                 detailReloadToken &+= 1
                 await reloadVaultAndCounts()
             }
@@ -2274,7 +2274,7 @@ private struct IOSSearchTab: View {
                         }
                     },
                     onSaveInPlace: { updated in
-                        _ = try await core.updateCipher(accountID: account.id, cipher: updated)
+                        _ = try await core.patchCipher(accountID: account.id, patch: updated)
                         await searchModel.search(accountID: account.id)
                         await vaultListModel.load(accountID: account.id)
                     }
@@ -2818,7 +2818,7 @@ private struct IOSHiddenItemsView: View {
                     },
                     onToggleFavorite: nil,
                     onSaveInPlace: isTrashedItem ? nil : { updated in
-                        _ = try await core.updateCipher(accountID: accountID, cipher: updated)
+                        _ = try await core.patchCipher(accountID: accountID, patch: updated)
                         await reloadHiddenLists()
                         onMutated()
                     },
@@ -3105,11 +3105,11 @@ private struct IOSItemDetailHost: View {
     let folders: [FolderSummary]
     let reloadToken: Int
     let editCommandTrigger: Int
-    let onEdit: (PlaintextCipher) -> Void
+    let onEdit: (CipherEditDraft) -> Void
     let onTrash: () -> Void
     let onArchive: () -> Void
     let onToggleFavorite: (() -> Void)?
-    let onSaveInPlace: ((PlaintextCipher) async throws -> Void)?
+    let onSaveInPlace: ((CipherPatch) async throws -> Void)?
     let onRestore: (() -> Void)?
     let onDeletePermanently: (() -> Void)?
 
@@ -3123,11 +3123,11 @@ private struct IOSItemDetailHost: View {
         folders: [FolderSummary],
         reloadToken: Int = 0,
         editCommandTrigger: Int = 0,
-        onEdit: @escaping (PlaintextCipher) -> Void,
+        onEdit: @escaping (CipherEditDraft) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)?,
-        onSaveInPlace: ((PlaintextCipher) async throws -> Void)? = nil,
+        onSaveInPlace: ((CipherPatch) async throws -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil
     ) {

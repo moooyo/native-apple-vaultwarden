@@ -81,7 +81,7 @@ struct LiveVaultwardenIntegrationTests {
         // 3. Create Login (with TOTP + URI), Secure Note, and SSH Key.
         let createdLogin = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "GitHub Live",
                 notes: "Integration login note",
@@ -100,7 +100,7 @@ struct LiveVaultwardenIntegrationTests {
 
         let createdNote = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .secureNote,
                 name: "Recovery Note",
                 notes: "BACKUP-CODE-1234",
@@ -138,9 +138,10 @@ struct LiveVaultwardenIntegrationTests {
         #expect(totp.code.count == 6)
 
         // 5. Update -> Trash -> Restore -> Permanent Delete.
-        var loginDetail = try await harness.container.cipherDetail(accountID: account.id, cipherID: createdLogin.id)
-        loginDetail.name = "GitHub Live Updated"
-        let updatedSummary = try await harness.container.updateCipher(accountID: account.id, cipher: loginDetail)
+        let updatedSummary = try await harness.container.patchCipher(
+            accountID: account.id,
+            patch: CipherPatch(cipherID: createdLogin.id, name: "GitHub Live Updated")
+        )
         #expect(updatedSummary.name == "GitHub Live Updated")
 
         try await harness.container.trashCipher(accountID: account.id, cipherID: createdNote.id)
@@ -250,7 +251,7 @@ struct LiveVaultwardenIntegrationTests {
 
         let created = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Argon2id Verified Item",
                 login: PlaintextLogin(
@@ -328,7 +329,7 @@ struct LiveVaultwardenIntegrationTests {
         // Client B creates a new cipher on Vaultwarden; server pushes SyncCipherCreate via SignalR MessagePack.
         let remoteCreated = try await clientB.container.createCipher(
             accountID: accountB.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Pushed Over SignalR!",
                 login: PlaintextLogin(
@@ -395,7 +396,7 @@ struct LiveVaultwardenIntegrationTests {
         // 1. Client A creates v1; Client B syncs so both hold v1.
         let created = try await clientA.container.createCipher(
             accountID: accountA.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .secureNote,
                 name: "Shared Conflict Note v1",
                 notes: "Initial body",
@@ -408,17 +409,25 @@ struct LiveVaultwardenIntegrationTests {
         try await Task.sleep(for: .milliseconds(1100))
 
         // 2. Client B updates online -> "Server Winner v2".
-        var bDetail = try await clientB.container.cipherDetail(accountID: accountB.id, cipherID: created.id)
-        bDetail.name = "Server Winner v2"
-        bDetail.notes = "Updated remotely by Client B"
-        _ = try await clientB.container.updateCipher(accountID: accountB.id, cipher: bDetail)
+        _ = try await clientB.container.patchCipher(
+            accountID: accountB.id,
+            patch: CipherPatch(
+                cipherID: created.id,
+                name: "Server Winner v2",
+                notes: .replace("Updated remotely by Client B")
+            )
+        )
 
         // 3. Client A edits OFFLINE (queued into outbox with stale v1 lastKnownRevisionDate)
         //    then syncs -> Vaultwarden rejects stale update and SyncEngine parks `.updateConflict`.
         let staleRowA = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
-        var localEditA = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
-        localEditA.name = "Client A Offline Edit"
-        localEditA.notes = "Edited offline on Client A"
+        let localEditA = PlaintextCipher(
+            id: created.id,
+            type: .secureNote,
+            name: "Client A Offline Edit",
+            notes: "Edited offline on Client A",
+            secureNote: PlaintextSecureNote(type: .generic)
+        )
         let encryptedA = try await clientA.keyring.encryptCipher(
             accountID: accountA.id,
             plaintext: localEditA,
@@ -467,13 +476,19 @@ struct LiveVaultwardenIntegrationTests {
         // 5. Induce a second conflict and resolve with `.useServer`.
         try await Task.sleep(for: .milliseconds(1100))
         _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
-        var bDetail2 = try await clientB.container.cipherDetail(accountID: accountB.id, cipherID: created.id)
-        bDetail2.name = "Server Winner v3"
-        _ = try await clientB.container.updateCipher(accountID: accountB.id, cipher: bDetail2)
+        _ = try await clientB.container.patchCipher(
+            accountID: accountB.id,
+            patch: CipherPatch(cipherID: created.id, name: "Server Winner v3")
+        )
 
         let staleRowA2 = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
-        var localEditA2 = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
-        localEditA2.name = "Client A Discarded Edit"
+        let localEditA2 = PlaintextCipher(
+            id: created.id,
+            type: .secureNote,
+            name: "Client A Discarded Edit",
+            notes: "Initial body",
+            secureNote: PlaintextSecureNote(type: .generic)
+        )
         let encryptedA2 = try await clientA.keyring.encryptCipher(
             accountID: accountA.id,
             plaintext: localEditA2,
@@ -543,7 +558,7 @@ struct LiveVaultwardenIntegrationTests {
 
         let created = try await harness.container.createCipher(
             accountID: account.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .secureNote,
                 name: "Attachment Host Note",
                 notes: "Holds an encrypted file attachment",

@@ -3,7 +3,6 @@ import Testing
 import VaultCoreAPI
 import VaultGenerators
 import VaultProtocol
-import VaultTransfer
 import VaultViewModels
 
 @Suite("CodesViewModel Tests")
@@ -629,7 +628,7 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(genVM.usernameBaseEmail.isEmpty)
         #expect(genVM.usernameCatchAllDomain.isEmpty)
 
-        // 5. ItemEditViewModel exposes canViewPassword and strips linkedID when changing away from .linked
+        // 5. ItemEditViewModel exposes canViewPassword, keeps redacted password .unchanged, and strips linkedID when changing away from .linked
         let restrictedCipher = PlaintextCipher(
             id: "org-1",
             type: .login,
@@ -638,12 +637,16 @@ struct TransferAuditSyncSettingsViewModelTests {
             login: PlaintextLogin(username: "ops", password: "hidden-password"),
             fields: [PlaintextField(type: .linked, name: "Username", value: nil, linkedID: 100)]
         )
-        let editVM = ItemEditViewModel(core: mock, existing: restrictedCipher)
+        let editDraft = CipherEditDraft(redacting: restrictedCipher, id: "org-1")
+        #expect(editDraft.login?.password == .redacted)
+        let editVM = ItemEditViewModel(core: mock, existing: editDraft)
         #expect(editVM.canViewPassword == false)
+        #expect(editVM.isPasswordRedacted == true)
         editVM.fields[0].type = .text
         editVM.fields[0].value = "custom"
-        let built = try editVM.buildPlaintextCipher()
-        #expect(built.fields.first?.type == .text)
-        #expect(built.fields.first?.linkedID == nil)
+        let patch = try editVM.buildPatch()
+        #expect(patch.login?.password == .unchanged)
+        #expect(patch.fields?.first?.type == .text)
+        #expect(patch.fields?.first?.linkedID == nil)
     }
 }

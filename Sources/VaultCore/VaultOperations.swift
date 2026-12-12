@@ -228,38 +228,65 @@ extension VaultContainer {
         return scored.map(\.summary)
     }
 
-    // MARK: - JIT Single-Item Decryption & TOTP
+    // MARK: - Redacted JIT Single-Item Inspection & TOTP
 
     public func cipherDetail(
         accountID: String,
         cipherID: String
-    ) async throws -> PlaintextCipher {
+    ) async throws -> CipherDetailView {
         try await requireUnlocked(accountID: accountID)
 
         let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
-        let record = try Self.makeCipherRecordInput(from: row)
-        do {
-            return try await keyring.decryptDetail(accountID: accountID, record: record)
-        } catch {
-            throw VaultCoreError.map(error)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        return CipherDetailView(redacting: detail, id: row.id)
+    }
+
+    public func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft {
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        guard detail.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
         }
+        if detail.reprompt != 0 {
+            guard let repromptPassword, !repromptPassword.isEmpty else {
+                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+            }
+            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+        }
+        return CipherEditDraft(redacting: detail, id: row.id)
     }
 
     public func revealSecret(
         accountID: String,
         cipherID: String,
-        field: SecretFieldKind
+        field: SecretFieldKind,
+        repromptPassword: String?
     ) async throws -> String {
-        let detail = try await cipherDetail(accountID: accountID, cipherID: cipherID)
+        try await requireUnlocked(accountID: accountID)
+
+        let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
+        if detail.reprompt != 0 {
+            guard let repromptPassword, !repromptPassword.isEmpty else {
+                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+            }
+            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+        }
         if !detail.viewPassword {
             switch field {
-            case .password, .totp, .cardCode:
+            case .password, .totp, .cardCode, .passwordHistory:
                 throw VaultCoreError.invalidInput("Password viewing is restricted by organization permissions.")
-            case .customField(let name):
-                if detail.fields.first(where: { $0.name == name })?.type == .hidden {
+            case .customField(let index):
+                if detail.fields.indices.contains(index), detail.fields[index].type == .hidden {
                     throw VaultCoreError.invalidInput("Hidden field viewing is restricted by organization permissions.")
                 }
-            case .notes, .cardNumber, .sshPrivateKey:
+            case .notes, .cardNumber, .identitySSN, .identityPassportNumber, .identityLicenseNumber, .sshPrivateKey:
                 break
             }
         }
@@ -274,10 +301,18 @@ extension VaultContainer {
             detail.card?.number
         case .cardCode:
             detail.card?.code
+        case .identitySSN:
+            detail.identity?.ssn
+        case .identityPassportNumber:
+            detail.identity?.passportNumber
+        case .identityLicenseNumber:
+            detail.identity?.licenseNumber
         case .sshPrivateKey:
             detail.sshKey?.privateKey
-        case .customField(let name):
-            detail.fields.first(where: { $0.name == name })?.value
+        case .customField(let index):
+            detail.fields.indices.contains(index) ? detail.fields[index].value : nil
+        case .passwordHistory(let index):
+            detail.passwordHistory.indices.contains(index) ? detail.passwordHistory[index].password : nil
         }
 
         guard let value, !value.isEmpty else {
@@ -367,6 +402,35 @@ extension VaultContainer {
     // MARK: - Cipher Mutations (Online + Offline Outbox Coalescing)
 
     public func createCipher(
+        accountID: String,
+        draft: CipherCreateInput
+    ) async throws -> CipherSummary {
+        try await createPlaintextCipher(accountID: accountID, draft: draft.toPlaintextCipher())
+    }
+
+    public func patchCipher(
+        accountID: String,
+        patch: CipherPatch
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+
+        guard !patch.cipherID.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+        }
+        let existingRow = try await loadResolvedCipherRow(accountID: accountID, cipherID: patch.cipherID)
+        var existingDetail = try await decryptSingleRow(accountID: accountID, row: existingRow)
+        existingDetail.id = existingRow.id
+
+        let updatedDetail: PlaintextCipher
+        do {
+            updatedDetail = try existingDetail.applying(patch)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        return try await updatePlaintextCipher(accountID: accountID, cipher: updatedDetail)
+    }
+
+    package func createPlaintextCipher(
         accountID: String,
         draft: PlaintextCipher
     ) async throws -> CipherSummary {
@@ -483,7 +547,7 @@ extension VaultContainer {
         )
     }
 
-    public func updateCipher(
+    package func updatePlaintextCipher(
         accountID: String,
         cipher: PlaintextCipher
     ) async throws -> CipherSummary {
@@ -1529,7 +1593,7 @@ extension VaultContainer {
                     login.passkeys[passkeyIndex].counter = String(update.signCount)
                     detail.login = login
                     do {
-                        _ = try await updateCipher(accountID: accountID, cipher: detail)
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
                         drainedCount += 1
                     } catch {
                         continue
@@ -1641,7 +1705,7 @@ extension VaultContainer {
                detail.name.isEmpty {
                 detail.name = entry.title
             }
-            return (try? await updateCipher(accountID: accountID, cipher: detail)) != nil
+            return (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil
         }
 
         // 2. Create a new login cipher (attaching normalized HTTPS URI).
@@ -1657,7 +1721,7 @@ extension VaultContainer {
                 passwordRevisionDate: entry.updatedAt
             )
         )
-        return (try? await createCipher(accountID: accountID, draft: draft)) != nil
+        return (try? await createPlaintextCipher(accountID: accountID, draft: draft)) != nil
     }
 
     private func drainCredentialUpdateReports(accountID: String) async -> Int {
@@ -1714,7 +1778,7 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updateCipher(accountID: accountID, cipher: detail)) != nil {
+                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
                         mutated = true
                     }
                 }
@@ -1759,7 +1823,7 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updateCipher(accountID: accountID, cipher: detail)) != nil {
+                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
                         mutated = true
                     }
                 }
@@ -1803,7 +1867,7 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updateCipher(accountID: accountID, cipher: detail)) != nil {
+                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
                         mutated = true
                     }
                 }

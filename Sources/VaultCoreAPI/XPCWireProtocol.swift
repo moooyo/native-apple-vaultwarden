@@ -1,56 +1,13 @@
 import Foundation
 import VaultProtocol
-import VaultTransfer
 
-// MARK: - Transfer Wire Bridges
-
-package struct TransferImportResultWireDTO: Codable, Sendable, Equatable {
-    let folders: [PlaintextFolder]
-    let ciphers: [PlaintextCipher]
-    let skippedCount: Int
-    let warnings: [String]
-
-    init(_ result: TransferImportResult) {
-        self.folders = result.folders
-        self.ciphers = result.ciphers
-        self.skippedCount = result.skippedCount
-        self.warnings = result.warnings
-    }
-
-    var domainValue: TransferImportResult {
-        TransferImportResult(
-            folders: folders,
-            ciphers: ciphers,
-            skippedCount: skippedCount,
-            warnings: warnings
-        )
-    }
-}
-
-package struct TransferExportPayloadWireDTO: Codable, Sendable, Equatable {
-    let data: Data
-    let suggestedFileExtension: String
-    let isEncrypted: Bool
-    let excludedAttachmentsCount: Int
-    let excludedTrashCount: Int
-
-    init(_ payload: TransferExportPayload) {
-        self.data = payload.data
-        self.suggestedFileExtension = payload.suggestedFileExtension
-        self.isEncrypted = payload.isEncrypted
-        self.excludedAttachmentsCount = payload.excludedAttachmentsCount
-        self.excludedTrashCount = payload.excludedTrashCount
-    }
-
-    var domainValue: TransferExportPayload {
-        TransferExportPayload(
-            data: data,
-            suggestedFileExtension: suggestedFileExtension,
-            isEncrypted: isEncrypted,
-            excludedAttachmentsCount: excludedAttachmentsCount,
-            excludedTrashCount: excludedTrashCount
-        )
-    }
+/// Shared transport framing limits enforced on the XPC boundary.
+public enum XPCTransportLimits {
+    /// Maximum JSON envelope size accepted by `OpenVaultCore.xpc` before decoding (4 MiB).
+    /// Large file uploads and vault imports transfer via `FileHandle` streaming.
+    public static let maximumRequestBytes = 4 * 1_024 * 1_024
+    /// Maximum streamed `FileHandle` size accepted by `OpenVaultCore.xpc` (100 MiB).
+    public static let maximumStagedFileBytes = 100 * 1_024 * 1_024
 }
 
 // MARK: - XPC Request Envelope
@@ -91,13 +48,19 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
         folderID: String?
     )
 
-    // JIT Detail & Cipher Mutations
+    // Redacted JIT Detail & Cipher Mutations
     case cipherDetail(accountID: String, cipherID: String)
-    case revealSecret(accountID: String, cipherID: String, field: SecretFieldKind)
+    case cipherEditDraft(accountID: String, cipherID: String, repromptPassword: String?)
+    case revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    )
     case totpCode(accountID: String, cipherID: String, at: Date)
     case activeTOTPCodes(accountID: String, at: Date)
-    case createCipher(accountID: String, draft: PlaintextCipher)
-    case updateCipher(accountID: String, cipher: PlaintextCipher)
+    case createCipher(accountID: String, draft: CipherCreateInput)
+    case patchCipher(accountID: String, patch: CipherPatch)
     case trashCipher(accountID: String, cipherID: String)
     case restoreCipher(accountID: String, cipherID: String)
     case archiveCipher(accountID: String, cipherID: String)
@@ -144,12 +107,10 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
     case recordGeneratedSecret(accountID: String, value: String)
     case clearGeneratorHistory(accountID: String)
 
-    // AutoFill, SSH Agent & Lifecycle
+    // AutoFill & SSH Agent
     case setAutoFillIndependentBiometric(enabled: Bool, accountID: String?)
     case sshAgentStatus
     case setSSHAgentEnabled(enabled: Bool, useBitwardenCompatPath: Bool)
-    case suspendForBackground
-    case resumeFromBackground(passphrase: Data)
 }
 
 // MARK: - XPC Response Envelope
@@ -164,7 +125,8 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case vaultSnapshot(VaultSnapshot)
     case cipherSummaries([CipherSummary])
     case cipherSummary(CipherSummary)
-    case cipherDetail(PlaintextCipher)
+    case cipherDetail(CipherDetailView)
+    case cipherEditDraft(CipherEditDraft)
     case secret(String)
     case totpCode(TOTPCodeSnapshot)
     case totpCodes([TOTPCodeSnapshot])
@@ -174,7 +136,7 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case outboxRows([OutboxRow])
     case sends([PlaintextSend])
     case send(PlaintextSend)
-    case importResult(TransferImportResult)
+    case importSummary(TransferImportSummary)
     case exportPayload(TransferExportPayload)
     case healthReport(VaultHealthReport)
     case cipherKeyUpgrade(CipherKeyUpgradeSummary)
@@ -182,186 +144,6 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case sshAgentStatus(SSHAgentStatus)
     case event(VaultSessionEvent)
     case error(VaultCoreError)
-
-    private enum CodingKeys: String, CodingKey {
-        case kind
-        case payload
-    }
-
-    private enum Kind: String, Codable {
-        case void
-        case accounts
-        case activeAccount
-        case account
-        case loginOutcome
-        case vaultSnapshot
-        case cipherSummaries
-        case cipherSummary
-        case cipherDetail
-        case secret
-        case totpCode
-        case totpCodes
-        case count
-        case folderSummary
-        case syncOutcome
-        case outboxRows
-        case sends
-        case send
-        case importResult
-        case exportPayload
-        case healthReport
-        case cipherKeyUpgrade
-        case generatorHistory
-        case sshAgentStatus
-        case event
-        case error
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try container.decode(Kind.self, forKey: .kind)
-
-        switch kind {
-        case .void:
-            self = .void
-        case .accounts:
-            self = .accounts(try container.decode([AccountInfo].self, forKey: .payload))
-        case .activeAccount:
-            self = .activeAccount(try container.decodeIfPresent(AccountInfo.self, forKey: .payload))
-        case .account:
-            self = .account(try container.decode(AccountInfo.self, forKey: .payload))
-        case .loginOutcome:
-            self = .loginOutcome(try container.decode(LoginOutcome.self, forKey: .payload))
-        case .vaultSnapshot:
-            self = .vaultSnapshot(try container.decode(VaultSnapshot.self, forKey: .payload))
-        case .cipherSummaries:
-            self = .cipherSummaries(try container.decode([CipherSummary].self, forKey: .payload))
-        case .cipherSummary:
-            self = .cipherSummary(try container.decode(CipherSummary.self, forKey: .payload))
-        case .cipherDetail:
-            self = .cipherDetail(try container.decode(PlaintextCipher.self, forKey: .payload))
-        case .secret:
-            self = .secret(try container.decode(String.self, forKey: .payload))
-        case .totpCode:
-            self = .totpCode(try container.decode(TOTPCodeSnapshot.self, forKey: .payload))
-        case .totpCodes:
-            self = .totpCodes(try container.decode([TOTPCodeSnapshot].self, forKey: .payload))
-        case .count:
-            self = .count(try container.decode(Int.self, forKey: .payload))
-        case .folderSummary:
-            self = .folderSummary(try container.decode(FolderSummary.self, forKey: .payload))
-        case .syncOutcome:
-            let dto = try container.decode(SyncOutcomeWireDTO.self, forKey: .payload)
-            self = .syncOutcome(dto.domainValue)
-        case .outboxRows:
-            self = .outboxRows(try container.decode([OutboxRow].self, forKey: .payload))
-        case .sends:
-            self = .sends(try container.decode([PlaintextSend].self, forKey: .payload))
-        case .send:
-            self = .send(try container.decode(PlaintextSend.self, forKey: .payload))
-        case .importResult:
-            let dto = try container.decode(TransferImportResultWireDTO.self, forKey: .payload)
-            self = .importResult(dto.domainValue)
-        case .exportPayload:
-            let dto = try container.decode(TransferExportPayloadWireDTO.self, forKey: .payload)
-            self = .exportPayload(dto.domainValue)
-        case .healthReport:
-            self = .healthReport(try container.decode(VaultHealthReport.self, forKey: .payload))
-        case .cipherKeyUpgrade:
-            self = .cipherKeyUpgrade(try container.decode(CipherKeyUpgradeSummary.self, forKey: .payload))
-        case .generatorHistory:
-            self = .generatorHistory(try container.decode([GeneratorHistoryItem].self, forKey: .payload))
-        case .sshAgentStatus:
-            self = .sshAgentStatus(try container.decode(SSHAgentStatus.self, forKey: .payload))
-        case .event:
-            self = .event(try container.decode(VaultSessionEvent.self, forKey: .payload))
-        case .error:
-            self = .error(try container.decode(VaultCoreError.self, forKey: .payload))
-        }
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .void:
-            try container.encode(Kind.void, forKey: .kind)
-        case .accounts(let value):
-            try container.encode(Kind.accounts, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .activeAccount(let value):
-            try container.encode(Kind.activeAccount, forKey: .kind)
-            try container.encodeIfPresent(value, forKey: .payload)
-        case .account(let value):
-            try container.encode(Kind.account, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .loginOutcome(let value):
-            try container.encode(Kind.loginOutcome, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .vaultSnapshot(let value):
-            try container.encode(Kind.vaultSnapshot, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .cipherSummaries(let value):
-            try container.encode(Kind.cipherSummaries, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .cipherSummary(let value):
-            try container.encode(Kind.cipherSummary, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .cipherDetail(let value):
-            try container.encode(Kind.cipherDetail, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .secret(let value):
-            try container.encode(Kind.secret, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .totpCode(let value):
-            try container.encode(Kind.totpCode, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .totpCodes(let value):
-            try container.encode(Kind.totpCodes, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .count(let value):
-            try container.encode(Kind.count, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .folderSummary(let value):
-            try container.encode(Kind.folderSummary, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .syncOutcome(let value):
-            try container.encode(Kind.syncOutcome, forKey: .kind)
-            try container.encode(SyncOutcomeWireDTO(value), forKey: .payload)
-        case .outboxRows(let value):
-            try container.encode(Kind.outboxRows, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .sends(let value):
-            try container.encode(Kind.sends, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .send(let value):
-            try container.encode(Kind.send, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .importResult(let value):
-            try container.encode(Kind.importResult, forKey: .kind)
-            try container.encode(TransferImportResultWireDTO(value), forKey: .payload)
-        case .exportPayload(let value):
-            try container.encode(Kind.exportPayload, forKey: .kind)
-            try container.encode(TransferExportPayloadWireDTO(value), forKey: .payload)
-        case .healthReport(let value):
-            try container.encode(Kind.healthReport, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .cipherKeyUpgrade(let value):
-            try container.encode(Kind.cipherKeyUpgrade, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .generatorHistory(let value):
-            try container.encode(Kind.generatorHistory, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .sshAgentStatus(let value):
-            try container.encode(Kind.sshAgentStatus, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .event(let value):
-            try container.encode(Kind.event, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        case .error(let value):
-            try container.encode(Kind.error, forKey: .kind)
-            try container.encode(value, forKey: .payload)
-        }
-    }
 }
 
 // MARK: - JSON Codec & Service Dispatcher
@@ -459,12 +241,21 @@ public enum XPCRequestDispatcher {
                 )
             case .cipherDetail(let accountID, let cipherID):
                 return .cipherDetail(try await service.cipherDetail(accountID: accountID, cipherID: cipherID))
-            case .revealSecret(let accountID, let cipherID, let field):
+            case .cipherEditDraft(let accountID, let cipherID, let repromptPassword):
+                return .cipherEditDraft(
+                    try await service.cipherEditDraft(
+                        accountID: accountID,
+                        cipherID: cipherID,
+                        repromptPassword: repromptPassword
+                    )
+                )
+            case .revealSecret(let accountID, let cipherID, let field, let repromptPassword):
                 return .secret(
                     try await service.revealSecret(
                         accountID: accountID,
                         cipherID: cipherID,
-                        field: field
+                        field: field,
+                        repromptPassword: repromptPassword
                     )
                 )
             case .totpCode(let accountID, let cipherID, let date):
@@ -479,8 +270,8 @@ public enum XPCRequestDispatcher {
                 return .totpCodes(try await service.activeTOTPCodes(accountID: accountID, at: date))
             case .createCipher(let accountID, let draft):
                 return .cipherSummary(try await service.createCipher(accountID: accountID, draft: draft))
-            case .updateCipher(let accountID, let cipher):
-                return .cipherSummary(try await service.updateCipher(accountID: accountID, cipher: cipher))
+            case .patchCipher(let accountID, let patch):
+                return .cipherSummary(try await service.patchCipher(accountID: accountID, patch: patch))
             case .trashCipher(let accountID, let cipherID):
                 try await service.trashCipher(accountID: accountID, cipherID: cipherID)
                 return .void
@@ -561,7 +352,7 @@ public enum XPCRequestDispatcher {
                 try await service.deleteSend(accountID: accountID, sendID: sendID)
                 return .void
             case .importVault(let accountID, let data, let format, let password, let destinationFolderID):
-                return .importResult(
+                return .importSummary(
                     try await service.importVault(
                         accountID: accountID,
                         data: data,
@@ -603,12 +394,6 @@ public enum XPCRequestDispatcher {
                         useBitwardenCompatPath: useBitwardenCompatPath
                     )
                 )
-            case .suspendForBackground:
-                try await service.suspendForBackground()
-                return .void
-            case .resumeFromBackground(let passphrase):
-                try await service.resumeFromBackground(passphrase: passphrase)
-                return .void
             }
         } catch let coreError as VaultCoreError {
             return .error(coreError)

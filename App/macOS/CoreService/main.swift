@@ -29,7 +29,8 @@ private enum FileStagingError: Error, Sendable {
 /// Exported per-connection `OpenVaultCoreXPCProtocol` handler dispatching RPC envelopes
 /// to the shared `CoreServiceCompositionRoot`.
 final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchecked Sendable {
-    private static let maximumStagedFileBytes = 100 * 1_024 * 1_024
+    private static let maximumRequestBytes = XPCTransportLimits.maximumRequestBytes
+    private static let maximumStagedFileBytes = XPCTransportLimits.maximumStagedFileBytes
 
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
@@ -49,6 +50,17 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
         let transferredHandle = fileHandle.map(UncheckedSendableFileHandle.init)
+
+        guard requestData.count <= Self.maximumRequestBytes else {
+            if let transferredHandle {
+                try? transferredHandle.handle.close()
+            }
+            Self.replyEncoded(
+                .error(.invalidInput("XPC request exceeds the \(Self.maximumRequestBytes)-byte limit.")),
+                to: reply
+            )
+            return
+        }
 
         Task { [compositionRoot] in
             let decodedRequest: XPCRequestEnvelope

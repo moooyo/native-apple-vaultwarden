@@ -71,7 +71,6 @@ targetTemplates:
       - {package: OpenVault, product: VaultCoreAPI}
       - {package: OpenVault, product: VaultProtocol}
       - {package: OpenVault, product: VaultGenerators}
-      - {package: OpenVault, product: VaultTransfer}
       - target: OpenVaultCore
         embed: true
         codeSign: true

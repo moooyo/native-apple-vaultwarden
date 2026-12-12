@@ -7,7 +7,6 @@ import VaultDesignSystem
 import VaultGenerators
 import VaultProtocol
 import VaultSharedUI
-import VaultTransfer
 import VaultViewModels
 
 // MARK: - App Delegate
@@ -522,7 +521,7 @@ final class MacAppState {
         )
     }
 
-    func beginEditing(cipher: PlaintextCipher) {
+    func beginEditing(cipher: CipherEditDraft) {
         activeEditModel = ItemEditViewModel(core: core, existing: cipher)
     }
 
@@ -1955,10 +1954,10 @@ private struct MacVaultDetailColumnView: View {
                             }
                         }
                     },
-                    onSaveInPlace: { updatedCipher in
-                        _ = try await appState.core.updateCipher(
+                    onSaveInPlace: { patch in
+                        _ = try await appState.core.patchCipher(
                             accountID: account.id,
-                            cipher: updatedCipher
+                            patch: patch
                         )
                         await appState.vaultListModel.load(accountID: account.id)
                         await appState.refreshRecentActiveSummaries(accountID: account.id)

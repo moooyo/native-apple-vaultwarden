@@ -2,7 +2,6 @@ import Foundation
 import VaultCoreAPI
 import VaultGenerators
 import VaultProtocol
-import VaultTransfer
 
 /// Deterministic PRNG for repeatable `GeneratorViewModel` tests.
 final class SeededRandomSource: RandomSource, @unchecked Sendable {
@@ -99,7 +98,8 @@ actor MockVaultCoreService: VaultCoreServicing {
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
     var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
-    var createdCiphers: [PlaintextCipher] = []
+    var createdCiphers: [CipherCreateInput] = []
+    var patchedCiphers: [CipherPatch] = []
     var updatedCiphers: [PlaintextCipher] = []
     var trashedCipherIDs: [String] = []
     var restoredCipherIDs: [String] = []
@@ -118,10 +118,10 @@ actor MockVaultCoreService: VaultCoreServicing {
     var unlockBiometricsHandler: (@Sendable (String, String, Data?) async throws -> AccountInfo)?
     var searchHandler: (@Sendable (String, String, VaultScope, CipherType?, String?) async throws -> [CipherSummary])?
     var snapshotHandler: (@Sendable (String, VaultScope) async throws -> VaultSnapshot)?
-    var detailHandler: (@Sendable (String, String) async throws -> PlaintextCipher)?
+    var detailHandler: (@Sendable (String, String) async throws -> CipherDetailView)?
     var activeTOTPHandler: (@Sendable (String, Date) async throws -> [TOTPCodeSnapshot])?
     var totpCodeHandler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?
-    var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportResult)?
+    var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?
     var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?
     var emailCodeError: (any Error)?
     var passwordHintError: (any Error)?
@@ -215,7 +215,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         snapshotHandler = handler
     }
 
-    func setDetailHandler(_ handler: (@Sendable (String, String) async throws -> PlaintextCipher)?) {
+    func setDetailHandler(_ handler: (@Sendable (String, String) async throws -> CipherDetailView)?) {
         detailHandler = handler
     }
 
@@ -227,7 +227,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         totpCodeHandler = handler
     }
 
-    func setImportHandler(_ handler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportResult)?) {
+    func setImportHandler(_ handler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?) {
         importHandler = handler
     }
 
@@ -428,19 +428,37 @@ actor MockVaultCoreService: VaultCoreServicing {
         return searchResults
     }
 
-    // MARK: - VaultCoreServicing: JIT Detail & Mutations
+    // MARK: - VaultCoreServicing: Redacted JIT Detail & Mutations
 
-    func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher {
+    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
         if let detailHandler {
             return try await detailHandler(accountID, cipherID)
         }
         guard let cipher = ciphersByID[cipherID] else {
             throw VaultCoreError.storage("Cipher not found")
         }
-        return cipher
+        return CipherDetailView(redacting: cipher, id: cipherID)
     }
 
-    func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String {
+    func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft {
+        _ = repromptPassword
+        guard let cipher = ciphersByID[cipherID] else {
+            throw VaultCoreError.storage("Cipher not found")
+        }
+        return CipherEditDraft(redacting: cipher, id: cipherID)
+    }
+
+    func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    ) async throws -> String {
+        _ = repromptPassword
         if let value = secretsByKey["\(cipherID)|\(field)"] {
             return value
         }
@@ -464,10 +482,14 @@ actor MockVaultCoreService: VaultCoreServicing {
         return activeTOTPs
     }
 
-    func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary {
+    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary {
         createdCiphers.append(draft)
+        let id = "created-\(createdCiphers.count)"
+        var stored = draft.toPlaintextCipher()
+        stored.id = id
+        ciphersByID[id] = stored
         return MockFixtures.summary(
-            id: draft.id ?? "created-\(createdCiphers.count)",
+            id: id,
             accountID: accountID,
             type: draft.type,
             name: draft.name,
@@ -477,16 +499,20 @@ actor MockVaultCoreService: VaultCoreServicing {
         )
     }
 
-    func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary {
-        updatedCiphers.append(cipher)
+    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
+        patchedCiphers.append(patch)
+        let base = ciphersByID[patch.cipherID] ?? PlaintextCipher(id: patch.cipherID, name: patch.name ?? "Item")
+        let updated = try base.applying(patch)
+        ciphersByID[patch.cipherID] = updated
+        updatedCiphers.append(updated)
         return MockFixtures.summary(
-            id: cipher.id ?? "updated-\(updatedCiphers.count)",
+            id: patch.cipherID,
             accountID: accountID,
-            type: cipher.type,
-            name: cipher.name,
-            folderID: cipher.folderID,
-            favorite: cipher.favorite,
-            hasTOTP: cipher.login?.totp != nil
+            type: updated.type,
+            name: updated.name,
+            folderID: updated.folderID,
+            favorite: updated.favorite,
+            hasTOTP: updated.login?.totp != nil
         )
     }
 
@@ -680,12 +706,12 @@ actor MockVaultCoreService: VaultCoreServicing {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
-    ) async throws -> TransferImportResult {
+    ) async throws -> TransferImportSummary {
         importCalls.append((format, password, destinationFolderID))
         if let importHandler {
             return try await importHandler(data, format, password, destinationFolderID)
         }
-        return TransferImportResult(folders: [], ciphers: [], skippedCount: 0, warnings: [])
+        return TransferImportSummary(importedFolderCount: 0, importedCipherCount: 0, skippedCount: 0, warnings: [])
     }
 
     func exportVault(
@@ -780,9 +806,6 @@ actor MockVaultCoreService: VaultCoreServicing {
         )
         return sshStatus
     }
-
-    func suspendForBackground() async throws {}
-    func resumeFromBackground(passphrase: Data) async throws {}
 }
 
 /// Reusable test fixtures.

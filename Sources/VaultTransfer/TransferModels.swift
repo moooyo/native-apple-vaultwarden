@@ -1,23 +1,6 @@
 import Foundation
 import VaultProtocol
 
-/// Supported import formats handled by `VaultTransfer`.
-public enum TransferImportFormat: String, Sendable, CaseIterable, Codable {
-    case bitwardenJSON
-    case bitwardenEncryptedJSON
-    case bitwardenCSV
-    case applePasswordsCSV
-    case browserCSV
-    case onePassword1PUX
-}
-
-/// Supported export formats handled by `VaultTransfer`.
-public enum TransferExportFormat: String, Sendable, CaseIterable, Codable {
-    case bitwardenJSON
-    case bitwardenEncryptedJSON
-    case bitwardenCSV
-}
-
 /// Domain errors thrown during vault import and export operations.
 public enum TransferError: Error, Equatable, Sendable {
     case fileTooLarge
@@ -50,7 +33,7 @@ extension TransferError: LocalizedError {
     }
 }
 
-/// Decoded vault folders and ciphers produced by an import operation.
+/// Decoded vault folders and ciphers produced internally by `TransferEngine`.
 public struct TransferImportResult: Sendable, Equatable {
     public var folders: [PlaintextFolder]
     public var ciphers: [PlaintextCipher]
@@ -67,29 +50,6 @@ public struct TransferImportResult: Sendable, Equatable {
         self.ciphers = ciphers
         self.skippedCount = skippedCount
         self.warnings = warnings
-    }
-}
-
-/// Serialized export bytes and metadata produced by an export operation.
-public struct TransferExportPayload: Sendable, Equatable {
-    public let data: Data
-    public let suggestedFileExtension: String
-    public let isEncrypted: Bool
-    public let excludedAttachmentsCount: Int
-    public let excludedTrashCount: Int
-
-    public init(
-        data: Data,
-        suggestedFileExtension: String,
-        isEncrypted: Bool,
-        excludedAttachmentsCount: Int,
-        excludedTrashCount: Int
-    ) {
-        self.data = data
-        self.suggestedFileExtension = suggestedFileExtension
-        self.isEncrypted = isEncrypted
-        self.excludedAttachmentsCount = excludedAttachmentsCount
-        self.excludedTrashCount = excludedTrashCount
     }
 }
 

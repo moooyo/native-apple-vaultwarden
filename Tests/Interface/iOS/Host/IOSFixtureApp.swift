@@ -572,14 +572,14 @@ private enum IOSFixtureVaultRoute: Hashable {
 
 private enum IOSFixtureEditPresentation: Identifiable {
     case create(type: CipherType, folderID: String?)
-    case edit(PlaintextCipher)
+    case edit(CipherEditDraft)
 
     var id: String {
         switch self {
         case .create(let type, let folderID):
             return "create-\(type.rawValue)-\(folderID ?? "none")"
-        case .edit(let cipher):
-            return "edit-\(cipher.id ?? UUID().uuidString)"
+        case .edit(let draft):
+            return "edit-\(draft.cipherID)"
         }
     }
 }
@@ -1271,7 +1271,7 @@ private struct IOSFixtureItemDetailHost: View {
     let accountID: String
     let cipherID: String
     let clipboardLifetime: TimeInterval?
-    let onEdit: (PlaintextCipher) -> Void
+    let onEdit: (CipherEditDraft) -> Void
     let onTrash: () -> Void
     let onArchive: () -> Void
 
@@ -1280,7 +1280,7 @@ private struct IOSFixtureItemDetailHost: View {
         accountID: String,
         cipherID: String,
         clipboardLifetime: TimeInterval?,
-        onEdit: @escaping (PlaintextCipher) -> Void,
+        onEdit: @escaping (CipherEditDraft) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void
     ) {

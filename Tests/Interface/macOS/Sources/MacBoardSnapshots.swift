@@ -349,8 +349,8 @@ private final class PreparedBoardFixtures {
         _ = generatorModel.generate()
         await generatorModel.loadHistory(accountID: activeAccount.id)
 
-        let githubCipher = try await unlockedCore.cipherDetail(accountID: activeAccount.id, cipherID: "cipher-github")
-        let editModel = ItemEditViewModel(core: unlockedCore, existing: githubCipher)
+        let githubDraft = try await unlockedCore.cipherEditDraft(accountID: activeAccount.id, cipherID: "cipher-github")
+        let editModel = ItemEditViewModel(core: unlockedCore, existing: githubDraft)
 
         let sendModel = SendWorkspaceViewModel(core: unlockedCore)
         await sendModel.load(accountID: activeAccount.id)

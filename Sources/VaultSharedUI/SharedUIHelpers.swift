@@ -4,7 +4,6 @@ import VaultCoreAPI
 import VaultDesignSystem
 import VaultGenerators
 import VaultProtocol
-import VaultTransfer
 import VaultViewModels
 
 // MARK: - Localization Helpers

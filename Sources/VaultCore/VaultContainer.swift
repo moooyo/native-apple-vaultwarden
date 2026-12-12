@@ -92,7 +92,7 @@ public typealias VaultAPIClientFactory = @Sendable (
 ///
 /// Conforms to `VaultCoreServicing` for both direct in-process consumption (iOS, unit tests)
 /// and XPC RPC dispatch (`OpenVaultCore.xpc` on macOS).
-public actor VaultContainer: VaultCoreServicing {
+public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Injected Dependencies
 
     let database: VaultDatabase

@@ -4,115 +4,6 @@ import Foundation
 import os
 import VaultCoreAPI
 import VaultProtocol
-import VaultTransfer
-
-// MARK: - NSXPCInterface Protocols (Exact ABI Mirror of App/macOS/CoreService/XPCServiceProtocol.swift)
-
-/// Primary RPC interface exported by the embedded `OpenVaultCore.xpc` service
-/// to the host `OpenVault.app` process.
-@objc(OpenVaultCoreXPCProtocol)
-protocol OpenVaultCoreXPCProtocol {
-    func invoke(
-        _ requestData: Data,
-        fileHandle: FileHandle?,
-        reply: @escaping @Sendable (Data?, String?) -> Void
-    )
-
-    func ping(_ reply: @escaping @Sendable (Bool) -> Void)
-
-    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void)
-
-    func bootstrapWithDatabasePassphrase(
-        _ passphrase: Data,
-        reply: @escaping @Sendable (String?) -> Void
-    )
-
-    func unlockWithPreverifiedBiometricUserKey(
-        _ accountID: String,
-        userKeyData: Data,
-        reply: @escaping @Sendable (Data?, String?) -> Void
-    )
-
-    func shutdownForLock(_ reply: @escaping @Sendable () -> Void)
-}
-
-/// Callback interface exported by the host `OpenVault.app` process to `OpenVaultCore.xpc`
-/// over the connection's `remoteObjectInterface`.
-@objc(OpenVaultClientCallbackXPCProtocol)
-protocol OpenVaultClientCallbackXPCProtocol {
-    func didEmitSessionEvent(_ eventData: Data)
-
-    func requestSSHApproval(
-        _ requestData: Data,
-        reply: @escaping @Sendable (Data) -> Void
-    )
-
-    func publishCredentialIdentities(
-        _ commandData: Data,
-        reply: @escaping @Sendable () -> Void
-    )
-}
-
-// MARK: - SSH Approval XPC Wire DTOs (Exact Wire Parity with CoreService)
-
-/// Codable wire representation of `SSHPeerIdentity` sent across XPC for SSH approval prompts.
-struct XPCSSHPeerIdentityDTO: Codable, Sendable, Equatable {
-    let uid: UInt32
-    let pid: Int32
-    let signingIdentifier: String?
-    let teamIdentifier: String?
-    let executablePath: String?
-    let displayName: String
-    let isCodeSigned: Bool
-}
-
-/// Codable wire representation of `SSHApprovalRequest` forwarded from `OpenVaultCore.xpc`
-/// to `OpenVault.app` over `OpenVaultClientCallbackXPCProtocol.requestSSHApproval(_:reply:)`.
-struct XPCSSHApprovalRequestDTO: Codable, Sendable, Equatable {
-    let requestID: UUID
-    let accountID: String
-    let cipherID: String
-    let itemName: String
-    let publicKeyFingerprint: String
-    let peer: XPCSSHPeerIdentityDTO
-    let verifiedHostKeyFingerprint: String?
-    let verifiedHostName: String?
-    let isVaultLocked: Bool
-    let remainingTimeoutSeconds: TimeInterval
-}
-
-/// Codable wire representation of `SSHApprovalDuration`.
-enum XPCSSHApprovalDurationDTO: Codable, Sendable, Equatable {
-    case once
-    case minutes(Int)
-    case untilLock
-}
-
-/// Codable wire representation of `SSHApprovalDecision` returned by `OpenVault.app`
-/// in reply to `OpenVaultClientCallbackXPCProtocol.requestSSHApproval(_:reply:)`.
-enum XPCSSHApprovalDecisionDTO: Codable, Sendable, Equatable {
-    case approved(duration: XPCSSHApprovalDurationDTO)
-    case denied
-}
-
-// MARK: - AutoFill Credential Identity XPC Wire DTOs (Exact Wire Parity with CoreService)
-
-struct XPCCredentialIdentityDTO: Codable, Sendable, Equatable, Hashable {
-    let recordIdentifier: String
-    let kind: CredentialRecordIdentifier.Kind
-    let serviceIdentifier: String
-    let user: String
-    let rpID: String?
-    let credentialID: Data?
-    let userHandle: Data?
-    let rank: Int
-}
-
-enum XPCCredentialIdentityCommandDTO: Codable, Sendable, Equatable {
-    case replaceAll([XPCCredentialIdentityDTO])
-    case applyIncremental(add: [XPCCredentialIdentityDTO], remove: [XPCCredentialIdentityDTO])
-    case removeAll
-}
 
 /// Host-app executor for `ASCredentialIdentityStore.shared`, running inside `OpenVault.app`
 /// (the containing app bundle that embeds `OpenVaultAutoFill.appex`).
@@ -599,9 +490,9 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    // MARK: - JIT Single-Item Decryption & Mutations
+    // MARK: - Redacted JIT Single-Item Inspection & Mutations
 
-    func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher {
+    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
         switch try await send(.cipherDetail(accountID: accountID, cipherID: cipherID)) {
         case .cipherDetail(let value):
             return value
@@ -610,8 +501,39 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String {
-        switch try await send(.revealSecret(accountID: accountID, cipherID: cipherID, field: field)) {
+    func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft {
+        switch try await send(
+            .cipherEditDraft(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: repromptPassword
+            )
+        ) {
+        case .cipherEditDraft(let value):
+            return value
+        default:
+            throw Self.unexpectedResponseError("cipherEditDraft")
+        }
+    }
+
+    func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    ) async throws -> String {
+        switch try await send(
+            .revealSecret(
+                accountID: accountID,
+                cipherID: cipherID,
+                field: field,
+                repromptPassword: repromptPassword
+            )
+        ) {
         case .secret(let value):
             return value
         default:
@@ -637,7 +559,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary {
+    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary {
         switch try await send(.createCipher(accountID: accountID, draft: draft)) {
         case .cipherSummary(let value):
             return value
@@ -646,12 +568,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary {
-        switch try await send(.updateCipher(accountID: accountID, cipher: cipher)) {
+    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
+        switch try await send(.patchCipher(accountID: accountID, patch: patch)) {
         case .cipherSummary(let value):
             return value
         default:
-            throw Self.unexpectedResponseError("updateCipher")
+            throw Self.unexpectedResponseError("patchCipher")
         }
     }
 
@@ -834,17 +756,48 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
-    ) async throws -> TransferImportResult {
+    ) async throws -> TransferImportSummary {
+        // Stream import payloads via FileHandle so large exports never inline base64 into the 4 MiB JSON envelope.
+        var tempURL: URL?
+        var fileHandle: FileHandle?
+        defer {
+            if let fileHandle {
+                try? fileHandle.close()
+            }
+            if let tempURL {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        let inlineData: Data
+        if !data.isEmpty {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("openvault-import-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
+            let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                throw VaultCoreError.storage("Unable to stage import file for XPC transfer (errno=\(errno)).")
+            }
+            tempURL = url
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.seek(toOffset: 0)
+            fileHandle = handle
+            inlineData = Data()
+        } else {
+            inlineData = data
+        }
+
         switch try await send(
             .importVault(
                 accountID: accountID,
-                data: data,
+                data: inlineData,
                 format: format,
                 password: password,
                 destinationFolderID: destinationFolderID
-            )
+            ),
+            fileHandle: fileHandle
         ) {
-        case .importResult(let value):
+        case .importSummary(let value):
             return value
         default:
             throw Self.unexpectedResponseError("importVault")
@@ -950,14 +903,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         default:
             throw Self.unexpectedResponseError("setSSHAgentEnabled")
         }
-    }
-
-    func suspendForBackground() async throws {
-        _ = try await send(.suspendForBackground)
-    }
-
-    func resumeFromBackground(passphrase: Data) async throws {
-        _ = try await send(.resumeFromBackground(passphrase: passphrase))
     }
 
     // MARK: - XPC Connection Management & Transport

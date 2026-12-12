@@ -123,10 +123,14 @@ struct VaultCoreTests {
         )
         #expect(secretSearchMatches.isEmpty)
 
-        // JIT single-item detail & revealSecret.
+        // Redacted JIT single-item detail & revealSecret.
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-github")
-        #expect(detail.login?.password == "gh-secret-password-99")
-        #expect(detail.notes == "Private recovery notes")
+        #expect(detail.login?.hasPassword == true)
+        #expect(detail.hasNotes == true)
+        let encodedDetailBytes = try XPCWireCodec.encode(XPCResponseEnvelope.cipherDetail(detail))
+        let encodedDetailString = String(decoding: encodedDetailBytes, as: UTF8.self)
+        #expect(!encodedDetailString.contains("gh-secret-password-99"))
+        #expect(!encodedDetailString.contains("Private recovery notes"))
 
         let revealedPassword = try await harness.container.revealSecret(
             accountID: info.id,
@@ -392,7 +396,8 @@ struct VaultCoreTests {
         // Locking A leaves B unlocked and usable.
         await harness.container.lock(accountID: infoA.id)
         let detailB = try await harness.container.cipherDetail(accountID: infoB.id, cipherID: "beta-item")
-        #expect(detailB.login?.password == "beta-password")
+        #expect(detailB.login?.hasPassword == true)
+        #expect(try await harness.container.revealSecret(accountID: infoB.id, cipherID: "beta-item", field: .password) == "beta-password")
 
         // Signing out A promotes B to active and deletes A's data.
         try await harness.container.signOut(accountID: infoA.id)
@@ -434,7 +439,7 @@ struct VaultCoreTests {
         // 1) Offline create -> offline update coalesces into a single `.create` outbox entry.
         let createdSummary = try await harness.container.createCipher(
             accountID: info.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Offline Draft v1",
                 login: PlaintextLogin(username: "u1", password: "p1", uris: [PlaintextUri(uri: "https://offline.example")])
@@ -442,16 +447,20 @@ struct VaultCoreTests {
         )
         #expect(createdSummary.hasPendingChanges == true)
 
-        var draftV2 = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
-        draftV2.name = "Offline Draft v2"
-        draftV2.login?.password = "p2"
-        let updatedSummary = try await harness.container.updateCipher(accountID: info.id, cipher: draftV2)
+        let updatedSummary = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(
+                cipherID: createdSummary.id,
+                name: "Offline Draft v2",
+                login: LoginPatch(password: .replace("p2"))
+            )
+        )
         #expect(updatedSummary.name == "Offline Draft v2")
 
         // 2) Offline create -> offline delete cancels completely (0 outbox entries for that item).
         let ephemeral = try await harness.container.createCipher(
             accountID: info.id,
-            draft: PlaintextCipher(type: .secureNote, name: "Temporary Note", notes: "Discard me", secureNote: PlaintextSecureNote())
+            draft: CipherCreateInput(type: .secureNote, name: "Temporary Note", notes: "Discard me", secureNote: PlaintextSecureNote())
         )
         try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: ephemeral.id)
 
@@ -469,14 +478,15 @@ struct VaultCoreTests {
         // Alias resolution allows looking up via old local placeholder ID!
         let resolvedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
         #expect(resolvedDetail.name == "Offline Draft v2")
-        #expect(resolvedDetail.login?.password == "p2")
+        #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: createdSummary.id, field: .password) == "p2")
         #expect(resolvedDetail.id != createdSummary.id)
 
         // 3) Conflict resolution: go offline, edit existing cipher, inject server 409 conflict.
         harness.server.setOffline(true)
-        var conflictedDraft = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
-        conflictedDraft.name = "Local Conflicted Edit"
-        _ = try await harness.container.updateCipher(accountID: info.id, cipher: conflictedDraft)
+        _ = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(cipherID: "existing-server-id", name: "Local Conflicted Edit")
+        )
 
         // Server receives newer version and rejects stale update with 409.
         try harness.server.updateServerCipherName(
@@ -512,9 +522,10 @@ struct VaultCoreTests {
 
         // Also verify `.useServer` clears a conflicted outbox row cleanly.
         harness.server.setOffline(true)
-        var secondConflict = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
-        secondConflict.name = "Discardable Local Edit"
-        _ = try await harness.container.updateCipher(accountID: info.id, cipher: secondConflict)
+        _ = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(cipherID: "existing-server-id", name: "Discardable Local Edit")
+        )
         harness.server.setOffline(false)
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
 
@@ -597,7 +608,26 @@ struct VaultCoreTests {
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: summary.id)
         #expect(detail.login?.passkeys.count == 1)
         #expect(detail.login?.passkeys.first?.rpID == "passkeys.example.com")
-        #expect(detail.login?.passkeys.first?.keyValue == pkcs8Base64URL)
+        // Verify the private key was persisted in SQLCipher while remaining absent from CipherDetailView.
+        let storedPasskeyRow = try #require(try await harness.database.cipher(id: detail.id, accountID: info.id))
+        let storedPasskeyRecord = CipherRecordInput(
+            id: storedPasskeyRow.id,
+            accountID: storedPasskeyRow.accountID,
+            type: CipherType(rawValue: storedPasskeyRow.type) ?? .login,
+            folderID: storedPasskeyRow.folderID,
+            organizationID: storedPasskeyRow.organizationID,
+            favorite: storedPasskeyRow.favorite,
+            reprompt: storedPasskeyRow.reprompt,
+            edit: storedPasskeyRow.edit,
+            viewPassword: storedPasskeyRow.viewPassword,
+            revisionDate: BitwardenJSON.parseISO8601Date(storedPasskeyRow.revisionDate) ?? Date(),
+            encName: try EncString(parsing: try #require(storedPasskeyRow.encName)),
+            encNotes: storedPasskeyRow.encNotes.flatMap { try? EncString(parsing: $0) },
+            encBlob: storedPasskeyRow.encBlob,
+            encCipherKey: storedPasskeyRow.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        )
+        let decryptedPasskeyCipher = try await harness.keyring.decryptDetail(accountID: info.id, record: storedPasskeyRecord)
+        #expect(decryptedPasskeyCipher.login?.passkeys.first?.keyValue == pkcs8Base64URL)
 
         let outbox = try await harness.container.pendingOutbox(accountID: info.id)
         #expect(outbox.count == 1)
@@ -631,7 +661,7 @@ struct VaultCoreTests {
         let folder = try await harness.container.createFolder(accountID: info.id, name: "Finance")
         _ = try await harness.container.createCipher(
             accountID: info.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Brokerage",
                 notes: "Account #1234",
@@ -688,19 +718,21 @@ struct VaultCoreTests {
             password: "ExportFilePassword!77",
             destinationFolderID: nil
         )
-        #expect(importResult.folders.count == 1)
-        #expect(importResult.ciphers.count == 1)
+        #expect(importResult.importedFolderCount == 1)
+        #expect(importResult.importedCipherCount == 1)
 
         let targetSnap = try await harness.container.vaultSnapshot(accountID: targetInfo.id, scope: .active)
         #expect(targetSnap.folders.map(\.name) == ["Finance"])
         #expect(targetSnap.summaries.map(\.name) == ["Brokerage"])
         #expect(targetSnap.summaries.first?.folderID == targetSnap.folders.first?.id)
 
-        let importedDetail = try await harness.container.cipherDetail(
+        let importedCipherID = try #require(targetSnap.summaries.first?.id)
+        let importedPassword = try await harness.container.revealSecret(
             accountID: targetInfo.id,
-            cipherID: try #require(targetSnap.summaries.first?.id)
+            cipherID: importedCipherID,
+            field: .password
         )
-        #expect(importedDetail.login?.password == "StrongExportPassword!99")
+        #expect(importedPassword == "StrongExportPassword!99")
     }
 
     // MARK: - 6. Sends, Generator History, SSH Agent & Background Suspend/Resume
@@ -840,7 +872,9 @@ struct VaultCoreTests {
                 typeFilter: .login,
                 folderID: "fld-1"
             ),
-            .revealSecret(accountID: "acct-1", cipherID: "c-1", field: .customField(name: "PIN")),
+            .revealSecret(accountID: "acct-1", cipherID: "c-1", field: .customField(index: 0), repromptPassword: nil),
+            .cipherEditDraft(accountID: "acct-1", cipherID: "c-1", repromptPassword: nil),
+            .patchCipher(accountID: "acct-1", patch: CipherPatch(cipherID: "c-1", favorite: true)),
             .totpCode(accountID: "acct-1", cipherID: "c-1", at: fixedDate),
             .resolveOutboxIssue(accountID: "acct-1", outboxID: 42, action: .keepLocalCopy),
             .exportVault(
@@ -850,7 +884,6 @@ struct VaultCoreTests {
                 exportPassword: "epw"
             ),
             .setSSHAgentEnabled(enabled: true, useBitwardenCompatPath: true),
-            .resumeFromBackground(passphrase: Data([0xAA, 0xBB])),
         ]
 
         for request in requests {
@@ -893,9 +926,9 @@ struct VaultCoreTests {
             .loginOutcome(.twoFactorRequired(providers: [.authenticator, .email], details: ["Email": "u@e.com"])),
             .totpCode(TOTPCodeSnapshot(cipherID: "c-1", code: "123456", secondsRemaining: 18, period: 30)),
             .syncOutcome(sampleSyncOutcome),
-            .importResult(TransferImportResult(
-                folders: [PlaintextFolder(id: "f-1", name: "Work", revisionDate: fixedDate)],
-                ciphers: [PlaintextCipher(id: "c-1", name: "VPN")],
+            .importSummary(TransferImportSummary(
+                importedFolderCount: 1,
+                importedCipherCount: 1,
                 skippedCount: 0,
                 warnings: []
             )),
@@ -1090,10 +1123,13 @@ struct VaultCoreTests {
             password: nil,
             destinationFolderID: nil
         )
-        #expect(result.ciphers.count == 1)
-        #expect(result.ciphers[0].organizationID == nil)
-        #expect(result.ciphers[0].collectionIDs.isEmpty)
-        #expect(result.ciphers[0].folderID == nil)
+        #expect(result.importedCipherCount == 1)
+        let importedSnap = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        let importedID = try #require(importedSnap.summaries.first?.id)
+        let importedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: importedID)
+        #expect(importedDetail.organizationID == nil)
+        #expect(importedDetail.collectionIDs.isEmpty)
+        #expect(importedDetail.folderID == nil)
     }
 
     @Test("drainPasskeyHandoffs persists staged signCount updates into cipher counter and acknowledges handoff")
@@ -1122,7 +1158,7 @@ struct VaultCoreTests {
         let credIDB64URL = Base64URL.encode(credID)
         let createdSummary = try await harness.container.createCipher(
             accountID: info.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Strict Passkey Login",
                 login: PlaintextLogin(
@@ -1149,12 +1185,29 @@ struct VaultCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
         #expect(drained == 1)
 
-        let updated = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
+        let updatedRow = try #require(try await harness.database.cipher(id: createdSummary.id, accountID: info.id))
+        let updatedRecord = CipherRecordInput(
+            id: updatedRow.id,
+            accountID: updatedRow.accountID,
+            type: CipherType(rawValue: updatedRow.type) ?? .login,
+            folderID: updatedRow.folderID,
+            organizationID: updatedRow.organizationID,
+            favorite: updatedRow.favorite,
+            reprompt: updatedRow.reprompt,
+            edit: updatedRow.edit,
+            viewPassword: updatedRow.viewPassword,
+            revisionDate: BitwardenJSON.parseISO8601Date(updatedRow.revisionDate) ?? Date(),
+            encName: try EncString(parsing: try #require(updatedRow.encName)),
+            encNotes: updatedRow.encNotes.flatMap { try? EncString(parsing: $0) },
+            encBlob: updatedRow.encBlob,
+            encCipherKey: updatedRow.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        )
+        let updated = try await harness.keyring.decryptDetail(accountID: info.id, record: updatedRecord)
         #expect(updated.login?.passkeys.first?.counter == "8")
         #expect(await harness.passkeyHandoff.pendingSignCount(accountID: info.id, credentialID: credID) == 0)
     }
 
-    @Test("revealSecret enforces viewPassword == false restriction on password, TOTP, cardCode, and hidden fields")
+    @Test("cipherDetail, cipherEditDraft, revealSecret, and patchCipher enforce viewPassword == false restriction")
     func revealSecretEnforcesViewPasswordPermission() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
@@ -1177,11 +1230,10 @@ struct VaultCoreTests {
         }
         let created = try await harness.container.createCipher(
             accountID: info.id,
-            draft: PlaintextCipher(
+            draft: CipherCreateInput(
                 type: .login,
                 name: "Restricted Org Login",
                 notes: "Visible note",
-                viewPassword: false,
                 login: PlaintextLogin(
                     username: "ops@corp.example",
                     password: "OrgPassword123!",
@@ -1219,9 +1271,33 @@ struct VaultCoreTests {
         )
         try await harness.database.upsertCiphers([restrictedRow])
 
+        // Redacted cipherDetail & cipherEditDraft wire payloads must contain zero restricted secrets.
+        let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: created.id)
+        let detailWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherDetail(detail)), as: UTF8.self)
+        #expect(!detailWire.contains("OrgPassword123!"))
+        #expect(!detailWire.contains("JBSWY3DPEHPK3PXP"))
+        #expect(!detailWire.contains("top-secret"))
+
+        let editDraft = try await harness.container.cipherEditDraft(accountID: info.id, cipherID: created.id)
+        #expect(editDraft.login?.password == .redacted)
+        #expect(editDraft.login?.totp == .redacted)
+        #expect(editDraft.fields[0].value == .redacted)
+        let draftWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherEditDraft(editDraft)), as: UTF8.self)
+        #expect(!draftWire.contains("OrgPassword123!"))
+        #expect(!draftWire.contains("JBSWY3DPEHPK3PXP"))
+        #expect(!draftWire.contains("top-secret"))
+
+        // patchCipher rejects overwriting restricted fields while allowing non-secret updates.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(cipherID: created.id, login: LoginPatch(password: .replace("Hacked!")))
+            )
+        }
+
         // Notes and non-hidden custom fields remain accessible.
         #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .notes) == "Visible note")
-        #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(name: "Env")) == "prod")
+        #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(index: 1)) == "prod")
 
         // Password, TOTP, and hidden custom fields must be rejected when viewPassword == false.
         await #expect(throws: VaultCoreError.self) {
@@ -1231,7 +1307,18 @@ struct VaultCoreTests {
             _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .totp)
         }
         await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(name: "API Secret"))
+            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .customField(index: 0))
+        }
+
+        // Non-secret patch succeeds without touching restricted fields.
+        harness.server.setOffline(true)
+        let renamed = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(cipherID: created.id, name: "Restricted Org Login Renamed")
+        )
+        #expect(renamed.name == "Restricted Org Login Renamed")
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .password)
         }
     }
 }

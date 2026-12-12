@@ -3,16 +3,17 @@ import Observation
 import VaultCoreAPI
 import VaultProtocol
 
-/// Single-item just-in-time (JIT) detail ViewModel.
+/// Single-item just-in-time (JIT) redacted detail ViewModel.
 ///
-/// Decrypts one cipher on demand and tracks revealed secret fields separately so
-/// backgrounding or switching items clears all revealed state immediately.
+/// Loads a zero-secret `CipherDetailView` on demand and fetches individual secret fields
+/// strictly upon explicit reveal or copy, purging all revealed values on backgrounding,
+/// lock, or item switch.
 @MainActor
 @Observable
 public final class ItemDetailViewModel {
     public private(set) var accountID: String?
     public private(set) var cipherID: String?
-    public private(set) var cipher: PlaintextCipher?
+    public private(set) var cipher: CipherDetailView?
     public private(set) var isLoading: Bool = false
     public var errorMessage: String?
     public private(set) var revealedFields: Set<SecretFieldKind> = []
@@ -28,17 +29,13 @@ public final class ItemDetailViewModel {
         self.core = core
     }
 
-    /// Loads a single cipher JIT, immediately hiding any previously revealed secrets.
-    ///
-    /// When switching items within the same account, keeps the previous non-revealed `cipher`
-    /// visible during the brief async decryption so detail toolbars and layout do not flash a
-    /// blank loading state between clicks.
+    /// Loads a single redacted `CipherDetailView` JIT, immediately hiding any previously revealed secrets.
     @discardableResult
     public func load(
         accountID: String,
         cipherID: String,
         at date: Date = Date()
-    ) async -> PlaintextCipher? {
+    ) async -> CipherDetailView? {
         hideAllSecrets()
         loadRequestID &+= 1
         let currentRequestID = loadRequestID
@@ -59,8 +56,7 @@ public final class ItemDetailViewModel {
             let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
             guard currentRequestID == loadRequestID else { return nil }
 
-            let hasTOTP = detail.type == .login
-                && !(detail.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasTOTP = detail.type == .login && (detail.login?.hasTOTP ?? false)
 
             let totpSnapshot: TOTPCodeSnapshot?
             if hasTOTP {
@@ -113,8 +109,12 @@ public final class ItemDetailViewModel {
     }
 
     /// Fetches a single secret field JIT via `core.revealSecret(...)`, marking it revealed.
+    /// Throws `VaultCoreError.locked` if the view model was cleared or switched while in flight.
     @discardableResult
-    public func revealSecret(_ field: SecretFieldKind) async throws -> String {
+    public func revealSecret(
+        _ field: SecretFieldKind,
+        repromptPassword: String? = nil
+    ) async throws -> String {
         guard let accountID, let cipherID else {
             let error = VaultCoreError.invalidInput("No cipher is currently loaded.")
             errorMessage = error.localizedDescription
@@ -128,10 +128,11 @@ public final class ItemDetailViewModel {
             let secret = try await core.revealSecret(
                 accountID: accountID,
                 cipherID: cipherID,
-                field: field
+                field: field,
+                repromptPassword: repromptPassword
             )
             guard currentRequestID == loadRequestID else {
-                return secret
+                throw VaultCoreError.locked
             }
             revealedFields.insert(field)
             revealedValues[field] = secret
@@ -144,14 +145,63 @@ public final class ItemDetailViewModel {
         }
     }
 
+    /// Fetches a single secret field JIT for clipboard copy without storing it in `revealedValues`.
+    public func fetchSecretForCopy(
+        _ field: SecretFieldKind,
+        repromptPassword: String? = nil
+    ) async throws -> String {
+        if let cached = revealedValues[field] {
+            return cached
+        }
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        let secret = try await core.revealSecret(
+            accountID: accountID,
+            cipherID: cipherID,
+            field: field,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        return secret
+    }
+
+    /// Fetches an editable `CipherEditDraft` JIT when the user explicitly initiates editing.
+    public func loadEditDraft(repromptPassword: String? = nil) async throws -> CipherEditDraft {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        let draft = try await core.cipherEditDraft(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        return draft
+    }
+
+    /// Applies a `CipherPatch` to the currently loaded cipher (used by macOS in-place editing).
+    @discardableResult
+    public func applyPatch(_ patch: CipherPatch) async throws -> CipherSummary {
+        guard let accountID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        return try await core.patchCipher(accountID: accountID, patch: patch)
+    }
+
     /// Refreshes the live TOTP snapshot for the currently loaded login cipher at `date`.
     public func refreshTOTP(at date: Date = Date()) async {
         guard let accountID,
               let cipherID,
               let cipher,
               cipher.type == .login,
-              let totp = cipher.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !totp.isEmpty else {
+              cipher.login?.hasTOTP == true else {
             currentTOTP = nil
             lastTOTPRefreshedAt = nil
             lastTOTPRefreshedCipherID = nil
@@ -179,8 +229,7 @@ public final class ItemDetailViewModel {
         guard let cipherID,
               let cipher,
               cipher.type == .login,
-              let totp = cipher.login?.totp?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !totp.isEmpty else {
+              cipher.login?.hasTOTP == true else {
             return
         }
 

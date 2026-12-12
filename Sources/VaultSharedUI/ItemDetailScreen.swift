@@ -34,11 +34,11 @@ public struct ItemDetailScreen: View {
     private let editCommandTrigger: Int
     private let infoCommandTrigger: Int
     private let contextResetToken: String
-    private let onEdit: (PlaintextCipher) -> Void
+    private let onEdit: (CipherEditDraft) -> Void
     private let onTrash: () -> Void
     private let onArchive: () -> Void
     private let onToggleFavorite: (() -> Void)?
-    private let onSaveInPlace: ((PlaintextCipher) async throws -> Void)?
+    private let onSaveInPlace: ((CipherPatch) async throws -> Void)?
     private let onRestore: (() -> Void)?
     private let onDeletePermanently: (() -> Void)?
 
@@ -54,7 +54,6 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    @State private var isSSNRevealed = false
     @State private var showPasswordHistory = false
     @State private var copiedNoteBadge = false
     @State private var copiedNoteTrigger = 0
@@ -65,6 +64,8 @@ public struct ItemDetailScreen: View {
 
     // In-place draft editing state (§0, §5.4, §6.3, §7.4)
     @State private var isEditingInPlace = false
+    @State private var isLoadingEditDraft = false
+    @State private var activeEditDraft: CipherEditDraft?
     @State private var isSavingInPlace = false
     @State private var inPlaceError: String?
     @State private var draftName = ""
@@ -114,11 +115,11 @@ public struct ItemDetailScreen: View {
         editCommandTrigger: Int = 0,
         infoCommandTrigger: Int = 0,
         contextResetToken: String = "",
-        onEdit: @escaping (PlaintextCipher) -> Void,
+        onEdit: @escaping (CipherEditDraft) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)? = nil,
-        onSaveInPlace: ((PlaintextCipher) async throws -> Void)? = nil,
+        onSaveInPlace: ((CipherPatch) async throws -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil
     ) {
@@ -156,7 +157,7 @@ public struct ItemDetailScreen: View {
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 } else {
                     detailScrollView(for: cipher)
-                        .environment(\.vaultDetailResetToken, cipher.id ?? cipherID)
+                        .environment(\.vaultDetailResetToken, cipher.id)
                         .transition(.opacity)
                 }
             } else if let error = viewModel.errorMessage {
@@ -202,9 +203,9 @@ public struct ItemDetailScreen: View {
             detailToolbar
         }
         .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
-            isSSNRevealed = false
             showPasswordHistory = false
             isEditingInPlace = false
+            activeEditDraft = nil
             showItemInfoPopover = false
             copiedNoteBadge = false
             dismissToast()
@@ -222,25 +223,20 @@ public struct ItemDetailScreen: View {
             guard newValue > 0, let cipher = viewModel.cipher, cipher.edit, cipher.deletedDate == nil else {
                 return
             }
-            if onSaveInPlace != nil {
-                startInPlaceEdit(from: cipher)
-            } else {
-                onEdit(cipher)
-            }
+            beginEditingFlow()
         }
         .onChange(of: infoCommandTrigger) { _, newValue in
             guard newValue > 0, viewModel.cipher != nil else { return }
             showItemInfoPopover.toggle()
         }
         .onDisappear {
-            isSSNRevealed = false
             isEditingInPlace = false
+            activeEditDraft = nil
             toastTask?.cancel()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
-                isSSNRevealed = false
                 viewModel.hideAllSecrets()
             }
         }
@@ -292,14 +288,11 @@ public struct ItemDetailScreen: View {
                 if cipher.edit && cipher.deletedDate == nil {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            if onSaveInPlace != nil {
-                                startInPlaceEdit(from: cipher)
-                            } else {
-                                onEdit(cipher)
-                            }
+                            beginEditingFlow()
                         } label: {
                             Text("Edit", bundle: .module)
                         }
+                        .disabled(isLoadingEditDraft)
                         .help(Text("Edit Item", bundle: .module))
                     }
 
@@ -351,14 +344,11 @@ public struct ItemDetailScreen: View {
                 if cipher.edit && cipher.deletedDate == nil {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
-                            if onSaveInPlace != nil {
-                                startInPlaceEdit(from: cipher)
-                            } else {
-                                onEdit(cipher)
-                            }
+                            beginEditingFlow()
                         } label: {
                             Text("Edit", bundle: .module)
                         }
+                        .disabled(isLoadingEditDraft)
                     }
 
                     ToolbarSpacer(.fixed, placement: .primaryAction)
@@ -430,7 +420,7 @@ public struct ItemDetailScreen: View {
     // MARK: - Main Detail Content
 
     @ViewBuilder
-    private func detailScrollView(for cipher: PlaintextCipher) -> some View {
+    private func detailScrollView(for cipher: CipherDetailView) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 if cipher.deletedDate != nil {
@@ -449,7 +439,7 @@ public struct ItemDetailScreen: View {
                         }
                     case .card:
                         if let card = cipher.card {
-                            cardSection(card: card)
+                            cardSection(card: card, canViewPassword: cipher.viewPassword)
                         }
                     case .identity:
                         if let identity = cipher.identity {
@@ -463,20 +453,20 @@ public struct ItemDetailScreen: View {
                         EmptyView()
                     }
 
-                    if let notes = cipher.notes, !notes.isEmpty {
-                        notesSection(notes: notes, isSecureNote: cipher.type == .secureNote)
+                    if cipher.hasNotes {
+                        notesSection(isSecureNote: cipher.type == .secureNote)
                     }
 
                     if !cipher.fields.isEmpty {
-                        customFieldsSection(fields: cipher.fields)
+                        customFieldsSection(fields: cipher.fields, canViewPassword: cipher.viewPassword)
                     }
 
                     if !cipher.attachments.isEmpty {
                         attachmentsSection(attachments: cipher.attachments)
                     }
 
-                    if !cipher.passwordHistory.isEmpty {
-                        passwordHistorySection(history: cipher.passwordHistory)
+                    if !cipher.passwordHistoryDates.isEmpty && cipher.viewPassword {
+                        passwordHistorySection(dates: cipher.passwordHistoryDates)
                     }
                 }
                 .padding(.top, 22)
@@ -549,7 +539,7 @@ public struct ItemDetailScreen: View {
     // MARK: - Header (§5.4, §7.4)
 
     @ViewBuilder
-    private func headerView(for cipher: PlaintextCipher) -> some View {
+    private func headerView(for cipher: CipherDetailView) -> some View {
         #if os(macOS)
         HStack(spacing: 16) {
             ItemTileBadge(
@@ -700,10 +690,10 @@ public struct ItemDetailScreen: View {
     // MARK: - Login Sections
 
     @ViewBuilder
-    private func loginSections(login: PlaintextLogin, canViewPassword: Bool) -> some View {
+    private func loginSections(login: LoginDetailView, canViewPassword: Bool) -> some View {
         let hasUsername = !(login.username?.isEmpty ?? true)
-        let hasPassword = !(login.password?.isEmpty ?? true) && canViewPassword
-        let hasTOTP = !(login.totp?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasPassword = login.hasPassword && canViewPassword
+        let hasTOTP = login.hasTOTP
         let hasPasskeys = !login.passkeys.isEmpty
         let hasURIs = !login.uris.isEmpty
         let hasCredentials = hasUsername || hasPassword || hasTOTP
@@ -789,7 +779,7 @@ public struct ItemDetailScreen: View {
 
     @ViewBuilder
     private func loginCredentialRows(
-        login: PlaintextLogin,
+        login: LoginDetailView,
         hasUsername: Bool,
         hasPassword: Bool,
         hasTOTP: Bool
@@ -803,18 +793,19 @@ public struct ItemDetailScreen: View {
             )
         }
 
-        if let password = login.password, !password.isEmpty, hasPassword {
+        if hasPassword {
             if hasUsername {
                 Divider()
             }
             let isRevealed = viewModel.isRevealed(.password)
-            let displayed = viewModel.revealedValues[.password] ?? password
+            let displayed = viewModel.revealedValues[.password]
+                ?? String(repeating: "•", count: max(8, min(login.passwordLength ?? 12, 24)))
             CopyableFieldRow(
                 label: Text("Password", bundle: .module),
                 value: displayed,
                 isSecret: true,
                 isRevealed: isRevealed,
-                onCopy: { copySecret(displayed) },
+                onCopy: { copySecretField(.password) },
                 onToggleReveal: { toggleReveal(.password) }
             )
         }
@@ -833,7 +824,7 @@ public struct ItemDetailScreen: View {
 
     @ViewBuilder
     private func loginLinkAndPasskeyRows(
-        login: PlaintextLogin,
+        login: LoginDetailView,
         hasURIs: Bool,
         hasPasskeys: Bool
     ) -> some View {
@@ -891,7 +882,7 @@ public struct ItemDetailScreen: View {
         #endif
     }
 
-    private func passkeyRow(_ passkey: PlaintextPasskey) -> some View {
+    private func passkeyRow(_ passkey: PasskeyPublicView) -> some View {
         let fallbackLabel = passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
 
         return Group {
@@ -960,19 +951,19 @@ public struct ItemDetailScreen: View {
 
     // MARK: - Card Section
 
-    private func cardSection(card: PlaintextCard) -> some View {
+    private func cardSection(card: CardDetailView, canViewPassword: Bool) -> some View {
         let holder = card.cardholderName?.isEmpty == false ? card.cardholderName : nil
         let brand = card.brand?.isEmpty == false ? card.brand : nil
-        let number = card.number?.isEmpty == false ? card.number : nil
+        let hasNumber = card.hasNumber
         let expiration = [card.expMonth, card.expYear]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " / ")
         let hasExpiration = !expiration.isEmpty
-        let code = card.code?.isEmpty == false ? card.code : nil
+        let hasCode = card.hasCode && canViewPassword
 
-        let hasAfterHolder = brand != nil || number != nil || hasExpiration || code != nil
-        let hasAfterBrand = number != nil || hasExpiration || code != nil
-        let hasAfterNumber = hasExpiration || code != nil
+        let hasAfterHolder = brand != nil || hasNumber || hasExpiration || hasCode
+        let hasAfterBrand = hasNumber || hasExpiration || hasCode
+        let hasAfterNumber = hasExpiration || hasCode
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
@@ -1011,15 +1002,15 @@ public struct ItemDetailScreen: View {
                     if hasAfterBrand { Divider() }
                 }
 
-                if let number {
+                if hasNumber {
                     let isRevealed = viewModel.isRevealed(.cardNumber)
-                    let displayed = viewModel.revealedValues[.cardNumber] ?? number
+                    let displayed = viewModel.revealedValues[.cardNumber] ?? card.maskedNumber ?? "••••"
                     CopyableFieldRow(
                         label: Text("Card Number", bundle: .module),
                         value: displayed,
                         isSecret: true,
                         isRevealed: isRevealed,
-                        onCopy: { copySecret(displayed) },
+                        onCopy: { copySecretField(.cardNumber) },
                         onToggleReveal: { toggleReveal(.cardNumber) }
                     )
                     if hasAfterNumber { Divider() }
@@ -1032,18 +1023,18 @@ public struct ItemDetailScreen: View {
                         monospaced: true,
                         onCopy: { copySecret(expiration) }
                     )
-                    if code != nil { Divider() }
+                    if hasCode { Divider() }
                 }
 
-                if let code {
+                if hasCode {
                     let isRevealed = viewModel.isRevealed(.cardCode)
-                    let displayed = viewModel.revealedValues[.cardCode] ?? code
+                    let displayed = viewModel.revealedValues[.cardCode] ?? "•••"
                     CopyableFieldRow(
                         label: Text("Security Code", bundle: .module),
                         value: displayed,
                         isSecret: true,
                         isRevealed: isRevealed,
-                        onCopy: { copySecret(displayed) },
+                        onCopy: { copySecretField(.cardCode) },
                         onToggleReveal: { toggleReveal(.cardCode) }
                     )
                 }
@@ -1054,7 +1045,7 @@ public struct ItemDetailScreen: View {
     // MARK: - Identity Sections
 
     @ViewBuilder
-    private func identitySections(identity: PlaintextIdentity) -> some View {
+    private func identitySections(identity: IdentityDetailView) -> some View {
         let fullName = [identity.title, identity.firstName, identity.middleName, identity.lastName]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " ")
@@ -1125,43 +1116,51 @@ public struct ItemDetailScreen: View {
             }
         }
 
-        let hasIDFields = !(identity.ssn?.isEmpty ?? true)
-            || !(identity.passportNumber?.isEmpty ?? true)
-            || !(identity.licenseNumber?.isEmpty ?? true)
+        let hasIDFields = identity.hasSSN || identity.hasPassportNumber || identity.hasLicenseNumber
 
         if hasIDFields {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                    if let ssn = identity.ssn, !ssn.isEmpty {
+                    if identity.hasSSN {
+                        let isRevealed = viewModel.isRevealed(.identitySSN)
+                        let displayed = viewModel.revealedValues[.identitySSN] ?? "•••-••-••••"
                         CopyableFieldRow(
                             label: Text("Social Security Number", bundle: .module),
-                            value: ssn,
+                            value: displayed,
                             isSecret: true,
-                            isRevealed: isSSNRevealed,
-                            onCopy: { copySecret(ssn) },
-                            onToggleReveal: { isSSNRevealed.toggle() }
+                            isRevealed: isRevealed,
+                            onCopy: { copySecretField(.identitySSN) },
+                            onToggleReveal: { toggleReveal(.identitySSN) }
                         )
                     }
-                    if let passport = identity.passportNumber, !passport.isEmpty {
-                        if !(identity.ssn?.isEmpty ?? true) {
+                    if identity.hasPassportNumber {
+                        if identity.hasSSN {
                             Divider()
                         }
+                        let isRevealed = viewModel.isRevealed(.identityPassportNumber)
+                        let displayed = viewModel.revealedValues[.identityPassportNumber] ?? "••••••••"
                         CopyableFieldRow(
                             label: Text("Passport Number", bundle: .module),
-                            value: passport,
-                            monospaced: true,
-                            onCopy: { copySecret(passport) }
+                            value: displayed,
+                            isSecret: true,
+                            isRevealed: isRevealed,
+                            onCopy: { copySecretField(.identityPassportNumber) },
+                            onToggleReveal: { toggleReveal(.identityPassportNumber) }
                         )
                     }
-                    if let license = identity.licenseNumber, !license.isEmpty {
-                        if !(identity.ssn?.isEmpty ?? true) || !(identity.passportNumber?.isEmpty ?? true) {
+                    if identity.hasLicenseNumber {
+                        if identity.hasSSN || identity.hasPassportNumber {
                             Divider()
                         }
+                        let isRevealed = viewModel.isRevealed(.identityLicenseNumber)
+                        let displayed = viewModel.revealedValues[.identityLicenseNumber] ?? "••••••••"
                         CopyableFieldRow(
                             label: Text("License Number", bundle: .module),
-                            value: license,
-                            monospaced: true,
-                            onCopy: { copySecret(license) }
+                            value: displayed,
+                            isSecret: true,
+                            isRevealed: isRevealed,
+                            onCopy: { copySecretField(.identityLicenseNumber) },
+                            onToggleReveal: { toggleReveal(.identityLicenseNumber) }
                         )
                     }
                 }
@@ -1171,7 +1170,7 @@ public struct ItemDetailScreen: View {
 
     // MARK: - SSH Key Section
 
-    private func sshKeySection(sshKey: PlaintextSshKey) -> some View {
+    private func sshKeySection(sshKey: SSHKeyDetailView) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 if let publicKey = sshKey.publicKey, !publicKey.isEmpty {
@@ -1199,16 +1198,16 @@ public struct ItemDetailScreen: View {
                     )
                 }
 
-                if let privateKey = sshKey.privateKey, !privateKey.isEmpty {
+                if sshKey.hasPrivateKey {
                     Divider()
                     let isRevealed = viewModel.isRevealed(.sshPrivateKey)
-                    let displayed = viewModel.revealedValues[.sshPrivateKey] ?? privateKey
+                    let displayed = viewModel.revealedValues[.sshPrivateKey] ?? "••••••••••••••••"
                     CopyableFieldRow(
                         label: Text("Private Key", bundle: .module),
                         value: displayed,
                         isSecret: true,
                         isRevealed: isRevealed,
-                        onCopy: { copySecret(displayed) },
+                        onCopy: { copySecretField(.sshPrivateKey) },
                         onToggleReveal: { toggleReveal(.sshPrivateKey) }
                     )
                 }
@@ -1216,10 +1215,11 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    // MARK: - Notes Section (§5.4, §6.3, §7.4 — always visible directly without gesture instructions)
+    // MARK: - Notes Section (redacted until revealed or copied JIT)
 
-    private func notesSection(notes: String, isSecureNote: Bool) -> some View {
-        let displayed = viewModel.revealedValues[.notes] ?? notes
+    private func notesSection(isSecureNote: Bool) -> some View {
+        let isRevealed = viewModel.isRevealed(.notes)
+        let revealedText = viewModel.revealedValues[.notes]
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
@@ -1232,24 +1232,48 @@ public struct ItemDetailScreen: View {
                     Spacer()
 
                     InlineCopyBadge(isPresented: $copiedNoteBadge, trigger: copiedNoteTrigger)
+
+                    Button {
+                        toggleReveal(.notes)
+                    } label: {
+                        Image(systemName: isRevealed ? "eye.slash" : "eye")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        isRevealed
+                            ? Text("Hide", bundle: .module)
+                            : Text("Reveal", bundle: .module)
+                    )
                 }
 
-                Text(displayed)
-                    .font(VaultTokens.Typography.body)
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                if isRevealed, let revealedText {
+                    Text(revealedText)
+                        .font(VaultTokens.Typography.body)
+                        .textSelection(.enabled)
+                        .privacySensitive()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("••••••••••••••••")
+                        .font(VaultTokens.Typography.monospacedSecret)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                copySecret(displayed)
-                copiedNoteTrigger &+= 1
-                copiedNoteBadge = true
+                if isRevealed, let revealedText {
+                    copySecret(revealedText)
+                    copiedNoteTrigger &+= 1
+                    copiedNoteBadge = true
+                } else {
+                    toggleReveal(.notes)
+                }
             }
             .accessibilityAddTraits(.isButton)
-            .accessibilityHint(Text("Tap to copy", bundle: .module))
             .accessibilityAction(named: Text("Copy", bundle: .module)) {
-                copySecret(displayed)
+                copySecretField(.notes)
                 copiedNoteTrigger &+= 1
                 copiedNoteBadge = true
             }
@@ -1258,7 +1282,7 @@ public struct ItemDetailScreen: View {
 
     // MARK: - Custom Fields, Attachments, History, Metadata
 
-    private func customFieldsSection(fields: [PlaintextField]) -> some View {
+    private func customFieldsSection(fields: [FieldDetailView], canViewPassword: Bool) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Custom Fields", bundle: .module)
@@ -1266,27 +1290,37 @@ public struct ItemDetailScreen: View {
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
 
-                ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
-                    if index > 0 {
+                ForEach(fields, id: \.index) { field in
+                    if field.index > 0 {
                         Divider()
                     }
                     let fieldName = field.name ?? ""
-                    let fieldValue = field.value ?? ""
 
                     switch field.type {
                     case .hidden:
-                        let kind = SecretFieldKind.customField(name: fieldName)
-                        let isRevealed = viewModel.isRevealed(kind)
-                        let displayed = viewModel.revealedValues[kind] ?? fieldValue
-                        CopyableFieldRow(
-                            label: fieldName.isEmpty ? Text("Hidden Field", bundle: .module) : Text(verbatim: fieldName),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecret(displayed) },
-                            onToggleReveal: { toggleReveal(kind) }
-                        )
+                        if field.hasHiddenValue && canViewPassword {
+                            let kind = SecretFieldKind.customField(index: field.index)
+                            let isRevealed = viewModel.isRevealed(kind)
+                            let displayed = viewModel.revealedValues[kind] ?? "••••••••"
+                            CopyableFieldRow(
+                                label: fieldName.isEmpty ? Text("Hidden Field", bundle: .module) : Text(verbatim: fieldName),
+                                value: displayed,
+                                isSecret: true,
+                                isRevealed: isRevealed,
+                                onCopy: { copySecretField(kind) },
+                                onToggleReveal: { toggleReveal(kind) }
+                            )
+                        } else {
+                            LabeledContent {
+                                Text("••••••••")
+                                    .font(VaultTokens.Typography.monospacedSecret)
+                                    .foregroundStyle(.secondary)
+                            } label: {
+                                fieldName.isEmpty ? Text("Hidden Field", bundle: .module) : Text(verbatim: fieldName)
+                            }
+                        }
                     case .boolean:
+                        let fieldValue = field.plainValue ?? ""
                         let isOn = fieldValue.lowercased() == "true"
                         LabeledContent {
                             Text(isOn ? "Yes" : "No", bundle: .module)
@@ -1296,6 +1330,7 @@ public struct ItemDetailScreen: View {
                                 .foregroundStyle(.secondary)
                         }
                     case .text, .linked:
+                        let fieldValue = field.plainValue ?? ""
                         CopyableFieldRow(
                             label: Text(fieldName),
                             value: fieldValue,
@@ -1335,32 +1370,36 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    private func passwordHistorySection(history: [PlaintextPasswordHistory]) -> some View {
+    private func passwordHistorySection(dates: [Date]) -> some View {
         ConcentricRectangleCard {
             DisclosureGroup(isExpanded: $showPasswordHistory) {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                    ForEach(Array(history.enumerated()), id: \.offset) { index, entry in
+                    ForEach(Array(dates.enumerated()), id: \.offset) { index, date in
                         if index > 0 {
                             Divider()
                         }
-                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                            Text(entry.lastUsedDate, style: .date)
-                                .font(VaultTokens.Typography.caption)
-                                .foregroundStyle(.secondary)
-                            ColoredSecretText(entry.password, isRevealed: showPasswordHistory)
-                        }
-                        .accessibilityElement(children: .combine)
+                        let kind = SecretFieldKind.passwordHistory(index: index)
+                        let isRevealed = viewModel.isRevealed(kind)
+                        let displayed = viewModel.revealedValues[kind] ?? "••••••••••••"
+                        CopyableFieldRow(
+                            label: Text(date, style: .date),
+                            value: displayed,
+                            isSecret: true,
+                            isRevealed: isRevealed,
+                            onCopy: { copySecretField(kind) },
+                            onToggleReveal: { toggleReveal(kind) }
+                        )
                     }
                 }
                 .padding(.top, VaultTokens.Spacing.sm)
             } label: {
-                Text("Password History (\(history.count))", bundle: .module)
+                Text("Password History (\(dates.count))", bundle: .module)
                     .font(VaultTokens.Typography.subheadline.weight(.medium))
             }
         }
     }
 
-    private func metadataSection(cipher: PlaintextCipher) -> some View {
+    private func metadataSection(cipher: CipherDetailView) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                 Text("Item Info", bundle: .module)
@@ -1373,7 +1412,7 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    private func macItemInfoPopover(cipher: PlaintextCipher) -> some View {
+    private func macItemInfoPopover(cipher: CipherDetailView) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(cipher.name)
                 .font(.system(size: 13, weight: .semibold))
@@ -1388,7 +1427,7 @@ public struct ItemDetailScreen: View {
     }
 
     @ViewBuilder
-    private func itemInfoRows(cipher: PlaintextCipher) -> some View {
+    private func itemInfoRows(cipher: CipherDetailView) -> some View {
         LabeledContent {
             cipher.type.labelText
         } label: {
@@ -1433,7 +1472,7 @@ public struct ItemDetailScreen: View {
 
     // MARK: - macOS In-Place Editing (§0, §7.4)
 
-    private func inPlaceEditScrollView(for cipher: PlaintextCipher) -> some View {
+    private func inPlaceEditScrollView(for cipher: CipherDetailView) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: isCompactPhoneLayout ? VaultTokens.Spacing.md : 16) {
@@ -1933,45 +1972,68 @@ public struct ItemDetailScreen: View {
         }
     }
 
-    private func startInPlaceEdit(from cipher: PlaintextCipher) {
+    private func beginEditingFlow() {
+        guard !isLoadingEditDraft else { return }
+        isLoadingEditDraft = true
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            defer { isLoadingEditDraft = false }
+            do {
+                let draft = try await viewModel.loadEditDraft()
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                if onSaveInPlace != nil {
+                    startInPlaceEdit(from: draft)
+                } else {
+                    onEdit(draft)
+                }
+            } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    private func startInPlaceEdit(from draft: CipherEditDraft) {
         showItemInfoPopover = false
         inPlaceError = nil
-        draftName = cipher.name
-        draftUsername = cipher.login?.username ?? ""
-        draftPassword = viewModel.revealedValues[.password] ?? cipher.login?.password ?? ""
-        draftTOTP = cipher.login?.totp ?? ""
-        let existingURIs = cipher.login?.uris.map { DraftURIEntry(uri: $0.uri, match: $0.match) } ?? []
+        activeEditDraft = draft
+        draftName = draft.name
+        draftUsername = draft.login?.username ?? ""
+        draftPassword = draft.login?.password.stringValue ?? ""
+        draftTOTP = draft.login?.totp.stringValue ?? ""
+        let existingURIs = draft.login?.uris.map { DraftURIEntry(uri: $0.uri, match: $0.match) } ?? []
         draftURIs = existingURIs.isEmpty ? [DraftURIEntry()] : existingURIs
-        draftNotes = viewModel.revealedValues[.notes] ?? cipher.notes ?? ""
-        draftCardholder = cipher.card?.cardholderName ?? ""
-        draftCardBrand = cipher.card?.brand ?? ""
-        draftCardNumber = viewModel.revealedValues[.cardNumber] ?? cipher.card?.number ?? ""
-        draftCardExpMonth = cipher.card?.expMonth ?? ""
-        draftCardExpYear = cipher.card?.expYear ?? ""
-        draftCardCode = viewModel.revealedValues[.cardCode] ?? cipher.card?.code ?? ""
-        draftIdentityTitle = cipher.identity?.title ?? ""
-        draftIdentityFirstName = cipher.identity?.firstName ?? ""
-        draftIdentityMiddleName = cipher.identity?.middleName ?? ""
-        draftIdentityLastName = cipher.identity?.lastName ?? ""
-        draftIdentityUsername = cipher.identity?.username ?? ""
-        draftIdentityEmail = cipher.identity?.email ?? ""
-        draftIdentityPhone = cipher.identity?.phone ?? ""
-        draftIdentityCompany = cipher.identity?.company ?? ""
-        draftIdentityAddress1 = cipher.identity?.address1 ?? ""
-        draftIdentityAddress2 = cipher.identity?.address2 ?? ""
-        draftIdentityAddress3 = cipher.identity?.address3 ?? ""
-        draftIdentityCity = cipher.identity?.city ?? ""
-        draftIdentityState = cipher.identity?.state ?? ""
-        draftIdentityPostalCode = cipher.identity?.postalCode ?? ""
-        draftIdentityCountry = cipher.identity?.country ?? ""
-        draftIdentitySSN = cipher.identity?.ssn ?? ""
-        draftIdentityPassport = cipher.identity?.passportNumber ?? ""
-        draftIdentityLicense = cipher.identity?.licenseNumber ?? ""
-        draftSSHPublicKey = cipher.sshKey?.publicKey ?? ""
-        draftSSHPrivateKey = viewModel.revealedValues[.sshPrivateKey] ?? cipher.sshKey?.privateKey ?? ""
-        draftSSHFingerprint = cipher.sshKey?.keyFingerprint ?? ""
-        draftFolderID = cipher.folderID
-        draftFavorite = cipher.favorite
+        draftNotes = draft.notes.stringValue
+        draftCardholder = draft.card?.cardholderName ?? ""
+        draftCardBrand = draft.card?.brand ?? ""
+        draftCardNumber = draft.card?.number ?? ""
+        draftCardExpMonth = draft.card?.expMonth ?? ""
+        draftCardExpYear = draft.card?.expYear ?? ""
+        draftCardCode = draft.card?.code.stringValue ?? ""
+        draftIdentityTitle = draft.identity?.title ?? ""
+        draftIdentityFirstName = draft.identity?.firstName ?? ""
+        draftIdentityMiddleName = draft.identity?.middleName ?? ""
+        draftIdentityLastName = draft.identity?.lastName ?? ""
+        draftIdentityUsername = draft.identity?.username ?? ""
+        draftIdentityEmail = draft.identity?.email ?? ""
+        draftIdentityPhone = draft.identity?.phone ?? ""
+        draftIdentityCompany = draft.identity?.company ?? ""
+        draftIdentityAddress1 = draft.identity?.address1 ?? ""
+        draftIdentityAddress2 = draft.identity?.address2 ?? ""
+        draftIdentityAddress3 = draft.identity?.address3 ?? ""
+        draftIdentityCity = draft.identity?.city ?? ""
+        draftIdentityState = draft.identity?.state ?? ""
+        draftIdentityPostalCode = draft.identity?.postalCode ?? ""
+        draftIdentityCountry = draft.identity?.country ?? ""
+        draftIdentitySSN = draft.identity?.ssn ?? ""
+        draftIdentityPassport = draft.identity?.passportNumber ?? ""
+        draftIdentityLicense = draft.identity?.licenseNumber ?? ""
+        draftSSHPublicKey = draft.sshKey?.publicKey ?? ""
+        draftSSHPrivateKey = draft.sshKey?.privateKey.stringValue ?? ""
+        draftSSHFingerprint = draft.sshKey?.keyFingerprint ?? ""
+        draftFolderID = draft.folderID
+        draftFavorite = draft.favorite
 
         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
             isEditingInPlace = true
@@ -1987,12 +2049,22 @@ public struct ItemDetailScreen: View {
 
     private func cancelInPlaceEdit() {
         inPlaceError = nil
+        activeEditDraft = nil
+        draftPassword = ""
+        draftTOTP = ""
+        draftNotes = ""
+        draftCardNumber = ""
+        draftCardCode = ""
+        draftIdentitySSN = ""
+        draftIdentityPassport = ""
+        draftIdentityLicense = ""
+        draftSSHPrivateKey = ""
         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
             isEditingInPlace = false
         }
     }
 
-    private func saveInPlaceEdit(original: PlaintextCipher) {
+    private func saveInPlaceEdit(original: CipherDetailView) {
         guard let onSaveInPlace, !isSavingInPlace else { return }
         let trimmedName = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -2000,20 +2072,27 @@ public struct ItemDetailScreen: View {
             return
         }
 
-        var updated = original
-        updated.name = trimmedName
-        updated.notes = draftNotes.isEmpty ? nil : draftNotes
-        updated.folderID = draftFolderID
-        updated.favorite = draftFavorite
+        let sourceDraft = activeEditDraft
+        let canView = sourceDraft?.viewPassword ?? original.viewPassword
+        func patchOf(_ raw: String?) -> SecretPatch<String> {
+            guard let raw, !raw.isEmpty else { return .clear }
+            return .replace(raw)
+        }
+
+        var patch = CipherPatch(
+            cipherID: original.id,
+            name: trimmedName,
+            folderID: patchOf(draftFolderID),
+            favorite: draftFavorite,
+            notes: patchOf(draftNotes.isEmpty ? nil : draftNotes)
+        )
 
         switch original.type {
         case .login:
-            var login = original.login ?? PlaintextLogin()
-            let trimmedUser = draftUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            login.username = trimmedUser.isEmpty ? nil : trimmedUser
-            login.password = draftPassword.isEmpty ? nil : draftPassword
+            let passwordRedacted = (sourceDraft?.login?.password.isRedacted ?? false) || !canView
+            let totpRedacted = (sourceDraft?.login?.totp.isRedacted ?? false) || !canView
             let trimmedTOTP = draftTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedTOTP.isEmpty {
+            if !totpRedacted && !trimmedTOTP.isEmpty {
                 do {
                     _ = try TOTP.parse(trimmedTOTP)
                 } catch {
@@ -2021,56 +2100,65 @@ public struct ItemDetailScreen: View {
                     return
                 }
             }
-            login.totp = trimmedTOTP.isEmpty ? nil : trimmedTOTP
-            login.uris = draftURIs.compactMap { entry -> PlaintextUri? in
-                let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
-                return PlaintextUri(uri: trimmed, match: entry.match)
-            }
-            updated.login = login
+            patch.login = LoginPatch(
+                username: patchOf(trimmedOrNil(draftUsername)),
+                password: passwordRedacted ? .unchanged : patchOf(draftPassword.isEmpty ? nil : draftPassword),
+                totp: totpRedacted ? .unchanged : patchOf(trimmedTOTP.isEmpty ? nil : trimmedTOTP),
+                uris: draftURIs.compactMap { entry -> PlaintextUri? in
+                    let trimmed = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return nil }
+                    return PlaintextUri(uri: trimmed, match: entry.match)
+                }
+            )
 
         case .card:
-            var card = original.card ?? PlaintextCard()
-            card.cardholderName = trimmedOrNil(draftCardholder)
-            card.brand = trimmedOrNil(draftCardBrand)
-            card.number = trimmedOrNil(draftCardNumber)
-            card.expMonth = trimmedOrNil(draftCardExpMonth)
-            card.expYear = trimmedOrNil(draftCardExpYear)
-            card.code = trimmedOrNil(draftCardCode)
-            updated.card = card
+            let codeRedacted = (sourceDraft?.card?.code.isRedacted ?? false) || !canView
+            patch.card = CardPatch(
+                cardholderName: patchOf(trimmedOrNil(draftCardholder)),
+                brand: patchOf(trimmedOrNil(draftCardBrand)),
+                number: patchOf(trimmedOrNil(draftCardNumber)),
+                expMonth: patchOf(trimmedOrNil(draftCardExpMonth)),
+                expYear: patchOf(trimmedOrNil(draftCardExpYear)),
+                code: codeRedacted ? .unchanged : patchOf(trimmedOrNil(draftCardCode))
+            )
 
         case .identity:
-            var identity = original.identity ?? PlaintextIdentity()
-            identity.title = trimmedOrNil(draftIdentityTitle)
-            identity.firstName = trimmedOrNil(draftIdentityFirstName)
-            identity.middleName = trimmedOrNil(draftIdentityMiddleName)
-            identity.lastName = trimmedOrNil(draftIdentityLastName)
-            identity.username = trimmedOrNil(draftIdentityUsername)
-            identity.email = trimmedOrNil(draftIdentityEmail)
-            identity.phone = trimmedOrNil(draftIdentityPhone)
-            identity.company = trimmedOrNil(draftIdentityCompany)
-            identity.address1 = trimmedOrNil(draftIdentityAddress1)
-            identity.address2 = trimmedOrNil(draftIdentityAddress2)
-            identity.address3 = trimmedOrNil(draftIdentityAddress3)
-            identity.city = trimmedOrNil(draftIdentityCity)
-            identity.state = trimmedOrNil(draftIdentityState)
-            identity.postalCode = trimmedOrNil(draftIdentityPostalCode)
-            identity.country = trimmedOrNil(draftIdentityCountry)
-            identity.ssn = trimmedOrNil(draftIdentitySSN)
-            identity.passportNumber = trimmedOrNil(draftIdentityPassport)
-            identity.licenseNumber = trimmedOrNil(draftIdentityLicense)
-            updated.identity = identity
+            patch.identity = IdentityPatch(
+                title: patchOf(trimmedOrNil(draftIdentityTitle)),
+                firstName: patchOf(trimmedOrNil(draftIdentityFirstName)),
+                middleName: patchOf(trimmedOrNil(draftIdentityMiddleName)),
+                lastName: patchOf(trimmedOrNil(draftIdentityLastName)),
+                address1: patchOf(trimmedOrNil(draftIdentityAddress1)),
+                address2: patchOf(trimmedOrNil(draftIdentityAddress2)),
+                address3: patchOf(trimmedOrNil(draftIdentityAddress3)),
+                city: patchOf(trimmedOrNil(draftIdentityCity)),
+                state: patchOf(trimmedOrNil(draftIdentityState)),
+                postalCode: patchOf(trimmedOrNil(draftIdentityPostalCode)),
+                country: patchOf(trimmedOrNil(draftIdentityCountry)),
+                company: patchOf(trimmedOrNil(draftIdentityCompany)),
+                email: patchOf(trimmedOrNil(draftIdentityEmail)),
+                phone: patchOf(trimmedOrNil(draftIdentityPhone)),
+                ssn: patchOf(trimmedOrNil(draftIdentitySSN)),
+                username: patchOf(trimmedOrNil(draftIdentityUsername)),
+                passportNumber: patchOf(trimmedOrNil(draftIdentityPassport)),
+                licenseNumber: patchOf(trimmedOrNil(draftIdentityLicense))
+            )
 
         case .sshKey:
-            var ssh = original.sshKey ?? PlaintextSshKey()
-            ssh.publicKey = trimmedOrNil(draftSSHPublicKey)
-            ssh.privateKey = trimmedOrNil(draftSSHPrivateKey)
-            ssh.keyFingerprint = trimmedOrNil(draftSSHFingerprint)
+            let ssh = PlaintextSshKey(
+                privateKey: trimmedOrNil(draftSSHPrivateKey),
+                publicKey: trimmedOrNil(draftSSHPublicKey),
+                keyFingerprint: trimmedOrNil(draftSSHFingerprint)
+            )
             guard ssh.isComplete else {
                 inPlaceError = VaultSharedStrings.localized("Public key, private key, and fingerprint are required.", locale: locale)
                 return
             }
-            updated.sshKey = ssh
+            patch.sshKey = SSHKeyPatch(
+                privateKey: patchOf(ssh.privateKey),
+                publicKey: patchOf(ssh.publicKey),
+                keyFingerprint: patchOf(ssh.keyFingerprint)
+            )
 
         case .secureNote:
             break
@@ -2079,15 +2167,16 @@ public struct ItemDetailScreen: View {
         isSavingInPlace = true
         inPlaceError = nil
         let targetAccountID = accountID
-        let targetCipherID = original.id ?? cipherID
+        let targetCipherID = original.id
         Task {
             defer { isSavingInPlace = false }
             do {
-                try await onSaveInPlace(updated)
+                try await onSaveInPlace(patch)
                 guard accountID == targetAccountID, cipherID == targetCipherID else {
                     return
                 }
                 await viewModel.load(accountID: targetAccountID, cipherID: targetCipherID)
+                activeEditDraft = nil
                 withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
                     isEditingInPlace = false
                 }
@@ -2110,8 +2199,20 @@ public struct ItemDetailScreen: View {
                 do {
                     _ = try await viewModel.revealSecret(field)
                 } catch {
-                    viewModel.toggleReveal(field)
+                    showToast(error.localizedDescription)
                 }
+            }
+        }
+    }
+
+    private func copySecretField(_ field: SecretFieldKind) {
+        Task {
+            do {
+                let value = try await viewModel.fetchSecretForCopy(field)
+                platformBridge.copySecret(value, lifetime: clipboardLifetime)
+                recordUse()
+            } catch {
+                showToast(error.localizedDescription)
             }
         }
     }

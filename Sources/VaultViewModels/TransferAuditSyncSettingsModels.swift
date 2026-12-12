@@ -2,7 +2,6 @@ import Foundation
 import Observation
 import VaultCoreAPI
 import VaultProtocol
-import VaultTransfer
 
 // MARK: - Transfer
 
@@ -14,7 +13,7 @@ public final class TransferViewModel {
     public var importPassword: String = ""
     public var destinationFolderID: String?
     public private(set) var isImporting: Bool = false
-    public private(set) var lastImportResult: TransferImportResult?
+    public private(set) var lastImportResult: TransferImportSummary?
 
     public var selectedExportFormat: TransferExportFormat = .bitwardenJSON
     public var exportMasterPassword: String = ""
@@ -34,13 +33,13 @@ public final class TransferViewModel {
     /// Imports vault items from raw file `data` using `selectedImportFormat`.
     /// Clears `importPassword` immediately before suspension.
     @discardableResult
-    public func importVault(accountID: String, data: Data) async throws -> TransferImportResult {
+    public func importVault(accountID: String, data: Data) async throws -> TransferImportSummary {
         let capturedPassword = importPassword
         importPassword = ""
         errorMessage = nil
 
         if selectedImportFormat == .bitwardenEncryptedJSON && capturedPassword.isEmpty {
-            let error = VaultCoreError.transfer(TransferError.passwordRequired.localizedDescription)
+            let error = VaultCoreError.transfer("A non-empty password is required for encrypted transfers.")
             errorMessage = error.localizedDescription
             throw error
         }
@@ -89,7 +88,7 @@ public final class TransferViewModel {
             throw error
         }
         if selectedExportFormat == .bitwardenEncryptedJSON && capturedExportPassword.isEmpty {
-            let error = VaultCoreError.transfer(TransferError.passwordRequired.localizedDescription)
+            let error = VaultCoreError.transfer("A non-empty password is required for encrypted transfers.")
             errorMessage = error.localizedDescription
             throw error
         }

@@ -204,14 +204,13 @@ let package = Package(
             dependencies: ["SSHAgentCore", "VaultCrypto", "VaultProtocol", "VaultKeyring", "VaultStorage"]
         ),
 
-        // Pure-Swift protocol, DTO, and XPC wire contract with zero SQLCipher / networking deps.
+        // Pure-Swift protocol, DTO, and XPC wire contract with zero SQLCipher / networking / transfer deps.
         // macOS UI (`OpenVault.app`) and L3 layers depend ONLY on `VaultCoreAPI`, keeping
-        // SQLCipher, VaultKeyring, and networking strictly inside `OpenVaultCore.xpc`.
+        // SQLCipher, VaultKeyring, VaultTransfer, and networking strictly inside `OpenVaultCore.xpc`.
         .target(
             name: "VaultCoreAPI",
             dependencies: [
                 "VaultProtocol",
-                "VaultTransfer",
             ]
         ),
 
@@ -268,7 +267,6 @@ let package = Package(
                 "VaultProtocol",
                 "VaultGenerators",
                 "VaultCoreAPI",
-                "VaultTransfer",
             ]
         ),
         .testTarget(
@@ -278,7 +276,6 @@ let package = Package(
                 "VaultProtocol",
                 "VaultGenerators",
                 "VaultCoreAPI",
-                "VaultTransfer",
             ]
         ),
 
@@ -290,7 +287,6 @@ let package = Package(
                 "VaultCoreAPI",
                 "VaultProtocol",
                 "VaultGenerators",
-                "VaultTransfer",
             ],
             resources: [.process("Resources")]
         ),

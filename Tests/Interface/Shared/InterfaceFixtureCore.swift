@@ -542,17 +542,38 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         }
     }
 
-    // MARK: - JIT Detail & Mutations
+    // MARK: - Redacted JIT Detail & Mutations
 
-    public func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher {
+    public func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
         guard let entry = ciphers[cipherID], entry.accountID == accountID else {
             throw VaultCoreError.storage("Item not found.")
         }
-        return entry.cipher
+        return CipherDetailView(redacting: entry.cipher, id: cipherID)
     }
 
-    public func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String {
-        let cipher = try await cipherDetail(accountID: accountID, cipherID: cipherID)
+    public func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft {
+        _ = repromptPassword
+        guard let entry = ciphers[cipherID], entry.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        return CipherEditDraft(redacting: entry.cipher, id: cipherID)
+    }
+
+    public func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    ) async throws -> String {
+        _ = repromptPassword
+        guard let entry = ciphers[cipherID], entry.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        let cipher = entry.cipher
         switch field {
         case .password:
             return cipher.login?.password ?? ""
@@ -564,16 +585,26 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             return cipher.card?.number ?? ""
         case .cardCode:
             return cipher.card?.code ?? ""
+        case .identitySSN:
+            return cipher.identity?.ssn ?? ""
+        case .identityPassportNumber:
+            return cipher.identity?.passportNumber ?? ""
+        case .identityLicenseNumber:
+            return cipher.identity?.licenseNumber ?? ""
         case .sshPrivateKey:
             return cipher.sshKey?.privateKey ?? ""
-        case .customField(let name):
-            return cipher.fields.first(where: { $0.name == name })?.value ?? ""
+        case .customField(let index):
+            return cipher.fields.indices.contains(index) ? (cipher.fields[index].value ?? "") : ""
+        case .passwordHistory(let index):
+            return cipher.passwordHistory.indices.contains(index) ? cipher.passwordHistory[index].password : ""
         }
     }
 
     public func totpCode(accountID: String, cipherID: String, at date: Date) async throws -> TOTPCodeSnapshot {
-        let cipher = try await cipherDetail(accountID: accountID, cipherID: cipherID)
-        guard let seed = cipher.login?.totp, let config = try? TOTP.parse(seed) else {
+        guard let entry = ciphers[cipherID], entry.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
+        }
+        guard let seed = entry.cipher.login?.totp, let config = try? TOTP.parse(seed) else {
             throw VaultCoreError.invalidInput("No TOTP configured.")
         }
         return TOTPCodeSnapshot(
@@ -599,14 +630,9 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return results
     }
 
-    public func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary {
-        let id: String
-        if let draftID = draft.id, !draftID.isEmpty {
-            id = draftID
-        } else {
-            id = "cipher-\(UUID().uuidString.prefix(8))"
-        }
-        var stored = draft
+    public func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary {
+        let id = "cipher-\(UUID().uuidString.prefix(8))"
+        var stored = draft.toPlaintextCipher()
         stored.id = id
         stored.revisionDate = Date()
         let entry = StoredCipher(accountID: accountID, cipher: stored)
@@ -615,14 +641,14 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return summary(from: entry)
     }
 
-    public func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary {
-        guard let id = cipher.id, !id.isEmpty else {
-            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+    public func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
+        guard let existing = ciphers[patch.cipherID], existing.accountID == accountID else {
+            throw VaultCoreError.storage("Item not found.")
         }
-        var updated = cipher
+        var updated = try existing.cipher.applying(patch)
         updated.revisionDate = Date()
         let entry = StoredCipher(accountID: accountID, cipher: updated)
-        ciphers[id] = entry
+        ciphers[patch.cipherID] = entry
         emit(.vaultChanged(accountID: accountID))
         return summary(from: entry)
     }
@@ -835,12 +861,18 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
-    ) async throws -> TransferImportResult {
-        try TransferEngine.importData(
+    ) async throws -> TransferImportSummary {
+        let parsed = try TransferEngine.importData(
             data,
             format: format,
             password: password,
             destinationFolderID: destinationFolderID
+        )
+        return TransferImportSummary(
+            importedFolderCount: parsed.folders.count,
+            importedCipherCount: parsed.ciphers.count,
+            skippedCount: parsed.skippedCount,
+            warnings: parsed.warnings
         )
     }
 
@@ -896,6 +928,11 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         history.removeAll()
     }
 
+    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        _ = enabled
+        _ = accountID
+    }
+
     public func sshAgentStatus() async -> SSHAgentStatus { sshStatus }
 
     public func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus {
@@ -908,9 +945,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         )
         return sshStatus
     }
-
-    public func suspendForBackground() async throws {}
-    public func resumeFromBackground(passphrase: Data) async throws {}
 
     // MARK: - Helpers
 

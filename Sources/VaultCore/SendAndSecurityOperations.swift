@@ -400,7 +400,7 @@ extension VaultContainer {
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
-    ) async throws -> TransferImportResult {
+    ) async throws -> TransferImportSummary {
         try await requireUnlocked(accountID: accountID)
 
         let parsed: TransferImportResult
@@ -416,24 +416,15 @@ extension VaultContainer {
         }
 
         var folderIDMap: [String: String] = [:]
-        var createdFolders: [PlaintextFolder] = []
-        createdFolders.reserveCapacity(parsed.folders.count)
+        var importedFolderCount = 0
 
         for folder in parsed.folders {
             let summary = try await createFolder(accountID: accountID, name: folder.name)
             folderIDMap[folder.id] = summary.id
-            createdFolders.append(
-                PlaintextFolder(
-                    id: summary.id,
-                    name: summary.name,
-                    revisionDate: summary.revisionDate
-                )
-            )
+            importedFolderCount += 1
         }
 
-        var persistedCiphers: [PlaintextCipher] = []
-        persistedCiphers.reserveCapacity(parsed.ciphers.count)
-
+        var importedCipherCount = 0
         for var cipher in parsed.ciphers {
             cipher.id = nil
             // Strip foreign organization/collection bindings on personal vault import so imports
@@ -447,15 +438,13 @@ extension VaultContainer {
             } else {
                 cipher.folderID = nil
             }
-            let summary = try await createCipher(accountID: accountID, draft: cipher)
-            cipher.id = summary.id
-            cipher.revisionDate = summary.revisionDate
-            persistedCiphers.append(cipher)
+            _ = try await createPlaintextCipher(accountID: accountID, draft: cipher)
+            importedCipherCount += 1
         }
 
-        return TransferImportResult(
-            folders: createdFolders,
-            ciphers: persistedCiphers,
+        return TransferImportSummary(
+            importedFolderCount: importedFolderCount,
+            importedCipherCount: importedCipherCount,
             skippedCount: parsed.skippedCount,
             warnings: parsed.warnings
         )

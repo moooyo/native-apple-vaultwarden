@@ -1,18 +1,12 @@
 import Foundation
 import VaultProtocol
-import VaultTransfer
 
-/// Full-surface asynchronous vault domain service shared by in-process clients (iOS, unit tests)
-/// and remote XPC clients (`OpenVault.app` <-> `OpenVaultCore.xpc` on macOS).
-public protocol VaultCoreServicing: Sendable {
-    // MARK: - Events & Accounts
-
+/// Session, account, and authentication operations.
+public protocol VaultSessionServicing: Sendable {
     func events() async -> AsyncStream<VaultSessionEvent>
     func accounts() async throws -> [AccountInfo]
     func activeAccount() async throws -> AccountInfo?
     func switchActiveAccount(accountID: String) async throws -> AccountInfo
-
-    // MARK: - Auth & Unlock
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
     func sendTwoFactorEmailCode(
@@ -35,9 +29,10 @@ public protocol VaultCoreServicing: Sendable {
     func lock(accountID: String) async
     func lockAll() async
     func signOut(accountID: String) async throws
+}
 
-    // MARK: - Summary-First Vault & Unified Search
-
+/// Summary-first vault browsing, redacted JIT item inspection, and cipher/folder mutations.
+public protocol VaultItemServicing: Sendable {
     func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot
     func searchSummaries(
         accountID: String,
@@ -47,14 +42,22 @@ public protocol VaultCoreServicing: Sendable {
         folderID: String?
     ) async throws -> [CipherSummary]
 
-    // MARK: - JIT Single-Item Decryption & Mutations
-
-    func cipherDetail(accountID: String, cipherID: String) async throws -> PlaintextCipher
-    func revealSecret(accountID: String, cipherID: String, field: SecretFieldKind) async throws -> String
+    func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView
+    func cipherEditDraft(
+        accountID: String,
+        cipherID: String,
+        repromptPassword: String?
+    ) async throws -> CipherEditDraft
+    func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        repromptPassword: String?
+    ) async throws -> String
     func totpCode(accountID: String, cipherID: String, at: Date) async throws -> TOTPCodeSnapshot
     func activeTOTPCodes(accountID: String, at: Date) async throws -> [TOTPCodeSnapshot]
-    func createCipher(accountID: String, draft: PlaintextCipher) async throws -> CipherSummary
-    func updateCipher(accountID: String, cipher: PlaintextCipher) async throws -> CipherSummary
+    func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary
+    func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
     func archiveCipher(accountID: String, cipherID: String) async throws
@@ -63,36 +66,37 @@ public protocol VaultCoreServicing: Sendable {
     func emptyTrash(accountID: String) async throws -> Int
     func recordUse(accountID: String, cipherID: String, context: String) async throws
 
-    // MARK: - Folders
-
     func createFolder(accountID: String, name: String) async throws -> FolderSummary
     func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary
     func deleteFolder(accountID: String, folderID: String) async throws
+}
 
-    // MARK: - Sync & Outbox
-
+/// Sync, outbox conflict resolution, and AutoFill handoff draining.
+public protocol VaultSyncServicing: Sendable {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome
     func pendingOutbox(accountID: String) async throws -> [OutboxRow]
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws
     func drainPasskeyHandoffs(accountID: String) async throws -> Int
+}
 
-    // MARK: - Sends
-
+/// Bitwarden Send operations.
+public protocol VaultSendServicing: Sendable {
     func listSends(accountID: String) async throws -> [PlaintextSend]
     func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend
     func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend
     func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend
     func deleteSend(accountID: String, sendID: String) async throws
+}
 
-    // MARK: - Transfer, Audit & Security Tools
-
+/// Import/export, security audit, generator history, and AutoFill policy tools.
+public protocol VaultToolsServicing: Sendable {
     func importVault(
         accountID: String,
         data: Data,
         format: TransferImportFormat,
         password: String?,
         destinationFolderID: String?
-    ) async throws -> TransferImportResult
+    ) async throws -> TransferImportSummary
     func exportVault(
         accountID: String,
         masterPassword: String,
@@ -104,26 +108,39 @@ public protocol VaultCoreServicing: Sendable {
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
     func recordGeneratedSecret(accountID: String, value: String) async throws
     func clearGeneratorHistory(accountID: String) async throws
-
-    // MARK: - AutoFill, SSH Agent & Lifecycle
-
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
+}
+
+/// Embedded OpenSSH agent control operations.
+public protocol VaultSSHAgentServicing: Sendable {
     func sshAgentStatus() async -> SSHAgentStatus
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus
+}
+
+/// Platform-local SQLCipher background suspension lifecycle (used exclusively by composition roots,
+/// never exposed to UI ViewModels or over XPC).
+public protocol VaultBackgroundLifecycle: Sendable {
     func suspendForBackground() async throws
     func resumeFromBackground(passphrase: Data) async throws
 }
 
-extension VaultCoreServicing {
+/// Full-surface asynchronous vault domain service shared by in-process clients (iOS, unit tests)
+/// and remote XPC clients (`OpenVault.app` <-> `OpenVaultCore.xpc` on macOS).
+public typealias VaultCoreServicing =
+    VaultSessionServicing
+    & VaultItemServicing
+    & VaultSyncServicing
+    & VaultSendServicing
+    & VaultToolsServicing
+    & VaultSSHAgentServicing
+
+extension VaultSessionServicing {
     public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         try await unlockWithBiometrics(accountID: accountID, reason: reason, externalizedContext: nil)
     }
+}
 
-    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
-        _ = enabled
-        _ = accountID
-    }
-
+extension VaultItemServicing {
     public func vaultSnapshot(accountID: String) async throws -> VaultSnapshot {
         try await vaultSnapshot(accountID: accountID, scope: .active)
     }
@@ -144,6 +161,26 @@ extension VaultCoreServicing {
         )
     }
 
+    public func cipherEditDraft(
+        accountID: String,
+        cipherID: String
+    ) async throws -> CipherEditDraft {
+        try await cipherEditDraft(accountID: accountID, cipherID: cipherID, repromptPassword: nil)
+    }
+
+    public func revealSecret(
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind
+    ) async throws -> String {
+        try await revealSecret(
+            accountID: accountID,
+            cipherID: cipherID,
+            field: field,
+            repromptPassword: nil
+        )
+    }
+
     public func totpCode(accountID: String, cipherID: String) async throws -> TOTPCodeSnapshot {
         try await totpCode(accountID: accountID, cipherID: cipherID, at: Date())
     }
@@ -151,7 +188,9 @@ extension VaultCoreServicing {
     public func activeTOTPCodes(accountID: String) async throws -> [TOTPCodeSnapshot] {
         try await activeTOTPCodes(accountID: accountID, at: Date())
     }
+}
 
+extension VaultSyncServicing {
     public func sync(accountID: String) async throws -> SyncOutcome {
         try await sync(accountID: accountID, forceFullSync: false)
     }

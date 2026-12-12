@@ -372,10 +372,10 @@ struct ItemDetailViewModelTests {
         let totpCounter = TOTPCounter()
 
         await mock.setDetailHandler { _, cipherID in
-            if cipherID == "c1" { return cipher1 }
+            if cipherID == "c1" { return CipherDetailView(redacting: cipher1, id: "c1") }
             if cipherID == "c2" {
                 await gate.enterAndWaitForRelease()
-                return cipher2
+                return CipherDetailView(redacting: cipher2, id: "c2")
             }
             throw VaultCoreError.invalidInput("Cipher not found.")
         }
@@ -484,7 +484,8 @@ struct ItemEditViewModelTests {
                 passkeys: [PlaintextPasskey(credentialID: "cred-1", rpID: "example.com")]
             )
         )
-        let vm = ItemEditViewModel(core: mock, existing: existing)
+        await mock.setCipherDetail(existing, id: "legacy-1")
+        let vm = ItemEditViewModel(core: mock, existing: CipherEditDraft(redacting: existing, id: "legacy-1"))
 
         // Editing name without touching TOTP succeeds and preserves passkeys
         vm.name = "Legacy Login Renamed"

@@ -20,6 +20,8 @@ public struct EditableLoginURI: Identifiable, Sendable, Equatable, Hashable {
 /// Identifiable editable wrapper for a custom field entry.
 public struct EditableCustomField: Identifiable, Sendable, Equatable, Hashable {
     public let id: UUID
+    public let originalIndex: Int?
+    public let isRedacted: Bool
     public var type: FieldType
     public var name: String
     public var value: String
@@ -27,12 +29,16 @@ public struct EditableCustomField: Identifiable, Sendable, Equatable, Hashable {
 
     public init(
         id: UUID = UUID(),
+        originalIndex: Int? = nil,
+        isRedacted: Bool = false,
         type: FieldType = .text,
         name: String = "",
         value: String = "",
         linkedID: Int? = nil
     ) {
         self.id = id
+        self.originalIndex = originalIndex
+        self.isRedacted = isRedacted
         self.type = type
         self.name = name
         self.value = value
@@ -41,7 +47,7 @@ public struct EditableCustomField: Identifiable, Sendable, Equatable, Hashable {
 }
 
 /// Unified iOS and macOS cipher editor ViewModel covering all 5 cipher types with
-/// identical validation rules across platforms.
+/// identical validation rules and redacted tri-state patch generation.
 @MainActor
 @Observable
 public final class ItemEditViewModel {
@@ -118,24 +124,16 @@ public final class ItemEditViewModel {
     public private(set) var isSaving: Bool = false
     public var errorMessage: String?
 
+    /// Whether the active account has organization permission to view/edit passwords and hidden secrets.
+    public var canViewPassword: Bool { preservedViewPassword }
+    public private(set) var isPasswordRedacted: Bool = false
+    public private(set) var isTOTPRedacted: Bool = false
+    public private(set) var isCardCodeRedacted: Bool = false
+
     private let core: any VaultCoreServicing
     private let originalLoginTOTP: String?
-    private let preservedOrganizationID: String?
-    private let preservedCollectionIDs: [String]
-    private let preservedEdit: Bool
     private let preservedViewPassword: Bool
-
-    /// Whether the active account has organization permission to view/reveal passwords and hidden secrets.
-    public var canViewPassword: Bool { preservedViewPassword }
-    private let preservedUsesPerItemKey: Bool
-    private let preservedPasskeys: [PlaintextPasskey]
-    private let preservedPasswordRevisionDate: Date?
-    private let preservedAttachments: [PlaintextAttachment]
-    private let preservedPasswordHistory: [PlaintextPasswordHistory]
-    private let preservedRevisionDate: Date?
-    private let preservedCreationDate: Date?
-    private let preservedDeletedDate: Date?
-    private let preservedArchivedDate: Date?
+    private var generation: UInt64 = 0
 
     /// Creates a draft editor for a new cipher of `type`.
     public init(
@@ -152,48 +150,40 @@ public final class ItemEditViewModel {
             self.loginURIs = [EditableLoginURI()]
         }
         self.originalLoginTOTP = nil
-        self.preservedOrganizationID = nil
-        self.preservedCollectionIDs = []
-        self.preservedEdit = true
         self.preservedViewPassword = true
-        self.preservedUsesPerItemKey = false
-        self.preservedPasskeys = []
-        self.preservedPasswordRevisionDate = nil
-        self.preservedAttachments = []
-        self.preservedPasswordHistory = []
-        self.preservedRevisionDate = nil
-        self.preservedCreationDate = nil
-        self.preservedDeletedDate = nil
-        self.preservedArchivedDate = nil
     }
 
-    /// Creates an editor pre-populated with an existing decrypted cipher.
+    /// Creates an editor pre-populated with a redacted `CipherEditDraft` returned by Core.
     public init(
         core: any VaultCoreServicing,
-        existing: PlaintextCipher
+        existing: CipherEditDraft
     ) {
         self.core = core
-        self.isEditing = existing.id != nil
-        self.existingCipherID = existing.id
+        self.isEditing = true
+        self.existingCipherID = existing.cipherID
         self.type = existing.type
         self.name = existing.name
-        self.notes = existing.notes ?? ""
+        self.notes = existing.notes.stringValue
         self.folderID = existing.folderID
         self.favorite = existing.favorite
         self.reprompt = existing.reprompt != 0
         self.fields = existing.fields.map {
             EditableCustomField(
+                originalIndex: $0.originalIndex,
+                isRedacted: $0.value.isRedacted,
                 type: $0.type,
                 name: $0.name ?? "",
-                value: $0.value ?? "",
+                value: $0.value.stringValue,
                 linkedID: $0.linkedID
             )
         }
 
         self.loginUsername = existing.login?.username ?? ""
-        self.loginPassword = existing.login?.password ?? ""
-        self.loginTOTP = existing.login?.totp ?? ""
-        self.originalLoginTOTP = existing.login?.totp
+        self.loginPassword = existing.login?.password.stringValue ?? ""
+        self.isPasswordRedacted = existing.login?.password.isRedacted ?? false
+        self.loginTOTP = existing.login?.totp.stringValue ?? ""
+        self.isTOTPRedacted = existing.login?.totp.isRedacted ?? false
+        self.originalLoginTOTP = existing.login?.totp.isRedacted == true ? nil : existing.login?.totp.stringValue
         self.loginURIs = (existing.login?.uris ?? []).map {
             EditableLoginURI(uri: $0.uri, match: $0.match)
         }
@@ -205,7 +195,8 @@ public final class ItemEditViewModel {
         self.cardNumber = existing.card?.number ?? ""
         self.cardExpMonth = existing.card?.expMonth ?? ""
         self.cardExpYear = existing.card?.expYear ?? ""
-        self.cardCode = existing.card?.code ?? ""
+        self.cardCode = existing.card?.code.stringValue ?? ""
+        self.isCardCodeRedacted = existing.card?.code.isRedacted ?? false
 
         self.identityTitle = existing.identity?.title ?? ""
         self.identityFirstName = existing.identity?.firstName ?? ""
@@ -226,23 +217,11 @@ public final class ItemEditViewModel {
         self.identityPostalCode = existing.identity?.postalCode ?? ""
         self.identityCountry = existing.identity?.country ?? ""
 
-        self.sshPrivateKey = existing.sshKey?.privateKey ?? ""
+        self.sshPrivateKey = existing.sshKey?.privateKey.stringValue ?? ""
         self.sshPublicKey = existing.sshKey?.publicKey ?? ""
         self.sshKeyFingerprint = existing.sshKey?.keyFingerprint ?? ""
 
-        self.preservedOrganizationID = existing.organizationID
-        self.preservedCollectionIDs = existing.collectionIDs
-        self.preservedEdit = existing.edit
         self.preservedViewPassword = existing.viewPassword
-        self.preservedUsesPerItemKey = existing.usesPerItemKey
-        self.preservedPasskeys = existing.login?.passkeys ?? []
-        self.preservedPasswordRevisionDate = existing.login?.passwordRevisionDate
-        self.preservedAttachments = existing.attachments
-        self.preservedPasswordHistory = existing.passwordHistory
-        self.preservedRevisionDate = existing.revisionDate
-        self.preservedCreationDate = existing.creationDate
-        self.preservedDeletedDate = existing.deletedDate
-        self.preservedArchivedDate = existing.archivedDate
     }
 
     // MARK: - Collection Helpers
@@ -260,12 +239,11 @@ public final class ItemEditViewModel {
     }
 
     public func removeCustomField(id: UUID) {
-        fields.removeAll { $0.id == id }
+        fields.removeAll { $0.id == id && !$0.isRedacted }
     }
 
     // MARK: - Validation & Serialization
 
-    /// Returns the first validation failure, or `nil` when the draft is valid.
     public var validationError: ValidationError? {
         do {
             try validate()
@@ -281,7 +259,6 @@ public final class ItemEditViewModel {
         validationError == nil
     }
 
-    /// Validates all cross-platform invariants before persistence.
     public func validate() throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ValidationError.emptyName
@@ -289,13 +266,15 @@ public final class ItemEditViewModel {
 
         switch type {
         case .login:
-            let trimmedTOTP = loginTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
-            let originalTrimmed = originalLoginTOTP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !trimmedTOTP.isEmpty && trimmedTOTP != originalTrimmed {
-                do {
-                    _ = try TOTP.parse(trimmedTOTP)
-                } catch {
-                    throw ValidationError.invalidTOTPSeed(String(describing: error))
+            if !isTOTPRedacted {
+                let trimmedTOTP = loginTOTP.trimmingCharacters(in: .whitespacesAndNewlines)
+                let originalTrimmed = originalLoginTOTP?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !trimmedTOTP.isEmpty && trimmedTOTP != originalTrimmed {
+                    do {
+                        _ = try TOTP.parse(trimmedTOTP)
+                    } catch {
+                        throw ValidationError.invalidTOTPSeed(String(describing: error))
+                    }
                 }
             }
 
@@ -314,8 +293,8 @@ public final class ItemEditViewModel {
         }
     }
 
-    /// Validates and builds the canonical `PlaintextCipher` draft.
-    public func buildPlaintextCipher() throws -> PlaintextCipher {
+    /// Validates and builds a `CipherCreateInput` for creating a new cipher.
+    public func buildCreateInput() throws -> CipherCreateInput {
         try validate()
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -341,23 +320,14 @@ public final class ItemEditViewModel {
 
         switch type {
         case .login:
-            let normalizedURIs = loginURIs.compactMap { entry -> PlaintextUri? in
-                let trimmedURI = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmedURI.isEmpty else { return nil }
-                return PlaintextUri(uri: trimmedURI, match: entry.match)
-            }
             loginPayload = PlaintextLogin(
                 username: nonEmptyTrimmed(loginUsername),
                 password: loginPassword.isEmpty ? nil : loginPassword,
                 totp: nonEmptyTrimmed(loginTOTP),
-                uris: normalizedURIs,
-                passkeys: preservedPasskeys,
-                passwordRevisionDate: preservedPasswordRevisionDate
+                uris: normalizedURIs()
             )
-
         case .secureNote:
             secureNotePayload = PlaintextSecureNote(type: secureNoteType)
-
         case .card:
             cardPayload = PlaintextCard(
                 cardholderName: nonEmptyTrimmed(cardholderName),
@@ -367,7 +337,6 @@ public final class ItemEditViewModel {
                 expYear: nonEmptyTrimmed(cardExpYear),
                 code: nonEmptyTrimmed(cardCode)
             )
-
         case .identity:
             identityPayload = PlaintextIdentity(
                 title: nonEmptyTrimmed(identityTitle),
@@ -389,7 +358,6 @@ public final class ItemEditViewModel {
                 passportNumber: nonEmptyTrimmed(identityPassportNumber),
                 licenseNumber: nonEmptyTrimmed(identityLicenseNumber)
             )
-
         case .sshKey:
             sshKeyPayload = PlaintextSshKey(
                 privateKey: sshPrivateKey.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -398,62 +366,214 @@ public final class ItemEditViewModel {
             )
         }
 
-        return PlaintextCipher(
-            id: existingCipherID,
+        return CipherCreateInput(
             type: type,
             name: trimmedName,
             notes: nonEmpty(notes),
             folderID: nonEmptyTrimmed(folderID),
-            organizationID: preservedOrganizationID,
-            collectionIDs: preservedCollectionIDs,
             favorite: favorite,
             reprompt: reprompt ? 1 : 0,
-            edit: preservedEdit,
-            viewPassword: preservedViewPassword,
-            usesPerItemKey: preservedUsesPerItemKey,
             login: loginPayload,
             card: cardPayload,
             identity: identityPayload,
             secureNote: secureNotePayload,
             sshKey: sshKeyPayload,
-            fields: normalizedFields,
-            attachments: preservedAttachments,
-            passwordHistory: preservedPasswordHistory,
-            revisionDate: preservedRevisionDate,
-            creationDate: preservedCreationDate,
-            deletedDate: preservedDeletedDate,
-            archivedDate: preservedArchivedDate
+            fields: normalizedFields
         )
     }
 
-    /// Validates and saves the cipher via `core.createCipher` or `core.updateCipher`.
+    /// Validates and builds a tri-state `CipherPatch` for updating an existing cipher.
+    /// Redacted fields are always emitted as `.unchanged` so restricted secrets never cross XPC.
+    public func buildPatch() throws -> CipherPatch {
+        try validate()
+        guard let existingCipherID, !existingCipherID.isEmpty else {
+            throw VaultCoreError.invalidInput("Cipher ID is required for update.")
+        }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fieldPatches: [FieldPatch] = fields.compactMap { field in
+            let trimmedFieldName = field.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if field.isRedacted || (!canViewPassword && field.type == .hidden) {
+                return FieldPatch(
+                    originalIndex: field.originalIndex,
+                    type: field.type,
+                    name: trimmedFieldName.isEmpty ? nil : trimmedFieldName,
+                    value: .unchanged,
+                    linkedID: nil
+                )
+            }
+            let hasValue = !field.value.isEmpty
+            guard !trimmedFieldName.isEmpty || hasValue || field.linkedID != nil else {
+                return nil
+            }
+            return FieldPatch(
+                originalIndex: field.originalIndex,
+                type: field.type,
+                name: trimmedFieldName.isEmpty ? nil : trimmedFieldName,
+                value: field.value.isEmpty ? .clear : .replace(field.value),
+                linkedID: field.type == .linked ? field.linkedID : nil
+            )
+        }
+
+        var patch = CipherPatch(
+            cipherID: existingCipherID,
+            name: trimmedName,
+            folderID: secretPatch(nonEmptyTrimmed(folderID)),
+            favorite: favorite,
+            reprompt: reprompt ? 1 : 0,
+            notes: secretPatch(nonEmpty(notes)),
+            fields: fieldPatches
+        )
+
+        switch type {
+        case .login:
+            patch.login = LoginPatch(
+                username: secretPatch(nonEmptyTrimmed(loginUsername)),
+                password: (isPasswordRedacted || !canViewPassword)
+                    ? .unchanged
+                    : secretPatch(loginPassword.isEmpty ? nil : loginPassword),
+                totp: (isTOTPRedacted || !canViewPassword)
+                    ? .unchanged
+                    : secretPatch(nonEmptyTrimmed(loginTOTP)),
+                uris: normalizedURIs()
+            )
+        case .secureNote:
+            patch.secureNote = PlaintextSecureNote(type: secureNoteType)
+        case .card:
+            patch.card = CardPatch(
+                cardholderName: secretPatch(nonEmptyTrimmed(cardholderName)),
+                brand: secretPatch(nonEmptyTrimmed(cardBrand)),
+                number: secretPatch(nonEmptyTrimmed(cardNumber)),
+                expMonth: secretPatch(nonEmptyTrimmed(cardExpMonth)),
+                expYear: secretPatch(nonEmptyTrimmed(cardExpYear)),
+                code: (isCardCodeRedacted || !canViewPassword)
+                    ? .unchanged
+                    : secretPatch(nonEmptyTrimmed(cardCode))
+            )
+        case .identity:
+            patch.identity = IdentityPatch(
+                title: secretPatch(nonEmptyTrimmed(identityTitle)),
+                firstName: secretPatch(nonEmptyTrimmed(identityFirstName)),
+                middleName: secretPatch(nonEmptyTrimmed(identityMiddleName)),
+                lastName: secretPatch(nonEmptyTrimmed(identityLastName)),
+                address1: secretPatch(nonEmptyTrimmed(identityAddress1)),
+                address2: secretPatch(nonEmptyTrimmed(identityAddress2)),
+                address3: secretPatch(nonEmptyTrimmed(identityAddress3)),
+                city: secretPatch(nonEmptyTrimmed(identityCity)),
+                state: secretPatch(nonEmptyTrimmed(identityState)),
+                postalCode: secretPatch(nonEmptyTrimmed(identityPostalCode)),
+                country: secretPatch(nonEmptyTrimmed(identityCountry)),
+                company: secretPatch(nonEmptyTrimmed(identityCompany)),
+                email: secretPatch(nonEmptyTrimmed(identityEmail)),
+                phone: secretPatch(nonEmptyTrimmed(identityPhone)),
+                ssn: secretPatch(nonEmptyTrimmed(identitySSN)),
+                username: secretPatch(nonEmptyTrimmed(identityUsername)),
+                passportNumber: secretPatch(nonEmptyTrimmed(identityPassportNumber)),
+                licenseNumber: secretPatch(nonEmptyTrimmed(identityLicenseNumber))
+            )
+        case .sshKey:
+            patch.sshKey = SSHKeyPatch(
+                privateKey: secretPatch(nonEmptyTrimmed(sshPrivateKey)),
+                publicKey: secretPatch(nonEmptyTrimmed(sshPublicKey)),
+                keyFingerprint: secretPatch(nonEmptyTrimmed(sshKeyFingerprint))
+            )
+        }
+
+        return patch
+    }
+
+    /// Validates and saves the cipher via `core.createCipher` or `core.patchCipher`.
+    /// Fenced by `generation` so a concurrent lock/clear rejects stale completions.
     @discardableResult
     public func save(accountID: String) async throws -> CipherSummary {
         errorMessage = nil
-        let cipher: PlaintextCipher
-        do {
-            cipher = try buildPlaintextCipher()
-        } catch {
-            errorMessage = error.localizedDescription
-            throw error
+        let opGeneration = generation
+        isSaving = true
+        defer {
+            if generation == opGeneration {
+                isSaving = false
+            }
         }
 
-        isSaving = true
-        defer { isSaving = false }
-
         do {
+            let summary: CipherSummary
             if isEditing, existingCipherID != nil {
-                return try await core.updateCipher(accountID: accountID, cipher: cipher)
+                let patch = try buildPatch()
+                summary = try await core.patchCipher(accountID: accountID, patch: patch)
             } else {
-                return try await core.createCipher(accountID: accountID, draft: cipher)
+                let draft = try buildCreateInput()
+                summary = try await core.createCipher(accountID: accountID, draft: draft)
             }
+            guard generation == opGeneration else {
+                throw VaultCoreError.locked
+            }
+            return summary
         } catch {
-            errorMessage = error.localizedDescription
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
+    /// Purges all editable secret strings and advances `generation` to fence in-flight saves.
+    public func clear() {
+        generation &+= 1
+        name = ""
+        notes = ""
+        folderID = nil
+        favorite = false
+        reprompt = false
+        fields = []
+        loginUsername = ""
+        loginPassword = ""
+        loginTOTP = ""
+        loginURIs = []
+        cardholderName = ""
+        cardBrand = ""
+        cardNumber = ""
+        cardExpMonth = ""
+        cardExpYear = ""
+        cardCode = ""
+        identityTitle = ""
+        identityFirstName = ""
+        identityMiddleName = ""
+        identityLastName = ""
+        identityUsername = ""
+        identityCompany = ""
+        identitySSN = ""
+        identityPassportNumber = ""
+        identityLicenseNumber = ""
+        identityEmail = ""
+        identityPhone = ""
+        identityAddress1 = ""
+        identityAddress2 = ""
+        identityAddress3 = ""
+        identityCity = ""
+        identityState = ""
+        identityPostalCode = ""
+        identityCountry = ""
+        sshPrivateKey = ""
+        sshPublicKey = ""
+        sshKeyFingerprint = ""
+        isSaving = false
+        errorMessage = nil
+    }
+
     // MARK: - Private Helpers
+
+    private func normalizedURIs() -> [PlaintextUri] {
+        loginURIs.compactMap { entry in
+            let trimmedURI = entry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedURI.isEmpty else { return nil }
+            return PlaintextUri(uri: trimmedURI, match: entry.match)
+        }
+    }
+
+    private func secretPatch(_ value: String?) -> SecretPatch<String> {
+        guard let value, !value.isEmpty else { return .clear }
+        return .replace(value)
+    }
 
     private func nonEmptyTrimmed(_ value: String?) -> String? {
         guard let value else { return nil }

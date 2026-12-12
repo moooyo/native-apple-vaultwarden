@@ -2,7 +2,6 @@ import SwiftUI
 import VaultCoreAPI
 import VaultDesignSystem
 import VaultProtocol
-import VaultTransfer
 import VaultViewModels
 
 /// Active pane in `TransferScreen`.
@@ -166,7 +165,7 @@ public struct TransferScreen: View {
         }
     }
 
-    private func importResultCard(result: TransferImportResult) -> some View {
+    private func importResultCard(result: TransferImportSummary) -> some View {
         VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Image(systemName: "checkmark.circle.fill")
@@ -182,7 +181,7 @@ public struct TransferScreen: View {
             }
 
             Text(
-                "Items: \(result.ciphers.count) · Folders: \(result.folders.count) · Skipped: \(result.skippedCount)",
+                "Items: \(result.importedCipherCount) · Folders: \(result.importedFolderCount) · Skipped: \(result.skippedCount)",
                 bundle: .module
             )
             .font(VaultTokens.Typography.footnote)
