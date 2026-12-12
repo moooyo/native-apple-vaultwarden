@@ -281,6 +281,7 @@ public struct ItemDetailScreen: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!isSaveEnabled)
+                    .accessibilityLabel(Text("Save", bundle: .module))
                 }
             } else {
                 #if os(macOS)
@@ -503,6 +504,7 @@ public struct ItemDetailScreen: View {
                 Image(systemName: "trash.fill")
                     .foregroundStyle(.secondary)
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityHidden(true)
                 Text("This item is in Trash", bundle: .module)
                     .font(VaultTokens.Typography.subheadline.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
@@ -559,12 +561,13 @@ public struct ItemDetailScreen: View {
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
+                    .accessibilityAddTraits(.isHeader)
 
                 if cipher.favorite {
                     Image(systemName: "star.fill")
                         .font(.system(size: 15))
                         .foregroundStyle(VaultTokens.Colors.pinned)
-                        .accessibilityLabel(Text("Favorite", bundle: .module))
+                        .accessibilityLabel(Text("Pinned", bundle: .module))
                 }
             }
 
@@ -584,13 +587,14 @@ public struct ItemDetailScreen: View {
                         .font(VaultTokens.Typography.title)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
 
                     if cipher.favorite {
                         Image(systemName: "star.fill")
                             .font(.subheadline)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(VaultTokens.Colors.pinned)
-                            .accessibilityLabel(Text("Favorite", bundle: .module))
+                            .accessibilityLabel(Text("Pinned", bundle: .module))
                     }
                     Spacer(minLength: 0)
                 }
@@ -613,6 +617,7 @@ public struct ItemDetailScreen: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .accessibilityElement(children: .combine)
 
                 if cipher.reprompt != 0 {
                     StatusPillBadge(
@@ -636,12 +641,13 @@ public struct ItemDetailScreen: View {
                         Text(cipher.name)
                             .font(VaultTokens.Typography.title)
                             .foregroundStyle(.primary)
+                            .accessibilityAddTraits(.isHeader)
 
                         if cipher.favorite {
                             Image(systemName: "star.fill")
                                 .font(.subheadline)
                                 .foregroundStyle(VaultTokens.Colors.pinned)
-                                .accessibilityLabel(Text("Favorite", bundle: .module))
+                                .accessibilityLabel(Text("Pinned", bundle: .module))
                         }
                     }
 
@@ -655,6 +661,7 @@ public struct ItemDetailScreen: View {
                             Text("·")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                             Text(folder.name)
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
@@ -664,6 +671,7 @@ public struct ItemDetailScreen: View {
                             Text("·")
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                             Text("Modified \(updated, format: .dateTime.month(.abbreviated).day())", bundle: .module)
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
@@ -677,6 +685,7 @@ public struct ItemDetailScreen: View {
                             )
                         }
                     }
+                    .accessibilityElement(children: .combine)
                 }
 
                 Spacer()
@@ -845,7 +854,7 @@ public struct ItemDetailScreen: View {
                         Button {
                             openURL(url)
                         } label: {
-                            Image(systemName: "arrow.up.right")
+                            Image(systemName: "arrow.up.forward")
                                 .font(.subheadline.weight(.semibold))
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 .foregroundStyle(Color.accentColor)
@@ -880,12 +889,7 @@ public struct ItemDetailScreen: View {
     }
 
     private func passkeyRow(_ passkey: PlaintextPasskey) -> some View {
-        let createdLabel: String = {
-            if let created = passkey.creationDate {
-                return Self.passkeyDateFormatter.string(from: created)
-            }
-            return passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
-        }()
+        let fallbackLabel = passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
 
         return Group {
             #if os(macOS)
@@ -895,12 +899,15 @@ public struct ItemDetailScreen: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 88, alignment: .leading)
 
-                if passkey.creationDate != nil {
-                    Text("Created \(createdLabel)", bundle: .module)
-                        .font(VaultTokens.Typography.body)
-                        .foregroundStyle(.primary)
+                if let created = passkey.creationDate {
+                    Text(
+                        "Created \(created, format: .dateTime.year().month().day().hour().minute())",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.body)
+                    .foregroundStyle(.primary)
                 } else {
-                    Text(createdLabel)
+                    Text(fallbackLabel)
                         .font(VaultTokens.Typography.body)
                         .foregroundStyle(.primary)
                 }
@@ -908,6 +915,7 @@ public struct ItemDetailScreen: View {
                 Spacer()
             }
             .frame(minHeight: 36)
+            .accessibilityElement(children: .combine)
             #else
             HStack(spacing: VaultTokens.Spacing.sm) {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
@@ -915,10 +923,13 @@ public struct ItemDetailScreen: View {
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
 
-                    if passkey.creationDate != nil {
-                        Text("Created \(createdLabel)", bundle: .module)
-                            .font(VaultTokens.Typography.body)
-                            .foregroundStyle(.primary)
+                    if let created = passkey.creationDate {
+                        Text(
+                            "Created \(created, format: .dateTime.year().month().day().hour().minute())",
+                            bundle: .module
+                        )
+                        .font(VaultTokens.Typography.body)
+                        .foregroundStyle(.primary)
                     } else {
                         Text(passkey.rpName ?? passkey.rpID ?? "")
                             .font(VaultTokens.Typography.body)
@@ -939,15 +950,10 @@ public struct ItemDetailScreen: View {
                     .accessibilityHidden(true)
             }
             .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .accessibilityElement(children: .combine)
             #endif
         }
     }
-
-    private static let passkeyDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy/M/d HH:mm"
-        return formatter
-    }()
 
     // MARK: - Card Section
 
@@ -1218,6 +1224,7 @@ public struct ItemDetailScreen: View {
                     Text("Notes", bundle: .module)
                         .font(VaultTokens.Typography.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
 
                     Spacer()
 
@@ -1236,6 +1243,13 @@ public struct ItemDetailScreen: View {
                 copiedNoteTrigger &+= 1
                 copiedNoteBadge = true
             }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(Text("Tap to copy", bundle: .module))
+            .accessibilityAction(named: Text("Copy", bundle: .module)) {
+                copySecret(displayed)
+                copiedNoteTrigger &+= 1
+                copiedNoteBadge = true
+            }
         }
     }
 
@@ -1247,6 +1261,7 @@ public struct ItemDetailScreen: View {
                 Text("Custom Fields", bundle: .module)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
                     if index > 0 {
@@ -1295,11 +1310,13 @@ public struct ItemDetailScreen: View {
                 Text("Attachments", bundle: .module)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 ForEach(attachments) { attachment in
                     HStack {
                         Image(systemName: "paperclip")
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Text(attachment.fileName)
                             .font(VaultTokens.Typography.body)
                         Spacer()
@@ -1309,6 +1326,7 @@ public struct ItemDetailScreen: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
@@ -1328,6 +1346,7 @@ public struct ItemDetailScreen: View {
                                 .foregroundStyle(.secondary)
                             ColoredSecretText(entry.password, isRevealed: showPasswordHistory)
                         }
+                        .accessibilityElement(children: .combine)
                     }
                 }
                 .padding(.top, VaultTokens.Spacing.sm)
@@ -1344,6 +1363,7 @@ public struct ItemDetailScreen: View {
                 Text("Item Info", bundle: .module)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 itemInfoRows(cipher: cipher)
             }
@@ -1463,6 +1483,7 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Username", bundle: .module)) {
                                     TextField("", text: $draftUsername)
+                                        .accessibilityLabel(Text("Username", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1473,6 +1494,7 @@ public struct ItemDetailScreen: View {
                                 inPlaceRow(label: Text("Password", bundle: .module)) {
                                     HStack(spacing: 8) {
                                         TextField("", text: $draftPassword)
+                                            .accessibilityLabel(Text("Password", bundle: .module))
                                             .textFieldStyle(.roundedBorder)
                                             .font(VaultTokens.Typography.monospacedSecret)
                                             .modifier(InPlaceCredentialInputModifier())
@@ -1498,6 +1520,7 @@ public struct ItemDetailScreen: View {
 
                                 inPlaceRow(label: Text("Authenticator Key (TOTP)", bundle: .module)) {
                                     TextField("", text: $draftTOTP)
+                                        .accessibilityLabel(Text("Authenticator Key (TOTP)", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .modifier(InPlaceCredentialInputModifier())
@@ -1511,10 +1534,15 @@ public struct ItemDetailScreen: View {
                                         ForEach($draftURIs) { $entry in
                                             HStack(spacing: 6) {
                                                 TextField(
-                                                    "https://example.com",
-                                                    text: $entry.uri
-                                                )
+                                                    text: $entry.uri,
+                                                    prompt: Text("https://example.com", bundle: .module)
+                                                ) {
+                                                    Text("Website", bundle: .module)
+                                                }
+                                                .labelsHidden()
+                                                .accessibilityLabel(Text("Website", bundle: .module))
                                                 .textFieldStyle(.roundedBorder)
+                                                .environment(\.layoutDirection, .leftToRight)
                                                 .modifier(InPlaceCredentialInputModifier())
                                                 .onSubmit { saveInPlaceEdit(original: cipher) }
 
@@ -1526,7 +1554,7 @@ public struct ItemDetailScreen: View {
                                                             .foregroundStyle(.secondary)
                                                     }
                                                     .buttonStyle(.plain)
-                                                    .accessibilityLabel(Text("Remove", bundle: .module))
+                                                    .accessibilityLabel(Text("Remove website", bundle: .module))
                                                 }
                                             }
                                         }
@@ -1552,42 +1580,63 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Cardholder Name", bundle: .module)) {
                                     TextField("", text: $draftCardholder)
+                                        .accessibilityLabel(Text("Cardholder Name", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Brand", bundle: .module)) {
                                     TextField("", text: $draftCardBrand)
+                                        .accessibilityLabel(Text("Brand", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Card Number", bundle: .module)) {
                                     TextField("", text: $draftCardNumber)
+                                        .accessibilityLabel(Text("Card Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .environment(\.layoutDirection, .leftToRight)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Expiration", bundle: .module)) {
                                     HStack(spacing: 8) {
-                                        TextField("MM", text: $draftCardExpMonth)
-                                            .textFieldStyle(.roundedBorder)
-                                            .modifier(InPlaceCredentialInputModifier())
-                                            .frame(width: 64)
-                                            .onSubmit { saveInPlaceEdit(original: cipher) }
+                                        TextField(
+                                            text: $draftCardExpMonth,
+                                            prompt: Text("MM", bundle: .module)
+                                        ) {
+                                            Text("Expiration Month", bundle: .module)
+                                        }
+                                        .labelsHidden()
+                                        .accessibilityLabel(Text("Expiration Month", bundle: .module))
+                                        .textFieldStyle(.roundedBorder)
+                                        .modifier(InPlaceCredentialInputModifier())
+                                        .frame(width: 64)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
                                         Text("/")
-                                        TextField("YYYY", text: $draftCardExpYear)
-                                            .textFieldStyle(.roundedBorder)
-                                            .modifier(InPlaceCredentialInputModifier())
-                                            .frame(width: 84)
-                                            .onSubmit { saveInPlaceEdit(original: cipher) }
+                                            .accessibilityHidden(true)
+                                        TextField(
+                                            text: $draftCardExpYear,
+                                            prompt: Text("YYYY", bundle: .module)
+                                        ) {
+                                            Text("Expiration Year", bundle: .module)
+                                        }
+                                        .labelsHidden()
+                                        .accessibilityLabel(Text("Expiration Year", bundle: .module))
+                                        .textFieldStyle(.roundedBorder)
+                                        .modifier(InPlaceCredentialInputModifier())
+                                        .frame(width: 84)
+                                        .onSubmit { saveInPlaceEdit(original: cipher) }
                                     }
+                                    .environment(\.layoutDirection, .leftToRight)
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Security Code", bundle: .module)) {
                                     TextField("", text: $draftCardCode)
+                                        .accessibilityLabel(Text("Security Code", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .modifier(InPlaceCredentialInputModifier())
@@ -1601,30 +1650,35 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Title", bundle: .module)) {
                                     TextField("", text: $draftIdentityTitle)
+                                        .accessibilityLabel(Text("Title", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("First Name", bundle: .module)) {
                                     TextField("", text: $draftIdentityFirstName)
+                                        .accessibilityLabel(Text("First Name", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Middle Name", bundle: .module)) {
                                     TextField("", text: $draftIdentityMiddleName)
+                                        .accessibilityLabel(Text("Middle Name", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Last Name", bundle: .module)) {
                                     TextField("", text: $draftIdentityLastName)
+                                        .accessibilityLabel(Text("Last Name", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Username", bundle: .module)) {
                                     TextField("", text: $draftIdentityUsername)
+                                        .accessibilityLabel(Text("Username", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1632,12 +1686,14 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("Company", bundle: .module)) {
                                     TextField("", text: $draftIdentityCompany)
+                                        .accessibilityLabel(Text("Company", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Email", bundle: .module)) {
                                     TextField("", text: $draftIdentityEmail)
+                                        .accessibilityLabel(Text("Email", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1645,6 +1701,7 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("Phone", bundle: .module)) {
                                     TextField("", text: $draftIdentityPhone)
+                                        .accessibilityLabel(Text("Phone", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -1655,42 +1712,49 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Address 1", bundle: .module)) {
                                     TextField("", text: $draftIdentityAddress1)
+                                        .accessibilityLabel(Text("Address 1", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Address 2", bundle: .module)) {
                                     TextField("", text: $draftIdentityAddress2)
+                                        .accessibilityLabel(Text("Address 2", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Address 3", bundle: .module)) {
                                     TextField("", text: $draftIdentityAddress3)
+                                        .accessibilityLabel(Text("Address 3", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("City", bundle: .module)) {
                                     TextField("", text: $draftIdentityCity)
+                                        .accessibilityLabel(Text("City", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("State", bundle: .module)) {
                                     TextField("", text: $draftIdentityState)
+                                        .accessibilityLabel(Text("State", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Postal Code", bundle: .module)) {
                                     TextField("", text: $draftIdentityPostalCode)
+                                        .accessibilityLabel(Text("Postal Code", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
                                 inPlaceRow(label: Text("Country", bundle: .module)) {
                                     TextField("", text: $draftIdentityCountry)
+                                        .accessibilityLabel(Text("Country", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -1701,6 +1765,7 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Social Security Number", bundle: .module)) {
                                     TextField("", text: $draftIdentitySSN)
+                                        .accessibilityLabel(Text("Social Security Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1708,6 +1773,7 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("Passport Number", bundle: .module)) {
                                     TextField("", text: $draftIdentityPassport)
+                                        .accessibilityLabel(Text("Passport Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1715,6 +1781,7 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("License Number", bundle: .module)) {
                                     TextField("", text: $draftIdentityLicense)
+                                        .accessibilityLabel(Text("License Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -1726,6 +1793,7 @@ public struct ItemDetailScreen: View {
                             VStack(alignment: .leading, spacing: 12) {
                                 inPlaceRow(label: Text("Public Key", bundle: .module)) {
                                     TextField("", text: $draftSSHPublicKey)
+                                        .accessibilityLabel(Text("Public Key", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .modifier(InPlaceCredentialInputModifier())
@@ -1734,6 +1802,7 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("Private Key", bundle: .module), alignment: .top) {
                                     TextEditor(text: $draftSSHPrivateKey)
+                                        .accessibilityLabel(Text("Private Key", bundle: .module))
                                         .font(VaultTokens.Typography.monospacedSecret)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .frame(minHeight: 72)
@@ -1747,8 +1816,10 @@ public struct ItemDetailScreen: View {
                                 Divider()
                                 inPlaceRow(label: Text("Fingerprint", bundle: .module)) {
                                     TextField("", text: $draftSSHFingerprint)
+                                        .accessibilityLabel(Text("Fingerprint", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .environment(\.layoutDirection, .leftToRight)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -1759,20 +1830,26 @@ public struct ItemDetailScreen: View {
                     ConcentricRectangleCard {
                         VStack(alignment: .leading, spacing: 12) {
                             inPlaceRow(label: Text("Folder", bundle: .module)) {
-                                Picker("", selection: $draftFolderID) {
+                                Picker(selection: $draftFolderID) {
                                     Text("No Folder", bundle: .module).tag(Optional<String>.none)
                                     ForEach(folders) { folder in
                                         Text(folder.name).tag(Optional(folder.id))
                                     }
+                                } label: {
+                                    Text("Folder", bundle: .module)
                                 }
                                 .labelsHidden()
+                                .accessibilityLabel(Text("Folder", bundle: .module))
                             }
 
                             Divider()
 
                             inPlaceRow(label: Text("Pinned", bundle: .module)) {
-                                Toggle("", isOn: $draftFavorite)
-                                    .labelsHidden()
+                                Toggle(isOn: $draftFavorite) {
+                                    Text("Pinned", bundle: .module)
+                                }
+                                .labelsHidden()
+                                .accessibilityLabel(Text("Pinned", bundle: .module))
                             }
                         }
                     }
@@ -1780,6 +1857,7 @@ public struct ItemDetailScreen: View {
                     ConcentricRectangleCard {
                         inPlaceRow(label: Text("Notes", bundle: .module), alignment: .top) {
                             TextEditor(text: $draftNotes)
+                                .accessibilityLabel(Text("Notes", bundle: .module))
                                 .font(VaultTokens.Typography.body)
                                 .frame(minHeight: 84)
                                 .scrollContentBackground(.hidden)
@@ -1830,11 +1908,12 @@ public struct ItemDetailScreen: View {
         alignment: VerticalAlignment = .center,
         @ViewBuilder field: () -> Field
     ) -> some View {
-        if isCompactPhoneLayout {
+        if isCompactPhoneLayout || dynamicTypeSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                 label
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 field()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -1844,6 +1923,7 @@ public struct ItemDetailScreen: View {
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.secondary)
                     .frame(width: 88, alignment: .leading)
+                    .accessibilityHidden(true)
                 field()
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -2111,6 +2191,7 @@ private struct DetailLiveTOTPRow: View {
                         .font(VaultTokens.Typography.subheadline)
                         .foregroundStyle(.secondary)
                         .frame(width: 88, alignment: .leading)
+                        .accessibilityHidden(true)
 
                     if let snapshot = viewModel.currentTOTP {
                         VerificationCodeField(
@@ -2138,11 +2219,6 @@ private struct DetailLiveTOTPRow: View {
                 .onHover { hovering in
                     isHovering = hovering
                 }
-                .onTapGesture {
-                    if let snapshot = viewModel.currentTOTP {
-                        onCopy(snapshot.code)
-                    }
-                }
                 .onKeyPress(.return) {
                     if let snapshot = viewModel.currentTOTP {
                         onCopy(snapshot.code)
@@ -2155,6 +2231,7 @@ private struct DetailLiveTOTPRow: View {
                     Text("Verification Code", bundle: .module)
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
 
                     if let snapshot = viewModel.currentTOTP {
                         VerificationCodeField(

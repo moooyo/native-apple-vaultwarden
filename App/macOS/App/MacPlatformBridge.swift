@@ -57,7 +57,7 @@ final class MacPlatformBridge: PlatformBridge {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json, .commaSeparatedText, .plainText, .data]
-        panel.prompt = "Import"
+        panel.prompt = String(localized: "Import")
 
         let response = await presentPanel(panel)
         guard response == .OK, let url = panel.url else {
@@ -80,7 +80,7 @@ final class MacPlatformBridge: PlatformBridge {
         panel.nameFieldStringValue = suggestedName
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        panel.prompt = "Export"
+        panel.prompt = String(localized: "Export")
 
         let ext = (suggestedName as NSString).pathExtension
         if !ext.isEmpty, let contentType = UTType(filenameExtension: ext) {
@@ -112,7 +112,7 @@ final class MacPlatformBridge: PlatformBridge {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Select File"
+        panel.prompt = String(localized: "Select File")
 
         let response = await presentPanel(panel)
         guard response == .OK else {

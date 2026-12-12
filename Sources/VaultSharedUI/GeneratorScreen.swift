@@ -11,6 +11,7 @@ import VaultViewModels
 /// - Collapsible right-hand encrypted History inspector on macOS; sheet & card on mobile.
 public struct GeneratorScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -68,6 +69,12 @@ public struct GeneratorScreen: View {
                         }
                     }
                     .help(Text("Toggle History", bundle: .module))
+                    .accessibilityAddTraits(showHistoryInspector ? .isSelected : [])
+                    .accessibilityValue(
+                        showHistoryInspector
+                            ? Text("Shown", bundle: .module)
+                            : Text("Hidden", bundle: .module)
+                    )
                 }
             }
             #else
@@ -237,6 +244,7 @@ public struct GeneratorScreen: View {
                             .minimumScaleFactor(0.75)
                         }
                     }
+                    .environment(\.layoutDirection, .leftToRight)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentTransition(.opacity)
 
@@ -262,6 +270,7 @@ public struct GeneratorScreen: View {
                         withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                             _ = viewModel.generate()
                         }
+                        VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
                     } label: {
                         Label {
                             Text("Regenerate", bundle: .module)
@@ -269,7 +278,6 @@ public struct GeneratorScreen: View {
                                 .minimumScaleFactor(0.75)
                         } icon: {
                             Image(systemName: "arrow.clockwise")
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
                         #if os(macOS)
                         .frame(maxWidth: .infinity)
@@ -294,7 +302,8 @@ public struct GeneratorScreen: View {
     }
 
     private func strengthBar(style: PasswordStrengthStyle, entropyBits: Double) -> some View {
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+        let roundedBits = Int(entropyBits.rounded())
+        return VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
             HStack(spacing: VaultTokens.Spacing.xxs) {
                 ForEach(0..<PasswordStrengthStyle.totalSegments, id: \.self) { index in
                     Capsule()
@@ -311,7 +320,7 @@ public struct GeneratorScreen: View {
 
                 Spacer()
 
-                Text("\(Int(entropyBits.rounded())) bits", bundle: .module)
+                Text("\(roundedBits) bits", bundle: .module)
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -319,6 +328,7 @@ public struct GeneratorScreen: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(style.accessibilityLabelText)
+        .accessibilityValue(Text("\(roundedBits) bits", bundle: .module))
     }
 
     // MARK: - Options Card
@@ -332,6 +342,7 @@ public struct GeneratorScreen: View {
                 Text("Options", bundle: .module)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
 
                 switch viewModel.mode {
                 case .password:
@@ -371,6 +382,7 @@ public struct GeneratorScreen: View {
                     .font(VaultTokens.Typography.monospacedSecret)
                     .monospacedDigit()
             }
+            .accessibilityHidden(true)
             Slider(
                 value: Binding(
                     get: { Double(viewModel.passwordOptions.length) },
@@ -378,7 +390,11 @@ public struct GeneratorScreen: View {
                 ),
                 in: Double(PasswordGenerator.validLengthRange.lowerBound)...64,
                 step: 1
-            )
+            ) {
+                Text("Length", bundle: .module)
+            }
+            .accessibilityLabel(Text("Length", bundle: .module))
+            .accessibilityValue(Text("\(viewModel.passwordOptions.length)"))
             #endif
 
             Divider()
@@ -433,6 +449,7 @@ public struct GeneratorScreen: View {
 
             HStack {
                 Text("Word Separator", bundle: .module)
+                    .accessibilityHidden(true)
                 Spacer()
                 TextField(
                     text: $viewModel.passphraseOptions.separator,
@@ -537,6 +554,7 @@ public struct GeneratorScreen: View {
             HStack {
                 Text("History", bundle: .module)
                     .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !viewModel.history.isEmpty {
                     Button(role: .destructive) {
@@ -588,6 +606,7 @@ public struct GeneratorScreen: View {
                     Text("History", bundle: .module)
                         .font(VaultTokens.Typography.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
 
                     Spacer()
 
@@ -667,58 +686,54 @@ public struct GeneratorScreen: View {
     #endif
 
     private func historyRow(item: GeneratorHistoryItem) -> some View {
-        HStack(spacing: VaultTokens.Spacing.sm) {
-            Button {
-                platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
-                copyTrigger &+= 1
-                copiedHistoryID = item.id
-            } label: {
+        Button {
+            platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
+            copyTrigger &+= 1
+            copiedHistoryID = item.id
+        } label: {
+            HStack(spacing: VaultTokens.Spacing.sm) {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                     Text(item.value)
                         .font(VaultTokens.Typography.monospacedSecret)
                         .foregroundStyle(.primary)
                         .lineLimit(2)
+                        .environment(\.layoutDirection, .leftToRight)
                         .privacySensitive()
 
                     HStack(spacing: 4) {
                         inferredHistoryModeLabel(for: item.value)
                         Text("·")
+                            .accessibilityHidden(true)
                         Text(item.createdAt, format: .relative(presentation: .named))
                     }
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
 
-            if copiedHistoryID == item.id {
-                InlineCopyBadge(
-                    isPresented: Binding(
-                        get: { copiedHistoryID == item.id },
-                        set: { presented in
-                            if !presented && copiedHistoryID == item.id {
-                                copiedHistoryID = nil
+                if copiedHistoryID == item.id {
+                    InlineCopyBadge(
+                        isPresented: Binding(
+                            get: { copiedHistoryID == item.id },
+                            set: { presented in
+                                if !presented && copiedHistoryID == item.id {
+                                    copiedHistoryID = nil
+                                }
                             }
-                        }
-                    ),
-                    trigger: copyTrigger
-                )
-            } else {
-                Button {
-                    platformBridge.copySecret(item.value, lifetime: clipboardLifetime)
-                    copyTrigger &+= 1
-                    copiedHistoryID = item.id
-                } label: {
+                        ),
+                        trigger: copyTrigger
+                    )
+                } else {
                     Image(systemName: "doc.on.doc")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(Text("Copy", bundle: .module))
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityHint(Text("Copy", bundle: .module))
     }
 
     // MARK: - Actions

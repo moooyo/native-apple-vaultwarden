@@ -60,6 +60,7 @@ final class MacBoardSnapshots {
     func captureAll(
         outputDir: URL,
         locale: Locale? = nil,
+        forceRTL: Bool = false,
         appearances: [RenderAppearance] = RenderAppearance.standardCases
     ) async throws -> MacSnapshotManifest {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
@@ -82,6 +83,7 @@ final class MacBoardSnapshots {
                 ) {
                     let base = self.makeBoardView(name: spec.name, fixture: fixture)
                         .environment(\.platformBridge, self.bridge)
+                        .environment(\.layoutDirection, forceRTL ? .rightToLeft : .leftToRight)
                     if let locale {
                         base.environment(\.locale, locale)
                     } else {

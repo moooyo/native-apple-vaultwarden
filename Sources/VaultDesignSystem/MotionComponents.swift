@@ -365,6 +365,12 @@ public struct VaultToastBanner: View {
             .padding(.horizontal, VaultTokens.Spacing.lg)
             .padding(.vertical, VaultTokens.Spacing.sm + 2)
         }
+        .onAppear {
+            VaultAccessibility.announce(message)
+        }
+        .onChange(of: message) { _, newMessage in
+            VaultAccessibility.announce(newMessage)
+        }
     }
 }
 
@@ -464,10 +470,15 @@ public struct LargeTypePasswordPopover: View {
                                 .foregroundStyle(.secondary)
                         }
                         .frame(width: 22)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            Text("Position \(cell.id): \(String(cell.character))", bundle: .module)
+                        )
                     }
                 }
             }
         }
+        .environment(\.layoutDirection, .leftToRight)
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .frame(maxWidth: 440, alignment: .leading)

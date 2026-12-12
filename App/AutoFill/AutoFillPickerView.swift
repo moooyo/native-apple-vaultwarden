@@ -99,12 +99,15 @@ struct AutoFillPickerView: View {
                         case .success:
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(VaultTokens.Colors.strong)
+                                .accessibilityHidden(true)
                         case .busy:
                             ProgressView()
                                 .controlSize(.small)
+                                .accessibilityHidden(true)
                         case .info:
                             Image(systemName: "info.circle")
                                 .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                         }
                         Text(statusMessage)
                             .font(VaultTokens.Typography.footnote.weight(isSuccess ? .semibold : .regular))
@@ -114,6 +117,13 @@ struct AutoFillPickerView: View {
                     .padding(.horizontal, VaultTokens.Spacing.lg)
                     .padding(.vertical, VaultTokens.Spacing.sm)
                     .background((isSuccess ? VaultTokens.Colors.strong.opacity(0.12) : VaultTokens.Colors.subtleFill.opacity(0.6)))
+                    .accessibilityElement(children: .combine)
+                    .onAppear {
+                        VaultAccessibility.announce(statusMessage)
+                    }
+                    .onChange(of: statusMessage) { _, newValue in
+                        VaultAccessibility.announce(newValue)
+                    }
                 }
 
                 List {
@@ -239,6 +249,7 @@ struct AutoFillPickerView: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
 
                 TextField("Search credentials", text: $searchText)
                     .textFieldStyle(.plain)
@@ -329,10 +340,12 @@ struct AutoFillPickerView: View {
                             Image(systemName: "person.badge.key.fill")
                                 .foregroundStyle(Color.accentColor)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .accessibilityLabel("Passkey")
                         } else if candidate.hasTOTP {
                             Image(systemName: "timer")
                                 .foregroundStyle(.secondary)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .accessibilityLabel("Verification code")
                         }
                     }
 
@@ -391,9 +404,11 @@ struct AutoFillPickerView: View {
                     if candidate.kind == .passkey {
                         Image(systemName: "person.badge.key.fill")
                             .foregroundStyle(Color.accentColor)
+                            .accessibilityLabel("Passkey")
                     } else if candidate.hasTOTP {
                         Image(systemName: "timer")
                             .foregroundStyle(.secondary)
+                            .accessibilityLabel("Verification code")
                     }
                 }
                 .contentShape(Rectangle())

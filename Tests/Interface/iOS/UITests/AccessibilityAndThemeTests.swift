@@ -96,11 +96,9 @@ final class AccessibilityAndThemeTests: XCTestCase {
             githubRow.tap()
             _ = app.buttons["Reveal secret"].firstMatch.waitForExistence(timeout: 5)
             captureBoard("\(prefix)-ItemDetail", from: app)
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                let backButton = app.buttons["Back"].firstMatch
-                if backButton.waitForExistence(timeout: 2), backButton.isHittable {
-                    backButton.tap()
-                }
+            let backButton = app.buttons["Back"].firstMatch
+            if backButton.waitForExistence(timeout: 2), backButton.isHittable {
+                backButton.tap()
             }
         }
 

@@ -116,6 +116,9 @@ public struct VaultItemRow: View {
         .padding(.vertical, VaultTokens.Spacing.xs)
         .frame(minHeight: 52)
         .contentShape(Rectangle())
+        #if os(macOS)
+        .accessibilityElement(children: .combine)
+        #endif
     }
 
     private var resolvedSubtitle: Text? {
@@ -142,13 +145,13 @@ public struct VaultItemRow: View {
                 if sub.hasPrefix(identityLabel) {
                     return Text(sub)
                 }
-                return Text("\(identityLabel) · \(sub)")
+                return Text("\(identityLabel) · \(sub)", bundle: .module)
             }
-            return Text("\(identityLabel) · \(summary.name)")
+            return Text("\(identityLabel) · \(summary.name)", bundle: .module)
         case .sshKey:
             let sshLabel = VaultSharedStrings.localized("SSH Key", locale: locale)
             let algo = inferredSSHAlgorithm
-            return Text("\(sshLabel) · \(algo)")
+            return Text("\(sshLabel) · \(algo)", bundle: .module)
         }
     }
 

@@ -71,6 +71,7 @@ public struct SyncStatusScreen: View {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                         Text("Vault Synchronization", bundle: .module)
                             .font(VaultTokens.Typography.headline)
+                            .accessibilityAddTraits(.isHeader)
 
                         if let lastSynced = viewModel.lastSyncedAt {
                             Text(
@@ -174,8 +175,10 @@ public struct SyncStatusScreen: View {
                 HStack {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(VaultTokens.Colors.weak)
+                        .accessibilityHidden(true)
                     Text("Conflicts & Sync Issues (\(viewModel.conflictedOutbox.count))", bundle: .module)
                         .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                 }
 
@@ -189,6 +192,7 @@ public struct SyncStatusScreen: View {
                                 .font(VaultTokens.Typography.subheadline.weight(.semibold))
                             Text("·")
                                 .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
                             row.opType.labelText
                                 .font(VaultTokens.Typography.subheadline)
                                 .foregroundStyle(.secondary)
@@ -198,6 +202,7 @@ public struct SyncStatusScreen: View {
                                 .foregroundStyle(.secondary)
                                 .monospaced()
                         }
+                        .accessibilityElement(children: .combine)
 
                         if let issue = row.issue {
                             issue.labelText
@@ -244,6 +249,7 @@ public struct SyncStatusScreen: View {
                 HStack {
                     Text("Pending Changes (\(queuedOutboxRows.count))", bundle: .module)
                         .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                 }
 
@@ -281,6 +287,7 @@ public struct SyncStatusScreen: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }
@@ -294,6 +301,7 @@ public struct SyncStatusScreen: View {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Passkey Handoff", bundle: .module)
                     .font(VaultTokens.Typography.headline)
+                    .accessibilityAddTraits(.isHeader)
 
                 Text(
                     "Import passkeys registered through the system AutoFill extension into your encrypted vault.",

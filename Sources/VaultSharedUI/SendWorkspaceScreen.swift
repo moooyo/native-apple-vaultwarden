@@ -411,6 +411,7 @@ public struct SendWorkspaceScreen: View {
                         .foregroundStyle(isSelected ? selectedFg : Color.primary)
                     }
                     .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(.horizontal, VaultTokens.Spacing.lg)
@@ -438,12 +439,14 @@ public struct SendWorkspaceScreen: View {
                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
                 if !isAccessibility {
                     Text("·")
+                        .accessibilityHidden(true)
                 }
                 Text("Link expired", bundle: .module)
             } else {
                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
                 if !isAccessibility {
                     Text("·")
+                        .accessibilityHidden(true)
                 }
                 if let maxAccess = send.maxAccessCount {
                     Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
@@ -674,6 +677,7 @@ private struct SendDetailContent: View {
                         Text(send.name)
                             .font(VaultTokens.Typography.title)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
 
                         send.type.labelText
                             .font(VaultTokens.Typography.footnote)
@@ -690,6 +694,7 @@ private struct SendDetailContent: View {
                         VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                             Text(send.name)
                                 .font(VaultTokens.Typography.title)
+                                .accessibilityAddTraits(.isHeader)
                             // Invariant §9.6 #2: On macOS, expired tag stays inline on the subtitle row so header height never shifts;
                             // on iOS/iPadOS, expired notice appears only as the footer below the first card (§6.6).
                             HStack(spacing: VaultTokens.Spacing.xs) {
@@ -700,6 +705,7 @@ private struct SendDetailContent: View {
                                 Text("·")
                                     .font(VaultTokens.Typography.footnote)
                                     .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
                                 Text(send.revisionDate, format: .dateTime.month(.abbreviated).day())
                                     .font(VaultTokens.Typography.footnote)
                                     .foregroundStyle(.secondary)
@@ -707,6 +713,7 @@ private struct SendDetailContent: View {
                                     Text("·")
                                         .font(VaultTokens.Typography.footnote)
                                         .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
                                     Text("Expired · Recipients cannot open", bundle: .module)
                                         .font(VaultTokens.Typography.footnote.weight(.medium))
                                         .foregroundStyle(VaultTokens.Colors.fair)
@@ -731,12 +738,14 @@ private struct SendDetailContent: View {
                                 Text("Share Link", bundle: .module)
                                     .font(VaultTokens.Typography.footnote.weight(.semibold))
                                     .foregroundStyle(.secondary)
+                                    .accessibilityAddTraits(.isHeader)
                                 Spacer()
                                 InlineCopyBadge(isPresented: $copiedLink, trigger: copyTrigger)
                             }
 
                             Text(shareURL)
                                 .font(VaultTokens.Typography.monospacedSecret)
+                                .environment(\.layoutDirection, .leftToRight)
                                 .textSelection(.enabled)
 
                             HStack(spacing: VaultTokens.Spacing.sm) {
@@ -773,6 +782,7 @@ private struct SendDetailContent: View {
                                     Text("Text Content", bundle: .module)
                                         .font(VaultTokens.Typography.footnote.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                        .accessibilityAddTraits(.isHeader)
                                     Spacer()
                                     InlineCopyBadge(isPresented: $copiedText, trigger: textCopyTrigger)
                                 }
@@ -784,6 +794,13 @@ private struct SendDetailContent: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                onCopySecretText(text)
+                                textCopyTrigger &+= 1
+                                copiedText = true
+                            }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint(Text("Tap to copy", bundle: .module))
+                            .accessibilityAction(named: Text("Copy", bundle: .module)) {
                                 onCopySecretText(text)
                                 textCopyTrigger &+= 1
                                 copiedText = true
@@ -886,6 +903,7 @@ private struct SendDetailContent: View {
                             Text("Private Notes", bundle: .module)
                                 .font(VaultTokens.Typography.footnote.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .accessibilityAddTraits(.isHeader)
                             Text(notes)
                                 .font(VaultTokens.Typography.body)
                                 .textSelection(.enabled)
@@ -1084,6 +1102,7 @@ private struct SendEditorSheet: View {
                     Section {
                         TextEditor(text: $textContent)
                             .frame(minHeight: 110)
+                            .accessibilityLabel(Text("Text Content", bundle: .module))
                             .onChange(of: textContent) { _, newText in
                                 guard !hasManuallyEditedName else { return }
                                 let firstLine = newText
@@ -1161,9 +1180,9 @@ private struct SendEditorSheet: View {
                     if hasMaxAccessCount {
                         HStack {
                             Text("Max Views", bundle: .module)
+                                .accessibilityHidden(true)
                             Spacer()
                             TextField(
-                                "5",
                                 text: Binding(
                                     get: { maxAccessCountText },
                                     set: { raw in
@@ -1173,8 +1192,12 @@ private struct SendEditorSheet: View {
                                             maxAccessCount = min(parsed, 100_000)
                                         }
                                     }
-                                )
-                            )
+                                ),
+                                prompt: Text("5")
+                            ) {
+                                Text("Max Views", bundle: .module)
+                            }
+                            .accessibilityLabel(Text("Max Views", bundle: .module))
                             .multilineTextAlignment(.trailing)
                             .monospacedDigit()
                             .frame(width: 72)
@@ -1183,7 +1206,6 @@ private struct SendEditorSheet: View {
                             #endif
 
                             Stepper(
-                                "",
                                 value: Binding(
                                     get: { maxAccessCount },
                                     set: { newValue in
@@ -1192,8 +1214,12 @@ private struct SendEditorSheet: View {
                                     }
                                 ),
                                 in: 1...100_000
-                            )
+                            ) {
+                                Text("Max Views", bundle: .module)
+                            }
                             .labelsHidden()
+                            .accessibilityLabel(Text("Max Views", bundle: .module))
+                            .accessibilityValue(Text("\(maxAccessCount)"))
                         }
                     }
 
@@ -1223,6 +1249,7 @@ private struct SendEditorSheet: View {
                 Section {
                     TextEditor(text: $notes)
                         .frame(minHeight: 72)
+                        .accessibilityLabel(Text("Private Notes", bundle: .module))
                 } header: {
                     Text("Private Notes", bundle: .module)
                 }
@@ -1268,6 +1295,11 @@ private struct SendEditorSheet: View {
                                 .foregroundStyle(canSave ? onAccent : Color.secondary)
                         }
                     }
+                    .accessibilityLabel(
+                        existing == nil
+                            ? Text("Create & Copy Link", bundle: .module)
+                            : Text("Save", bundle: .module)
+                    )
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)

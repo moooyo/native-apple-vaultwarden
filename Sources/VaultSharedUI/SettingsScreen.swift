@@ -280,9 +280,11 @@ public struct SettingsScreen: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
                 .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
             } else {
                 HStack(spacing: VaultTokens.Spacing.md) {
                     AccountInitialsAvatar(email: account.email, size: 42)
@@ -295,10 +297,12 @@ public struct SettingsScreen: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                     Spacer()
                 }
                 .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
             }
 
             let syncLayout = isAccessibility
@@ -339,12 +343,14 @@ public struct SettingsScreen: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(syncModel.isSyncing)
+                .accessibilityLabel(Text("Sync Now", bundle: .module))
             }
 
             if account.isKdfBelowRecommendation {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(VaultTokens.Colors.fair)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                         Text("KDF Below Recommendation", bundle: .module)
                             .font(VaultTokens.Typography.footnote.weight(.semibold))
@@ -357,6 +363,7 @@ public struct SettingsScreen: View {
                     }
                 }
                 .padding(.vertical, VaultTokens.Spacing.xxs)
+                .accessibilityElement(children: .combine)
             }
         } header: {
             Text("Account", bundle: .module)
@@ -587,6 +594,7 @@ public struct SettingsScreen: View {
                                 .font(VaultTokens.Typography.caption)
                                 .monospaced()
                                 .lineLimit(2)
+                                .environment(\.layoutDirection, .leftToRight)
                         }
                         Spacer()
                         InlineCopyBadge(isPresented: $copiedSocketPath)
@@ -696,10 +704,16 @@ public struct SettingsScreen: View {
                             text: Text("\(syncModel.conflictedOutbox.count)"),
                             tint: VaultTokens.Colors.weak
                         )
+                        .accessibilityLabel(
+                            Text("Conflicts & Sync Issues (\(syncModel.conflictedOutbox.count))", bundle: .module)
+                        )
                     } else if !syncModel.pendingOutbox.isEmpty {
                         StatusPillBadge(
                             text: Text("\(syncModel.pendingOutbox.count)"),
                             tint: .secondary
+                        )
+                        .accessibilityLabel(
+                            Text("Pending Changes (\(syncModel.pendingOutbox.count))", bundle: .module)
                         )
                     }
                 }
@@ -741,7 +755,7 @@ public struct SettingsScreen: View {
                 Label {
                     Text("Sign Out", bundle: .module)
                 } icon: {
-                    Image(systemName: "rectangle.portrait.and.arrow.right")
+                    Image(systemName: "rectangle.portrait.and.arrow.forward")
                 }
             }
         } header: {
@@ -765,6 +779,7 @@ public struct SettingsScreen: View {
                 }
             }
             .padding(.vertical, VaultTokens.Spacing.xxs)
+            .accessibilityElement(children: .combine)
         } header: {
             Text("About", bundle: .module)
         }
@@ -806,7 +821,9 @@ private struct SettingsFoldersScreen: View {
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
+                            .accessibilityLabel(Text("\(folder.itemCount) items", bundle: .module))
                     }
+                    .accessibilityElement(children: .combine)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if onDeleteFolder != nil {
                             Button(role: .destructive) {

@@ -129,6 +129,7 @@ public struct CodesScreen: View {
                     let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
                     let expiring = OTPRingMath.isExpiring(secondsRemaining: remaining)
                     let formatted = OTPRingMath.formattedCode(entry.snapshot.code)
+                    let wholeSeconds = max(0, Int(ceil(remaining)))
 
                     Button {
                         copyCode(entry)
@@ -154,6 +155,7 @@ public struct CodesScreen: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.7)
                                     .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                                    .environment(\.layoutDirection, .leftToRight)
                                     .privacySensitive()
                             }
 
@@ -222,8 +224,13 @@ public struct CodesScreen: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text(entry.summary.name))
-                    .accessibilityValue(Text(formatted))
+                    .accessibilityLabel(
+                        entry.summary.subtitle.flatMap { $0.isEmpty ? nil : Text("\(entry.summary.name), \($0)") }
+                            ?? Text(entry.summary.name)
+                    )
+                    .accessibilityValue(
+                        Text("\(formatted), \(wholeSeconds)s", bundle: .module)
+                    )
                     .accessibilityHint(Text("Tap to copy", bundle: .module))
                 }
             }
@@ -313,10 +320,11 @@ public struct CodesScreen: View {
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                                    .environment(\.layoutDirection, .leftToRight)
                                     .privacySensitive()
                             }
 
-                            Text("\(wholeSeconds)s")
+                            Text("\(wholeSeconds)s", bundle: .module)
                                 .font(.system(size: 11))
                                 .monospacedDigit()
                                 .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .secondary)
@@ -324,6 +332,10 @@ public struct CodesScreen: View {
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAction(named: Text("Copy Verification Code", bundle: .module)) {
+                        copyCode(entry)
+                    }
                     .tag(entry.id)
                     .contextMenu {
                         Button {
@@ -382,6 +394,7 @@ public struct CodesScreen: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.summary.name)
                             .font(.system(size: 22, weight: .bold))
+                            .accessibilityAddTraits(.isHeader)
                         Text(
                             "TOTP · \(entry.snapshot.code.count) digits · Refreshes every \(entry.snapshot.period)s",
                             bundle: .module
@@ -400,7 +413,10 @@ public struct CodesScreen: View {
                                 .font(.system(size: 34, weight: .bold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                                .environment(\.layoutDirection, .leftToRight)
                                 .privacySensitive()
+                                .accessibilityLabel(Text("Verification code", bundle: .module))
+                                .accessibilityValue(Text(formatted))
 
                             Spacer()
 
@@ -433,6 +449,7 @@ public struct CodesScreen: View {
                             secondsRemaining: remaining,
                             period: TimeInterval(entry.snapshot.period)
                         )
+                        .accessibilityHidden(true)
                     }
                 }
 
@@ -456,14 +473,17 @@ public struct CodesScreen: View {
                                     } label: {
                                         HStack(spacing: 4) {
                                             Text(domain)
-                                            Image(systemName: "arrow.up.right")
+                                                .environment(\.layoutDirection, .leftToRight)
+                                            Image(systemName: "arrow.up.forward")
                                                 .font(.system(size: 10, weight: .semibold))
+                                                .accessibilityHidden(true)
                                         }
                                         .foregroundStyle(Color.accentColor)
                                     }
                                     .buttonStyle(.plain)
                                 } else {
                                     Text(domain)
+                                        .environment(\.layoutDirection, .leftToRight)
                                 }
                             } label: {
                                 Text("Website", bundle: .module)
@@ -526,8 +546,11 @@ public struct CodesScreen: View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
 
         return ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                if isAccessibility {
+            Button {
+                copyCode(entry)
+            } label: {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    if isAccessibility {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
                             ItemTileBadge(
@@ -611,15 +634,20 @@ public struct CodesScreen: View {
                     period: TimeInterval(entry.snapshot.period),
                     font: VaultTokens.Typography.monospacedCode,
                     useCircularCountdown: true,
-                    onCopy: {
-                        copyCode(entry)
-                    }
+                    onCopy: nil
                 )
             }
             .contentShape(Rectangle())
-            .onTapGesture {
-                copyCode(entry)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                entry.summary.subtitle.flatMap { $0.isEmpty ? nil : Text("\(entry.summary.name), \($0)") }
+                    ?? Text(entry.summary.name)
+            )
+            .accessibilityValue(
+                Text("\(OTPRingMath.formattedCode(entry.snapshot.code)), \(max(0, Int(ceil(remaining))))s", bundle: .module)
+            )
+            .accessibilityHint(Text("Tap to copy", bundle: .module))
         }
     }
 

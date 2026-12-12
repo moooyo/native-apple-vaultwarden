@@ -65,6 +65,7 @@ public struct AuditScreen: View {
                                 Image(systemName: "checkmark.shield.fill")
                                     .font(.title2)
                                     .foregroundStyle(VaultTokens.Colors.strong)
+                                    .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                                     Text("No Password Health Issues Found", bundle: .module)
                                         .font(VaultTokens.Typography.headline)
@@ -77,6 +78,7 @@ public struct AuditScreen: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
@@ -117,10 +119,12 @@ public struct AuditScreen: View {
                     Image(systemName: report.overallSeverity.symbolName)
                         .font(.title)
                         .foregroundStyle(report.overallSeverity.color)
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                         report.overallSeverity.labelText
                             .font(VaultTokens.Typography.sectionTitle)
+                            .accessibilityAddTraits(.isHeader)
                         Text("Scanned \(report.scannedLoginCount) logins offline", bundle: .module)
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(.secondary)
@@ -180,6 +184,7 @@ public struct AuditScreen: View {
             VaultTokens.Colors.subtleFill,
             in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
         )
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Key Upgrade Card
@@ -190,8 +195,10 @@ public struct AuditScreen: View {
                 HStack {
                     Image(systemName: "key.radiowaves.forward.fill")
                         .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
                     Text("Per-Item Key Protection", bundle: .module)
                         .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
                     Spacer()
                 }
 
@@ -243,6 +250,7 @@ public struct AuditScreen: View {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Weak Passwords", bundle: .module)
                     .font(VaultTokens.Typography.headline)
+                    .accessibilityAddTraits(.isHeader)
 
                 ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
                     if index > 0 {
@@ -281,6 +289,7 @@ public struct AuditScreen: View {
                             }
                         }
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
@@ -291,6 +300,7 @@ public struct AuditScreen: View {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Reused Passwords", bundle: .module)
                     .font(VaultTokens.Typography.headline)
+                    .accessibilityAddTraits(.isHeader)
 
                 ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                     if index > 0 {
@@ -308,6 +318,7 @@ public struct AuditScreen: View {
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }
@@ -318,6 +329,7 @@ public struct AuditScreen: View {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Insecure HTTP Websites", bundle: .module)
                     .font(VaultTokens.Typography.headline)
+                    .accessibilityAddTraits(.isHeader)
 
                 ForEach(Array(findings.enumerated()), id: \.element.id) { index, finding in
                     if index > 0 {
@@ -347,8 +359,10 @@ public struct AuditScreen: View {
                             Text(url)
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(VaultTokens.Colors.fair)
+                                .environment(\.layoutDirection, .leftToRight)
                         }
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }

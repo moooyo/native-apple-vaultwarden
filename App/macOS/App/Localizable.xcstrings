@@ -4,9 +4,21 @@
     "%lld SSH key(s) loaded.": {
       "localizations": {
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld SSH key(s) loaded."
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld SSH key loaded."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld SSH keys loaded."
+                }
+              }
+            }
           }
         },
         "zh-Hans": {
@@ -20,9 +32,21 @@
     "%lld items": {
       "localizations": {
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld items"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld item"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld items"
+                }
+              }
+            }
           }
         },
         "zh-Hans": {
@@ -36,9 +60,21 @@
     "%lld minutes": {
       "localizations": {
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld minutes"
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld minute"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld minutes"
+                }
+              }
+            }
           }
         },
         "zh-Hans": {
@@ -508,7 +544,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "清空剪贴板"
+            "value": "清除剪贴板"
           }
         }
       }
@@ -1196,7 +1232,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "项目简介"
+            "value": "项目信息"
           }
         }
       }
@@ -1612,7 +1648,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "重新启动应用时"
+            "value": "应用重启时"
           }
         }
       }
@@ -1836,7 +1872,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "放回原处"
+            "value": "恢复"
           }
         }
       }
@@ -1852,7 +1888,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已放回“%@”"
+            "value": "已恢复“%@”"
           }
         }
       }
@@ -1868,7 +1904,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已放回项目"
+            "value": "已恢复项目"
           }
         }
       }
@@ -1884,7 +1920,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已放回至“%@”"
+            "value": "已恢复至“%@”"
           }
         }
       }
@@ -2028,7 +2064,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "安全性"
+            "value": "安全"
           }
         }
       }
@@ -2404,9 +2440,21 @@
     "The %lld item(s) in this folder will not be deleted and will move to Unfiled.": {
       "localizations": {
         "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The %lld item(s) in this folder will not be deleted and will move to Unfiled."
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "The %lld item in this folder will not be deleted and will move to Unfiled."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "The %lld items in this folder will not be deleted and will move to Unfiled."
+                }
+              }
+            }
           }
         },
         "zh-Hans": {
@@ -2780,7 +2828,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无文件夹"
+            "value": "未分类"
           }
         }
       }
@@ -2861,7 +2909,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "自定义服务器端点"
+            "value": "自定义服务端点"
           }
         }
       }
@@ -2878,7 +2926,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identity URL"
+            "value": "身份认证地址"
           }
         }
       }
@@ -2895,7 +2943,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identity URL（可选）"
+            "value": "身份认证地址（可选）"
           }
         }
       }
@@ -2912,7 +2960,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "API URL"
+            "value": "API 地址"
           }
         }
       }
@@ -2929,7 +2977,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "API URL（可选）"
+            "value": "API 地址（可选）"
           }
         }
       }
@@ -2963,7 +3011,160 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "正在同步密码库…"
+            "value": "正在同步保险库…"
+          }
+        }
+      }
+    },
+    "Archived \"%@\"": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived \"%@\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档“%@”"
+          }
+        }
+      }
+    },
+    "Moved \"%@\" to Trash": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved \"%@\" to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将“%@”移到废纸篓"
+          }
+        }
+      }
+    },
+    "Deleted %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@删除"
+          }
+        }
+      }
+    },
+    "Deleted %@ · Was in %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %@ · Was in %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@删除 · 原位于 %@"
+          }
+        }
+      }
+    },
+    "Unlock OpenVault for %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock OpenVault for %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为 %@ 解锁 OpenVault"
+          }
+        }
+      }
+    },
+    "OpenVault SSH Approval": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault SSH Approval"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault SSH 签名授权"
+          }
+        }
+      }
+    },
+    "Import": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入"
+          }
+        }
+      }
+    },
+    "Export": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出"
+          }
+        }
+      }
+    },
+    "Select File": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select File"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件"
           }
         }
       }

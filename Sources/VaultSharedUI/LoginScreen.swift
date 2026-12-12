@@ -13,6 +13,7 @@ public struct LoginScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
@@ -152,6 +153,7 @@ public struct LoginScreen: View {
                             Text("Sign in to OpenVault", bundle: .module)
                                 .font(VaultTokens.Typography.title)
                                 .multilineTextAlignment(.center)
+                                .accessibilityAddTraits(.isHeader)
 
                             // Server capsule selector below title (§5.1)
                             if viewModel.twoFactorChallenge == nil {
@@ -171,6 +173,7 @@ public struct LoginScreen: View {
                             HStack(spacing: VaultTokens.Spacing.sm) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(VaultTokens.Colors.strong)
+                                    .accessibilityHidden(true)
                                 Text(info)
                                     .font(VaultTokens.Typography.footnote)
                                     .foregroundStyle(.primary)
@@ -181,13 +184,14 @@ public struct LoginScreen: View {
                                 VaultTokens.Colors.strong.opacity(0.10),
                                 in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
                             )
+                            .accessibilityElement(children: .combine)
                         }
 
                         if let error = viewModel.errorMessage {
                             ErrorBannerView(message: error)
                         }
                     }
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 560 : 420)
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, VaultTokens.Spacing.lg)
 
@@ -245,10 +249,12 @@ public struct LoginScreen: View {
                     .lineLimit(2)
                     .minimumScaleFactor(0.75)
                     .multilineTextAlignment(.center)
+                    .environment(\.layoutDirection, .leftToRight)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityHidden(true)
             }
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
@@ -257,6 +263,7 @@ public struct LoginScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text("Server URL", bundle: .module))
+        .accessibilityValue(Text(displayHost.isEmpty ? "vault.example.com" : displayHost))
     }
     #endif
 
@@ -281,6 +288,7 @@ public struct LoginScreen: View {
                     .multilineTextAlignment(.center)
                     .padding(.top, 16)
                     .contentTransition(.opacity)
+                    .accessibilityAddTraits(.isHeader)
 
                     // Reserve fixed 18pt subtitle height on step 2 only; omit filler copy on step 1 (§1.5, §7.1, §9.6 #5)
                     Group {
@@ -671,6 +679,7 @@ public struct LoginScreen: View {
                         Text("Email Address", bundle: .module)
                             .font(VaultTokens.Typography.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
 
                         TextField(
                             text: $viewModel.email,
@@ -694,6 +703,7 @@ public struct LoginScreen: View {
                         Text("Master Password", bundle: .module)
                             .font(VaultTokens.Typography.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
 
                         HStack(spacing: VaultTokens.Spacing.xs) {
                             Group {
@@ -765,10 +775,13 @@ public struct LoginScreen: View {
                     Text("Get Master Password Hint", bundle: .module)
                         .font(VaultTokens.Typography.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .frame(minHeight: 36)
+                .padding(.vertical, VaultTokens.Spacing.xs)
+                .frame(maxWidth: .infinity, minHeight: 36)
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: false, vertical: true)
             .disabled(viewModel.isRequestingPasswordHint)
             .accessibilityIdentifier("login-password-hint-button")
         }
@@ -786,6 +799,7 @@ public struct LoginScreen: View {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                     Text("Two-Step Verification", bundle: .module)
                         .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
 
                     if let hint = challenge.emailHint, !hint.isEmpty {
                         Text("Verification email: \(hint)", bundle: .module)
@@ -817,12 +831,14 @@ public struct LoginScreen: View {
                         provider.labelText
                             .font(VaultTokens.Typography.subheadline.weight(.medium))
                     }
+                    .accessibilityElement(children: .combine)
                 }
 
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     Text("Verification Code", bundle: .module)
                         .font(VaultTokens.Typography.footnote.weight(.medium))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
 
                     TextField(
                         text: $viewModel.twoFactorCode,

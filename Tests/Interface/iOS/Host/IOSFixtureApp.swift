@@ -594,8 +594,10 @@ private struct IOSFixtureVaultTab: View {
     let onOpenSettings: () -> Void
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var availableWidth: CGFloat = 0
     @State private var navigationPath: [IOSFixtureVaultRoute] = []
     @State private var editPresentation: IOSFixtureEditPresentation?
     @State private var archivedCount: Int = 0
@@ -607,12 +609,24 @@ private struct IOSFixtureVaultTab: View {
         "\(account.id)|\(sessionModel.vaultChangeRevision)"
     }
 
+    private var usesPadSplitLayout: Bool {
+        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
+        let meetsWidth = availableWidth == 0
+            ? !dynamicTypeSize.isAccessibilitySize
+            : availableWidth >= minSplitWidth
+        return horizontalSizeClass == .regular && meetsWidth
+    }
+
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesPadSplitLayout {
                 NavigationSplitView {
                     vaultListContent(isSplitView: true)
-                        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 360)
+                        .navigationSplitViewColumnWidth(
+                            min: dynamicTypeSize.isAccessibilitySize ? 340 : 270,
+                            ideal: dynamicTypeSize.isAccessibilitySize ? 380 : 310,
+                            max: dynamicTypeSize.isAccessibilitySize ? 440 : 360
+                        )
                         .navigationDestination(for: IOSFixtureVaultRoute.self) { route in
                             routeDestination(route, popOnMutate: false)
                         }
@@ -656,6 +670,11 @@ private struct IOSFixtureVaultTab: View {
                         }
                 }
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            availableWidth = newWidth
         }
         .task(id: reloadKey) {
             await reloadVaultAndCounts()

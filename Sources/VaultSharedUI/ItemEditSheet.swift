@@ -11,6 +11,7 @@ import VaultViewModels
 public struct ItemEditSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -228,6 +229,7 @@ public struct ItemEditSheet: View {
                             }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
                 .padding(.vertical, 4)
@@ -348,6 +350,9 @@ public struct ItemEditSheet: View {
                     Image(systemName: showLoginPassword ? "eye.slash" : "eye")
                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
+                        #if !os(macOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
@@ -359,10 +364,15 @@ public struct ItemEditSheet: View {
                 Button {
                     if let generated = try? PasswordGenerator.generate() {
                         viewModel.loginPassword = generated
+                        VaultAccessibility.announce("Generated new value", bundle: .module, locale: locale)
                     }
                 } label: {
                     Image(systemName: "wand.and.stars")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(Color.accentColor)
+                        #if !os(macOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Generate password", bundle: .module))
@@ -383,6 +393,8 @@ public struct ItemEditSheet: View {
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(style.accessibilityLabelText)
             }
 
             TextField(
@@ -548,6 +560,9 @@ public struct ItemEditSheet: View {
                     Image(systemName: showCardCode ? "eye.slash" : "eye")
                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
+                        #if !os(macOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
@@ -661,6 +676,7 @@ public struct ItemEditSheet: View {
                 Text("Private Key", bundle: .module)
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextEditor(text: $viewModel.sshPrivateKey)
                     .font(VaultTokens.Typography.monospacedSecret)
                     .frame(minHeight: 96)
@@ -668,12 +684,14 @@ public struct ItemEditSheet: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .accessibilityLabel(Text("Private Key", bundle: .module))
             }
 
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                 Text("Public Key", bundle: .module)
                     .font(VaultTokens.Typography.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextEditor(text: $viewModel.sshPublicKey)
                     .font(VaultTokens.Typography.monospacedSecret)
                     .frame(minHeight: 64)
@@ -681,6 +699,7 @@ public struct ItemEditSheet: View {
                     #if os(iOS)
                     .textInputAutocapitalization(.never)
                     #endif
+                    .accessibilityLabel(Text("Public Key", bundle: .module))
             }
 
             TextField(
@@ -716,6 +735,7 @@ public struct ItemEditSheet: View {
         Section {
             TextEditor(text: $viewModel.notes)
                 .frame(minHeight: viewModel.type == .secureNote ? 220 : 96)
+                .accessibilityLabel(Text("Notes", bundle: .module))
         } header: {
             Text("Notes", bundle: .module)
         }

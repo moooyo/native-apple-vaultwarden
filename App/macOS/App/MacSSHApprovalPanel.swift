@@ -59,6 +59,7 @@ final class MacSSHApprovalPresenter {
     /// Unlock hooks wired by `MacAppState` so locked-vault SSH approvals unlock the vault before signing (§7.14).
     var onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
     var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
+    var localeProvider: (() -> Locale?)?
 
     func present(_ request: XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO {
         await acquirePresentationSlot()
@@ -92,6 +93,17 @@ final class MacSSHApprovalPresenter {
                 let panel = SSHApprovalNSPanel(
                     contentRect: NSRect(origin: .zero, size: Self.panelSize)
                 )
+                let localeOverride = self.localeProvider?()
+                let panelTitle: String = {
+                    if let localeOverride {
+                        var res = LocalizedStringResource("OpenVault SSH Approval", bundle: .main)
+                        res.locale = localeOverride
+                        return String(localized: res)
+                    }
+                    return String(localized: "OpenVault SSH Approval")
+                }()
+                panel.title = panelTitle
+                panel.setAccessibilityTitle(panelTitle)
 
                 let timeoutSignal = SSHApprovalTimeoutSignal()
                 self.activeTimeoutTrigger = {
@@ -115,6 +127,7 @@ final class MacSSHApprovalPresenter {
                         resolve(.denied)
                     }
                 )
+                .environment(\.locale, localeOverride ?? .current)
 
                 let hostingView = NSHostingView(rootView: contentView)
                 hostingView.frame = NSRect(origin: .zero, size: Self.panelSize)
@@ -124,6 +137,7 @@ final class MacSSHApprovalPresenter {
                 self.activePanel = panel
                 panel.orderFrontRegardless()
                 panel.makeKey()
+                VaultAccessibility.announce(panelTitle)
 
                 self.activeTimeoutTask = Task { [weak self] in
                     let clock = ContinuousClock()
@@ -263,6 +277,7 @@ private struct SSHApprovalPanelView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
 
     let request: XPCSSHApprovalRequestDTO
     let deadline: Date
@@ -296,6 +311,7 @@ private struct SSHApprovalPanelView: View {
                     Text("OpenVault")
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(.primary)
+                        .accessibilityAddTraits(.isHeader)
 
                     Spacer()
 
@@ -361,6 +377,14 @@ private struct SSHApprovalPanelView: View {
                                 startBiometricApproval()
                             }
                         }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(statusTitle))
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction {
+                            if phase == .waiting || phase == .failed {
+                                startBiometricApproval()
+                            }
+                        }
 
                     ZStack {
                         if !showPasswordField {
@@ -374,6 +398,14 @@ private struct SSHApprovalPanelView: View {
                                         : .opacity.combined(with: .offset(y: -10))
                                 )
                                 .onTapGesture {
+                                    if request.isVaultLocked {
+                                        revealPasswordInput(initialCharacter: nil)
+                                    } else {
+                                        triggerSystemAuthenticationFallback()
+                                    }
+                                }
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction {
                                     if request.isVaultLocked {
                                         revealPasswordInput(initialCharacter: nil)
                                     } else {
@@ -495,6 +527,7 @@ private struct SSHApprovalPanelView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+        .accessibilityElement(children: .combine)
     }
 
     private var keyRow: some View {
@@ -509,6 +542,7 @@ private struct SSHApprovalPanelView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .environment(\.layoutDirection, .leftToRight)
                 .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -521,6 +555,7 @@ private struct SSHApprovalPanelView: View {
             Text("Approval Duration")
                 .font(.system(size: 15))
                 .foregroundStyle(.primary)
+                .accessibilityHidden(true)
 
             Spacer()
 
@@ -544,12 +579,14 @@ private struct SSHApprovalPanelView: View {
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                 }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel("Approval Duration")
+            .accessibilityValue(Text(selectedDuration.title))
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 13)
@@ -666,7 +703,7 @@ private struct SSHApprovalPanelView: View {
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(onAccent)
                     } else {
-                        Image(systemName: "arrow.right")
+                        Image(systemName: "arrow.forward")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(passwordDraft.isEmpty ? Color.secondary : onAccent)
                     }
@@ -675,7 +712,11 @@ private struct SSHApprovalPanelView: View {
             }
             .buttonStyle(.plain)
             .disabled(passwordDraft.isEmpty || phase == .verifying || phase == .approved)
-            .accessibilityLabel(request.isVaultLocked ? "Unlock and Approve" : "Approve")
+            .accessibilityLabel(
+                request.isVaultLocked
+                    ? LocalizedStringKey("Unlock and Approve")
+                    : LocalizedStringKey("Approve")
+            )
         }
         .padding(.leading, 12)
         .padding(.trailing, 5)
@@ -711,7 +752,9 @@ private struct SSHApprovalPanelView: View {
         authTask?.cancel()
         invalidateEmbeddedTouchID()
 
-        let reason = "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
+        let reason = localizedString(
+            "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
+        )
         let useEmbedded = !embeddedTouchIDFallbackActive
             && MacBiometricAuth.canEvaluateEmbeddedBiometrics(for: .deviceOwnerAuthenticationWithBiometricsOrCompanion)
         let activeContext: LAContext? = useEmbedded ? MacBiometricAuth.makeFreshContext() : nil
@@ -796,7 +839,9 @@ private struct SSHApprovalPanelView: View {
         authTask?.cancel()
         invalidateEmbeddedTouchID()
         embeddedTouchIDFallbackActive = true
-        let reason = String(localized: "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\"")
+        let reason = localizedString(
+            "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
+        )
 
         authTask = Task { @MainActor in
             phase = .verifying
@@ -852,7 +897,9 @@ private struct SSHApprovalPanelView: View {
                 guard !Task.isCancelled else { return }
                 phase = .waiting
                 passwordFailCount &+= 1
-                passwordError = String(localized: "Incorrect master password")
+                let errorText = localizedString("Incorrect master password")
+                passwordError = errorText
+                VaultAccessibility.announce(errorText)
                 clearTask?.cancel()
                 clearTask = Task { @MainActor in
                     if !reduceMotion {
@@ -866,6 +913,12 @@ private struct SSHApprovalPanelView: View {
                 }
             }
         }
+    }
+
+    private func localizedString(_ key: String.LocalizationValue) -> String {
+        var resource = LocalizedStringResource(key, bundle: .main)
+        resource.locale = locale
+        return String(localized: resource)
     }
 
     private func completeApproval() {

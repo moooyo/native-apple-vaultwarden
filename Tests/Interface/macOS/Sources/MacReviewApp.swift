@@ -5,6 +5,7 @@ import Foundation
 private struct MacReviewOptions: Sendable {
     var outputDir: URL
     var localeIdentifier: String?
+    var forceRTL: Bool
     var runInteractions: Bool
     var captureBoards: Bool
     var includeDarkHighContrast: Bool
@@ -13,6 +14,7 @@ private struct MacReviewOptions: Sendable {
     static func parse(_ args: [String]) throws -> MacReviewOptions {
         var outputDirPath: String?
         var localeIdentifier: String?
+        var forceRTL = false
         var explicitInteractions = false
         var explicitBoards = false
         var explicitAll = false
@@ -35,6 +37,9 @@ private struct MacReviewOptions: Sendable {
                 }
                 localeIdentifier = args[index + 1]
                 index += 2
+            case "--rtl":
+                forceRTL = true
+                index += 1
             case "--check-interactions":
                 explicitInteractions = true
                 index += 1
@@ -79,6 +84,7 @@ private struct MacReviewOptions: Sendable {
         return MacReviewOptions(
             outputDir: outputDir,
             localeIdentifier: localeIdentifier,
+            forceRTL: forceRTL,
             runInteractions: runInteractions,
             captureBoards: captureBoards,
             includeDarkHighContrast: includeDarkHighContrast,
@@ -148,6 +154,7 @@ private final class MacReviewAppDelegate: NSObject, NSApplicationDelegate {
                 let manifest = try await capturer.captureAll(
                     outputDir: options.outputDir,
                     locale: locale,
+                    forceRTL: options.forceRTL,
                     appearances: appearances
                 )
                 if manifest.captureCount != totalCount {

@@ -530,16 +530,19 @@ extension KdfType {
 
 /// Inline error callout with optional retry action.
 struct ErrorBannerView: View {
+    @Environment(\.locale) private var locale
     let message: String
     var onRetry: (() -> Void)? = nil
 
     var body: some View {
+        let localizedMessage = VaultSharedStrings.localized(message, locale: locale)
+
         HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(VaultTokens.Colors.weak)
                 .accessibilityHidden(true)
 
-            Text(message)
+            Text(localizedMessage)
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -561,7 +564,13 @@ struct ErrorBannerView: View {
             VaultTokens.Colors.weak.opacity(0.10),
             in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
         )
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
+        .onAppear {
+            VaultAccessibility.announce(localizedMessage)
+        }
+        .onChange(of: message) { _, newValue in
+            VaultAccessibility.announce(VaultSharedStrings.localized(newValue, locale: locale))
+        }
     }
 }
 
@@ -578,6 +587,7 @@ struct StatusPillBadge: View {
                 Image(systemName: systemImage)
                     .font(.caption2.weight(.semibold))
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityHidden(true)
             }
             text
                 .font(.caption2.weight(.semibold))
@@ -595,6 +605,7 @@ struct StatusPillBadge: View {
                     .strokeBorder(tint.opacity(0.65), lineWidth: 1)
             }
         }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -612,6 +623,7 @@ struct CopyableFieldRow: View {
 
     #if os(macOS)
     @FocusState private var isRowFocused: Bool
+    @State private var macAccessibilityRevealed = false
     #endif
 
     let label: Text
@@ -650,6 +662,9 @@ struct CopyableFieldRow: View {
 
     private var effectiveRevealed: Bool {
         #if os(macOS)
+        if VaultAccessibility.isVoiceOverRunning {
+            return isRevealed || macAccessibilityRevealed
+        }
         return isRevealed || (isSecret && isActiveHighlight)
         #else
         return isRevealed
@@ -753,7 +768,7 @@ struct CopyableFieldRow: View {
         }
         .onChange(of: isRowFocused) { _, focused in
             hoverDelayTask?.cancel()
-            if focused && isSecret {
+            if focused && isSecret && !VaultAccessibility.isVoiceOverRunning {
                 // On keyboard focus, reveal non-focus-stealing large-type popover immediately when truncated (§7.4).
                 if isTruncated {
                     showLargeType = true
@@ -766,9 +781,30 @@ struct CopyableFieldRow: View {
             hoverDelayTask?.cancel()
             showLargeType = false
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(
+            isSecret && !effectiveRevealed
+                ? Text("Hidden", bundle: .module)
+                : Text(value)
+        )
         .accessibilityAddTraits(.isButton)
         .accessibilityHint(Text("Click to copy", bundle: .module))
+        .accessibilityAction {
+            triggerCopy()
+        }
+        .accessibilityAction(
+            named: effectiveRevealed
+                ? Text("Hide secret", bundle: .module)
+                : Text("Reveal secret", bundle: .module)
+        ) {
+            guard isSecret else { return }
+            if let onToggleReveal {
+                onToggleReveal()
+            } else {
+                macAccessibilityRevealed.toggle()
+            }
+        }
     }
 
     private func triggerCopy() {

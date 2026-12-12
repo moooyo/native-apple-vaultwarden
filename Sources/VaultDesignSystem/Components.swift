@@ -1,4 +1,42 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - VaultAccessibility
+
+/// Cross-platform VoiceOver announcement and runtime detection helpers.
+public enum VaultAccessibility {
+    @MainActor
+    public static var isVoiceOverRunning: Bool {
+        #if os(macOS)
+        return NSWorkspace.shared.isVoiceOverEnabled
+        #elseif canImport(UIKit)
+        return UIAccessibility.isVoiceOverRunning
+        #else
+        return false
+        #endif
+    }
+
+    @MainActor
+    public static func announce(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        AccessibilityNotification.Announcement(trimmed).post()
+    }
+
+    @MainActor
+    public static func announce(
+        _ key: String.LocalizationValue,
+        bundle: Bundle,
+        locale: Locale? = nil
+    ) {
+        let localized = String(localized: key, bundle: bundle, locale: locale ?? .current)
+        announce(localized)
+    }
+}
 
 // MARK: - ConcentricRectangleCard
 
@@ -351,12 +389,14 @@ public struct ColoredSecretText: View {
     public var body: some View {
         ZStack(alignment: .leading) {
             Text(Self.attributedSecret(secret))
+                .environment(\.layoutDirection, .leftToRight)
                 .opacity(isRevealed ? 1 : 0)
                 .accessibilityHidden(!isRevealed)
 
             Text(String(repeating: "•", count: max(8, min(secret.count, 16))))
                 .foregroundStyle(.secondary)
                 .opacity(isRevealed ? 0 : 1)
+                .accessibilityLabel(Text("Hidden", bundle: .module))
                 .accessibilityHidden(isRevealed)
         }
         .font(font)
@@ -371,6 +411,7 @@ public struct ColoredSecretText: View {
 /// Inline `"Copied"` receipt that automatically dismisses after 1.6 seconds.
 public struct InlineCopyBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
 
     @Binding private var isPresented: Bool
     private let duration: Duration
@@ -392,6 +433,7 @@ public struct InlineCopyBadge: View {
                 HStack(spacing: VaultTokens.Spacing.xxs) {
                     Image(systemName: "checkmark")
                         .font(.caption.weight(.bold))
+                        .accessibilityHidden(true)
                         .transition(
                             reduceMotion
                                 ? .opacity
@@ -416,6 +458,7 @@ public struct InlineCopyBadge: View {
         )
         .task(id: "\(isPresented)-\(trigger)") {
             guard isPresented else { return }
+            VaultAccessibility.announce("Copied", bundle: .module, locale: locale)
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
@@ -470,6 +513,7 @@ public struct VerificationCodeField: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.65)
                     .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
+                    .environment(\.layoutDirection, .leftToRight)
                     .privacySensitive()
                     .accessibilityLabel(Text("Verification code", bundle: .module))
                     .accessibilityValue(Text(formatted))
@@ -485,7 +529,7 @@ public struct VerificationCodeField: View {
                         size: 28
                     )
                 } else if expiring {
-                    Text("\(wholeSeconds)s")
+                    Text("\(wholeSeconds)s", bundle: .module)
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(VaultTokens.Colors.expiring)

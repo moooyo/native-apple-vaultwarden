@@ -229,6 +229,7 @@ final class MacAppState {
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
         )
+        sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
     }
 
     var localeOverride: Locale? {
@@ -249,6 +250,19 @@ final class MacAppState {
             return String(localized: resource)
         }
         return String(localized: key, bundle: .main)
+    }
+
+    func undoBannerMessage(_ kind: UndoActionKind) -> String {
+        switch kind {
+        case .archived(_, let name):
+            return localized("Archived \"\(name)\"")
+        case .unarchived(_, let name):
+            return localized("Unarchived \"\(name)\"")
+        case .trashed(_, let name):
+            return localized("Moved \"\(name)\" to Trash")
+        case .restored(_, let name):
+            return localized("Restored \"\(name)\"")
+        }
     }
 
     func startIfNeeded(appDelegate: OpenVaultAppDelegate) async {
@@ -894,6 +908,7 @@ private struct MacRootSceneView: View {
                         animateEntrance: animateWorkspaceEntrance
                     )
                     .id(workspaceRenderID)
+                    .accessibilityHidden(isFrostingForLock)
 
                     if isFrostingForLock {
                         // Swap to pure-shape frosted skeleton within 0.16s so cleared empty lists
@@ -1121,7 +1136,7 @@ private struct MacMainWorkspaceView: View {
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             } else if let banner = appState.vaultListModel.undoBanner {
                 VaultToastBanner(
-                    message: banner.message,
+                    message: appState.undoBannerMessage(banner.kind),
                     undoTitle: appState.localized("Undo"),
                     onUndo: {
                         Task {
@@ -1138,7 +1153,10 @@ private struct MacMainWorkspaceView: View {
                 .padding(.bottom, 24)
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
                 .task(id: banner.id) {
-                    try? await Task.sleep(for: VaultMotion.undoToastDuration)
+                    let duration: Duration = VaultAccessibility.isVoiceOverRunning
+                        ? .seconds(12)
+                        : VaultMotion.undoToastDuration
+                    try? await Task.sleep(for: duration)
                     guard !Task.isCancelled else { return }
                     if appState.vaultListModel.undoBanner?.id == banner.id {
                         appState.vaultListModel.dismissUndoBanner()
@@ -1388,7 +1406,6 @@ private struct MacMainWorkspaceView: View {
                                 }
                             }
                     }
-
                     if appState.vaultListModel.unfiledCount > 0 {
                         Label("Unfiled", systemImage: "tray")
                             .badge(appState.vaultListModel.unfiledCount)
@@ -1407,6 +1424,7 @@ private struct MacMainWorkspaceView: View {
                         }
                         .buttonStyle(.plain)
                         .help("New Folder")
+                        .accessibilityLabel("New Folder")
                     }
                 }
 
@@ -1587,15 +1605,14 @@ private struct MacMainWorkspaceView: View {
 
     private func trashSubtitle(for summary: CipherSummary) -> String? {
         guard summary.isTrashed else { return nil }
-        let deletedLabel = appState.localized("Deleted")
         let effectiveDate = summary.deletedDate ?? summary.revisionDate
-        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day())
+        let activeLocale = appState.localeOverride ?? .current
+        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
         if let folderID = summary.folderID,
            let folderName = appState.vaultListModel.folders.first(where: { $0.id == folderID })?.name {
-            let wasIn = appState.localized("Was in \(folderName)")
-            return "\(deletedLabel) \(dateText) · \(wasIn)"
+            return appState.localized("Deleted \(dateText) · Was in \(folderName)")
         }
-        return "\(deletedLabel) \(dateText)"
+        return appState.localized("Deleted \(dateText)")
     }
 
     private func restoreToastMessage(for summary: CipherSummary?) -> String {
@@ -2054,6 +2071,7 @@ private struct MacSettingsSceneView: View {
                         }
                     }
                     .disabled(appState.syncModel.isSyncing)
+                    .accessibilityLabel("Sync Now")
                 }
 
                 if appState.syncModel.hasOutboxIssues {
@@ -2115,6 +2133,7 @@ private struct MacSettingsSceneView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .environment(\.layoutDirection, .leftToRight)
                             Spacer()
                             InlineCopyBadge(isPresented: $copiedSocketPath)
                             Button {
@@ -2125,6 +2144,7 @@ private struct MacSettingsSceneView: View {
                             }
                             .buttonStyle(.borderless)
                             .help("Copy export command")
+                            .accessibilityLabel("Copy export command")
                         }
                     }
                 }
@@ -2307,7 +2327,7 @@ private struct MacMenuBarPopoverView: View {
                             fullWidth: true
                         ) {
                             Task {
-                                let reason = "Unlock OpenVault for \(account.email)"
+                                let reason = appState.localized("Unlock OpenVault for \(account.email)")
                                 if let context = try? await appState.platformBridge.evaluateBiometricsForUnlock(reason: reason) {
                                     _ = await appState.unlockViewModel(for: account)
                                         .unlockWithBiometrics(reason: reason, externalizedContext: context)
@@ -2356,6 +2376,7 @@ private struct MacMenuBarPopoverView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
             TextField("Search vault", text: $quickQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
@@ -2374,6 +2395,7 @@ private struct MacMenuBarPopoverView: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .padding(.bottom, 6)
+            .accessibilityAddTraits(.isHeader)
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
@@ -2449,6 +2471,8 @@ private struct MacMenuBarPopoverView: View {
                     Text(shortcutHint)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 8)
@@ -2505,6 +2529,23 @@ private struct MacMenuBarPopoverView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+            .accessibilityAction(named: Text("Copy Username")) {
+                guard let username = summary.subtitle, !username.isEmpty, summary.type == .login else { return }
+                appState.platformBridge.copyPlaintext(username)
+                flashCopied("\(summary.id)-u")
+                VaultAccessibility.announce(appState.localized("Copied username"))
+            }
+            .accessibilityAction(named: Text("Copy Password")) {
+                guard summary.type == .login else { return }
+                copySecretField(accountID: accountID, cipherID: summary.id, field: .password, key: "\(summary.id)-p")
+                VaultAccessibility.announce(appState.localized("Copied password"))
+            }
+            .accessibilityAction(named: Text("Copy Verification Code")) {
+                guard summary.hasTOTP else { return }
+                copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
+                VaultAccessibility.announce(appState.localized("Copied verification code"))
+            }
 
             if isActive {
                 if let username = summary.subtitle, !username.isEmpty, summary.type == .login {
@@ -2512,6 +2553,7 @@ private struct MacMenuBarPopoverView: View {
                     Button {
                         appState.platformBridge.copyPlaintext(username)
                         flashCopied("\(summary.id)-u")
+                        VaultAccessibility.announce(appState.localized("Copied username"))
                         Task {
                             try? await appState.core.recordUse(
                                 accountID: accountID,
@@ -2527,12 +2569,14 @@ private struct MacMenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy Username")
+                    .accessibilityLabel("Copy Username")
                 }
 
                 if summary.type == .login {
                     let isCopied = copiedKey == "\(summary.id)-p"
                     Button {
                         copySecretField(accountID: accountID, cipherID: summary.id, field: .password, key: "\(summary.id)-p")
+                        VaultAccessibility.announce(appState.localized("Copied password"))
                     } label: {
                         Image(systemName: isCopied ? "checkmark" : "key.fill")
                             .font(.system(size: 12, weight: .medium))
@@ -2541,6 +2585,7 @@ private struct MacMenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy Password")
+                    .accessibilityLabel("Copy Password")
                 }
 
                 if summary.hasTOTP {
@@ -2549,12 +2594,14 @@ private struct MacMenuBarPopoverView: View {
                     let formattedLiveCode = liveTOTPCodes[summary.id].map(formatSixDigitCode)
                     Button {
                         copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
+                        VaultAccessibility.announce(appState.localized("Copied verification code"))
                     } label: {
                         Group {
                             if isCopied {
                                 Text("Copied")
                             } else if let formattedLiveCode {
                                 Text(formattedLiveCode)
+                                    .environment(\.layoutDirection, .leftToRight)
                             } else {
                                 Text("Code")
                             }
@@ -2566,6 +2613,8 @@ private struct MacMenuBarPopoverView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy Verification Code")
+                    .accessibilityLabel("Copy Verification Code")
+                    .accessibilityValue(formattedLiveCode.map(Text.init) ?? Text("Code"))
                     .task(id: "\(summary.id)-\(Int(Date().timeIntervalSince1970) / 30)") {
                         await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
                     }
@@ -2752,7 +2801,7 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
                 break
 
             case .compactLogin:
-                window.title = ""
+                window.title = "OpenVault"
                 window.titleVisibility = .hidden
                 window.titlebarAppearsTransparent = true
                 window.styleMask.insert(.fullSizeContentView)

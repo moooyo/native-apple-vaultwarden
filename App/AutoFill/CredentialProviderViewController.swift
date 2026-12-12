@@ -59,7 +59,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 let reader = try await environment.makeReader()
                 _ = try await reader.unlockWithBiometrics(
-                    reason: "Authenticate to fill your saved credential."
+                    reason: String(localized: "Authenticate to fill your saved credential.")
                 )
 
                 switch credentialRequest {
@@ -145,7 +145,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             do {
                 let reader = try await environment.makeReader()
                 _ = try await reader.unlockWithBiometrics(
-                    reason: "Authenticate to save a new passkey in OpenVault."
+                    reason: String(localized: "Authenticate to save a new passkey in OpenVault.")
                 )
                 guard let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else {
                     throw VaultReaderError.invalidCredentialMaterial

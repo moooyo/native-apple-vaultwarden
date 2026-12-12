@@ -110,6 +110,16 @@ public struct UnlockScreen: View {
         }
         .vaultHaptic(.success, trigger: viewModel.unlockSuccessCount)
         .vaultHaptic(.error, trigger: combinedErrorCount)
+        .onChange(of: passwordErrorText) { _, newError in
+            if let newError {
+                VaultAccessibility.announce(newError)
+            }
+        }
+        .onChange(of: biometricErrorText) { _, newError in
+            if let newError {
+                VaultAccessibility.announce(newError)
+            }
+        }
         .task(id: viewModel.account.id) {
             hasAttemptedAutoBiometrics = false
             localBiometricError = nil
@@ -240,7 +250,7 @@ public struct UnlockScreen: View {
                                     Label {
                                         Text("Sign Out", bundle: .module)
                                     } icon: {
-                                        Image(systemName: "rectangle.portrait.and.arrow.right")
+                                        Image(systemName: "rectangle.portrait.and.arrow.forward")
                                     }
                                 }
                             } label: {
@@ -289,6 +299,7 @@ public struct UnlockScreen: View {
                                 .foregroundStyle(.primary)
                                 .multilineTextAlignment(.center)
                                 .padding(.top, 18)
+                                .accessibilityAddTraits(.isHeader)
                                 .accessibilityLabel(
                                     Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
                                 )
@@ -560,6 +571,7 @@ public struct UnlockScreen: View {
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.primary)
                             .padding(.top, 16)
+                            .accessibilityAddTraits(.isHeader)
                             .accessibilityLabel(
                                 Text("Vault Locked: \(viewModel.account.email)", bundle: .module)
                             )
@@ -577,6 +589,14 @@ public struct UnlockScreen: View {
                                     guard isWindowActive else { return }
                                     startBiometricEvaluation(automatic: false)
                                 }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(Text("Unlock with Touch ID", bundle: .module))
+                                .accessibilityAddTraits(.isButton)
+                                .accessibilityAction {
+                                    guard isWindowActive else { return }
+                                    startBiometricEvaluation(automatic: false)
+                                }
+                                .accessibilityHidden(!isWindowActive)
                         }
 
                         // 280x40 shared slot: status line rises/fades immediately while password box springs in after 0.06s (§7.2)
@@ -601,6 +621,10 @@ public struct UnlockScreen: View {
                                     }
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityHint(Text("Type your master password or click to enter it", bundle: .module))
+                                    .accessibilityAction {
+                                        revealMacPasswordField(initialCharacter: nil)
+                                    }
+                                    .accessibilityHidden(!isWindowActive)
                             }
 
                             if viewModel.showPasswordInput {
@@ -775,7 +799,7 @@ public struct UnlockScreen: View {
                             .controlSize(.mini)
                             .tint(onAccent)
                     } else {
-                        Image(systemName: "arrow.right")
+                        Image(systemName: "arrow.forward")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(viewModel.password.isEmpty ? Color.secondary : onAccent)
                     }

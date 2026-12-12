@@ -33,6 +33,27 @@ struct OpenVaultIOSApp: App {
     }
 }
 
+private enum IOSLocalized {
+    static func text(_ value: String.LocalizationValue, locale: Locale) -> String {
+        var resource = LocalizedStringResource(value, bundle: .main)
+        resource.locale = locale
+        return String(localized: resource)
+    }
+
+    static func undoBannerMessage(_ kind: UndoActionKind, locale: Locale) -> String {
+        switch kind {
+        case .archived(_, let name):
+            return text("Archived \"\(name)\"", locale: locale)
+        case .unarchived(_, let name):
+            return text("Unarchived \"\(name)\"", locale: locale)
+        case .trashed(_, let name):
+            return text("Moved \"\(name)\" to Trash", locale: locale)
+        case .restored(_, let name):
+            return text("Restored \"\(name)\"", locale: locale)
+        }
+    }
+}
+
 // MARK: - iPadOS External Keyboard Shortcuts & Menu Bar Commands
 
 @MainActor
@@ -281,6 +302,7 @@ private struct IOSLaunchLoadingView: View {
             OpenVaultAppIconTile(size: 72)
             ProgressView()
                 .controlSize(.regular)
+                .accessibilityLabel("Loading OpenVault")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
@@ -297,6 +319,7 @@ private struct IOSBootstrapErrorView: View {
 
             Text("Unable to Open Vault")
                 .font(VaultTokens.Typography.title)
+                .accessibilityAddTraits(.isHeader)
 
             Text(message)
                 .font(VaultTokens.Typography.body)
@@ -304,7 +327,7 @@ private struct IOSBootstrapErrorView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
 
-            ProminentActionButton(title: "Retry", systemImage: "arrow.clockwise", fullWidth: false) {
+            ProminentActionButton("Retry", systemImage: "arrow.clockwise", fullWidth: false) {
                 onRetry()
             }
         }
@@ -570,6 +593,7 @@ private struct IOSUnlockedWorkspace: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.locale) private var locale
     // Per-window navigation, filter, search, and selection models so side-by-side
     // iPad windows stay completely independent while sharing session & VaultCore.
     @State private var vaultListModel: VaultListViewModel
@@ -1006,7 +1030,7 @@ private struct IOSUnlockedWorkspace: View {
                         platformBridge.copyPlaintext(username)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_username")
                         commandCopyHapticTrigger &+= 1
-                        showCommandToast(String(localized: "Copied username"))
+                        showCommandToast(IOSLocalized.text("Copied username", locale: locale))
                     }
                 }
             },
@@ -1022,7 +1046,7 @@ private struct IOSUnlockedWorkspace: View {
                         platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_password")
                         commandCopyHapticTrigger &+= 1
-                        showCommandToast(String(localized: "Copied password"))
+                        showCommandToast(IOSLocalized.text("Copied password", locale: locale))
                     }
                 }
             },
@@ -1034,7 +1058,7 @@ private struct IOSUnlockedWorkspace: View {
                         platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_totp")
                         commandCopyHapticTrigger &+= 1
-                        showCommandToast(String(localized: "Copied verification code"))
+                        showCommandToast(IOSLocalized.text("Copied verification code", locale: locale))
                     }
                 }
             },
@@ -1178,10 +1202,13 @@ private struct IOSVaultTab: View {
     let onActivity: () -> Void
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.locale) private var locale
 
     @Namespace private var pinnedZoomNamespace
+    @State private var availableWidth: CGFloat = 0
     @State private var navigationPath: [IOSVaultRoute] = []
     @State private var hasExplicitSelection: Bool = false
     @State private var editPresentation: IOSEditPresentation?
@@ -1203,8 +1230,16 @@ private struct IOSVaultTab: View {
         "\(account.id)|\(sessionModel.vaultChangeRevision)"
     }
 
+    private var usesPadSplitLayout: Bool {
+        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
+        let meetsWidth = availableWidth == 0
+            ? !dynamicTypeSize.isAccessibilitySize
+            : availableWidth >= minSplitWidth
+        return horizontalSizeClass == .regular && meetsWidth
+    }
+
     private var showPinnedOverview: Bool {
-        horizontalSizeClass == .compact
+        !usesPadSplitLayout
             && vaultListModel.typeFilter == nil
             && !vaultListModel.favoritesOnly
             && !vaultListModel.codesOnly
@@ -1215,10 +1250,14 @@ private struct IOSVaultTab: View {
 
     var body: some View {
         Group {
-            if horizontalSizeClass == .regular {
+            if usesPadSplitLayout {
                 NavigationSplitView {
                     vaultListContent(isSplitView: true)
-                        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 360)
+                        .navigationSplitViewColumnWidth(
+                            min: dynamicTypeSize.isAccessibilitySize ? 340 : 270,
+                            ideal: dynamicTypeSize.isAccessibilitySize ? 380 : 310,
+                            max: dynamicTypeSize.isAccessibilitySize ? 440 : 360
+                        )
                         .navigationDestination(for: IOSVaultRoute.self) { route in
                             routeDestination(route, popOnMutate: false)
                         }
@@ -1277,17 +1316,22 @@ private struct IOSVaultTab: View {
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            availableWidth = newWidth
+        }
         .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .vaultHaptic(.selection, trigger: chipHapticTrigger)
         .task(id: reloadKey) {
-            vaultListModel.sortPinnedFirst = (horizontalSizeClass == .regular)
+            vaultListModel.sortPinnedFirst = usesPadSplitLayout
             await reloadVaultAndCounts()
         }
-        .onChange(of: horizontalSizeClass) { oldSize, newSize in
-            vaultListModel.sortPinnedFirst = (newSize == .regular)
+        .onChange(of: usesPadSplitLayout) { wasSplit, isSplit in
+            vaultListModel.sortPinnedFirst = isSplit
 
-            if oldSize == .compact, newSize == .regular {
+            if !wasSplit, isSplit {
                 // Promote active compact navigation target into the split-view selection/filter.
                 if let topRoute = navigationPath.last {
                     switch topRoute {
@@ -1301,7 +1345,7 @@ private struct IOSVaultTab: View {
                     }
                     navigationPath.removeAll()
                 }
-            } else if oldSize == .regular, newSize == .compact {
+            } else if wasSplit, !isSplit {
                 // Preserve an explicitly opened item when collapsing from Split View into compact width.
                 if let pendingScope = pendingCompactHiddenRoute.wrappedValue {
                     navigationPath = [.hidden(pendingScope)]
@@ -1314,7 +1358,7 @@ private struct IOSVaultTab: View {
             }
         }
         .onChange(of: pendingCompactHiddenRoute.wrappedValue) { _, newScope in
-            guard let scope = newScope, horizontalSizeClass == .compact else { return }
+            guard let scope = newScope, !usesPadSplitLayout else { return }
             navigationPath = [.hidden(scope)]
             pendingCompactHiddenRoute.wrappedValue = nil
         }
@@ -1338,7 +1382,7 @@ private struct IOSVaultTab: View {
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             } else if let banner = vaultListModel.undoBanner {
                 VaultToastBanner(
-                    message: banner.message,
+                    message: IOSLocalized.undoBannerMessage(banner.kind, locale: locale),
                     undoTitle: "Undo",
                     onUndo: {
                         Task {
@@ -1355,7 +1399,10 @@ private struct IOSVaultTab: View {
                 .padding(.bottom, VaultTokens.Spacing.md)
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
                 .task(id: banner.id) {
-                    try? await Task.sleep(for: VaultMotion.undoToastDuration)
+                    let duration: Duration = VaultAccessibility.isVoiceOverRunning
+                        ? .seconds(12)
+                        : VaultMotion.undoToastDuration
+                    try? await Task.sleep(for: duration)
                     guard !Task.isCancelled else { return }
                     if vaultListModel.undoBanner?.id == banner.id {
                         vaultListModel.dismissUndoBanner()
@@ -1699,6 +1746,7 @@ private struct IOSVaultTab: View {
                                     }
                                 }
                                 .tint(.primary)
+                                .accessibilityAddTraits(vaultListModel.folderFilter == folder.id ? .isSelected : [])
                             } else {
                                 NavigationLink(value: IOSVaultRoute.folder(folder.id)) {
                                     HStack {
@@ -1747,6 +1795,7 @@ private struct IOSVaultTab: View {
                                     Image(systemName: "checkmark")
                                         .font(.footnote.weight(.semibold))
                                         .foregroundStyle(Color.accentColor)
+                                        .accessibilityHidden(true)
                                 }
                                 Text("\(vaultListModel.unfiledCount)")
                                     .font(VaultTokens.Typography.footnote)
@@ -1754,6 +1803,7 @@ private struct IOSVaultTab: View {
                             }
                         }
                         .tint(.primary)
+                        .accessibilityAddTraits(vaultListModel.unfiledOnly ? .isSelected : [])
                     }
                 } header: {
                     HStack {
@@ -1970,6 +2020,7 @@ private struct IOSVaultTab: View {
                 )
             }
             .tint(.primary)
+            .accessibilityAddTraits(vaultListModel.selectedCipherID == summary.id ? .isSelected : [])
             .listRowBackground(
                 vaultListModel.selectedCipherID == summary.id
                     ? Color.accentColor.opacity(0.14)
@@ -2019,7 +2070,7 @@ private struct IOSVaultTab: View {
             // Empty folders delete immediately without confirmation (§5.7, §9.2)
             Task {
                 try? await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
-                showResultToast("Deleted folder \"\(folder.name)\"")
+                showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
             }
         } else {
             deletingFolder = folder
@@ -2036,7 +2087,7 @@ private struct IOSVaultTab: View {
                 platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "list.swipe")
                 copyHapticTrigger &+= 1
-                showResultToast("Copied password")
+                showResultToast(IOSLocalized.text("Copied password", locale: locale))
             }
         }
     }
@@ -2102,6 +2153,7 @@ private struct IOSSearchTab: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.locale) private var locale
     @State private var searchPath: [String] = []
     @State private var editPresentation: IOSEditPresentation?
     @State private var chipHapticTrigger: Int = 0
@@ -2133,7 +2185,7 @@ private struct IOSSearchTab: View {
             .overlay(alignment: .bottom) {
                 if let banner = vaultListModel.undoBanner {
                     VaultToastBanner(
-                        message: banner.message,
+                        message: IOSLocalized.undoBannerMessage(banner.kind, locale: locale),
                         undoTitle: "Undo",
                         onUndo: {
                             Task {
@@ -2150,7 +2202,10 @@ private struct IOSSearchTab: View {
                     .padding(.bottom, VaultTokens.Spacing.md)
                     .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
                     .task(id: banner.id) {
-                        try? await Task.sleep(for: VaultMotion.undoToastDuration)
+                        let duration: Duration = VaultAccessibility.isVoiceOverRunning
+                            ? .seconds(12)
+                            : VaultMotion.undoToastDuration
+                        try? await Task.sleep(for: duration)
                         guard !Task.isCancelled else { return }
                         if vaultListModel.undoBanner?.id == banner.id {
                             vaultListModel.dismissUndoBanner()
@@ -2367,7 +2422,7 @@ private struct IOSSearchTab: View {
                 platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: summary.id, context: "search.swipe")
                 copyHapticTrigger &+= 1
-                showSearchToast(String(localized: "Copied password"))
+                showSearchToast(IOSLocalized.text("Copied password", locale: locale))
             }
         }
     }
@@ -2565,6 +2620,7 @@ private struct IOSHiddenItemsView: View {
     let onMutated: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
     @State private var viewModel: VaultListViewModel
     @State private var archivedViewModel: VaultListViewModel
     @State private var pendingDeleteCipher: CipherSummary?
@@ -2694,7 +2750,7 @@ private struct IOSHiddenItemsView: View {
                         Task {
                             try? await archiveTargetModel.trashCipher(accountID: accountID, cipherID: cipherID)
                             if let targetName {
-                                showToast("Moved \"\(targetName)\" to Trash")
+                                showToast(IOSLocalized.text("Moved \"\(targetName)\" to Trash", locale: locale))
                             }
                             await reloadHiddenLists()
                             onMutated()
@@ -2707,7 +2763,7 @@ private struct IOSHiddenItemsView: View {
                             if !isTrashedItem {
                                 try? await archiveTargetModel.unarchiveCipher(accountID: accountID, cipherID: cipherID)
                                 if let targetName {
-                                    showToast("Unarchived \"\(targetName)\"")
+                                    showToast(IOSLocalized.text("Unarchived \"\(targetName)\"", locale: locale))
                                 }
                                 await reloadHiddenLists()
                                 onMutated()
@@ -2765,7 +2821,7 @@ private struct IOSHiddenItemsView: View {
                 detailDismissSignal &+= 1
                 Task {
                     try? await viewModel.permanentlyDeleteCipher(accountID: accountID, cipherID: target.id)
-                    showToast("Deleted permanently")
+                    showToast(IOSLocalized.text("Deleted permanently", locale: locale))
                     await reloadHiddenLists()
                     onMutated()
                 }
@@ -2780,7 +2836,7 @@ private struct IOSHiddenItemsView: View {
             Button("Empty Trash", role: .destructive) {
                 Task {
                     _ = try? await viewModel.emptyTrash(accountID: accountID)
-                    showToast("Trash emptied")
+                    showToast(IOSLocalized.text("Trash emptied", locale: locale))
                     await reloadHiddenLists()
                     onMutated()
                 }
@@ -2831,7 +2887,7 @@ private struct IOSHiddenItemsView: View {
                         showToast(restoreMessage(for: summary))
                     } else {
                         try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                        showToast("Unarchived \"\(summary.name)\"")
+                        showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                     }
                     await reloadHiddenLists()
                     onMutated()
@@ -2857,7 +2913,7 @@ private struct IOSHiddenItemsView: View {
                     trashHapticTrigger &+= 1
                     Task {
                         try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
-                        showToast("Moved \"\(summary.name)\" to Trash")
+                        showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
                         await reloadHiddenLists()
                         onMutated()
                     }
@@ -2874,7 +2930,7 @@ private struct IOSHiddenItemsView: View {
                         showToast(restoreMessage(for: summary))
                     } else {
                         try? await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
-                        showToast("Unarchived \"\(summary.name)\"")
+                        showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                     }
                     await reloadHiddenLists()
                     onMutated()
@@ -2898,7 +2954,7 @@ private struct IOSHiddenItemsView: View {
                     trashHapticTrigger &+= 1
                     Task {
                         try? await model.trashCipher(accountID: accountID, cipherID: summary.id)
-                        showToast("Moved \"\(summary.name)\" to Trash")
+                        showToast(IOSLocalized.text("Moved \"\(summary.name)\" to Trash", locale: locale))
                         await reloadHiddenLists()
                         onMutated()
                     }
@@ -2911,23 +2967,23 @@ private struct IOSHiddenItemsView: View {
 
     private func trashedSubtitle(for summary: CipherSummary) -> String {
         let effectiveDate = summary.deletedDate ?? summary.revisionDate
-        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day())
+        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(locale))
         if let folderID = summary.folderID,
            let folderName = folders.first(where: { $0.id == folderID })?.name {
-            return "Deleted \(dateText) · Was in \(folderName)"
+            return IOSLocalized.text("Deleted \(dateText) · Was in \(folderName)", locale: locale)
         }
-        return "Deleted \(dateText)"
+        return IOSLocalized.text("Deleted \(dateText)", locale: locale)
     }
 
     private func restoreMessage(for summary: CipherSummary?) -> String {
         if let folderID = summary?.folderID,
            let folderName = folders.first(where: { $0.id == folderID })?.name {
-            return "Restored to \"\(folderName)\""
+            return IOSLocalized.text("Restored to \"\(folderName)\"", locale: locale)
         }
         if let name = summary?.name, !name.isEmpty {
-            return "Restored \"\(name)\""
+            return IOSLocalized.text("Restored \"\(name)\"", locale: locale)
         }
-        return "Restored item"
+        return IOSLocalized.text("Restored item", locale: locale)
     }
 
     private func reloadHiddenLists() async {
@@ -3203,6 +3259,7 @@ private struct IOSTypeFilterStrip: View {
             HStack(spacing: 5) {
                 Image(systemName: systemImage)
                     .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
                 // Constant semibold weight avoids width shifts on selection (§9.6 #8)
                 Text(title)
                     .font(VaultTokens.Typography.footnote.weight(.semibold))
@@ -3223,5 +3280,6 @@ private struct IOSTypeFilterStrip: View {
             .foregroundStyle(isSelected ? selectedFg : Color.primary)
         }
         .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

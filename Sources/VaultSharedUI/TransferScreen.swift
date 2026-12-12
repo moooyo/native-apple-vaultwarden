@@ -165,6 +165,7 @@ public struct TransferScreen: View {
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
                 if let fileName = lastPickedFileName {
                     Text("Imported from \(fileName)", bundle: .module)
                         .font(VaultTokens.Typography.subheadline.weight(.semibold))
@@ -190,6 +191,7 @@ public struct TransferScreen: View {
             }
         }
         .padding(.vertical, VaultTokens.Spacing.xs)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Export Section
@@ -225,6 +227,7 @@ public struct TransferScreen: View {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(VaultTokens.Colors.weak)
+                        .accessibilityHidden(true)
                     Text(
                         "Warning: This format exports your vault in unencrypted plaintext. Anyone with access to the file can read your passwords.",
                         bundle: .module
@@ -233,6 +236,7 @@ public struct TransferScreen: View {
                     .foregroundStyle(VaultTokens.Colors.weak)
                 }
                 .padding(.vertical, VaultTokens.Spacing.xxs)
+                .accessibilityElement(children: .combine)
             }
 
             if viewModel.selectedExportFormat == .bitwardenEncryptedJSON {
@@ -297,6 +301,7 @@ public struct TransferScreen: View {
                     .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, VaultTokens.Spacing.xs)
+                .accessibilityElement(children: .combine)
             }
         } header: {
             Text("Export Vault", bundle: .module)
