@@ -30,6 +30,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         activeTask?.cancel()
     }
 
+    #if canImport(AppKit)
+    override func loadView() {
+        let preferred = NSSize(width: 420, height: 480)
+        self.preferredContentSize = preferred
+        self.view = NSView(frame: NSRect(origin: .zero, size: preferred))
+    }
+    #endif
+
     // MARK: - Password AutoFill (Direct)
 
     override func provideCredentialWithoutUserInteraction(

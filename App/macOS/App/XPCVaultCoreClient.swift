@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Foundation
 import os
 import VaultCoreAPI
@@ -37,6 +38,11 @@ protocol OpenVaultClientCallbackXPCProtocol {
     func requestSSHApproval(
         _ requestData: Data,
         reply: @escaping @Sendable (Data) -> Void
+    )
+
+    func publishCredentialIdentities(
+        _ commandData: Data,
+        reply: @escaping @Sendable () -> Void
     )
 }
 
@@ -82,6 +88,150 @@ enum XPCSSHApprovalDecisionDTO: Codable, Sendable, Equatable {
     case denied
 }
 
+// MARK: - AutoFill Credential Identity XPC Wire DTOs (Exact Wire Parity with CoreService)
+
+struct XPCCredentialIdentityDTO: Codable, Sendable, Equatable, Hashable {
+    let recordIdentifier: String
+    let kind: CredentialRecordIdentifier.Kind
+    let serviceIdentifier: String
+    let user: String
+    let rpID: String?
+    let credentialID: Data?
+    let userHandle: Data?
+    let rank: Int
+}
+
+enum XPCCredentialIdentityCommandDTO: Codable, Sendable, Equatable {
+    case replaceAll([XPCCredentialIdentityDTO])
+    case applyIncremental(add: [XPCCredentialIdentityDTO], remove: [XPCCredentialIdentityDTO])
+    case removeAll
+}
+
+/// Host-app executor for `ASCredentialIdentityStore.shared`, running inside `OpenVault.app`
+/// (the containing app bundle that embeds `OpenVaultAutoFill.appex`).
+private final class MacHostCredentialIdentityStore: Sendable {
+    private let cached = OSAllocatedUnfairLock(initialState: Set<XPCCredentialIdentityDTO>())
+    private let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault",
+        category: "AutoFillStore"
+    )
+
+    func execute(_ command: XPCCredentialIdentityCommandDTO) async {
+        let store = ASCredentialIdentityStore.shared
+
+        switch command {
+        case .replaceAll(let identities):
+            cached.withLock { $0 = Set(identities) }
+            let state = await store.state()
+            guard state.isEnabled else {
+                logger.notice("AutoFill store disabled; deferred replaceAll (\(identities.count, privacy: .public) identities).")
+                return
+            }
+            let entries = identities.compactMap(Self.makeASIdentity)
+            do {
+                try await store.replaceCredentialIdentities(entries)
+                logger.notice("Published \(entries.count, privacy: .public) credential identities to macOS AutoFill store.")
+            } catch {
+                logger.error("Failed to publish AutoFill identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            }
+
+        case .applyIncremental(let add, let remove):
+            let snapshot = cached.withLock { state -> [XPCCredentialIdentityDTO] in
+                state.subtract(remove)
+                state.formUnion(add)
+                return Array(state)
+            }
+            let state = await store.state()
+            guard state.isEnabled else {
+                logger.notice("AutoFill store disabled; deferred incremental update.")
+                return
+            }
+            do {
+                if state.supportsIncrementalUpdates {
+                    let toRemove = remove.compactMap(Self.makeASIdentity)
+                    if !toRemove.isEmpty {
+                        try await store.removeCredentialIdentities(toRemove)
+                    }
+                    let toAdd = add.compactMap(Self.makeASIdentity)
+                    if !toAdd.isEmpty {
+                        try await store.saveCredentialIdentities(toAdd)
+                    }
+                    logger.notice("Updated macOS AutoFill store incrementally (+\(toAdd.count, privacy: .public), -\(toRemove.count, privacy: .public)).")
+                } else {
+                    let entries = snapshot.compactMap(Self.makeASIdentity)
+                    try await store.replaceCredentialIdentities(entries)
+                    logger.notice("Replaced \(entries.count, privacy: .public) macOS AutoFill identities.")
+                }
+            } catch {
+                logger.error("Failed to update AutoFill identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            }
+
+        case .removeAll:
+            cached.withLock { $0.removeAll(keepingCapacity: false) }
+            let state = await store.state()
+            guard state.isEnabled else { return }
+            do {
+                try await store.removeAllCredentialIdentities()
+                logger.notice("Cleared all macOS AutoFill credential identities.")
+            } catch {
+                logger.error("Failed to clear AutoFill identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            }
+        }
+    }
+
+    private static func makeASIdentity(_ identity: XPCCredentialIdentityDTO) -> (any ASCredentialIdentity)? {
+        switch identity.kind {
+        case .password:
+            let serviceType: ASCredentialServiceIdentifier.IdentifierType =
+                identity.serviceIdentifier.contains("://") ? .URL : .domain
+            let serviceID = ASCredentialServiceIdentifier(
+                identifier: identity.serviceIdentifier,
+                type: serviceType
+            )
+            let passwordIdentity = ASPasswordCredentialIdentity(
+                serviceIdentifier: serviceID,
+                user: identity.user,
+                recordIdentifier: identity.recordIdentifier
+            )
+            passwordIdentity.rank = identity.rank
+            return passwordIdentity
+
+        case .oneTimeCode:
+            let serviceType: ASCredentialServiceIdentifier.IdentifierType =
+                identity.serviceIdentifier.contains("://") ? .URL : .domain
+            let serviceID = ASCredentialServiceIdentifier(
+                identifier: identity.serviceIdentifier,
+                type: serviceType
+            )
+            let otpIdentity = ASOneTimeCodeCredentialIdentity(
+                serviceIdentifier: serviceID,
+                label: identity.user,
+                recordIdentifier: identity.recordIdentifier
+            )
+            otpIdentity.rank = identity.rank
+            return otpIdentity
+
+        case .passkey:
+            guard let rpID = identity.rpID,
+                  !rpID.isEmpty,
+                  let credentialID = identity.credentialID,
+                  !credentialID.isEmpty,
+                  let userHandle = identity.userHandle else {
+                return nil
+            }
+            let passkeyIdentity = ASPasskeyCredentialIdentity(
+                relyingPartyIdentifier: rpID,
+                userName: identity.user,
+                credentialID: credentialID,
+                userHandle: userHandle,
+                recordIdentifier: identity.recordIdentifier
+            )
+            passkeyIdentity.rank = identity.rank
+            return passkeyIdentity
+        }
+    }
+}
+
 // MARK: - XPC Vault Core Client
 
 /// Host-app XPC client implementing `VaultCoreServicing` over the embedded
@@ -124,10 +274,22 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             }
             client.handleIncomingSSHApproval(requestData, reply: reply)
         }
+
+        func publishCredentialIdentities(
+            _ commandData: Data,
+            reply: @escaping @Sendable () -> Void
+        ) {
+            guard let client else {
+                reply()
+                return
+            }
+            client.handleIncomingCredentialIdentityPublish(commandData, reply: reply)
+        }
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let callbackObject = CallbackExportedObject()
+    private let hostCredentialStore = MacHostCredentialIdentityStore()
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault",
         category: "XPCVaultCoreClient"
@@ -951,6 +1113,35 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         Task { @MainActor in
             let decision = await handler(request)
             sendDecision(decision)
+        }
+    }
+
+    private func handleIncomingCredentialIdentityPublish(
+        _ commandData: Data,
+        reply: @escaping @Sendable () -> Void
+    ) {
+        let replyOnce = OSAllocatedUnfairLock(initialState: false)
+        let finish: @Sendable () -> Void = {
+            let shouldReply = replyOnce.withLock { alreadyReplied -> Bool in
+                if alreadyReplied { return false }
+                alreadyReplied = true
+                return true
+            }
+            if shouldReply {
+                reply()
+            }
+        }
+
+        guard let command = try? XPCWireCodec.decode(XPCCredentialIdentityCommandDTO.self, from: commandData) else {
+            logger.error("Dropped undecodable AutoFill identity command from OpenVaultCore.xpc")
+            finish()
+            return
+        }
+
+        let store = hostCredentialStore
+        Task {
+            await store.execute(command)
+            finish()
         }
     }
 

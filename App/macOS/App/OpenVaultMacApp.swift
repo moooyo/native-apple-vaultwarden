@@ -1,4 +1,5 @@
 import AppKit
+import AuthenticationServices
 import Observation
 import SwiftUI
 import VaultCoreAPI
@@ -1832,6 +1833,8 @@ private struct MacSettingsSceneView: View {
     @Bindable var appState: MacAppState
     @State private var showSignOutConfirmation = false
     @State private var copiedSocketPath = false
+    @State private var isAutoFillEnabledInSystem: Bool?
+    @State private var isRefreshingAutoFillIndex = false
 
     var body: some View {
         Group {
@@ -2138,17 +2141,50 @@ private struct MacSettingsSceneView: View {
         Form {
             Section {
                 LabeledContent("Passwords & Passkeys AutoFill") {
-                    Text(appState.platformBridge.supportsSystemAutoFill ? LocalizedStringKey("Enabled") : LocalizedStringKey("Local Build"))
-                        .foregroundStyle(.secondary)
+                    if !appState.platformBridge.supportsSystemAutoFill {
+                        Text("Local Build")
+                            .foregroundStyle(.secondary)
+                    } else if isAutoFillEnabledInSystem == true {
+                        Text("Enabled")
+                            .foregroundStyle(VaultTokens.Colors.strong)
+                    } else if isAutoFillEnabledInSystem == false {
+                        Text("Disabled in System Settings")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Checking…")
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
-                Button("Open System Settings…") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension"),
-                       NSWorkspace.shared.open(url) {
-                        return
+                HStack(spacing: 10) {
+                    Button("Open System Settings…") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension"),
+                           NSWorkspace.shared.open(url) {
+                            return
+                        }
+                        if let fallback = URL(string: "x-apple.systempreferences:") {
+                            NSWorkspace.shared.open(fallback)
+                        }
                     }
-                    if let fallback = URL(string: "x-apple.systempreferences:") {
-                        NSWorkspace.shared.open(fallback)
+
+                    if appState.platformBridge.supportsSystemAutoFill,
+                       case .unlocked(let account) = appState.sessionModel.phase {
+                        Button {
+                            Task {
+                                isRefreshingAutoFillIndex = true
+                                defer { isRefreshingAutoFillIndex = false }
+                                _ = try? await appState.syncModel.sync(accountID: account.id, forceFullSync: true)
+                                await refreshAutoFillStoreState(autoRepublishIfNewlyEnabled: false)
+                            }
+                        } label: {
+                            if isRefreshingAutoFillIndex {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("Refresh AutoFill Index")
+                            }
+                        }
+                        .disabled(isRefreshingAutoFillIndex || appState.syncModel.isSyncing)
                     }
                 }
             } footer: {
@@ -2156,6 +2192,30 @@ private struct MacSettingsSceneView: View {
             }
         }
         .formStyle(.grouped)
+        .task {
+            await refreshAutoFillStoreState(autoRepublishIfNewlyEnabled: false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task {
+                await refreshAutoFillStoreState(autoRepublishIfNewlyEnabled: true)
+            }
+        }
+    }
+
+    private func refreshAutoFillStoreState(autoRepublishIfNewlyEnabled: Bool) async {
+        guard appState.platformBridge.supportsSystemAutoFill else {
+            isAutoFillEnabledInSystem = false
+            return
+        }
+        let previouslyEnabled = isAutoFillEnabledInSystem
+        let state = await ASCredentialIdentityStore.shared.state()
+        isAutoFillEnabledInSystem = state.isEnabled
+        if autoRepublishIfNewlyEnabled,
+           previouslyEnabled == false,
+           state.isEnabled,
+           case .unlocked(let account) = appState.sessionModel.phase {
+            _ = try? await appState.syncModel.sync(accountID: account.id, forceFullSync: true)
+        }
     }
 
     private func clipboardLabel(_ lifetime: ClipboardLifetime) -> LocalizedStringKey {

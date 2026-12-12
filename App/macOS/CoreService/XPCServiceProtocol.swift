@@ -1,5 +1,7 @@
 import Foundation
 import SSHAgentCore
+import VaultProtocol
+import VaultSync
 
 // MARK: - NSXPCInterface Protocols
 
@@ -57,6 +59,14 @@ protocol OpenVaultClientCallbackXPCProtocol {
     func requestSSHApproval(
         _ requestData: Data,
         reply: @escaping @Sendable (Data) -> Void
+    )
+
+    /// Forwards a JSON-encoded `XPCCredentialIdentityCommandDTO` from `OpenVaultCore.xpc`
+    /// to the containing `OpenVault.app` process so `ASCredentialIdentityStore.shared` runs
+    /// inside the app bundle that embeds `OpenVaultAutoFill.appex`.
+    func publishCredentialIdentities(
+        _ commandData: Data,
+        reply: @escaping @Sendable () -> Void
     )
 }
 
@@ -147,4 +157,37 @@ enum XPCSSHApprovalDecisionDTO: Codable, Sendable, Equatable {
             return .denied
         }
     }
+}
+
+// MARK: - AutoFill Credential Identity XPC Wire DTOs
+
+/// Codable wire representation of `PublishedCredentialIdentity` forwarded from `OpenVaultCore.xpc`
+/// to `OpenVault.app` so `ASCredentialIdentityStore.shared` executes inside the containing app.
+struct XPCCredentialIdentityDTO: Codable, Sendable, Equatable, Hashable {
+    let recordIdentifier: String
+    let kind: CredentialRecordIdentifier.Kind
+    let serviceIdentifier: String
+    let user: String
+    let rpID: String?
+    let credentialID: Data?
+    let userHandle: Data?
+    let rank: Int
+
+    init(_ identity: PublishedCredentialIdentity) {
+        self.recordIdentifier = identity.recordIdentifier
+        self.kind = identity.kind
+        self.serviceIdentifier = identity.serviceIdentifier
+        self.user = identity.user
+        self.rpID = identity.rpID
+        self.credentialID = identity.credentialID
+        self.userHandle = identity.userHandle
+        self.rank = identity.rank
+    }
+}
+
+/// Codable command forwarded over `OpenVaultClientCallbackXPCProtocol.publishCredentialIdentities`.
+enum XPCCredentialIdentityCommandDTO: Codable, Sendable, Equatable {
+    case replaceAll([XPCCredentialIdentityDTO])
+    case applyIncremental(add: [XPCCredentialIdentityDTO], remove: [XPCCredentialIdentityDTO])
+    case removeAll
 }

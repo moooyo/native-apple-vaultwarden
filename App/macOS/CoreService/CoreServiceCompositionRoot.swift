@@ -58,6 +58,34 @@ final class XPCClientHandle: @unchecked Sendable {
             finishOnce(decisionData)
         }
     }
+
+    func publishCredentialIdentities(
+        _ commandData: Data,
+        completion: @escaping @Sendable () -> Void
+    ) {
+        let completed = OSAllocatedUnfairLock(initialState: false)
+        let finishOnce: @Sendable () -> Void = {
+            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
+                if alreadyCompleted { return false }
+                alreadyCompleted = true
+                return true
+            }
+            if shouldInvoke {
+                completion()
+            }
+        }
+
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in
+            finishOnce()
+        }) as? OpenVaultClientCallbackXPCProtocol else {
+            finishOnce()
+            return
+        }
+
+        proxy.publishCredentialIdentities(commandData) {
+            finishOnce()
+        }
+    }
 }
 
 /// Lock-protected registry of currently connected UI clients, used for zero-polling
@@ -182,6 +210,51 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
     }
 }
 
+// MARK: - XPC Credential Identity Publisher
+
+/// Relays AutoFill credential identity publishing from `OpenVaultCore.xpc` to the connected
+/// `OpenVault.app` host process so `ASCredentialIdentityStore.shared` runs inside the containing
+/// app bundle that embeds `OpenVaultAutoFill.appex`.
+final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendable {
+    private let clientRegistry: XPCClientRegistry
+
+    init(clientRegistry: XPCClientRegistry) {
+        self.clientRegistry = clientRegistry
+    }
+
+    func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
+        await send(.replaceAll(identities.map(XPCCredentialIdentityDTO.init)))
+    }
+
+    func applyIncremental(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async {
+        guard !add.isEmpty || !remove.isEmpty else { return }
+        await send(.applyIncremental(
+            add: add.map(XPCCredentialIdentityDTO.init),
+            remove: remove.map(XPCCredentialIdentityDTO.init)
+        ))
+    }
+
+    func removeAll() async {
+        await send(.removeAll)
+    }
+
+    private func send(_ command: XPCCredentialIdentityCommandDTO) async {
+        guard let client = clientRegistry.activeClient(),
+              let payload = try? XPCWireCodec.encode(command) else {
+            return
+        }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            client.publishCredentialIdentities(payload) {
+                continuation.resume()
+            }
+        }
+    }
+}
+
 // MARK: - Core Service Composition Root
 
 /// The sole `#if OPENVAULT_SIGNED_PROFILE` composition root inside `OpenVaultCore.xpc`.
@@ -227,7 +300,7 @@ actor CoreServiceCompositionRoot {
 
     /// Reports whether `openvault.sqlite` already exists on disk in the XPC data directory.
     nonisolated func hasExistingDatabase() -> Bool {
-        guard let profile = try? Self.makeProfileDependencies() else {
+        guard let profile = try? Self.makeProfileDependencies(clientRegistry: clientRegistry) else {
             return false
         }
         let databaseURL = profile.dataDirectory.appendingPathComponent(
@@ -333,7 +406,7 @@ actor CoreServiceCompositionRoot {
         clientRegistry: XPCClientRegistry,
         suppliedPassphrase: Data?
     ) async throws -> VaultContainer {
-        let profile = try makeProfileDependencies()
+        let profile = try makeProfileDependencies(clientRegistry: clientRegistry)
         let databaseURL = profile.dataDirectory.appendingPathComponent(
             "openvault.sqlite",
             isDirectory: false
@@ -392,7 +465,9 @@ actor CoreServiceCompositionRoot {
         )
     }
 
-    private static func makeProfileDependencies() throws -> ProfileDependencies {
+    private static func makeProfileDependencies(
+        clientRegistry: XPCClientRegistry
+    ) throws -> ProfileDependencies {
         let compatSocketPath = resolveRealUserHomeDirectory()
             .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
             .path
@@ -439,7 +514,7 @@ actor CoreServiceCompositionRoot {
             keychain: keychain,
             databaseKeyProvider: databaseKeyProvider,
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
-            identityPublisher: ASCredentialIdentityPublisher(),
+            identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
             passkeyHandoff: passkeyHandoff,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath

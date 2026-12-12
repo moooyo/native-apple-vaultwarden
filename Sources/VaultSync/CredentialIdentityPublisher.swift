@@ -73,6 +73,10 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
     private let cachedIdentities = OSAllocatedUnfairLock(
         initialState: Set<PublishedCredentialIdentity>()
     )
+    private let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault",
+        category: "ASCredentialIdentityPublisher"
+    )
 
     public init() {}
 
@@ -83,10 +87,18 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
 
         let store = ASCredentialIdentityStore.shared
         let state = await store.state()
-        guard state.isEnabled else { return }
+        guard state.isEnabled else {
+            logger.notice("Skipping AutoFill replaceAll (\(identities.count, privacy: .public) identities): credential store is disabled.")
+            return
+        }
 
         let converted = identities.compactMap(Self.makeASIdentity)
-        try? await store.replaceCredentialIdentities(converted)
+        do {
+            try await store.replaceCredentialIdentities(converted)
+            logger.notice("Published \(converted.count, privacy: .public) credential identities to ASCredentialIdentityStore.")
+        } catch {
+            logger.error("Failed to replace AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+        }
     }
 
     public func applyIncremental(
@@ -103,20 +115,29 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
 
         let store = ASCredentialIdentityStore.shared
         let state = await store.state()
-        guard state.isEnabled else { return }
+        guard state.isEnabled else {
+            logger.notice("Skipping AutoFill incremental update: credential store is disabled.")
+            return
+        }
 
-        if state.supportsIncrementalUpdates {
-            let toRemove = remove.compactMap(Self.makeASIdentity)
-            if !toRemove.isEmpty {
-                try? await store.removeCredentialIdentities(toRemove)
+        do {
+            if state.supportsIncrementalUpdates {
+                let toRemove = remove.compactMap(Self.makeASIdentity)
+                if !toRemove.isEmpty {
+                    try await store.removeCredentialIdentities(toRemove)
+                }
+                let toAdd = add.compactMap(Self.makeASIdentity)
+                if !toAdd.isEmpty {
+                    try await store.saveCredentialIdentities(toAdd)
+                }
+                logger.notice("Applied incremental AutoFill update (+\(toAdd.count, privacy: .public), -\(toRemove.count, privacy: .public)).")
+            } else {
+                let converted = snapshotAfterUpdate.compactMap(Self.makeASIdentity)
+                try await store.replaceCredentialIdentities(converted)
+                logger.notice("Replaced \(converted.count, privacy: .public) AutoFill identities (incremental unsupported).")
             }
-            let toAdd = add.compactMap(Self.makeASIdentity)
-            if !toAdd.isEmpty {
-                try? await store.saveCredentialIdentities(toAdd)
-            }
-        } else {
-            let converted = snapshotAfterUpdate.compactMap(Self.makeASIdentity)
-            try? await store.replaceCredentialIdentities(converted)
+        } catch {
+            logger.error("Failed to update AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
         }
     }
 
@@ -129,7 +150,12 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
         let state = await store.state()
         guard state.isEnabled else { return }
 
-        try? await store.removeAllCredentialIdentities()
+        do {
+            try await store.removeAllCredentialIdentities()
+            logger.notice("Cleared all AutoFill credential identities from ASCredentialIdentityStore.")
+        } catch {
+            logger.error("Failed to clear AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+        }
     }
 
     private static func makeASIdentity(_ identity: PublishedCredentialIdentity) -> (any ASCredentialIdentity)? {
