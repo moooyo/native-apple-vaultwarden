@@ -627,7 +627,8 @@ extension VaultContainer {
         )
     }
 
-    public func lock(accountID: String) async {
+    @discardableResult
+    public func lock(accountID: String) async -> LockResult {
         stopRealtimePush(accountID: accountID)
         await keyring.lock(accountID: accountID)
         invalidateSummaryCache(accountID: accountID)
@@ -644,9 +645,11 @@ extension VaultContainer {
             try? await autoFillLease.revokeIfMatching(accountID: accountID)
         }
         emit(.locked(accountID: accountID))
+        return await buildLockResult()
     }
 
-    public func lockAll() async {
+    @discardableResult
+    public func lockAll() async -> LockResult {
         stopAllRealtimePush()
         let unlockedIDs = await keyring.unlockedAccountIDs()
         await keyring.lockAll()
@@ -668,6 +671,20 @@ extension VaultContainer {
         for accountID in unlockedIDs {
             emit(.locked(accountID: accountID))
         }
+        return await buildLockResult()
+    }
+
+    private func buildLockResult() async -> LockResult {
+        let currentAccounts = (try? await accounts()) ?? []
+        let activeID = currentAccounts.first(where: \.isActive)?.id ?? currentAccounts.first?.id
+        let anyUnlocked = currentAccounts.contains(where: \.isUnlocked)
+        let persistedSSH = (try? await corePolicyPreferences().sshAgentEnabled) ?? sshAgentEnabled
+        return LockResult(
+            accounts: currentAccounts,
+            activeAccountID: activeID,
+            anyAccountRemainsUnlocked: anyUnlocked,
+            sshAgentShouldStayListening: persistedSSH
+        )
     }
 
     public func signOut(accountID: String) async throws {

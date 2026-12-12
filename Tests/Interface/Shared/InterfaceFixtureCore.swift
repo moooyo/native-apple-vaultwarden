@@ -487,12 +487,25 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             )
         }
         emit(.locked(accountID: accountID))
+        return LockResult(
+            accounts: accountList,
+            activeAccountID: currentActiveAccountID,
+            anyAccountRemainsUnlocked: accountList.contains(where: \.isUnlocked),
+            sshAgentShouldStayListening: corePolicy.sshAgentEnabled
+        )
     }
 
-    public func lockAll() async {
+    @discardableResult
+    public func lockAll() async -> LockResult {
         for a in accountList {
-            await lock(accountID: a.id)
+            _ = await lock(accountID: a.id)
         }
+        return LockResult(
+            accounts: accountList,
+            activeAccountID: currentActiveAccountID,
+            anyAccountRemainsUnlocked: false,
+            sshAgentShouldStayListening: corePolicy.sshAgentEnabled
+        )
     }
 
     public func signOut(accountID: String) async throws {

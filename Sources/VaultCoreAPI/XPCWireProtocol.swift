@@ -149,6 +149,7 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case cipherKeyUpgrade(CipherKeyUpgradeSummary)
     case generatorHistory([GeneratorHistoryItem])
     case corePolicy(CorePolicySnapshot)
+    case lockResult(LockResult)
     case sshAgentStatus(SSHAgentStatus)
     case event(VaultSessionEvent)
     case error(VaultCoreError)
@@ -227,11 +228,9 @@ public enum XPCRequestDispatcher {
                 try await service.disableBiometricUnlock(accountID: accountID)
                 return .void
             case .lock(let accountID):
-                await service.lock(accountID: accountID)
-                return .void
+                return .lockResult(await service.lock(accountID: accountID))
             case .lockAll:
-                await service.lockAll()
-                return .void
+                return .lockResult(await service.lockAll())
             case .signOut(let accountID):
                 try await service.signOut(accountID: accountID)
                 return .void

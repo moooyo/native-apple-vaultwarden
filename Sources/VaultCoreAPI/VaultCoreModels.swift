@@ -88,10 +88,33 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case signedIn(AccountInfo)
     case unlocked(accountID: String)
     case locked(accountID: String)
+    case coreConnectionInterrupted
     case signedOut(accountID: String)
     case activeAccountChanged(accountID: String?)
     case syncCompleted(accountID: String, outcome: SyncOutcome)
     case vaultChanged(accountID: String)
+}
+
+/// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`
+/// so UI coordinators never need to issue follow-up `accounts()` RPCs that would immediately
+/// respawn a newly terminated macOS `OpenVaultCore.xpc` process.
+public struct LockResult: Codable, Sendable, Equatable {
+    public let accounts: [AccountInfo]
+    public let activeAccountID: String?
+    public let anyAccountRemainsUnlocked: Bool
+    public let sshAgentShouldStayListening: Bool
+
+    public init(
+        accounts: [AccountInfo] = [],
+        activeAccountID: String? = nil,
+        anyAccountRemainsUnlocked: Bool = false,
+        sshAgentShouldStayListening: Bool = false
+    ) {
+        self.accounts = accounts
+        self.activeAccountID = activeAccountID
+        self.anyAccountRemainsUnlocked = anyAccountRemainsUnlocked
+        self.sshAgentShouldStayListening = sshAgentShouldStayListening
+    }
 }
 
 /// Summary-first snapshot of an unlocked account's vault metadata.

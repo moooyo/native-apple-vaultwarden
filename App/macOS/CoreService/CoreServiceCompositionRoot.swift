@@ -106,6 +106,10 @@ final class XPCClientRegistry: Sendable {
         }
     }
 
+    var clientCount: Int {
+        clients.withLock { $0.count }
+    }
+
     func activeClient() -> XPCClientHandle? {
         clients.withLock { list in
             list.last
@@ -242,15 +246,37 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
     }
 
     private func send(_ command: XPCCredentialIdentityCommandDTO) async {
-        guard let client = clientRegistry.activeClient(),
+        guard !Task.isCancelled,
+              let client = clientRegistry.activeClient(),
               let payload = try? XPCWireCodec.encode(command) else {
             return
         }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            client.publishCredentialIdentities(payload) {
-                continuation.resume()
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumeOnce: @Sendable () -> Void = {
+                    let shouldResume = finished.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldResume {
+                        continuation.resume()
+                    }
+                }
+
+                // Bound callback wait to 10 seconds so a stalled UI process can never deadlock SyncEngine.
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(10)) {
+                    resumeOnce()
+                }
+
+                client.publishCredentialIdentities(payload) {
+                    resumeOnce()
+                }
             }
+        } onCancel: {
+            // Note: continuation will be released via timeout or reply; mark finished to avoid double resume.
         }
     }
 }
@@ -366,6 +392,10 @@ actor CoreServiceCompositionRoot {
         shuttingDownFlag.withLock { $0 = true }
     }
 
+    nonisolated var activeClientCount: Int {
+        clientRegistry.clientCount
+    }
+
     nonisolated var activeClientPID: pid_t? {
         clientRegistry.activeClient()?.processIdentifier
     }
@@ -434,6 +464,7 @@ actor CoreServiceCompositionRoot {
             activeContainer = initialized
             bootstrapTask = nil
             await startEventForwarding(from: initialized)
+            await initialized.restoreSSHAgentListenerIfPersisted()
             logger.notice("OpenVaultCore container initialized.")
             return initialized
         } catch {
@@ -483,8 +514,8 @@ actor CoreServiceCompositionRoot {
     }
 
     private static func teardownContainer(_ container: VaultContainer) async {
-        _ = try? await container.setSSHAgentEnabled(false, useBitwardenCompatPath: false)
-        await container.lockAll()
+        await container.stopSSHAgentForTeardown()
+        _ = await container.lockAll()
         try? await container.suspendForBackground()
     }
 

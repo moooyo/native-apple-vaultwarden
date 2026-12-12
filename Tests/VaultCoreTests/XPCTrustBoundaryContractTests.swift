@@ -1,0 +1,449 @@
+#if os(macOS)
+import Darwin
+import Foundation
+import LocalAuthentication
+import os
+import Testing
+import VaultCore
+import VaultCoreAPI
+import VaultCrypto
+import VaultKeyring
+import VaultProtocol
+import VaultSecurityBridge
+import VaultStorage
+
+// MARK: - In-Process Anonymous NSXPCListener Test Harness
+
+private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVaultCoreXPCProtocol, @unchecked Sendable {
+    let listener: NSXPCListener
+    private let service: any VaultCoreServicing
+    private let activeBiometricTasks = OSAllocatedUnfairLock<[UUID: Task<Void, Never>]>(initialState: [:])
+    private let biometricUnlockHook: (@Sendable (UUID) async -> Void)?
+
+    init(
+        service: any VaultCoreServicing,
+        biometricUnlockHook: (@Sendable (UUID) async -> Void)? = nil
+    ) {
+        self.listener = NSXPCListener.anonymous()
+        self.service = service
+        self.biometricUnlockHook = biometricUnlockHook
+        super.init()
+        self.listener.delegate = self
+        self.listener.resume()
+    }
+
+    deinit {
+        listener.invalidate()
+    }
+
+    func makeConnection() -> NSXPCConnection {
+        let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
+        connection.remoteObjectInterface = NSXPCInterface(with: OpenVaultCoreXPCProtocol.self)
+        connection.resume()
+        return connection
+    }
+
+    func listener(
+        _ listener: NSXPCListener,
+        shouldAcceptNewConnection newConnection: NSXPCConnection
+    ) -> Bool {
+        newConnection.exportedInterface = NSXPCInterface(with: OpenVaultCoreXPCProtocol.self)
+        newConnection.exportedObject = self
+        newConnection.resume()
+        return true
+    }
+
+    func invoke(
+        _ requestData: Data,
+        fileHandle: FileHandle?,
+        reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        guard requestData.count <= XPCTransportLimits.maximumRequestBytes else {
+            try? fileHandle?.close()
+            let err = try? XPCWireCodec.encode(
+                XPCResponseEnvelope.error(.invalidInput("XPC request exceeds the \(XPCTransportLimits.maximumRequestBytes)-byte limit."))
+            )
+            reply(err, nil)
+            return
+        }
+
+        let decoded: XPCRequestEnvelope
+        do {
+            decoded = try XPCWireCodec.decode(XPCRequestEnvelope.self, from: requestData)
+        } catch {
+            try? fileHandle?.close()
+            reply(nil, error.localizedDescription)
+            return
+        }
+
+        var effectiveRequest = decoded
+        if let fileHandle {
+            defer { try? fileHandle.close() }
+            if case .importVault(let accountID, let inlineData, let format, let password, let folderID) = decoded,
+               inlineData.isEmpty {
+                try? fileHandle.seek(toOffset: 0)
+                let streamed = (try? fileHandle.readToEnd()) ?? Data()
+                effectiveRequest = .importVault(
+                    accountID: accountID,
+                    data: streamed,
+                    format: format,
+                    password: password,
+                    destinationFolderID: folderID
+                )
+            }
+        }
+
+        let bioID: UUID?
+        if case .unlockWithBiometrics(_, _, _, let reqID) = effectiveRequest {
+            bioID = reqID
+        } else {
+            bioID = nil
+        }
+
+        let task = Task { [service, activeBiometricTasks, biometricUnlockHook] in
+            defer {
+                if let bioID {
+                    activeBiometricTasks.withLock { _ = $0.removeValue(forKey: bioID) }
+                }
+            }
+            if let bioID, let biometricUnlockHook {
+                await biometricUnlockHook(bioID)
+                if Task.isCancelled {
+                    let canceled = try? XPCWireCodec.encode(XPCResponseEnvelope.error(.biometricCanceled))
+                    reply(canceled, nil)
+                    return
+                }
+            }
+            let response = await XPCRequestDispatcher.dispatch(effectiveRequest, using: service)
+            let encoded = try? XPCWireCodec.encode(response)
+            reply(encoded, nil)
+        }
+
+        if let bioID {
+            activeBiometricTasks.withLock { $0[bioID] = task }
+        }
+    }
+
+    func ping(_ reply: @escaping @Sendable (Bool) -> Void) {
+        reply(true)
+    }
+
+    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void) {
+        reply(true)
+    }
+
+    func bootstrapWithDatabasePassphrase(_ passphrase: Data, reply: @escaping @Sendable (String?) -> Void) {
+        _ = passphrase
+        reply(nil)
+    }
+
+    func cancelBiometricAuth(_ requestID: String) {
+        guard let uuid = UUID(uuidString: requestID) else { return }
+        let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }
+        task?.cancel()
+    }
+
+    func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
+        reply()
+    }
+}
+
+private final class SendableConnBox: @unchecked Sendable {
+    let connection: NSXPCConnection
+    init(_ connection: NSXPCConnection) { self.connection = connection }
+}
+
+private func sendRawXPC(
+    on box: SendableConnBox,
+    requestData: Data,
+    fileHandle: FileHandle? = nil
+) async throws -> Data {
+    try await withCheckedThrowingContinuation { continuation in
+        let proxy = box.connection.remoteObjectProxyWithErrorHandler { error in
+            continuation.resume(throwing: error)
+        } as! OpenVaultCoreXPCProtocol
+        proxy.invoke(requestData, fileHandle: fileHandle) { data, errorMessage in
+            if let errorMessage {
+                continuation.resume(throwing: VaultCoreError.storage(errorMessage))
+            } else if let data {
+                continuation.resume(returning: data)
+            } else {
+                continuation.resume(throwing: VaultCoreError.storage("Empty XPC reply"))
+            }
+        }
+    }
+}
+
+// MARK: - L4 XPC Trust Boundary Contract Suites
+
+@Suite("L4 XPC Trust Boundary Contracts (NSXPCListener.anonymous)")
+struct XPCTrustBoundaryContractTests {
+    @Test("XPCDataPlaneRedaction: cipherDetail, cipherEditDraft, and importVault never transmit secrets over XPC")
+    func dataPlaneRedactionOverRealXPC() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "xpc-redact@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        let created = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Sensitive Corp Login",
+                notes: "TOP-SECRET-RECOVERY-NOTE-991",
+                reprompt: 1,
+                login: PlaintextLogin(
+                    username: "alice@corp.test",
+                    password: "ULTRA-SECRET-PASSWORD-882",
+                    totp: "JBSWY3DPEHPK3PXP",
+                    passkeys: [
+                        PlaintextPasskey(
+                            credentialID: "cred-xpc-1",
+                            keyValue: "PKCS8-PRIVATE-KEY-MATERIAL-773",
+                            rpID: "corp.test",
+                            userName: "alice@corp.test"
+                        )
+                    ]
+                ),
+                fields: [
+                    PlaintextField(type: .hidden, name: "Token", value: "HIDDEN-FIELD-SECRET-664"),
+                    PlaintextField(type: .text, name: "Region", value: "us-east-1"),
+                ]
+            )
+        )
+
+        // Simulate org viewPassword == false.
+        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
+        let restrictedRow = CipherRow(
+            id: storedRow.id,
+            accountID: storedRow.accountID,
+            type: storedRow.type,
+            folderID: storedRow.folderID,
+            organizationID: storedRow.organizationID,
+            favorite: storedRow.favorite,
+            reprompt: 1,
+            edit: true,
+            viewPassword: false,
+            revisionDate: storedRow.revisionDate,
+            creationDate: storedRow.creationDate,
+            deletedDate: storedRow.deletedDate,
+            archivedDate: storedRow.archivedDate,
+            encName: storedRow.encName,
+            encNotes: storedRow.encNotes,
+            encBlob: storedRow.encBlob,
+            encCipherKey: storedRow.encCipherKey
+        )
+        try await harness.database.upsertCiphers([restrictedRow])
+
+        let host = AnonymousXPCHost(service: harness.container)
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        let forbiddenSecrets = [
+            "TOP-SECRET-RECOVERY-NOTE-991",
+            "ULTRA-SECRET-PASSWORD-882",
+            "JBSWY3DPEHPK3PXP",
+            "PKCS8-PRIVATE-KEY-MATERIAL-773",
+            "HIDDEN-FIELD-SECRET-664",
+        ]
+
+        // 1. cipherDetail over real XPC must not contain any secret substring.
+        let detailBytes = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(XPCRequestEnvelope.cipherDetail(accountID: info.id, cipherID: created.id))
+        )
+        let detailWire = String(decoding: detailBytes, as: UTF8.self)
+        for secret in forbiddenSecrets {
+            #expect(!detailWire.contains(secret))
+        }
+
+        // 2. cipherEditDraft rejects missing reprompt password, and with valid password still redacts restricted secrets.
+        let missingRepromptBytes = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.cipherEditDraft(accountID: info.id, cipherID: created.id, repromptPassword: nil)
+            )
+        )
+        let missingRepromptResp = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: missingRepromptBytes)
+        if case .error(.invalidInput) = missingRepromptResp {} else {
+            Issue.record("Expected reprompt rejection, got \(missingRepromptResp)")
+        }
+
+        let editBytes = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.cipherEditDraft(
+                    accountID: info.id,
+                    cipherID: created.id,
+                    repromptPassword: account.password
+                )
+            )
+        )
+        let editWire = String(decoding: editBytes, as: UTF8.self)
+        #expect(!editWire.contains("ULTRA-SECRET-PASSWORD-882"))
+        #expect(!editWire.contains("JBSWY3DPEHPK3PXP"))
+        #expect(!editWire.contains("PKCS8-PRIVATE-KEY-MATERIAL-773"))
+        #expect(!editWire.contains("HIDDEN-FIELD-SECRET-664"))
+
+        // 3. Streamed FileHandle importVault over real XPC returns TransferImportSummary with zero imported passwords.
+        let importJSON = """
+        {
+          "encrypted": false,
+          "folders": [],
+          "items": [
+            {
+              "type": 1,
+              "name": "Streamed Import Item",
+              "login": {
+                "username": "bob",
+                "password": "IMPORTED-SECRET-NEVER-ECHOED-555"
+              }
+            }
+          ]
+        }
+        """
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("xpc-import-\(UUID().uuidString).json")
+        try Data(importJSON.utf8).write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let importHandle = try FileHandle(forReadingFrom: tempURL)
+
+        let importBytes = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.importVault(
+                    accountID: info.id,
+                    data: Data(),
+                    format: .bitwardenJSON,
+                    password: nil,
+                    destinationFolderID: nil
+                )
+            ),
+            fileHandle: importHandle
+        )
+        let importWire = String(decoding: importBytes, as: UTF8.self)
+        #expect(!importWire.contains("IMPORTED-SECRET-NEVER-ECHOED-555"))
+        let importResp = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: importBytes)
+        guard case .importSummary(let summary) = importResp else {
+            Issue.record("Expected .importSummary, got \(importResp)")
+            return
+        }
+        #expect(summary.importedCipherCount == 1)
+    }
+
+    @Test("XPCEnvelopeAndLimits: rejects >4 MiB JSON requests before decoding")
+    func rejectsOversizedXPCRequest() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let host = AnonymousXPCHost(service: harness.container)
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        let oversized = Data(repeating: 0x41, count: XPCTransportLimits.maximumRequestBytes + 1)
+        let replyData = try await sendRawXPC(on: conn, requestData: oversized)
+        let response = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
+        if case .error(.invalidInput(let message)) = response {
+            #expect(message.contains("limit"))
+        } else {
+            Issue.record("Expected oversized request rejection, got \(response)")
+        }
+    }
+
+    @Test("XPCBiometricOptionA: cancelBiometricAuth cancels in-flight biometric unlock task over XPC")
+    func cancelBiometricAuthOverRealXPC() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let startedFlag = OSAllocatedUnfairLock(initialState: false)
+        let host = AnonymousXPCHost(service: harness.container) { _ in
+            startedFlag.withLock { $0 = true }
+            try? await Task.sleep(for: .seconds(10))
+        }
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        let requestID = UUID()
+        let reqData = try XPCWireCodec.encode(
+            XPCRequestEnvelope.unlockWithBiometrics(
+                accountID: "acct-1",
+                reason: "Unlock",
+                externalizedContext: nil,
+                authRequestID: requestID
+            )
+        )
+
+        let unlockTask = Task<XPCResponseEnvelope, Error> {
+            let reply = try await sendRawXPC(on: conn, requestData: reqData)
+            return try XPCWireCodec.decode(XPCResponseEnvelope.self, from: reply)
+        }
+
+        // Wait until the XPC server registers and enters the biometric unlock task.
+        for _ in 0..<50 {
+            if startedFlag.withLock({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(startedFlag.withLock { $0 } == true)
+
+        let proxy = conn.connection.remoteObjectProxy as! OpenVaultCoreXPCProtocol
+        proxy.cancelBiometricAuth(requestID.uuidString)
+
+        let response = try await unlockTask.value
+        #expect(response == .error(.biometricCanceled))
+    }
+
+    @Test("XPCLockLifecycle: lockAll returns LockResult and preserves SSH preference across clean cold-start")
+    func lockResultAndCleanSSHListenerRestore() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "ssh-lifecycle@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        // Enable SSH agent -> persists sshAgentEnabled = true in SQLCipher app_preference.
+        let status = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+        #expect(status.isEnabled == true)
+        #expect(status.isRunning == true)
+
+        // lockAll returns LockResult with sshAgentShouldStayListening == true and zero unlocked accounts.
+        let lockResult = await harness.container.lockAll()
+        #expect(lockResult.anyAccountRemainsUnlocked == false)
+        #expect(lockResult.sshAgentShouldStayListening == true)
+        #expect(lockResult.accounts.count == 1)
+        #expect(lockResult.accounts[0].isUnlocked == false)
+
+        // Teardown stops the live socket WITHOUT clearing the persisted preference.
+        await harness.container.stopSSHAgentForTeardown()
+        let afterTeardown = await harness.container.sshAgentStatus()
+        #expect(afterTeardown.isRunning == false)
+
+        // Clean cold-start restores SSH socket listening while keeping VaultKeyring completely locked/empty.
+        await harness.container.restoreSSHAgentListenerIfPersisted()
+        let restored = await harness.container.sshAgentStatus()
+        #expect(restored.isEnabled == true)
+        #expect(restored.isRunning == true)
+        #expect(await harness.keyring.isUnlocked(accountID: info.id) == false)
+
+        // Clean up socket before harness deletes temp directory.
+        await harness.container.stopSSHAgentForTeardown()
+    }
+}
+#endif

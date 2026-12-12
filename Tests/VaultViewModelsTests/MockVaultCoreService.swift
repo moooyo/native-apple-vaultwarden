@@ -238,8 +238,11 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     // MARK: - VaultCoreServicing: Events & Accounts
 
+    var accountsCallCount = 0
+
     func accounts() async throws -> [AccountInfo] {
-        storedAccounts
+        accountsCallCount += 1
+        return storedAccounts
     }
 
     func activeAccount() async throws -> AccountInfo? {
@@ -378,16 +381,30 @@ actor MockVaultCoreService: VaultCoreServicing {
         }
     }
 
-    func lock(accountID: String) async {
+    @discardableResult
+    func lock(accountID: String) async -> LockResult {
         setAccountUnlocked(accountID, isUnlocked: false)
         emit(.locked(accountID: accountID))
+        return LockResult(
+            accounts: storedAccounts,
+            activeAccountID: activeAccountID,
+            anyAccountRemainsUnlocked: storedAccounts.contains(where: \.isUnlocked),
+            sshAgentShouldStayListening: storedCorePolicy.sshAgentEnabled
+        )
     }
 
-    func lockAll() async {
+    @discardableResult
+    func lockAll() async -> LockResult {
         for account in storedAccounts {
             setAccountUnlocked(account.id, isUnlocked: false)
             emit(.locked(accountID: account.id))
         }
+        return LockResult(
+            accounts: storedAccounts,
+            activeAccountID: activeAccountID,
+            anyAccountRemainsUnlocked: false,
+            sshAgentShouldStayListening: storedCorePolicy.sshAgentEnabled
+        )
     }
 
     func signOut(accountID: String) async throws {

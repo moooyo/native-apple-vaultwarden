@@ -106,9 +106,42 @@ struct AppSessionViewModelTests {
         #expect(vm.phase.isUnlocked)
 
         let gen2 = vm.contentGeneration
+        let accountsBeforeLockAll = await mock.accountsCallCount
         await vm.lockAll()
         #expect(vm.accounts.allSatisfy { !$0.isUnlocked })
         #expect(vm.contentGeneration != gen2)
+        // Atomic LockResult eliminates post-lock accounts() RPCs that would respawn macOS XPC.
+        #expect(await mock.accountsCallCount == accountsBeforeLockAll)
+        vm.stop()
+    }
+
+    @Test("Background account lock preserves active account UI, while coreConnectionInterrupted locks active UI")
+    func backgroundAccountLockDoesNotClobberActiveSession() async throws {
+        let mock = MockVaultCoreService()
+        let acct1 = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: true)
+        let acct2 = MockFixtures.account(id: "acct-2", email: "b@example.com", isActive: false, isUnlocked: true)
+        await mock.setAccounts([acct1, acct2], activeID: "acct-1")
+
+        let vm = AppSessionViewModel(core: mock)
+        await vm.start()
+        #expect(vm.phase == .unlocked(acct1))
+
+        let genBefore = vm.contentGeneration
+        let accountsCallsBefore = await mock.accountsCallCount
+        await mock.emit(.locked(accountID: "acct-2"))
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Locking non-active account must not wipe active account UI or respawn XPC via accounts().
+        #expect(vm.contentGeneration == genBefore)
+        #expect(vm.phase.isUnlocked)
+        #expect(vm.accounts.first(where: { $0.id == "acct-2" })?.isUnlocked == false)
+        #expect(await mock.accountsCallCount == accountsCallsBefore)
+
+        // Explicit XPC interruption must rotate generation and transition to locked.
+        await mock.emit(.coreConnectionInterrupted)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(vm.contentGeneration != genBefore)
+        #expect(!vm.phase.isUnlocked)
         vm.stop()
     }
 }

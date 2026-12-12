@@ -763,6 +763,30 @@ extension VaultContainer {
         return await sshAgentStatus()
     }
 
+    /// Stops the live SSH socket server during XPC process teardown WITHOUT clearing the
+    /// persisted `app_preference.sshAgentEnabled` flag, so a clean post-lock PID can resume
+    /// locked-vault SSH listening with an empty `VaultKeyring`.
+    public func stopSSHAgentForTeardown() async {
+        if let server = sshAgentServer {
+            await server.stop()
+            sshAgentServer = nil
+        }
+        sshAgentEnabled = false
+    }
+
+    /// Restores Unix-socket SSH listening on a freshly cold-started process if the user
+    /// previously enabled the SSH agent, keeping `VaultKeyring` completely empty/locked.
+    public func restoreSSHAgentListenerIfPersisted() async {
+        guard let policy = try? await corePolicyPreferences(),
+              policy.sshAgentEnabled else {
+            return
+        }
+        _ = try? await setSSHAgentEnabled(
+            true,
+            useBitwardenCompatPath: policy.sshAgentUseCompatPath
+        )
+    }
+
     /// Indexes ONLY public key strings and item names (never private keys) for active eligible
     /// SSH key ciphers into `ssh_agent_public_identity`.
     func refreshSSHPublicIdentitiesBestEffort(accountID: String) async {

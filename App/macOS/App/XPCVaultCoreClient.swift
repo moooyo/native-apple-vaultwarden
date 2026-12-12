@@ -150,6 +150,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     private struct State: Sendable {
         var connectionBox: SendableXPCConnectionBox?
         var bootstrappedConnectionID: UUID?
+        var connectionEpoch: UInt64 = 0
         var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
         var sshApprovalHandler: SSHApprovalHandler?
     }
@@ -361,19 +362,30 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         _ = try await send(.disableBiometricUnlock(accountID: accountID))
     }
 
-    func lock(accountID: String) async {
-        _ = try? await send(.lock(accountID: accountID))
-        // Only terminate OpenVaultCore.xpc when no other signed-in account remains unlocked;
-        // shutting down the process while another account is unlocked would lock all accounts.
-        let remainingAccounts = try? await accounts()
-        if remainingAccounts?.contains(where: \.isUnlocked) != true {
-            await shutdownAndInvalidateForLock()
+    @discardableResult
+    func lock(accountID: String) async -> LockResult {
+        let result: LockResult
+        if case .lockResult(let value) = try? await send(.lock(accountID: accountID)) {
+            result = value
+        } else {
+            result = LockResult()
         }
+        if !result.anyAccountRemainsUnlocked {
+            await shutdownAndInvalidateForLock(restoreSSHListener: result.sshAgentShouldStayListening)
+        }
+        return result
     }
 
-    func lockAll() async {
-        _ = try? await send(.lockAll)
-        await shutdownAndInvalidateForLock()
+    @discardableResult
+    func lockAll() async -> LockResult {
+        let result: LockResult
+        if case .lockResult(let value) = try? await send(.lockAll) {
+            result = value
+        } else {
+            result = LockResult()
+        }
+        await shutdownAndInvalidateForLock(restoreSSHListener: result.sshAgentShouldStayListening)
+        return result
     }
 
     func signOut(accountID: String) async throws {
@@ -876,10 +888,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 }
                 self.logger.notice("XPC connection to OpenVaultCore was interrupted")
                 if wasActive {
-                    // A respawned XPC service starts locked; force the UI out of `.unlocked`
-                    // so stale decrypted state is never left on screen.
+                    // A respawned XPC service starts locked; emit explicit interruption event
+                    // so the UI transitions cleanly without conflating with single-account lock.
                     for continuation in continuations {
-                        continuation.yield(.locked(accountID: ""))
+                        continuation.yield(.coreConnectionInterrupted)
                     }
                 }
             }
@@ -914,13 +926,37 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             )
         }
 
-        let connectionBox = ensureConnection()
-        try await ensureBootstrapped(on: connectionBox)
-        let responseData = try await performInvoke(
-            on: connectionBox,
-            requestData: requestData,
-            fileHandle: fileHandle
-        )
+        let allowDyingPIDRetry = Self.isIdempotentForReconnectRetry(envelope)
+        let responseData: Data
+        do {
+            let connectionBox = ensureConnection()
+            try await ensureBootstrapped(on: connectionBox)
+            responseData = try await performInvoke(
+                on: connectionBox,
+                requestData: requestData,
+                fileHandle: fileHandle
+            )
+        } catch let firstError where allowDyingPIDRetry && fileHandle == nil {
+            // If an idempotent RPC landed while a previous XPC PID was finishing `shutdownForLock`,
+            // invalidate the stale connection, back off 40ms, and retry once on a fresh launchd PID.
+            let staleBox = state.withLock { s -> SendableXPCConnectionBox? in
+                let box = s.connectionBox
+                s.connectionBox = nil
+                s.bootstrappedConnectionID = nil
+                s.connectionEpoch &+= 1
+                return box
+            }
+            staleBox?.connection.invalidate()
+            try? await Task.sleep(for: .milliseconds(40))
+            guard !Task.isCancelled else { throw firstError }
+            let freshBox = ensureConnection()
+            try await ensureBootstrapped(on: freshBox)
+            responseData = try await performInvoke(
+                on: freshBox,
+                requestData: requestData,
+                fileHandle: nil
+            )
+        }
 
         let decoded: XPCResponseEnvelope
         do {
@@ -1054,15 +1090,38 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
+    private static func isIdempotentForReconnectRetry(_ envelope: XPCRequestEnvelope) -> Bool {
+        switch envelope {
+        case .accounts,
+             .activeAccount,
+             .vaultSnapshot,
+             .searchSummaries,
+             .cipherDetail,
+             .totpCode,
+             .activeTOTPCodes,
+             .pendingOutbox,
+             .listSends,
+             .healthReport,
+             .generatorHistory,
+             .corePolicyPreferences,
+             .sshAgentStatus:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Requests a clean memory-reclaiming shutdown of `OpenVaultCore.xpc` and invalidates
     /// the local `NSXPCConnection` so the OS immediately reclaims all XPC virtual memory pages.
-    /// The next RPC seamlessly spins up a fresh locked XPC service instance.
-    private func shutdownAndInvalidateForLock() async {
-        let connectionBox = state.withLock { s -> SendableXPCConnectionBox? in
+    /// When `restoreSSHListener` is `true`, schedules a clean cold-start ping so a fresh
+    /// zero-key PID resumes SSH Unix-socket listening with an empty `VaultKeyring`.
+    private func shutdownAndInvalidateForLock(restoreSSHListener: Bool = false) async {
+        let (connectionBox, nextEpoch) = state.withLock { s -> (SendableXPCConnectionBox?, UInt64) in
             let current = s.connectionBox
             s.connectionBox = nil
             s.bootstrappedConnectionID = nil
-            return current
+            s.connectionEpoch &+= 1
+            return (current, s.connectionEpoch)
         }
 
         guard let connectionBox else { return }
@@ -1096,7 +1155,18 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             }
         }
 
+        // Invalidating immediately triggers `CoreServiceDelegate`'s invalidationHandler -> `_exit(0)`.
         connectionBox.connection.invalidate()
+
+        if restoreSSHListener {
+            Task.detached(priority: .utility) { [weak self] in
+                try? await Task.sleep(for: .milliseconds(60))
+                guard let self else { return }
+                let stillSameEpoch = self.state.withLock { $0.connectionEpoch == nextEpoch }
+                guard stillSameEpoch else { return }
+                _ = await self.sshAgentStatus()
+            }
+        }
     }
 
     // MARK: - Incoming Push Callbacks

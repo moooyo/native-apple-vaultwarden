@@ -104,21 +104,36 @@ public final class AppSessionViewModel {
         }
     }
 
-    /// Locks the currently active account and rotates `contentGeneration`.
+    /// Locks the currently active account and applies the returned `LockResult` snapshot
+    /// directly without issuing follow-up `accounts()` RPCs (avoiding macOS XPC respawn).
     public func lock() async {
         guard let current = activeAccount else { return }
         lastError = nil
-        await core.lock(accountID: current.id)
-        rotateContentGeneration()
-        await refreshAccounts()
+        let result = await core.lock(accountID: current.id)
+        applyLockResult(result)
     }
 
-    /// Locks every signed-in account and rotates `contentGeneration`.
+    /// Locks every signed-in account and applies the returned `LockResult` snapshot directly.
     public func lockAll() async {
         lastError = nil
-        await core.lockAll()
-        rotateContentGeneration()
-        await refreshAccounts()
+        let result = await core.lockAll()
+        applyLockResult(result)
+    }
+
+    private func applyLockResult(_ result: LockResult) {
+        if !result.accounts.isEmpty {
+            let resolvedActive = result.activeAccountID.flatMap { id in
+                result.accounts.first(where: { $0.id == id })
+            } ?? result.accounts.first(where: \.isActive) ?? result.accounts.first
+            applyAccountState(accounts: result.accounts, activeAccount: resolvedActive)
+            // Ensure contentGeneration rotates even if already in `.locked`.
+            rotateContentGeneration()
+        } else {
+            rotateContentGeneration()
+            for account in accounts where account.isUnlocked {
+                updateUnlockedFlag(for: account.id, isUnlocked: false)
+            }
+        }
     }
 
     /// Signs out the specified account (or the currently active account when omitted)
@@ -151,11 +166,16 @@ public final class AppSessionViewModel {
             await refreshAccounts()
 
         case .locked(let accountID):
-            if activeAccount?.id == accountID || phase.isUnlocked {
+            if activeAccount?.id == accountID {
                 rotateContentGeneration()
             }
             updateUnlockedFlag(for: accountID, isUnlocked: false)
-            await refreshAccounts()
+
+        case .coreConnectionInterrupted:
+            rotateContentGeneration()
+            for account in accounts where account.isUnlocked {
+                updateUnlockedFlag(for: account.id, isUnlocked: false)
+            }
 
         case .signedOut(let accountID):
             rotateContentGeneration()

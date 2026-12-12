@@ -26,8 +26,10 @@ public protocol VaultSessionServicing: Sendable {
     func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo
     func enableBiometricUnlock(accountID: String) async throws
     func disableBiometricUnlock(accountID: String) async throws
-    func lock(accountID: String) async
-    func lockAll() async
+    @discardableResult
+    func lock(accountID: String) async -> LockResult
+    @discardableResult
+    func lockAll() async -> LockResult
     func signOut(accountID: String) async throws
 }
 

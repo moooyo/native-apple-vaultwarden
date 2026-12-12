@@ -193,12 +193,11 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
         compositionRoot.markShuttingDown()
-        let weakConnection = WeakXPCConnection(connection)
 
         Task { [compositionRoot] in
             await compositionRoot.shutdownForLock()
             reply()
-            Self.scheduleCleanExit(afterFlushing: weakConnection.value)
+            Self.scheduleFallbackExit()
         }
     }
 
@@ -350,28 +349,24 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         }
     }
 
-    private static func scheduleCleanExit(afterFlushing connection: NSXPCConnection?) {
-        let exited = OSAllocatedUnfairLock(initialState: false)
-        let exitOnce: @Sendable () -> Void = {
-            let shouldExit = exited.withLock { alreadyExited -> Bool in
-                if alreadyExited { return false }
-                alreadyExited = true
-                return true
-            }
-            if shouldExit {
-                Darwin.exit(0)
-            }
-        }
+    private static let exitedFlag = OSAllocatedUnfairLock(initialState: false)
 
-        connection?.scheduleSendBarrierBlock {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(25)) {
-                exitOnce()
-            }
+    static func exitProcessOnce() {
+        let shouldExit = exitedFlag.withLock { alreadyExited -> Bool in
+            if alreadyExited { return false }
+            alreadyExited = true
+            return true
         }
+        if shouldExit {
+            Darwin._exit(0)
+        }
+    }
 
-        // Safety fallback in case the connection invalidated before the send barrier fired.
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) {
-            exitOnce()
+    /// Safety fallback timer in case the client connection never invalidates after `shutdownForLock`.
+    /// Normal teardown exits immediately from `invalidationHandler` once all clients disconnect.
+    private static func scheduleFallbackExit() {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) {
+            exitProcessOnce()
         }
     }
 }
@@ -448,6 +443,9 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
         newConnection.invalidationHandler = { [logger] in
             root.unregisterClient(id: clientID)
             logger.notice("XPC client connection invalidated (id=\(clientID.uuidString, privacy: .public))")
+            if root.isShuttingDownNow && root.activeClientCount == 0 {
+                XPCServiceExportedObject.exitProcessOnce()
+            }
         }
 
         // Register synchronously before resuming so push events and SSH approvals observe
