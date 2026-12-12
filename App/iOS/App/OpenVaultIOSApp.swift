@@ -1505,7 +1505,7 @@ private struct IOSVaultTab: View {
             }
         }
         .alert(
-            deletingFolder.map { "Delete \"\($0.name)\"?" } ?? "Delete Folder?",
+            deletingFolder.map { Text("Delete \"\($0.name)\"?") } ?? Text("Delete Folder?"),
             isPresented: Binding(
                 get: { deletingFolder != nil },
                 set: { if !$0 { deletingFolder = nil } }
@@ -2573,7 +2573,7 @@ private struct IOSFolderDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(folder?.name ?? "Folder")
+        .navigationTitle(folder.map { Text(verbatim: $0.name) } ?? Text("Folder"))
         .navigationBarTitleDisplayMode(.large)
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
         .toolbar {

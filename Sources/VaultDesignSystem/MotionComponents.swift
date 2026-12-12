@@ -64,6 +64,7 @@ public struct OpenVaultLockBadgeIcon: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.layoutDirection) private var layoutDirection
 
     public let size: CGFloat
     public let isUnlocked: Bool
@@ -105,7 +106,10 @@ public struct OpenVaultLockBadgeIcon: View {
             OpenVaultAppIconTile(size: size)
                 .overlay(alignment: .bottomTrailing) {
                     lockBadge(diameter: badgeSize)
-                        .offset(x: badgeOffset, y: badgeOffset)
+                        .offset(
+                            x: layoutDirection == .rightToLeft ? -badgeOffset : badgeOffset,
+                            y: badgeOffset
+                        )
                 }
         }
         .phaseAnimator([1.0, 1.08, 1.0], trigger: unlockTrigger) { content, scale in
@@ -645,6 +649,7 @@ public struct FadingLongSecretText: View {
                     Rectangle().fill(Color.black)
                 }
             }
+            .environment(\.layoutDirection, .leftToRight)
             .background {
                 // Off-layout intrinsic width measurer bounded to `preview` so multi-KB secrets
                 // (e.g. RSA SSH private keys) never stall CoreText layout on the main thread.

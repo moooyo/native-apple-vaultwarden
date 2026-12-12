@@ -601,7 +601,7 @@ public struct UnlockScreen: View {
                         // 280x40 shared slot: status line rises/fades immediately while password box springs in after 0.06s (§7.2)
                         ZStack {
                             if !viewModel.showPasswordInput {
-                                Text(macStatusTitle)
+                                Text(macStatusTitle, bundle: .module)
                                     .font(.system(size: 15, weight: .medium))
                                     .foregroundStyle(.primary)
                                     .contentTransition(.opacity)
@@ -618,6 +618,8 @@ public struct UnlockScreen: View {
                                     .onTapGesture {
                                         revealMacPasswordField(initialCharacter: nil)
                                     }
+                                    .accessibilityLabel(Text("Use Master Password", bundle: .module))
+                                    .accessibilityValue(Text(macStatusTitle, bundle: .module))
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityHint(Text("Type your master password or click to enter it", bundle: .module))
                                     .accessibilityAction {

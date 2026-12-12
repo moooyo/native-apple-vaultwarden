@@ -1038,6 +1038,7 @@ private struct MacRootSceneView: View {
 private struct MacMainWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.layoutDirection) private var layoutDirection
     @Bindable var appState: MacAppState
     let account: AccountInfo
     var isFrostingForLock: Bool = false
@@ -1052,6 +1053,7 @@ private struct MacMainWorkspaceView: View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
         let isBlurred = (!hasEntered || isFrostingForLock) && !reduceMotion && !reduceTransparency
         let showFrostScrim = !hasEntered || isFrostingForLock
+        let sidebarEntryOffset: CGFloat = layoutDirection == .rightToLeft ? 18 : -18
         @Bindable var vaultListModel = appState.vaultListModel
 
         Group {
@@ -1059,7 +1061,7 @@ private struct MacMainWorkspaceView: View {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     MacSidebarColumnView(appState: appState, account: account)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
-                        .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
+                        .offset(x: (hasEntered || reduceMotion) ? 0 : sidebarEntryOffset)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
                             VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration),
@@ -1084,7 +1086,7 @@ private struct MacMainWorkspaceView: View {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     MacSidebarColumnView(appState: appState, account: account)
                         .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 310)
-                        .offset(x: (hasEntered || reduceMotion) ? 0 : -18)
+                        .offset(x: (hasEntered || reduceMotion) ? 0 : sidebarEntryOffset)
                         .opacity(hasEntered ? 1 : 0)
                         .animation(
                             VaultMotion.smooth(reduceMotion: reduceMotion, duration: VaultMotion.macColumnEnterDuration),
@@ -1259,7 +1261,7 @@ private struct MacMainWorkspaceView: View {
             }
         }
         .alert(
-            appState.deletingFolder.map { "Delete \"\($0.name)\"?" } ?? "Delete Folder?",
+            appState.deletingFolder.map { Text("Delete \"\($0.name)\"?") } ?? Text("Delete Folder?"),
             isPresented: Binding(
                 get: { appState.deletingFolder != nil },
                 set: { if !$0 { appState.deletingFolder = nil } }
@@ -2764,6 +2766,7 @@ private struct MacMenuBarPopoverView: View {
                             } else if let formattedLiveCode {
                                 Text(formattedLiveCode)
                                     .environment(\.layoutDirection, .leftToRight)
+                                    .privacySensitive()
                             } else {
                                 Text("Code")
                             }

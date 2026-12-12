@@ -432,6 +432,7 @@ public struct ColoredSecretText: View {
 /// Inline `"Copied"` receipt that automatically dismisses after 1.6 seconds.
 public struct InlineCopyBadge: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.locale) private var locale
 
     @Binding private var isPresented: Bool
@@ -467,7 +468,12 @@ public struct InlineCopyBadge: View {
                 .padding(.horizontal, VaultTokens.Spacing.sm)
                 .padding(.vertical, VaultTokens.Spacing.xxs)
                 .background(VaultTokens.Colors.subtleFill, in: Capsule())
-                .transition(VaultMotion.receiptTransition(reduceMotion: reduceMotion))
+                .transition(
+                    VaultMotion.receiptTransition(
+                        reduceMotion: reduceMotion,
+                        layoutDirection: layoutDirection
+                    )
+                )
                 .accessibilityElement(children: .combine)
             }
         }
@@ -495,6 +501,7 @@ public struct InlineCopyBadge: View {
 /// 3 pt countdown bar, and inline 1.6s copy receipt.
 public struct VerificationCodeField: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.locale) private var locale
     @State private var isCopied = false
     @State private var copyCount = 0
 
@@ -577,10 +584,22 @@ public struct VerificationCodeField: View {
         .vaultHaptic(.lightImpact, trigger: copyCount)
 
         if onCopy != nil {
+            let remainingText = String(
+                localized: "\(wholeSeconds) seconds remaining",
+                bundle: .module,
+                locale: locale
+            )
+            let combinedValue: String = isCopied
+                ? "\(String(localized: "Copied", bundle: .module, locale: locale)), \(formatted), \(remainingText)"
+                : "\(formatted), \(remainingText)"
+
             Button(action: triggerCopy) {
                 fieldContent
+                    .accessibilityHidden(true)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(Text("Verification code", bundle: .module))
+            .accessibilityValue(Text(verbatim: combinedValue))
             .accessibilityHint(Text("Copy", bundle: .module))
         } else {
             fieldContent

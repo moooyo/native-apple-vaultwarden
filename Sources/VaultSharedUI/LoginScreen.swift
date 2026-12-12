@@ -123,7 +123,7 @@ public struct LoginScreen: View {
             Button {
                 submitPasswordHint()
             } label: {
-                Text("Send", bundle: .module)
+                Text("Send Hint", bundle: .module)
             }
             .disabled(!isPasswordHintDraftValid)
 
@@ -619,6 +619,7 @@ public struct LoginScreen: View {
             .font(VaultTokens.Typography.monospacedCode)
             .multilineTextAlignment(.center)
             .textContentType(.oneTimeCode)
+            .environment(\.layoutDirection, .leftToRight)
             .focused($focusedField, equals: .twoFactorCode)
             .frame(width: 220)
             .onSubmit {
@@ -849,6 +850,7 @@ public struct LoginScreen: View {
                     .textFieldStyle(.roundedBorder)
                     .font(VaultTokens.Typography.monospacedCode)
                     .textContentType(.oneTimeCode)
+                    .environment(\.layoutDirection, .leftToRight)
                     .autocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.never)

@@ -151,12 +151,16 @@ public enum VaultMotion: Sendable {
 
     /// Transition for inline copy badges and receipts; slides in from the trailing edge normally
     /// and uses pure opacity under Reduce Motion.
-    public static func receiptTransition(reduceMotion: Bool) -> AnyTransition {
+    public static func receiptTransition(
+        reduceMotion: Bool,
+        layoutDirection: LayoutDirection = .leftToRight
+    ) -> AnyTransition {
         if reduceMotion {
             return .opacity
         }
+        let horizontalOffset: CGFloat = layoutDirection == .rightToLeft ? -8 : 8
         return .asymmetric(
-            insertion: .opacity.combined(with: .offset(x: 8)),
+            insertion: .opacity.combined(with: .offset(x: horizontalOffset)),
             removal: .opacity
         )
     }

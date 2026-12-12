@@ -846,6 +846,7 @@ private struct SendDetailContent: View {
                         LabeledContent {
                             if let maxAccess = send.maxAccessCount {
                                 Text("\(send.accessCount) / \(maxAccess)")
+                                    .environment(\.layoutDirection, .leftToRight)
                             } else {
                                 Text("\(send.accessCount)")
                             }

@@ -6307,6 +6307,22 @@
         }
       }
     },
+    "Send Hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send Hint"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送提示"
+          }
+        }
+      }
+    },
     "Send Type": {
       "localizations": {
         "en": {
