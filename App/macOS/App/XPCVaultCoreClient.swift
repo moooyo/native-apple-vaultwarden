@@ -907,7 +907,16 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         _ = try await send(.clearGeneratorHistory(accountID: accountID))
     }
 
-    // MARK: - SSH Agent & Lifecycle
+    // MARK: - AutoFill, SSH Agent & Lifecycle
+
+    func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        _ = try await send(
+            .setAutoFillIndependentBiometric(
+                enabled: enabled,
+                accountID: accountID
+            )
+        )
+    }
 
     func sshAgentStatus() async -> SSHAgentStatus {
         do {

@@ -532,10 +532,20 @@ final class IOSCompositionRoot {
                 directoryURL: handoffDirectory,
                 keychain: keychain
             )
+            let updatesDirectory = dataDirectory.appendingPathComponent("credential-updates", isDirectory: true)
+            let credentialUpdateQueue = AutoFillCredentialUpdateQueue(
+                directoryURL: updatesDirectory,
+                keychain: keychain
+            )
             let identityPublisher = ASCredentialIdentityPublisher()
+            let initialAutoFillMode: AutoFillAccessMode =
+                OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled()
+                ? .independentBiometric
+                : .activeAppSession
             let configuration = VaultContainerConfiguration(
                 runtimeProfile: Self.runtimeProfile,
-                deviceMetadata: Self.persistentDeviceMetadata()
+                deviceMetadata: Self.persistentDeviceMetadata(),
+                autoFillAccessMode: initialAutoFillMode
             )
 
             let builtContainer = VaultContainer(
@@ -544,6 +554,7 @@ final class IOSCompositionRoot {
                 keychain: keychain,
                 autoFillLease: autoFillLease,
                 passkeyHandoff: passkeyHandoff,
+                credentialUpdateQueue: credentialUpdateQueue,
                 localBiometricWrapper: nil,
                 identityPublisher: identityPublisher,
                 configuration: configuration

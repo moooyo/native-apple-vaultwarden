@@ -92,6 +92,9 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     // MARK: - Call Recording & Hooks
 
+    var autoFillIndependentBiometricCalls: [(enabled: Bool, accountID: String?)] = []
+    var autoFillIndependentBiometricError: Error?
+
     var signInRequests: [LoginRequest] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
@@ -754,6 +757,13 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     // MARK: - VaultCoreServicing: SSH Agent & Lifecycle
+
+    func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        if let autoFillIndependentBiometricError {
+            throw autoFillIndependentBiometricError
+        }
+        autoFillIndependentBiometricCalls.append((enabled, accountID))
+    }
 
     func sshAgentStatus() async -> SSHAgentStatus {
         sshStatus

@@ -517,6 +517,24 @@ struct TransferAuditSyncSettingsViewModelTests {
         let cleared = SettingsViewModel(core: mock, defaults: defaults)
         #expect(cleared.customIdentityURL == "")
         #expect(cleared.customAPIURL == "")
+
+        // AutoFill Independent Biometric & Automatic Passkey Upgrade persistence + biometric reset
+        #expect(vm.autoFillConditionalPasskeyUpgrade == true)
+        vm.autoFillConditionalPasskeyUpgrade = false
+        try await vm.setAutoFillIndependentBiometric(true, accountID: "acct-1")
+        #expect(vm.autoFillIndependentBiometric == true)
+        let calls = await mock.autoFillIndependentBiometricCalls
+        #expect(calls.count == 1)
+        #expect(calls[0].enabled == true)
+        #expect(calls[0].accountID == "acct-1")
+
+        let autoFillReloaded = SettingsViewModel(core: mock, defaults: defaults)
+        #expect(autoFillReloaded.autoFillIndependentBiometric == true)
+        #expect(autoFillReloaded.autoFillConditionalPasskeyUpgrade == false)
+
+        // Disabling biometric unlock resets independent biometric AutoFill flag cleanly.
+        try await autoFillReloaded.setBiometricEnabled(false, accountID: "acct-1")
+        #expect(autoFillReloaded.autoFillIndependentBiometric == false)
     }
 
     @Test("SyncStatusViewModel.syncIfNeeded runs automatic full sync and skips overlapping calls")

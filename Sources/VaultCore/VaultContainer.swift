@@ -100,6 +100,9 @@ public actor VaultContainer: VaultCoreServicing {
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
     let passkeyHandoff: PasskeyRegistrationHandoff?
+    let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
+    let writeOnlyBox: AutoFillWriteOnlyBox
+    let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
     let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
     let identityPublisher: any CredentialIdentityPublishing
     let identityCoordinator: MultiAccountIdentityCoordinator
@@ -112,6 +115,7 @@ public actor VaultContainer: VaultCoreServicing {
 
     // MARK: - Actor State
 
+    var autoFillAccessMode: AutoFillAccessMode
     var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
     var sessionLeases: [String: AccountSessionLease] = [:]
     var apiClients: [String: (environment: ServerEnvironment, client: BitwardenAPIClient)] = [:]
@@ -157,6 +161,9 @@ public actor VaultContainer: VaultCoreServicing {
         keychain: KeychainBridge,
         autoFillLease: LockFreeAutoFillLease? = nil,
         passkeyHandoff: PasskeyRegistrationHandoff? = nil,
+        credentialUpdateQueue: AutoFillCredentialUpdateQueue? = nil,
+        writeOnlyBox: AutoFillWriteOnlyBox? = nil,
+        conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
         localBiometricWrapper: (any LocalBiometricKeyWrapping)? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
@@ -171,6 +178,10 @@ public actor VaultContainer: VaultCoreServicing {
         self.keychain = keychain
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
         self.passkeyHandoff = passkeyHandoff
+        self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
+        self.credentialUpdateQueue = credentialUpdateQueue
+        self.conditionalTicketStore = conditionalTicketStore
+            ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         self.localBiometricWrapper = localBiometricWrapper
         self.identityPublisher = identityPublisher
         self.identityCoordinator = MultiAccountIdentityCoordinator(underlying: identityPublisher)
@@ -178,6 +189,7 @@ public actor VaultContainer: VaultCoreServicing {
         self.authMiddleware = authMiddleware
         self.mutationCoordinator = mutationCoordinator
         self.configuration = configuration
+        self.autoFillAccessMode = configuration.autoFillAccessMode
         self.apiClientFactory = apiClientFactory ?? { environment, auth in
             BitwardenAPIClient(
                 environment: environment,

@@ -20,6 +20,7 @@ struct AutoFillPickerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let requestingDomain: String
+    let requestedKind: CredentialCandidateKind?
     let candidates: [CredentialCandidate]
     let statusMessage: String?
     let statusKind: AutoFillStatusKind
@@ -30,6 +31,7 @@ struct AutoFillPickerView: View {
 
     init(
         requestingDomain: String,
+        requestedKind: CredentialCandidateKind? = nil,
         candidates: [CredentialCandidate],
         statusMessage: String?,
         statusKind: AutoFillStatusKind = .info,
@@ -39,6 +41,7 @@ struct AutoFillPickerView: View {
         onCancel: @escaping () -> Void
     ) {
         self.requestingDomain = requestingDomain
+        self.requestedKind = requestedKind
         self.candidates = candidates
         self.statusMessage = statusMessage
         self.statusKind = statusKind
@@ -73,7 +76,11 @@ struct AutoFillPickerView: View {
             VStack(spacing: 0) {
                 if !requestingDomain.isEmpty && !isSearchingOther {
                     HStack(spacing: VaultTokens.Spacing.xs) {
-                        Text("Choose credential for \(requestingDomain)")
+                        Text(
+                            requestedKind == .oneTimeCode
+                                ? "Choose verification code for \(requestingDomain)"
+                                : "Choose credential for \(requestingDomain)"
+                        )
                             .font(VaultTokens.Typography.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
@@ -145,15 +152,27 @@ struct AutoFillPickerView: View {
                                 )
                             }
                         } else if statusMessage == nil {
-                            ContentUnavailableView(
-                                "No Matching Credentials",
-                                systemImage: "key.slash",
-                                description: Text(
-                                    requestingDomain.isEmpty
-                                        ? "Search your vault or unlock OpenVault."
-                                        : "No saved credentials matched \(requestingDomain)."
+                            if requestedKind == .oneTimeCode {
+                                ContentUnavailableView(
+                                    "No Matching Verification Codes",
+                                    systemImage: "clock.badge.exclamationmark",
+                                    description: Text(
+                                        requestingDomain.isEmpty
+                                            ? "Search your vault for a saved verification code."
+                                            : "No saved verification codes matched \(requestingDomain)."
+                                    )
                                 )
-                            )
+                            } else {
+                                ContentUnavailableView(
+                                    "No Matching Credentials",
+                                    systemImage: "key.slash",
+                                    description: Text(
+                                        requestingDomain.isEmpty
+                                            ? "Search your vault or unlock OpenVault."
+                                            : "No saved credentials matched \(requestingDomain)."
+                                    )
+                                )
+                            }
                         }
                     } else if isSearchingOther {
                         Section("Search Results") {

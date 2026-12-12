@@ -156,6 +156,47 @@ public actor VaultReader {
 
     // MARK: - O(1) Blind-Indexed Discovery & Manual Picker Search
 
+    /// Discovers AutoFill credential candidates across an ordered list of service identifiers
+    /// (lower index = more specific, e.g. `["m.example.com", "example.com"]`), deduplicating
+    /// hits while preserving specificity priority. When `domains` is empty, returns recent
+    /// credentials matching `kind` per Apple's `ASCredentialProviderViewController` contract.
+    public func candidates(
+        forDomains domains: [String],
+        kind: CredentialCandidateKind? = nil
+    ) async throws -> [CredentialCandidate] {
+        let cleaned = domains
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        if cleaned.isEmpty {
+            let recent = try await searchCandidates(query: "", limit: 50)
+            guard let kind else { return recent }
+            return recent.filter { $0.kind == kind }
+        }
+
+        if cleaned.count == 1 {
+            return try await candidates(forDomain: cleaned[0], kind: kind)
+        }
+
+        var merged: [CredentialCandidate] = []
+        var seenKeys = Set<String>()
+        for domain in cleaned {
+            let list = try await candidates(forDomain: domain, kind: kind)
+            for candidate in list {
+                let dedupKey: String
+                if candidate.kind == .passkey, let credID = candidate.credentialID {
+                    dedupKey = "passkey:\(Base64URL.encode(credID))"
+                } else {
+                    dedupKey = "\(candidate.kind.rawValue):\(candidate.cipherID)"
+                }
+                if seenKeys.insert(dedupKey).inserted {
+                    merged.append(candidate)
+                }
+            }
+        }
+        return merged
+    }
+
     /// Discovers AutoFill credential candidates for `domain` using O(1) blind-indexed SQLCipher
     /// lookups (no 200-item cap) and merges un-drained passkeys from `PasskeyRegistrationHandoff`.
     ///
@@ -1055,6 +1096,113 @@ public actor VaultReader {
         )
     }
 
+    /// Evaluates whether a login cipher that was just filled via biometrics is eligible for a
+    /// background conditional passkey upgrade (`SupportsConditionalPasskeyRegistration`).
+    ///
+    /// Returns `nil` when the login already has a passkey for this relying party (in SQLCipher
+    /// or pending handoff) or lacks a valid domain/username. Otherwise returns the non-secret
+    /// context (including all existing `credentialID`s for the RP hierarchy so background
+    /// registration can enforce complete `excludeCredentials` without opening SQLCipher).
+    public func conditionalPasskeyUpgradeContext(
+        cipherID: String,
+        domain: String,
+        username: String
+    ) async throws -> ConditionalPasskeyUpgradeContext? {
+        let session = try await requireActiveSession()
+        let accountID = session.accountID
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cipherID.isEmpty,
+              !trimmedUser.isEmpty,
+              let normalizedDomain = BlindIndex.normalizeDomain(domain),
+              let normalizedRPID = BlindIndex.normalizeRPID(normalizedDomain.host) else {
+            return nil
+        }
+
+        let resolvedCipherID = (try? await database.resolveCipherID(cipherID, accountID: accountID)) ?? cipherID
+        guard let targetRow = try? await database.cipher(id: resolvedCipherID, accountID: accountID),
+              targetRow.deletedDate == nil,
+              targetRow.archivedDate == nil,
+              targetRow.type == CipherType.login.rawValue else {
+            return nil
+        }
+
+        // Build all valid RP IDs in the hierarchy from `host` up to `registrableDomain`.
+        var queriedRPIDs = [normalizedRPID]
+        if normalizedDomain.registrableDomain != normalizedRPID,
+           normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain) {
+            var current = normalizedRPID
+            while let dotIndex = current.firstIndex(of: ".") {
+                let parent = String(current[current.index(after: dotIndex)...])
+                if let parentRPID = BlindIndex.normalizeRPID(parent) {
+                    queriedRPIDs.append(parentRPID)
+                }
+                if parent == normalizedDomain.registrableDomain {
+                    break
+                }
+                current = parent
+            }
+        }
+        let queriedRPIDSet = Set(queriedRPIDs)
+
+        // Check if the filled login itself already carries a passkey for this RP hierarchy.
+        if let targetMeta = await extractLoginDisplayMetadata(row: targetRow, accountID: accountID) {
+            let alreadyHasPasskey = targetMeta.passkeys.contains { pk in
+                pk.isDiscoverable && queriedRPIDSet.contains(pk.rpID)
+            }
+            if alreadyHasPasskey {
+                return nil
+            }
+        }
+
+        // Gather all existing credential IDs across active vault items and pending handoffs
+        // for this RP hierarchy so the background callback enforces complete excludeCredentials.
+        var existingCredIDs = Set<Data>()
+
+        let rpTokens = try await computeBlindTokens(
+            accountID: accountID,
+            scope: .rpID,
+            values: queriedRPIDs
+        )
+        let matchingRows = (try? await database.ciphersMatchingBlindTokens(
+            accountID: accountID,
+            scope: .rpID,
+            tokenHashes: rpTokens,
+            scopeFilter: .active
+        )) ?? []
+
+        for row in matchingRows where row.type == CipherType.login.rawValue {
+            guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                continue
+            }
+            for pk in metadata.passkeys where queriedRPIDSet.contains(pk.rpID) {
+                existingCredIDs.insert(pk.credentialID)
+            }
+        }
+
+        let pending = (try? await loadPendingPasskeys(accountID: accountID)) ?? []
+        for staged in pending {
+            guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
+                  queriedRPIDSet.contains(stagedRPID) else {
+                continue
+            }
+            if staged.cipherID == resolvedCipherID
+                || staged.userName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == trimmedUser.lowercased() {
+                // Already has a staged passkey awaiting drain for this account/user.
+                return nil
+            }
+            existingCredIDs.insert(staged.credentialID)
+        }
+
+        return ConditionalPasskeyUpgradeContext(
+            accountID: accountID,
+            sessionID: session.sessionID,
+            cipherID: resolvedCipherID,
+            domain: normalizedDomain.host,
+            username: trimmedUser,
+            existingCredentialIDs: Array(existingCredIDs)
+        )
+    }
+
     // MARK: - Internal Session & Lease Helpers
 
     private func validateLeaseOrFail(
@@ -1402,6 +1550,41 @@ public actor VaultReader {
                         rpID: nil,
                         credentialID: nil,
                         hasTOTP: metadata.hasTOTP,
+                        isPendingHandoff: false,
+                        recentlyUsed: isRecent
+                    ),
+                    isExactMatch: isExactMatch,
+                    recentRank: recentRank
+                )
+            )
+        }
+
+        if metadata.hasTOTP {
+            let candidateID: String
+            if let primaryDomain {
+                candidateID = CredentialRecordIdentifier.encode(
+                    accountID: accountID,
+                    cipherID: row.id,
+                    kind: .oneTimeCode,
+                    serviceIdentifier: primaryDomain,
+                    user: fallbackUser
+                )
+            } else {
+                candidateID = "\(row.id):\(CredentialCandidateKind.oneTimeCode.rawValue)"
+            }
+            ranked.append(
+                RankedCandidate(
+                    candidate: CredentialCandidate(
+                        id: candidateID,
+                        cipherID: row.id,
+                        accountID: accountID,
+                        kind: .oneTimeCode,
+                        title: metadata.title,
+                        username: metadata.username,
+                        domain: primaryDomain,
+                        rpID: nil,
+                        credentialID: nil,
+                        hasTOTP: true,
                         isPendingHandoff: false,
                         recentlyUsed: isRecent
                     ),

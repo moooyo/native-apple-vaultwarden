@@ -539,9 +539,11 @@ public actor PasskeyRegistrationHandoff {
 
     private static let currentVersion = StagedPasskeyRegistration.currentVersion
     private static let maximumEnvelopeBytes = 2 * StagedPasskeyRegistration.maximumBytes
+    public static let writeOnlyPurpose = "passkey-registration"
 
     private let files: HandoffQueueFiles
     private let keychain: KeychainBridge
+    private let writeOnlyBox: AutoFillWriteOnlyBox
     private let now: @Sendable () -> Date
     private let staleStagingGracePeriod: TimeInterval
     private let missingSecretQuarantineThreshold: Int
@@ -554,6 +556,7 @@ public actor PasskeyRegistrationHandoff {
     public init(
         directoryURL: URL,
         keychain: KeychainBridge,
+        writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         staleStagingGracePeriod: TimeInterval = 30,
         missingSecretQuarantineThreshold: Int = 2,
         corruptQuarantineThreshold: Int = 1,
@@ -563,6 +566,7 @@ public actor PasskeyRegistrationHandoff {
     ) {
         self.files = HandoffQueueFiles(directoryURL: directoryURL)
         self.keychain = keychain
+        self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
         self.staleStagingGracePeriod = max(0, staleStagingGracePeriod)
         self.missingSecretQuarantineThreshold = max(1, missingSecretQuarantineThreshold)
         self.corruptQuarantineThreshold = max(1, corruptQuarantineThreshold)
@@ -611,6 +615,49 @@ public actor PasskeyRegistrationHandoff {
         )
     }
 
+    /// Encrypts `registration` using ONLY the account's write-only P-256 public key (zero
+    /// biometrics, zero `VaultKeyring`) and durably stages it into the exact same lock-free
+    /// queue. Used by non-UI `SupportsConditionalPasskeyRegistration` callbacks.
+    public func stageWriteOnly(
+        _ registration: StagedPasskeyRegistration,
+        lease: LockFreeAutoFillLease? = nil,
+        expectedSessionID: UUID? = nil
+    ) async throws {
+        guard registration.isValid else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        let validateLease: @Sendable () async throws -> Void = {
+            guard let lease else { return }
+            let active = try await lease.activeLease(
+                expectedAccountID: registration.accountID,
+                expectedSessionID: expectedSessionID
+            )
+            guard active != nil else {
+                throw SecurityBridgeError.authenticationFailed
+            }
+        }
+
+        try await validateLease()
+
+        var plaintext = try registration.encoded()
+        defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let sealedBytes = try await writeOnlyBox.seal(
+            plaintext,
+            accountID: registration.accountID,
+            purpose: Self.writeOnlyPurpose,
+            entryID: registration.id
+        )
+
+        try await stageRawSecret(
+            id: registration.id,
+            accountID: registration.accountID,
+            secretBytes: sealedBytes,
+            validate: validateLease
+        )
+    }
+
     /// Lower-level staging entry point accepting an already-sealed `EncString` envelope.
     public func stage(
         id: String,
@@ -621,6 +668,30 @@ public actor PasskeyRegistrationHandoff {
         guard Self.isValidID(id),
               !accountID.isEmpty,
               Self.isSupportedEnvelope(envelope) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let wire = Data(envelope.stringValue.utf8)
+        guard wire.count <= Self.maximumEnvelopeBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        try await stageRawSecret(
+            id: id,
+            accountID: accountID,
+            secretBytes: wire,
+            validate: validate
+        )
+    }
+
+    private func stageRawSecret(
+        id: String,
+        accountID: String,
+        secretBytes: Data,
+        validate: @escaping @Sendable () async throws -> Void
+    ) async throws {
+        guard Self.isValidID(id),
+              !accountID.isEmpty,
+              !secretBytes.isEmpty,
+              secretBytes.count <= Self.maximumEnvelopeBytes else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
@@ -655,7 +726,7 @@ public actor PasskeyRegistrationHandoff {
 
         // Step 2: Persist authenticated ciphertext in Keychain using create-only add.
         do {
-            try await addEnvelope(envelope, account: accountKey)
+            try await keychain.addSecret(secretBytes, account: accountKey, biometryGated: false)
         } catch SecurityBridgeError.duplicate {
             // An earlier record already owns this identifier in Keychain; keep it intact
             // and remove only our staging marker.
@@ -777,37 +848,59 @@ public actor PasskeyRegistrationHandoff {
                 continue
             }
 
-            // 4. Parse EncString wire format.
-            let envelope: EncString
-            do {
-                envelope = try Self.parseEnvelope(secretData)
-            } catch {
-                let attempts = incrementFailure(for: id)
-                if attempts >= corruptQuarantineThreshold {
-                    try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
-                    newlyQuarantined.append(id)
-                } else {
-                    unreadableCount += 1
-                }
-                continue
-            }
-
-            // 5. Decrypt with account's passkey handoff key and decode payload.
+            // 4 & 5. Decrypt either a write-only ECIES envelope or a symmetric EncString envelope.
             var decryptedBytes: Data
-            do {
-                decryptedBytes = try await keyring.openPasskeyHandoff(envelope, accountID: accountID)
-            } catch VaultKeyringError.locked {
-                throw VaultKeyringError.locked
-            } catch {
-                // MAC mismatch / rotated key / corrupted ciphertext.
-                let attempts = incrementFailure(for: id)
-                if attempts >= corruptQuarantineThreshold {
-                    try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
-                    newlyQuarantined.append(id)
-                } else {
-                    unreadableCount += 1
+            if AutoFillWriteOnlyBox.looksLikeWriteOnlyEnvelope(secretData) {
+                do {
+                    decryptedBytes = try await writeOnlyBox.open(
+                        secretData,
+                        accountID: accountID,
+                        purpose: Self.writeOnlyPurpose,
+                        entryID: id,
+                        keyring: keyring
+                    )
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    let attempts = incrementFailure(for: id)
+                    if attempts >= corruptQuarantineThreshold {
+                        try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
+                        newlyQuarantined.append(id)
+                    } else {
+                        unreadableCount += 1
+                    }
+                    continue
                 }
-                continue
+            } else {
+                let envelope: EncString
+                do {
+                    envelope = try Self.parseEnvelope(secretData)
+                } catch {
+                    let attempts = incrementFailure(for: id)
+                    if attempts >= corruptQuarantineThreshold {
+                        try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
+                        newlyQuarantined.append(id)
+                    } else {
+                        unreadableCount += 1
+                    }
+                    continue
+                }
+
+                do {
+                    decryptedBytes = try await keyring.openPasskeyHandoff(envelope, accountID: accountID)
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
+                } catch {
+                    // MAC mismatch / rotated key / corrupted ciphertext.
+                    let attempts = incrementFailure(for: id)
+                    if attempts >= corruptQuarantineThreshold {
+                        try await quarantineEntryAndCleanupSecret(id: id, sourceName: name)
+                        newlyQuarantined.append(id)
+                    } else {
+                        unreadableCount += 1
+                    }
+                    continue
+                }
             }
 
             let registration: StagedPasskeyRegistration
@@ -1046,14 +1139,6 @@ public actor PasskeyRegistrationHandoff {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         return marker
-    }
-
-    private func addEnvelope(_ envelope: EncString, account: String) async throws {
-        let wire = Data(envelope.stringValue.utf8)
-        guard wire.count <= Self.maximumEnvelopeBytes else {
-            throw SecurityBridgeError.invalidHandoffEnvelope
-        }
-        try await keychain.addSecret(wire, account: account, biometryGated: false)
     }
 
     private static func parseEnvelope(_ data: Data) throws -> EncString {

@@ -1,8 +1,10 @@
 @preconcurrency import AuthenticationServices
 import SwiftUI
+import VaultCrypto
 import VaultFido2
 import VaultProtocol
 import VaultReader
+import VaultSecurityBridge
 
 #if canImport(UIKit)
 import UIKit
@@ -13,12 +15,14 @@ typealias PlatformHostingController = NSHostingController
 #endif
 
 /// Unified ASCredentialProviderViewController shared across iOS/iPadOS and signed macOS.
-/// Enforces biometric unlock + lock-free lease validation on every fill, passkey assertion,
-/// and passkey registration.
+/// Enforces biometric unlock + lock-free lease validation on every interactive fill, passkey
+/// assertion, and passkey registration, and uses write-only ECIES public-key sealing for
+/// non-UI background callbacks (`SupportsConditionalPasskeyRegistration`, `SupportsCredentialUpdate`).
 @MainActor
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let environment = AutoFillExtensionEnvironment()
     private var activeTask: Task<Void, Never>?
+    private var currentServiceIdentifiers: [String] = []
     private var currentDomain: String = ""
     private var currentPasskeyRequest: ASPasskeyCredentialRequest?
     private var currentPasskeyRequestParameters: ASPasskeyCredentialRequestParameters?
@@ -38,12 +42,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     }
     #endif
 
-    // MARK: - Password AutoFill (Direct)
+    // MARK: - Password / Passkey / TOTP Direct AutoFill
 
     override func provideCredentialWithoutUserInteraction(
         for credentialRequest: any ASCredentialRequest
     ) {
-        // OpenVault always requires explicit biometric verification in the extension process.
+        // OpenVault always requires explicit biometric verification for credential filling.
         extensionContext.cancelRequest(withError: NSError(
             domain: ASExtensionErrorDomain,
             code: ASExtensionError.userInteractionRequired.rawValue
@@ -77,6 +81,12 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     if let otp = filled.oneTimeCode {
                         Self.copyOneTimeCodeLocally(otp)
                     }
+                    await issueConditionalPasskeyUpgradeTicketIfEligible(
+                        reader: reader,
+                        cipherID: filled.cipherID,
+                        domain: identity.serviceIdentifier.identifier,
+                        username: filled.username
+                    )
                     let credential = ASPasswordCredential(
                         user: filled.username,
                         password: filled.password
@@ -130,7 +140,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    // MARK: - Passkey Registration
+    // MARK: - Interactive Passkey Registration
 
     override func prepareInterface(
         forPasskeyRegistration registrationRequest: any ASCredentialRequest
@@ -183,30 +193,234 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
-    // MARK: - Manual Credential Picker
+    // MARK: - Background Conditional Passkey Registration (No UI)
+
+    override func performWithoutUserInteractionIfPossible(
+        passkeyRegistration registrationRequest: ASPasskeyCredentialRequest
+    ) {
+        activeTask?.cancel()
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled() else {
+                    cancelSilently(code: .failed)
+                    return
+                }
+                guard registrationRequest.userVerificationPreference != .required else {
+                    // Silent background registration cannot perform interactive user verification.
+                    cancelSilently(code: .failed)
+                    return
+                }
+                guard let identity = registrationRequest.credentialIdentity as? ASPasskeyCredentialIdentity,
+                      let normalizedRPID = BlindIndex.normalizeRPID(identity.relyingPartyIdentifier),
+                      registrationRequest.clientDataHash.count == 32,
+                      !identity.userName.isEmpty,
+                      !identity.userHandle.isEmpty else {
+                    cancelSilently(code: .failed)
+                    return
+                }
+
+                let lease = await environment.makeLease()
+                guard let activeLease = try await lease.activeLease() else {
+                    cancelSilently(code: .failed)
+                    return
+                }
+
+                let excluded = (registrationRequest.excludedCredentials ?? []).map(\.credentialID)
+                let ticketStore = await environment.makeConditionalTicketStore()
+                let consumption = await ticketStore.consumeMatching(
+                    accountID: activeLease.accountID,
+                    sessionID: activeLease.sessionID,
+                    rpID: normalizedRPID,
+                    userName: identity.userName,
+                    excludedCredentialIDs: excluded
+                )
+
+                let ticket: ConditionalPasskeyUpgradeTicket
+                switch consumption {
+                case .matched(let matchedTicket):
+                    ticket = matchedTicket
+                case .matchedExcludedCredential:
+                    cancelSilently(code: .matchedExcludedCredential)
+                    return
+                case .rejected:
+                    cancelSilently(code: .failed)
+                    return
+                }
+
+                let requestedAlgorithms = registrationRequest.supportedAlgorithms.compactMap {
+                    COSEAlgorithm(rawValue: $0.rawValue)
+                }
+                if !registrationRequest.supportedAlgorithms.isEmpty && requestedAlgorithms.isEmpty {
+                    cancelSilently(code: .failed)
+                    return
+                }
+                let selectedAlgorithm = requestedAlgorithms.first ?? .es256
+
+                let credentialID = try SecureRandom.bytes(32)
+                let regResult = try Fido2Authenticator.register(
+                    RegistrationRequest(
+                        rpId: normalizedRPID,
+                        clientDataHash: registrationRequest.clientDataHash,
+                        credentialId: credentialID,
+                        algorithm: selectedAlgorithm,
+                        userVerified: false,
+                        backupEligible: true,
+                        backupState: true,
+                        signCount: 0
+                    )
+                )
+
+                let staged = StagedPasskeyRegistration(
+                    id: UUID().uuidString.lowercased(),
+                    accountID: activeLease.accountID,
+                    cipherID: ticket.cipherID,
+                    rpId: normalizedRPID,
+                    rpName: normalizedRPID,
+                    userName: identity.userName,
+                    userHandle: identity.userHandle,
+                    userDisplayName: identity.userName,
+                    credentialID: regResult.credentialId,
+                    algorithm: selectedAlgorithm.rawValue,
+                    pkcs8PrivateKeyBase64URL: Base64URL.encode(regResult.credentialKey.pkcs8Representation),
+                    creationDate: Date()
+                )
+
+                // Durably stage via write-only ECIES public key BEFORE returning attestationObject.
+                let handoff = try await environment.makePasskeyHandoff()
+                try await handoff.stageWriteOnly(
+                    staged,
+                    lease: lease,
+                    expectedSessionID: activeLease.sessionID
+                )
+
+                let credential = ASPasskeyRegistrationCredential(
+                    relyingParty: identity.relyingPartyIdentifier,
+                    clientDataHash: registrationRequest.clientDataHash,
+                    credentialID: regResult.credentialId,
+                    attestationObject: regResult.attestationObject
+                )
+                await extensionContext.completeRegistrationRequest(using: credential)
+            } catch {
+                cancelSilently(code: .failed)
+            }
+        }
+    }
+
+    // MARK: - Relying-Party Credential Update Reports (`SupportsCredentialUpdate`, No UI)
+
+    override func reportPublicKeyCredentialUpdate(
+        forRelyingParty relyingParty: String,
+        userHandle: Data,
+        newName: String
+    ) {
+        enqueueCredentialUpdateReport(
+            .passkeyUserNameUpdated(
+                rpID: relyingParty,
+                userHandle: userHandle,
+                newName: newName,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    override func reportUnknownPublicKeyCredential(
+        forRelyingParty relyingParty: String,
+        credentialID: Data
+    ) {
+        enqueueCredentialUpdateReport(
+            .unknownPasskey(
+                rpID: relyingParty,
+                credentialID: credentialID,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    override func reportAllAcceptedPublicKeyCredentials(
+        forRelyingParty relyingParty: String,
+        userHandle: Data,
+        acceptedCredentialIDs: [Data]
+    ) {
+        enqueueCredentialUpdateReport(
+            .allAcceptedPasskeys(
+                rpID: relyingParty,
+                userHandle: userHandle,
+                acceptedCredentialIDs: acceptedCredentialIDs,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    override func reportUnusedPasswordCredential(
+        forDomain domain: String,
+        userName: String
+    ) {
+        enqueueCredentialUpdateReport(
+            .unusedPassword(
+                domain: domain,
+                userName: userName,
+                reportedAt: Date()
+            )
+        )
+    }
+
+    private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
+        Task { [environment] in
+            let lease = await environment.makeLease()
+            guard let activeLease = try? await lease.activeLease(),
+                  let queue = try? await environment.makeCredentialUpdateQueue() else {
+                return
+            }
+            _ = try? await queue.enqueue(event, accountID: activeLease.accountID)
+        }
+    }
+
+    // MARK: - Manual Credential Pickers (Password, Passkey, One-Time Code)
 
     override func prepareCredentialList(
         for serviceIdentifiers: [ASCredentialServiceIdentifier]
     ) {
+        let domains = Self.extractIdentifiers(from: serviceIdentifiers)
         currentPasskeyRequest = nil
         currentPasskeyRequestParameters = nil
         currentKindFilter = .password
-        currentDomain = serviceIdentifiers.first?.identifier ?? ""
-        loadPickerCandidates(domain: currentDomain, kind: .password)
+        currentServiceIdentifiers = domains
+        currentDomain = domains.first ?? ""
+        loadPickerCandidates(domains: domains, kind: .password)
     }
 
     override func prepareCredentialList(
         for serviceIdentifiers: [ASCredentialServiceIdentifier],
         requestParameters: ASPasskeyCredentialRequestParameters
     ) {
+        var domains = Self.extractIdentifiers(from: serviceIdentifiers)
+        let rpID = requestParameters.relyingPartyIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rpID.isEmpty {
+            domains.removeAll { $0.caseInsensitiveCompare(rpID) == .orderedSame }
+            domains.insert(rpID, at: 0)
+        }
         currentKindFilter = .passkey
-        currentDomain = requestParameters.relyingPartyIdentifier
+        currentServiceIdentifiers = domains
+        currentDomain = rpID.isEmpty ? (domains.first ?? "") : rpID
         currentPasskeyRequest = nil
         currentPasskeyRequestParameters = requestParameters
-        loadPickerCandidates(domain: requestParameters.relyingPartyIdentifier, kind: .passkey)
+        loadPickerCandidates(domains: domains, kind: .passkey)
     }
 
-    private func loadPickerCandidates(domain: String, kind: CredentialCandidateKind) {
+    override func prepareOneTimeCodeCredentialList(
+        for serviceIdentifiers: [ASCredentialServiceIdentifier]
+    ) {
+        let domains = Self.extractIdentifiers(from: serviceIdentifiers)
+        currentPasskeyRequest = nil
+        currentPasskeyRequestParameters = nil
+        currentKindFilter = .oneTimeCode
+        currentServiceIdentifiers = domains
+        currentDomain = domains.first ?? ""
+        loadPickerCandidates(domains: domains, kind: .oneTimeCode)
+    }
+
+    private func loadPickerCandidates(domains: [String], kind: CredentialCandidateKind) {
         presentPicker(
             candidates: [],
             status: String(localized: "Unlocking OpenVault…"),
@@ -221,7 +435,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 _ = try await reader.unlockWithBiometrics(
                     reason: String(localized: "Unlock OpenVault to browse saved credentials.")
                 )
-                let list = try await reader.candidates(forDomain: domain, kind: kind)
+                let list = try await reader.candidates(forDomains: domains, kind: kind)
                 presentPicker(candidates: list, status: nil, statusKind: .info, activeSearchQuery: "")
             } catch {
                 presentPicker(candidates: [], status: error.localizedDescription, statusKind: .info, activeSearchQuery: "")
@@ -238,7 +452,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 let list: [CredentialCandidate]
                 if trimmed.isEmpty {
-                    list = try await reader.candidates(forDomain: currentDomain, kind: currentKindFilter)
+                    list = try await reader.candidates(
+                        forDomains: currentServiceIdentifiers,
+                        kind: currentKindFilter
+                    )
                 } else {
                     let allMatches = try await reader.searchCandidates(query: trimmed, limit: 100)
                     let activeRequestedRPID = activePasskeyRPID()
@@ -284,6 +501,15 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     )
                     if let otp = filled.oneTimeCode {
                         Self.copyOneTimeCodeLocally(otp)
+                    }
+                    let targetDomain = currentDomain.isEmpty ? (candidate.domain ?? "") : currentDomain
+                    if !targetDomain.isEmpty {
+                        await issueConditionalPasskeyUpgradeTicketIfEligible(
+                            reader: reader,
+                            cipherID: filled.cipherID,
+                            domain: targetDomain,
+                            username: filled.username
+                        )
                     }
                     let cred = ASPasswordCredential(user: filled.username, password: filled.password)
                     await environment.lockAndReset()
@@ -348,6 +574,31 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
+    private func issueConditionalPasskeyUpgradeTicketIfEligible(
+        reader: VaultReader,
+        cipherID: String,
+        domain: String,
+        username: String
+    ) async {
+        guard OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled() else { return }
+        guard let context = try? await reader.conditionalPasskeyUpgradeContext(
+            cipherID: cipherID,
+            domain: domain,
+            username: username
+        ) else {
+            return
+        }
+        let store = await environment.makeConditionalTicketStore()
+        _ = try? await store.issue(
+            accountID: context.accountID,
+            sessionID: context.sessionID,
+            cipherID: context.cipherID,
+            domain: context.domain,
+            username: context.username,
+            existingCredentialIDs: context.existingCredentialIDs
+        )
+    }
+
     private func presentPicker(
         candidates: [CredentialCandidate],
         status: String?,
@@ -357,6 +608,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         currentCandidates = candidates
         let rootView = AutoFillPickerView(
             requestingDomain: currentDomain,
+            requestedKind: currentKindFilter,
             candidates: candidates,
             statusMessage: status,
             statusKind: statusKind,
@@ -403,6 +655,13 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         self.hostingController = host
     }
 
+    private func cancelSilently(code: ASExtensionError.Code) {
+        extensionContext.cancelRequest(withError: NSError(
+            domain: ASExtensionErrorDomain,
+            code: code.rawValue
+        ))
+    }
+
     private func cancelWithSystemError(for error: Error) {
         let code: ASExtensionError.Code
         if let readerError = error as? VaultReaderError {
@@ -411,6 +670,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 code = .userInteractionRequired
             case .notFound, .invalidRecordIdentifier:
                 code = .credentialIdentityNotFound
+            case .excludedCredentialExists:
+                code = .matchedExcludedCredential
             default:
                 code = .failed
             }
@@ -433,6 +694,22 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             return passkeyParams.relyingPartyIdentifier.isEmpty ? nil : passkeyParams.relyingPartyIdentifier
         }
         return nil
+    }
+
+    private static func extractIdentifiers(
+        from serviceIdentifiers: [ASCredentialServiceIdentifier]
+    ) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for service in serviceIdentifiers {
+            let trimmed = service.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 
     private static func isPasskeyRPID(_ candidateRPID: String?, validForRequestedRPID requestedRPID: String) -> Bool {

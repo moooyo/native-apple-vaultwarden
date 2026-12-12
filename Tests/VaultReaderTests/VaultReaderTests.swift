@@ -906,4 +906,154 @@ struct VaultReaderTests {
         #expect(staged[0].signCount == 7)
         await fixture.cleanup()
     }
+
+    // MARK: - 8. TOTP Manual Picker, Multi-ServiceIdentifiers & Conditional Passkey Upgrade
+
+    @Test("Multi-domain candidates preserve specificity order, empty domain returns recent OTPs, and searchCandidates emits .oneTimeCode")
+    func multiDomainAndOneTimeCodeSearch() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        try await fixture.insertLogin(
+            id: "cipher-mobile-otp",
+            name: "Mobile Portal",
+            username: "mobile@example.com",
+            password: "pw-m",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [PlaintextUri(uri: "https://m.example.com/login", match: .domain)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-root-otp",
+            name: "Root Portal",
+            username: "root@example.com",
+            password: "pw-r",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [PlaintextUri(uri: "https://example.com/login", match: .domain)]
+        )
+        try await fixture.writerDB.recordUse(of: "cipher-mobile-otp", accountID: fixture.accountID, context: "autofill")
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for OTP list")
+
+        // Ordered multi-serviceIdentifier lookup: `m.example.com` exact match ranks first, deduplicated.
+        let ordered = try await fixture.reader.candidates(
+            forDomains: ["m.example.com", "example.com"],
+            kind: .oneTimeCode
+        )
+        #expect(ordered.count == 2)
+        #expect(ordered[0].cipherID == "cipher-mobile-otp")
+        #expect(ordered[0].kind == .oneTimeCode)
+        #expect(ordered[1].cipherID == "cipher-root-otp")
+
+        // Empty serviceIdentifiers falls back to recent OTP candidates.
+        let fallback = try await fixture.reader.candidates(forDomains: [], kind: .oneTimeCode)
+        #expect(fallback.count == 2)
+        #expect(fallback.allSatisfy { $0.kind == .oneTimeCode })
+
+        // Manual picker search returns `.oneTimeCode` candidates alongside `.password`.
+        let searchHits = try await fixture.reader.searchCandidates(query: "Mobile Portal")
+        #expect(searchHits.contains { $0.cipherID == "cipher-mobile-otp" && $0.kind == .oneTimeCode })
+        #expect(searchHits.contains { $0.cipherID == "cipher-mobile-otp" && $0.kind == .password })
+    }
+
+    @Test("conditionalPasskeyUpgradeContext detects eligibility, collects existing RP credentials, and merges write-only staged passkeys")
+    func conditionalPasskeyUpgradeContextAndWriteOnlyMerge() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let existingKey = try CredentialKey.generate(algorithm: .es256)
+        let siblingCredID = Data("sibling-cred-0001".utf8)
+
+        // Login A: password only (eligible for upgrade).
+        try await fixture.insertLogin(
+            id: "cipher-upgrade-target",
+            name: "Example Login",
+            username: "alice@example.com",
+            password: "pw-a",
+            uris: [PlaintextUri(uri: "https://login.example.com", match: .domain)]
+        )
+        // Login B: sibling account on same RP that already has a passkey.
+        try await fixture.insertLogin(
+            id: "cipher-sibling-pk",
+            name: "Example Sibling",
+            username: "bob@example.com",
+            password: "pw-b",
+            uris: [PlaintextUri(uri: "https://example.com", match: .domain)],
+            passkeys: [
+                PlaintextPasskey(
+                    credentialID: Base64URL.encode(siblingCredID),
+                    keyType: "public-key",
+                    keyAlgorithm: "ECDSA",
+                    keyCurve: "P-256",
+                    keyValue: Base64URL.encode(existingKey.pkcs8Representation),
+                    rpID: "example.com",
+                    rpName: "Example",
+                    userHandle: Base64URL.encode(Data("bob-uh".utf8)),
+                    userName: "bob@example.com",
+                    discoverable: "true"
+                ),
+            ]
+        )
+
+        let leaseRecord = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for conditional upgrade")
+
+        // Sibling already has a passkey -> nil.
+        let siblingCtx = try await fixture.reader.conditionalPasskeyUpgradeContext(
+            cipherID: "cipher-sibling-pk",
+            domain: "example.com",
+            username: "bob@example.com"
+        )
+        #expect(siblingCtx == nil)
+
+        // Target has no passkey -> eligible, and carries sibling's credentialID for excludeCredentials.
+        let targetCtx = try #require(
+            try await fixture.reader.conditionalPasskeyUpgradeContext(
+                cipherID: "cipher-upgrade-target",
+                domain: "login.example.com",
+                username: "alice@example.com"
+            )
+        )
+        #expect(targetCtx.cipherID == "cipher-upgrade-target")
+        #expect(targetCtx.existingCredentialIDs.contains(siblingCredID))
+
+        // Provision write-only keypair, lock reader, and stage a conditional passkey write-only.
+        let writeOnlyBox = AutoFillWriteOnlyBox(keychain: fixture.keychain)
+        let hostKeyring = VaultKeyring()
+        _ = try await hostKeyring.unlock(accountID: fixture.accountID, userKey: fixture.userKey)
+        try await writeOnlyBox.ensureKeyPair(accountID: fixture.accountID, keyring: hostKeyring)
+        await hostKeyring.lockAll()
+        await fixture.reader.lock()
+
+        let condKey = try CredentialKey.generate(algorithm: .es256)
+        let condCredID = Data("conditional-cred-0002".utf8)
+        let staged = StagedPasskeyRegistration(
+            accountID: fixture.accountID,
+            cipherID: "cipher-upgrade-target",
+            rpId: "example.com",
+            rpName: "Example",
+            userName: "alice@example.com",
+            userHandle: Data("alice-uh".utf8),
+            credentialID: condCredID,
+            algorithm: COSEAlgorithm.es256.rawValue,
+            pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
+        )
+        try await fixture.handoff.stageWriteOnly(
+            staged,
+            lease: fixture.lease,
+            expectedSessionID: leaseRecord.sessionID
+        )
+
+        // Re-unlock reader: write-only staged passkey is immediately discoverable & target is no longer eligible.
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Re-unlock")
+        let passkeys = try await fixture.reader.candidates(forDomain: "example.com", kind: .passkey)
+        #expect(passkeys.contains { $0.credentialID == condCredID && $0.isPendingHandoff })
+
+        let postStageCtx = try await fixture.reader.conditionalPasskeyUpgradeContext(
+            cipherID: "cipher-upgrade-target",
+            domain: "login.example.com",
+            username: "alice@example.com"
+        )
+        #expect(postStageCtx == nil)
+    }
 }

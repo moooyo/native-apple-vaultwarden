@@ -56,6 +56,16 @@ public enum OpenVaultConstants {
         public static let activeSessionID = "openvault.active-session-id"
         public static let biometricAccountID = "openvault.biometric-account-id"
         public static let passkeyRegistrationPrefix = "openvault.passkey-registration."
+        public static let credentialUpdatePrefix = "openvault.credential-update."
+        public static let conditionalPasskeyUpgradeTicket = "openvault.autofill.conditional-passkey-ticket"
+
+        public static func autoFillWriteOnlyPublicKey(accountID: String) -> String {
+            "openvault.autofill-write-only.pub|\(accountID)"
+        }
+
+        public static func autoFillWriteOnlyPrivateKey(accountID: String) -> String {
+            "openvault.autofill-write-only.priv|\(accountID)"
+        }
 
         public static func refreshToken(accountID: String) -> String {
             "openvault.refresh-token|\(accountID)"
@@ -69,6 +79,8 @@ public enum OpenVaultConstants {
     /// Shared `UserDefaults` preference keys and helpers.
     public enum Preference {
         public static let copyCodeAfterFill = "openvault.autofill.copyCode"
+        public static let autoFillIndependentBiometric = "openvault.autofill.independentBiometric"
+        public static let autoFillConditionalPasskeyUpgrade = "openvault.autofill.conditionalPasskeyUpgrade"
         public static let clipboardTimeout = "openvault.security.clipboardTimeout"
         public static let autoLockPolicy = "openvault.security.autoLockPolicy"
         public static let timeoutAction = "openvault.security.timeoutAction"
@@ -77,6 +89,17 @@ public enum OpenVaultConstants {
 
         public static var defaults: UserDefaults {
             UserDefaults(suiteName: OpenVaultConstants.appGroupID) ?? .standard
+        }
+
+        public static func isIndependentBiometricAutoFillEnabled(in defaults: UserDefaults = defaults) -> Bool {
+            defaults.bool(forKey: autoFillIndependentBiometric)
+        }
+
+        public static func isConditionalPasskeyUpgradeEnabled(in defaults: UserDefaults = defaults) -> Bool {
+            if defaults.object(forKey: autoFillConditionalPasskeyUpgrade) == nil {
+                return true
+            }
+            return defaults.bool(forKey: autoFillConditionalPasskeyUpgrade)
         }
 
         public static func clipboardLifetime(in defaults: UserDefaults) -> TimeInterval? {

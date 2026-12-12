@@ -495,6 +495,20 @@ public final class SettingsViewModel {
         }
     }
 
+    public var autoFillConditionalPasskeyUpgrade: Bool {
+        didSet {
+            if oldValue != autoFillConditionalPasskeyUpgrade {
+                defaults.set(
+                    autoFillConditionalPasskeyUpgrade,
+                    forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
+                )
+            }
+        }
+    }
+
+    public private(set) var autoFillIndependentBiometric: Bool = false
+    public private(set) var isUpdatingAutoFillAccessMode: Bool = false
+
     public var showWebsiteIcons: Bool {
         didSet {
             if oldValue != showWebsiteIcons {
@@ -620,6 +634,11 @@ public final class SettingsViewModel {
             self.copyCodeAfterFill = true
         }
 
+        self.autoFillConditionalPasskeyUpgrade =
+            OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(in: defaults)
+        self.autoFillIndependentBiometric =
+            OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled(in: defaults)
+
         if defaults.object(forKey: Self.showWebsiteIconsKey) != nil {
             self.showWebsiteIcons = defaults.bool(forKey: Self.showWebsiteIconsKey)
         } else {
@@ -690,6 +709,27 @@ public final class SettingsViewModel {
                 try await core.disableBiometricUnlock(accountID: accountID)
             }
             biometricEnabled = enabled
+            if !enabled, autoFillIndependentBiometric {
+                autoFillIndependentBiometric = false
+                defaults.set(false, forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    /// Enables or disables independent biometric AutoFill (`AutoFillAccessMode.independentBiometric`),
+    /// updating the shared Keychain AutoFill lease immediately.
+    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        isUpdatingAutoFillAccessMode = true
+        errorMessage = nil
+        defer { isUpdatingAutoFillAccessMode = false }
+
+        do {
+            try await core.setAutoFillIndependentBiometric(enabled, accountID: accountID)
+            autoFillIndependentBiometric = enabled
+            defaults.set(enabled, forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric)
         } catch {
             errorMessage = error.localizedDescription
             throw error

@@ -144,7 +144,8 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
     case recordGeneratedSecret(accountID: String, value: String)
     case clearGeneratorHistory(accountID: String)
 
-    // SSH Agent & Lifecycle
+    // AutoFill, SSH Agent & Lifecycle
+    case setAutoFillIndependentBiometric(enabled: Bool, accountID: String?)
     case sshAgentStatus
     case setSSHAgentEnabled(enabled: Bool, useBitwardenCompatPath: Bool)
     case suspendForBackground
@@ -589,6 +590,9 @@ public enum XPCRequestDispatcher {
                 return .void
             case .clearGeneratorHistory(let accountID):
                 try await service.clearGeneratorHistory(accountID: accountID)
+                return .void
+            case .setAutoFillIndependentBiometric(let enabled, let accountID):
+                try await service.setAutoFillIndependentBiometric(enabled, accountID: accountID)
                 return .void
             case .sshAgentStatus:
                 return .sshAgentStatus(await service.sshAgentStatus())

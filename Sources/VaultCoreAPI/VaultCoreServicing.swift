@@ -105,8 +105,9 @@ public protocol VaultCoreServicing: Sendable {
     func recordGeneratedSecret(accountID: String, value: String) async throws
     func clearGeneratorHistory(accountID: String) async throws
 
-    // MARK: - SSH Agent & Lifecycle
+    // MARK: - AutoFill, SSH Agent & Lifecycle
 
+    func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func sshAgentStatus() async -> SSHAgentStatus
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus
     func suspendForBackground() async throws
@@ -116,6 +117,11 @@ public protocol VaultCoreServicing: Sendable {
 extension VaultCoreServicing {
     public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         try await unlockWithBiometrics(accountID: accountID, reason: reason, externalizedContext: nil)
+    }
+
+    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        _ = enabled
+        _ = accountID
     }
 
     public func vaultSnapshot(accountID: String) async throws -> VaultSnapshot {

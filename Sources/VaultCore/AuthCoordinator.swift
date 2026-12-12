@@ -332,6 +332,7 @@ extension VaultContainer {
         syncEngines.removeValue(forKey: accountID)
         invalidateSummaryCache(accountID: accountID)
 
+        _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
         try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: sessionID)
         startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
 
@@ -598,13 +599,17 @@ extension VaultContainer {
                             accountID: accountID,
                             sessionID: session.sessionID
                         )
-                        return
                     } catch {
                         throw VaultCoreError.map(error)
                     }
+                } else {
+                    throw VaultCoreError.map(error)
                 }
-                throw VaultCoreError.map(error)
             }
+        }
+
+        if session.isActive, autoFillAccessMode == .independentBiometric {
+            try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
         }
     }
 
@@ -612,6 +617,7 @@ extension VaultContainer {
         let session = try await requireSessionRow(accountID: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
+        await conditionalTicketStore.clear()
         do {
             _ = try await database.setBiometricEnvelope(
                 nil,
@@ -621,6 +627,61 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+
+        if autoFillAccessMode == .independentBiometric {
+            autoFillAccessMode = .activeAppSession
+            if session.isActive, await keyring.isUnlocked(accountID: accountID) {
+                try? await publishAutoFillLeaseIfAvailable(
+                    accountID: accountID,
+                    sessionID: session.sessionID
+                )
+            } else {
+                try? await autoFillLease.revokeIfMatching(accountID: accountID)
+            }
+        }
+    }
+
+    public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
+        let targetAccountID: String?
+        if let accountID, !accountID.isEmpty {
+            targetAccountID = accountID
+        } else {
+            targetAccountID = try? await database.activeSession()?.accountID
+        }
+
+        if enabled {
+            if let targetAccountID {
+                let hasBio = await hasBiometricUnlock(accountID: targetAccountID)
+                guard hasBio else {
+                    throw VaultCoreError.biometricUnavailable
+                }
+                autoFillAccessMode = .independentBiometric
+                if await keyring.isUnlocked(accountID: targetAccountID),
+                   let session = try? await database.session(accountID: targetAccountID),
+                   session.isActive {
+                    _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
+                    try? await publishAutoFillLeaseIfAvailable(
+                        accountID: targetAccountID,
+                        sessionID: session.sessionID
+                    )
+                }
+            } else {
+                autoFillAccessMode = .independentBiometric
+            }
+        } else {
+            autoFillAccessMode = .activeAppSession
+            if let targetAccountID,
+               await keyring.isUnlocked(accountID: targetAccountID),
+               let session = try? await database.session(accountID: targetAccountID),
+               session.isActive {
+                try? await publishAutoFillLeaseIfAvailable(
+                    accountID: targetAccountID,
+                    sessionID: session.sessionID
+                )
+            } else {
+                try? await autoFillLease.revoke()
+            }
+        }
     }
 
     public func lock(accountID: String) async {
@@ -629,7 +690,16 @@ extension VaultContainer {
         invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         sessionLeases.removeValue(forKey: accountID)
-        try? await autoFillLease.revokeIfMatching(accountID: accountID)
+        await conditionalTicketStore.clear()
+        let keepIndependentLease: Bool
+        if autoFillAccessMode == .independentBiometric {
+            keepIndependentLease = await hasBiometricUnlock(accountID: accountID)
+        } else {
+            keepIndependentLease = false
+        }
+        if !keepIndependentLease {
+            try? await autoFillLease.revokeIfMatching(accountID: accountID)
+        }
         emit(.locked(accountID: accountID))
     }
 
@@ -640,7 +710,18 @@ extension VaultContainer {
         clearAllSummaryCaches()
         await authMiddleware.revokeAll()
         sessionLeases.removeAll(keepingCapacity: false)
-        try? await autoFillLease.revoke()
+        await conditionalTicketStore.clear()
+
+        var keepIndependentLease = false
+        if autoFillAccessMode == .independentBiometric,
+           let current = try? await autoFillLease.currentRecord(),
+           current.mode == .independentBiometric {
+            keepIndependentLease = await hasBiometricUnlock(accountID: current.accountID)
+        }
+        if !keepIndependentLease {
+            try? await autoFillLease.revoke()
+        }
+
         for accountID in unlockedIDs {
             emit(.locked(accountID: accountID))
         }
@@ -663,6 +744,9 @@ extension VaultContainer {
         apiClients.removeValue(forKey: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
+        await conditionalTicketStore.clear()
+        await writeOnlyBox.deleteKeyPair(accountID: accountID)
+        await credentialUpdateQueue?.clearAccount(accountID: accountID)
         try? await keychain.removeSecret(
             account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
         )
@@ -853,6 +937,7 @@ extension VaultContainer {
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
         invalidateSummaryCache(accountID: accountRow.id)
+        _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
         if session.isActive {
             try? await publishAutoFillLeaseIfAvailable(
                 accountID: accountRow.id,
@@ -967,15 +1052,37 @@ extension VaultContainer {
         throw VaultCoreError.biometricUnavailable
     }
 
+    private func hasBiometricUnlock(accountID: String) async -> Bool {
+        if await keychain.isBiometricUnlockEnabled(accountID: accountID) {
+            return true
+        }
+        if let session = try? await database.session(accountID: accountID),
+           session.biometricEnvelope?.isEmpty == false {
+            return true
+        }
+        return false
+    }
+
     private func publishAutoFillLeaseIfAvailable(
         accountID: String,
         sessionID: UUID
     ) async throws {
+        let effectiveMode: AutoFillAccessMode
+        let effectiveLifetime: TimeInterval?
+        if autoFillAccessMode == .independentBiometric,
+           await hasBiometricUnlock(accountID: accountID) {
+            effectiveMode = .independentBiometric
+            effectiveLifetime = nil
+        } else {
+            effectiveMode = .activeAppSession
+            effectiveLifetime = configuration.autoFillLeaseLifetime
+        }
+
         _ = try await autoFillLease.publish(
             accountID: accountID,
             sessionID: sessionID,
-            mode: configuration.autoFillAccessMode,
-            lifetime: configuration.autoFillLeaseLifetime
+            mode: effectiveMode,
+            lifetime: effectiveLifetime
         )
     }
 

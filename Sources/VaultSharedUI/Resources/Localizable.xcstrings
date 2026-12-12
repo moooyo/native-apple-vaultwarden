@@ -8978,6 +8978,54 @@
           }
         }
       }
+    },
+    "Independent Biometric AutoFill": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent Biometric AutoFill"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立生物识别自动填充"
+          }
+        }
+      }
+    },
+    "Automatic Passkey Upgrade": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic Passkey Upgrade"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动升级为通行密钥"
+          }
+        }
+      }
+    },
+    "Independent Biometric AutoFill lets Safari and apps unlock credentials with biometrics even when OpenVault is locked. Automatic Passkey Upgrade lets supported websites silently add a passkey right after you fill a password.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Independent Biometric AutoFill lets Safari and apps unlock credentials with biometrics even when OpenVault is locked. Automatic Passkey Upgrade lets supported websites silently add a passkey right after you fill a password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启独立生物识别自动填充后，即使 OpenVault 已锁定，Safari 和应用仍可通过生物识别直接解锁并填充凭据。开启自动升级为通行密钥后，支持的网站可在您填充密码后静默为您添加通行密钥。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

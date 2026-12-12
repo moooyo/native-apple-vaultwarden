@@ -1134,6 +1134,8 @@ struct VaultCoreTestHarness {
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
     let passkeyHandoff: PasskeyRegistrationHandoff
+    let credentialUpdateQueue: AutoFillCredentialUpdateQueue
+    let writeOnlyBox: AutoFillWriteOnlyBox
     #if os(macOS)
     let touchIDWrapper: InMemoryTouchIDWrapper
     #endif
@@ -1169,9 +1171,17 @@ struct VaultCoreTestHarness {
         )
 
         let handoffDir = tempDir.appendingPathComponent("passkey-handoff")
+        let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychainBridge)
         let handoff = PasskeyRegistrationHandoff(
             directoryURL: handoffDir,
-            keychain: keychainBridge
+            keychain: keychainBridge,
+            writeOnlyBox: writeOnlyBox
+        )
+        let updatesDir = tempDir.appendingPathComponent("credential-updates")
+        let updatesQueue = AutoFillCredentialUpdateQueue(
+            directoryURL: updatesDir,
+            keychain: keychainBridge,
+            writeOnlyBox: writeOnlyBox
         )
 
         let keyring = VaultKeyring()
@@ -1213,6 +1223,8 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             autoFillLease: lease,
             passkeyHandoff: handoff,
+            credentialUpdateQueue: updatesQueue,
+            writeOnlyBox: writeOnlyBox,
             localBiometricWrapper: wrapper,
             configuration: config,
             apiClientFactory: apiFactory
@@ -1224,6 +1236,8 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             autoFillLease: lease,
             passkeyHandoff: handoff,
+            credentialUpdateQueue: updatesQueue,
+            writeOnlyBox: writeOnlyBox,
             configuration: config,
             apiClientFactory: apiFactory
         )
@@ -1238,6 +1252,8 @@ struct VaultCoreTestHarness {
         self.keychain = keychainBridge
         self.autoFillLease = lease
         self.passkeyHandoff = handoff
+        self.credentialUpdateQueue = updatesQueue
+        self.writeOnlyBox = writeOnlyBox
         self.server = server
         self.container = container
     }

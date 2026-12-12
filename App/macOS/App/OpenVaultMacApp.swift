@@ -2305,7 +2305,9 @@ private struct MacSettingsSceneView: View {
     }
 
     private var autoFillPane: some View {
-        Form {
+        @Bindable var settings = appState.settingsModel
+
+        return Form {
             Section {
                 LabeledContent("Passwords & Passkeys AutoFill") {
                     if !appState.platformBridge.supportsSystemAutoFill {
@@ -2356,6 +2358,47 @@ private struct MacSettingsSceneView: View {
                 }
             } footer: {
                 Text("Choose OpenVault in System Settings › General › AutoFill & Passwords.")
+            }
+
+            if appState.platformBridge.supportsSystemAutoFill {
+                Section {
+                    Toggle(
+                        "Independent Biometric AutoFill",
+                        isOn: Binding(
+                            get: { appState.settingsModel.autoFillIndependentBiometric },
+                            set: { enabled in
+                                let accountID: String?
+                                if case .unlocked(let account) = appState.sessionModel.phase {
+                                    accountID = account.id
+                                } else {
+                                    accountID = appState.sessionModel.activeAccount?.id
+                                }
+                                Task {
+                                    _ = try? await appState.settingsModel.setAutoFillIndependentBiometric(
+                                        enabled,
+                                        accountID: accountID
+                                    )
+                                }
+                            }
+                        )
+                    )
+                    .disabled(
+                        appState.settingsModel.isUpdatingAutoFillAccessMode
+                            || (!appState.settingsModel.biometricEnabled
+                                && !appState.settingsModel.autoFillIndependentBiometric)
+                    )
+
+                    Toggle(
+                        "Automatic Passkey Upgrade",
+                        isOn: $settings.autoFillConditionalPasskeyUpgrade
+                    )
+                } header: {
+                    Text("AutoFill Behavior")
+                } footer: {
+                    Text(
+                        "Independent Biometric AutoFill lets Safari and apps unlock credentials with Touch ID even when OpenVault is locked or closed. Automatic Passkey Upgrade lets supported websites silently add a passkey right after you fill a password."
+                    )
+                }
             }
         }
         .formStyle(.grouped)

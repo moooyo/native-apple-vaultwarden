@@ -13,23 +13,57 @@ import VaultStorage
 actor AutoFillExtensionEnvironment {
     private var reader: VaultReader?
 
-    func makeReader() async throws -> VaultReader {
-        if let reader { return reader }
+    private nonisolated func sharedKeychain() -> KeychainBridge {
+        KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: OpenVaultConstants.keychainAccessGroup,
+                service: OpenVaultConstants.keychainService
+            )
+        )
+    }
 
+    private nonisolated func sharedGroupURL() throws -> URL {
         guard let groupURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
         ) else {
             throw VaultReaderError.storageError("Shared App Group container unavailable.")
         }
+        return groupURL
+    }
 
+    /// Lightweight shared lease validator (never opens SQLCipher or prompts biometrics).
+    func makeLease() -> LockFreeAutoFillLease {
+        LockFreeAutoFillLease(keychain: sharedKeychain())
+    }
+
+    /// Lightweight one-time conditional passkey upgrade ticket store (no SQLCipher).
+    func makeConditionalTicketStore() -> ConditionalPasskeyUpgradeTicketStore {
+        ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain())
+    }
+
+    /// Lightweight write-only passkey registration handoff queue (no SQLCipher).
+    func makePasskeyHandoff() throws -> PasskeyRegistrationHandoff {
+        let groupURL = try sharedGroupURL()
+        let keychain = sharedKeychain()
+        let handoffDir = groupURL.appendingPathComponent("passkey-handoff", isDirectory: true)
+        return PasskeyRegistrationHandoff(directoryURL: handoffDir, keychain: keychain)
+    }
+
+    /// Lightweight write-only credential update inbox for `SupportsCredentialUpdate` (no SQLCipher).
+    func makeCredentialUpdateQueue() throws -> AutoFillCredentialUpdateQueue {
+        let groupURL = try sharedGroupURL()
+        let keychain = sharedKeychain()
+        let updatesDir = groupURL.appendingPathComponent("credential-updates", isDirectory: true)
+        return AutoFillCredentialUpdateQueue(directoryURL: updatesDir, keychain: keychain)
+    }
+
+    func makeReader() async throws -> VaultReader {
+        if let reader { return reader }
+
+        let groupURL = try sharedGroupURL()
         let accessGroup = OpenVaultConstants.keychainAccessGroup
         let service = OpenVaultConstants.keychainService
-        let keychain = KeychainBridge(
-            configuration: .dataProtection(
-                accessGroup: accessGroup,
-                service: service
-            )
-        )
+        let keychain = sharedKeychain()
         let dbKeyProvider = DatabaseKeyProvider(
             storage: .shared(accessGroup: accessGroup, service: service)
         )

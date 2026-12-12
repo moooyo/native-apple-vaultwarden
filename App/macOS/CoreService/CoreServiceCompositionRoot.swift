@@ -322,6 +322,7 @@ actor CoreServiceCompositionRoot {
         let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
         let identityPublisher: any CredentialIdentityPublishing
         let passkeyHandoff: PasskeyRegistrationHandoff?
+        let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
         let sshAgentSocketPath: String
         let sshAgentCompatSocketPath: String?
     }
@@ -511,11 +512,16 @@ actor CoreServiceCompositionRoot {
         let keyring = VaultKeyring()
         let autoFillLease = LockFreeAutoFillLease(keychain: profile.keychain)
         let prompter = XPCSSHApprovalPrompter(clientRegistry: clientRegistry)
+        let initialAutoFillMode: AutoFillAccessMode =
+            OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled()
+            ? .independentBiometric
+            : .activeAppSession
         let configuration = VaultContainerConfiguration(
             runtimeProfile: profile.runtimeProfile,
             deviceMetadata: persistentDeviceMetadata(),
             sshAgentSocketPath: profile.sshAgentSocketPath,
-            sshAgentCompatSocketPath: profile.sshAgentCompatSocketPath
+            sshAgentCompatSocketPath: profile.sshAgentCompatSocketPath,
+            autoFillAccessMode: initialAutoFillMode
         )
 
         return VaultContainer(
@@ -524,6 +530,7 @@ actor CoreServiceCompositionRoot {
             keychain: profile.keychain,
             autoFillLease: autoFillLease,
             passkeyHandoff: profile.passkeyHandoff,
+            credentialUpdateQueue: profile.credentialUpdateQueue,
             localBiometricWrapper: profile.localBiometricWrapper,
             identityPublisher: profile.identityPublisher,
             sshApprovalPrompter: prompter,
@@ -566,6 +573,14 @@ actor CoreServiceCompositionRoot {
             directoryURL: handoffDirectory,
             keychain: keychain
         )
+        let updatesDirectory = groupURL.appendingPathComponent(
+            "credential-updates",
+            isDirectory: true
+        )
+        let credentialUpdateQueue = AutoFillCredentialUpdateQueue(
+            directoryURL: updatesDirectory,
+            keychain: keychain
+        )
 
         let groupSocketPath = groupURL
             .appendingPathComponent("ssh-agent.sock", isDirectory: false)
@@ -582,6 +597,7 @@ actor CoreServiceCompositionRoot {
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
             passkeyHandoff: passkeyHandoff,
+            credentialUpdateQueue: credentialUpdateQueue,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath
         )
@@ -627,6 +643,7 @@ actor CoreServiceCompositionRoot {
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: NoopCredentialIdentityPublisher(),
             passkeyHandoff: nil,
+            credentialUpdateQueue: nil,
             sshAgentSocketPath: VaultContainerConfiguration.defaultSSHAgentSocketPath(),
             sshAgentCompatSocketPath: compatSocketPath
         )

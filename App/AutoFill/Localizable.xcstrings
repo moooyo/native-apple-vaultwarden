@@ -436,6 +436,70 @@
           }
         }
       }
+    },
+    "Choose verification code for %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose verification code for %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择用于 %@ 的验证码"
+          }
+        }
+      }
+    },
+    "No Matching Verification Codes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Matching Verification Codes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有匹配的验证码"
+          }
+        }
+      }
+    },
+    "Search your vault for a saved verification code.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search your vault for a saved verification code."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索密码库以选择已保存的验证码。"
+          }
+        }
+      }
+    },
+    "No saved verification codes matched %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No saved verification codes matched %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有已保存的验证码匹配 %@。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

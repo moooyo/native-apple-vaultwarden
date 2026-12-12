@@ -494,7 +494,9 @@ public struct SettingsScreen: View {
     // MARK: - AutoFill & Build Profile Section
 
     private var autoFillSection: some View {
-        Section {
+        @Bindable var bindableSettings = settingsModel
+
+        return Section {
             LabeledContent {
                 if platformBridge.supportsSystemAutoFill {
                     StatusPillBadge(
@@ -513,6 +515,32 @@ public struct SettingsScreen: View {
                 Text("System AutoFill & Passkeys", bundle: .module)
             }
 
+            if platformBridge.supportsSystemAutoFill {
+                Toggle(
+                    isOn: Binding(
+                        get: { settingsModel.autoFillIndependentBiometric },
+                        set: { enabled in
+                            Task {
+                                _ = try? await settingsModel.setAutoFillIndependentBiometric(
+                                    enabled,
+                                    accountID: account.id
+                                )
+                            }
+                        }
+                    )
+                ) {
+                    Text("Independent Biometric AutoFill", bundle: .module)
+                }
+                .disabled(
+                    settingsModel.isUpdatingAutoFillAccessMode
+                        || (!settingsModel.biometricEnabled && !settingsModel.autoFillIndependentBiometric)
+                )
+
+                Toggle(isOn: $bindableSettings.autoFillConditionalPasskeyUpgrade) {
+                    Text("Automatic Passkey Upgrade", bundle: .module)
+                }
+            }
+
             #if os(iOS)
             Button {
                 if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -529,6 +557,13 @@ public struct SettingsScreen: View {
             #endif
         } header: {
             Text("AutoFill", bundle: .module)
+        } footer: {
+            if platformBridge.supportsSystemAutoFill {
+                Text(
+                    "Independent Biometric AutoFill lets Safari and apps unlock credentials with biometrics even when OpenVault is locked. Automatic Passkey Upgrade lets supported websites silently add a passkey right after you fill a password.",
+                    bundle: .module
+                )
+            }
         }
     }
 
