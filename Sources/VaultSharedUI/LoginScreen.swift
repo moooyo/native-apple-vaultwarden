@@ -239,12 +239,16 @@ public struct LoginScreen: View {
             HStack(spacing: 6) {
                 Image(systemName: "globe")
                     .font(.caption.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 Text(displayHost.isEmpty ? "vault.example.com" : displayHost)
                     .font(VaultTokens.Typography.footnote.weight(.medium))
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .multilineTextAlignment(.center)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
@@ -726,7 +730,8 @@ public struct LoginScreen: View {
                             } label: {
                                 Image(systemName: showPassword ? "eye.slash" : "eye")
                                     .foregroundStyle(.secondary)
-                                    .frame(minWidth: 36, minHeight: 36)
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                    .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(

@@ -29,50 +29,88 @@ public struct VaultItemRow: View {
 
     public var body: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
-        let lineLimit = isAccessibility ? 2 : 1
+        let lineLimit = isAccessibility ? 3 : 1
         let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
 
-        HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(
-                symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
-                monogram: summary.name,
-                accentColor: summary.type.accentColor,
-                size: 36
-            )
+        Group {
+            if isAccessibility {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                        ItemTileBadge(
+                            symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
+                            monogram: summary.name,
+                            accentColor: summary.type.accentColor,
+                            size: 32
+                        )
+                        Text(summary.name)
+                            .font(VaultTokens.Typography.headline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(lineLimit)
+                            .fixedSize(horizontal: false, vertical: true)
 
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                HStack(spacing: VaultTokens.Spacing.xs) {
-                    Text(summary.name)
-                        .font(VaultTokens.Typography.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(lineLimit)
+                        if summary.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.caption)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .foregroundStyle(VaultTokens.Colors.pinned)
+                                .accessibilityLabel(Text("Pinned", bundle: .module))
+                        }
 
-                    if summary.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.caption)
-                            .foregroundStyle(VaultTokens.Colors.pinned)
-                            .accessibilityLabel(Text("Pinned", bundle: .module))
+                        Spacer(minLength: 0)
+                    }
+
+                    if let subtitle = resolvedSubtitle {
+                        subtitle
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(lineLimit)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if hasIndicators {
+                        indicatorBadges
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            .padding(.top, 2)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+                    ItemTileBadge(
+                        symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
+                        monogram: summary.name,
+                        accentColor: summary.type.accentColor,
+                        size: 36
+                    )
 
-                if let subtitle = resolvedSubtitle {
-                    subtitle
-                        .font(VaultTokens.Typography.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(lineLimit)
-                }
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                        HStack(spacing: VaultTokens.Spacing.xs) {
+                            Text(summary.name)
+                                .font(VaultTokens.Typography.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
 
-                if isAccessibility && hasIndicators {
+                            if summary.favorite {
+                                Image(systemName: "star.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(VaultTokens.Colors.pinned)
+                                    .accessibilityLabel(Text("Pinned", bundle: .module))
+                            }
+                        }
+
+                        if let subtitle = resolvedSubtitle {
+                            subtitle
+                                .font(VaultTokens.Typography.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: VaultTokens.Spacing.sm)
+
                     indicatorBadges
-                        .padding(.top, 2)
                 }
-            }
-
-            Spacer(minLength: VaultTokens.Spacing.sm)
-
-            if !isAccessibility {
-                indicatorBadges
             }
         }
         .padding(.vertical, VaultTokens.Spacing.xs)

@@ -467,6 +467,8 @@ public struct VerificationCodeField: View {
                 Text(formatted)
                     .font(font)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
                     .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
                     .privacySensitive()
                     .accessibilityLabel(Text("Verification code", bundle: .module))
@@ -495,6 +497,7 @@ public struct VerificationCodeField: View {
                 if onCopy != nil {
                     Image(systemName: "doc.on.doc")
                         .font(.subheadline)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                 }

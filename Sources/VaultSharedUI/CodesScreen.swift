@@ -151,6 +151,8 @@ public struct CodesScreen: View {
                                 Text(formatted)
                                     .font(VaultTokens.Typography.monospacedCode)
                                     .monospacedDigit()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
                                     .foregroundStyle(expiring ? VaultTokens.Colors.expiring : .primary)
                                     .privacySensitive()
                             }
@@ -165,25 +167,25 @@ public struct CodesScreen: View {
                         Group {
                             if isAccessibility {
                                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                                    HStack(spacing: VaultTokens.Spacing.md) {
+                                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
                                         ItemTileBadge(
                                             symbolName: entry.summary.type.symbolName,
                                             monogram: entry.summary.name,
                                             accentColor: entry.summary.type.accentColor,
-                                            size: 36
+                                            size: 32
                                         )
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(entry.summary.name)
-                                                .font(VaultTokens.Typography.headline)
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(2)
-                                            if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
-                                                Text(subtitle)
-                                                    .font(VaultTokens.Typography.caption)
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(2)
-                                            }
-                                        }
+                                        Text(entry.summary.name)
+                                            .font(VaultTokens.Typography.headline)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .font(VaultTokens.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                     codeCluster
                                 }
@@ -233,7 +235,11 @@ public struct CodesScreen: View {
     // MARK: - iPad Adaptive Card Grid (§6.4)
 
     private func regularGrid(entries: [TOTPEntry], at date: Date) -> some View {
-        ScrollView {
+        let columns: [GridItem] = dynamicTypeSize.isAccessibilitySize
+            ? [GridItem(.flexible())]
+            : [GridItem(.adaptive(minimum: 280), spacing: VaultTokens.Spacing.md)]
+
+        return ScrollView {
             VStack(spacing: VaultTokens.Spacing.md) {
                 if let error = viewModel.errorMessage {
                     ErrorBannerView(message: error) {
@@ -242,7 +248,7 @@ public struct CodesScreen: View {
                 }
 
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 280), spacing: VaultTokens.Spacing.md)],
+                    columns: columns,
                     spacing: VaultTokens.Spacing.md
                 ) {
                     ForEach(entries) { entry in
@@ -517,44 +523,85 @@ public struct CodesScreen: View {
     private func codeCard(for entry: TOTPEntry, at date: Date) -> some View {
         let remaining = synchronizedRemaining(for: entry.snapshot, at: date)
         let isCopied = copiedCipherID == entry.id
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                HStack(spacing: VaultTokens.Spacing.md) {
-                    ItemTileBadge(
-                        symbolName: entry.summary.type.symbolName,
-                        monogram: entry.summary.name,
-                        accentColor: entry.summary.type.accentColor,
-                        size: 36
-                    )
-
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        Text(entry.summary.name)
-                            .font(VaultTokens.Typography.headline)
-                            .lineLimit(1)
+                if isAccessibility {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                            ItemTileBadge(
+                                symbolName: entry.summary.type.symbolName,
+                                monogram: entry.summary.name,
+                                accentColor: entry.summary.type.accentColor,
+                                size: 32
+                            )
+                            Text(entry.summary.name)
+                                .font(VaultTokens.Typography.headline)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
 
                         if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
                             Text(subtitle)
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        if isCopied {
+                            InlineCopyBadge(
+                                isPresented: Binding(
+                                    get: { copiedCipherID == entry.id },
+                                    set: { presented in
+                                        if !presented && copiedCipherID == entry.id {
+                                            copiedCipherID = nil
+                                        }
+                                    }
+                                ),
+                                trigger: copyTrigger
+                            )
                         }
                     }
-
-                    Spacer()
-
-                    if isCopied {
-                        InlineCopyBadge(
-                            isPresented: Binding(
-                                get: { copiedCipherID == entry.id },
-                                set: { presented in
-                                    if !presented && copiedCipherID == entry.id {
-                                        copiedCipherID = nil
-                                    }
-                                }
-                            ),
-                            trigger: copyTrigger
+                } else {
+                    HStack(spacing: VaultTokens.Spacing.md) {
+                        ItemTileBadge(
+                            symbolName: entry.summary.type.symbolName,
+                            monogram: entry.summary.name,
+                            accentColor: entry.summary.type.accentColor,
+                            size: 36
                         )
+
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                            Text(entry.summary.name)
+                                .font(VaultTokens.Typography.headline)
+                                .lineLimit(1)
+
+                            if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer()
+
+                        if isCopied {
+                            InlineCopyBadge(
+                                isPresented: Binding(
+                                    get: { copiedCipherID == entry.id },
+                                    set: { presented in
+                                        if !presented && copiedCipherID == entry.id {
+                                            copiedCipherID = nil
+                                        }
+                                    }
+                                ),
+                                trigger: copyTrigger
+                            )
+                        }
                     }
                 }
 

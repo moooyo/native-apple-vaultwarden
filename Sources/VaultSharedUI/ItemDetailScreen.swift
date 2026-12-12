@@ -20,6 +20,7 @@ public struct ItemDetailScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -489,32 +490,49 @@ public struct ItemDetailScreen: View {
     }
 
     private var trashBanner: some View {
-        HStack(spacing: VaultTokens.Spacing.md) {
-            Image(systemName: "trash.fill")
-                .foregroundStyle(.secondary)
-            Text("This item is in Trash", bundle: .module)
-                .font(VaultTokens.Typography.subheadline.weight(.medium))
-            Spacer()
-            if let onDeletePermanently {
-                Button(role: .destructive, action: onDeletePermanently) {
-                    Text("Delete Permanently…", bundle: .module)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let bannerLayout = isAccessibility
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.sm))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.md))
+        let actionsLayout = isAccessibility
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.sm))
+
+        return bannerLayout {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                Image(systemName: "trash.fill")
+                    .foregroundStyle(.secondary)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                Text("This item is in Trash", bundle: .module)
+                    .font(VaultTokens.Typography.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if let onRestore {
-                let onAccent = VaultTokens.Colors.onAccentForeground(
-                    colorScheme: colorScheme,
-                    contrast: contrast
-                )
-                Button(action: onRestore) {
-                    Text("Restore", bundle: .module)
-                        .foregroundStyle(onAccent)
+            if !isAccessibility {
+                Spacer()
+            }
+            actionsLayout {
+                if let onDeletePermanently {
+                    Button(role: .destructive, action: onDeletePermanently) {
+                        Text("Delete Permanently…", bundle: .module)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                if let onRestore {
+                    let onAccent = VaultTokens.Colors.onAccentForeground(
+                        colorScheme: colorScheme,
+                        contrast: contrast
+                    )
+                    Button(action: onRestore) {
+                        Text("Restore", bundle: .module)
+                            .foregroundStyle(onAccent)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, VaultTokens.Spacing.md)
         .padding(.vertical, VaultTokens.Spacing.sm)
         .background(
@@ -525,6 +543,7 @@ public struct ItemDetailScreen: View {
 
     // MARK: - Header (§5.4, §7.4)
 
+    @ViewBuilder
     private func headerView(for cipher: PlaintextCipher) -> some View {
         #if os(macOS)
         HStack(spacing: 16) {
@@ -552,63 +571,116 @@ public struct ItemDetailScreen: View {
             Spacer()
         }
         #else
-        HStack(spacing: VaultTokens.Spacing.md) {
-            ItemTileBadge(
-                symbolName: cipher.type.symbolName,
-                monogram: cipher.name,
-                accentColor: cipher.type.accentColor,
-                size: 48
-            )
-
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                HStack(spacing: VaultTokens.Spacing.xs) {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                    ItemTileBadge(
+                        symbolName: cipher.type.symbolName,
+                        monogram: cipher.name,
+                        accentColor: cipher.type.accentColor,
+                        size: 38
+                    )
                     Text(cipher.name)
                         .font(VaultTokens.Typography.title)
                         .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if cipher.favorite {
                         Image(systemName: "star.fill")
                             .font(.subheadline)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(VaultTokens.Colors.pinned)
                             .accessibilityLabel(Text("Favorite", bundle: .module))
                     }
+                    Spacer(minLength: 0)
                 }
 
-                HStack(spacing: VaultTokens.Spacing.xs) {
+                VStack(alignment: .leading, spacing: 2) {
                     cipher.type.labelText
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
 
                     if let folderID = cipher.folderID,
                        let folder = folders.first(where: { $0.id == folderID }) {
-                        Text("·")
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
                         Text(folder.name)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
                     }
 
                     if let updated = cipher.revisionDate {
-                        Text("·")
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
                         Text("Modified \(updated, format: .dateTime.month(.abbreviated).day())", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
                     }
+                }
 
-                    if cipher.reprompt != 0 {
-                        StatusPillBadge(
-                            text: Text("Reprompt", bundle: .module),
-                            systemImage: "lock.fill",
-                            tint: .orange
-                        )
-                    }
+                if cipher.reprompt != 0 {
+                    StatusPillBadge(
+                        text: Text("Reprompt", bundle: .module),
+                        systemImage: "lock.fill",
+                        tint: .orange
+                    )
                 }
             }
+        } else {
+            HStack(spacing: VaultTokens.Spacing.md) {
+                ItemTileBadge(
+                    symbolName: cipher.type.symbolName,
+                    monogram: cipher.name,
+                    accentColor: cipher.type.accentColor,
+                    size: 48
+                )
 
-            Spacer()
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Text(cipher.name)
+                            .font(VaultTokens.Typography.title)
+                            .foregroundStyle(.primary)
+
+                        if cipher.favorite {
+                            Image(systemName: "star.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(VaultTokens.Colors.pinned)
+                                .accessibilityLabel(Text("Favorite", bundle: .module))
+                        }
+                    }
+
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        cipher.type.labelText
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+
+                        if let folderID = cipher.folderID,
+                           let folder = folders.first(where: { $0.id == folderID }) {
+                            Text("·")
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                            Text(folder.name)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let updated = cipher.revisionDate {
+                            Text("·")
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                            Text("Modified \(updated, format: .dateTime.month(.abbreviated).day())", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if cipher.reprompt != 0 {
+                            StatusPillBadge(
+                                text: Text("Reprompt", bundle: .module),
+                                systemImage: "lock.fill",
+                                tint: .orange
+                            )
+                        }
+                    }
+                }
+
+                Spacer()
+            }
         }
         #endif
     }
@@ -775,8 +847,9 @@ public struct ItemDetailScreen: View {
                         } label: {
                             Image(systemName: "arrow.up.right")
                                 .font(.subheadline.weight(.semibold))
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 .foregroundStyle(Color.accentColor)
-                                .frame(minWidth: 36, minHeight: 36)
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text("Open website", bundle: .module))

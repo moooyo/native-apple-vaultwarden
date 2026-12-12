@@ -260,6 +260,7 @@ private enum SSHApprovalPhase: Equatable {
 
 private struct SSHApprovalPanelView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -308,7 +309,22 @@ private struct SSHApprovalPanelView: View {
                             .frame(height: 30)
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .background {
+                        if reduceTransparency || contrast == .increased {
+                            Capsule()
+                                .fill(VaultTokens.Colors.cardBackground)
+                                .overlay {
+                                    Capsule()
+                                        .strokeBorder(
+                                            contrast == .increased
+                                                ? VaultTokens.Colors.highContrastBorder
+                                                : VaultTokens.Colors.separator,
+                                            lineWidth: contrast == .increased ? 1 : 0.5
+                                        )
+                                }
+                        }
+                    }
+                    .modifier(SSHConditionalGlassCapsuleModifier(enabled: !reduceTransparency && contrast != .increased))
                     .keyboardShortcut(.cancelAction)
                     .disabled(phase == .approved || isClosing)
                 }
@@ -921,3 +937,16 @@ private struct SSHApprovalPanelView: View {
         }
     }
 }
+
+private struct SSHConditionalGlassCapsuleModifier: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            content
+        }
+    }
+}
+

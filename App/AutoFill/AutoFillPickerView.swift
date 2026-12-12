@@ -76,7 +76,8 @@ struct AutoFillPickerView: View {
                         Text("Choose credential for \(requestingDomain)")
                             .font(VaultTokens.Typography.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, VaultTokens.Spacing.lg)
@@ -309,28 +310,60 @@ struct AutoFillPickerView: View {
         return Button {
             onSelect(candidate)
         } label: {
-            HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
-                ItemTileBadge(
-                    symbolName: symbolName(for: candidate.kind),
-                    accentColor: accentColor(for: candidate.kind)
-                )
-                VStack(alignment: .leading, spacing: isAccessibility ? 4 : 2) {
-                    if isAccessibility {
+            if isAccessibility {
+                // Vertical-first AX1-AX5 layout keeps leading/trailing icons inside card bounds
+                // and lets Recently Used & username wrap without pushing icons off-screen.
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                        ItemTileBadge(
+                            symbolName: symbolName(for: candidate.kind),
+                            accentColor: accentColor(for: candidate.kind),
+                            size: 32
+                        )
                         Text(candidate.title)
                             .font(VaultTokens.Typography.headline)
                             .foregroundStyle(.primary)
                             .lineLimit(lineLimit)
-                        if candidate.recentlyUsed {
-                            Text("Recently Used")
-                                .font(VaultTokens.Typography.caption)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if candidate.kind == .passkey {
+                            Image(systemName: "person.badge.key.fill")
+                                .foregroundStyle(Color.accentColor)
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        } else if candidate.hasTOTP {
+                            Image(systemName: "timer")
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
-                    } else {
+                    }
+
+                    if candidate.recentlyUsed {
+                        Text("Recently Used")
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                    }
+
+                    if let username = candidate.username, !username.isEmpty {
+                        Text(username)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(lineLimit)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            } else {
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+                    ItemTileBadge(
+                        symbolName: symbolName(for: candidate.kind),
+                        accentColor: accentColor(for: candidate.kind)
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: VaultTokens.Spacing.xs) {
                             Text(candidate.title)
                                 .font(VaultTokens.Typography.headline)
@@ -347,24 +380,24 @@ struct AutoFillPickerView: View {
                                     .background(VaultTokens.Colors.subtleFill, in: Capsule())
                             }
                         }
+                        if let username = candidate.username, !username.isEmpty {
+                            Text(username)
+                                .font(VaultTokens.Typography.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    if let username = candidate.username, !username.isEmpty {
-                        Text(username)
-                            .font(VaultTokens.Typography.subheadline)
+                    Spacer()
+                    if candidate.kind == .passkey {
+                        Image(systemName: "person.badge.key.fill")
+                            .foregroundStyle(Color.accentColor)
+                    } else if candidate.hasTOTP {
+                        Image(systemName: "timer")
                             .foregroundStyle(.secondary)
-                            .lineLimit(lineLimit)
                     }
                 }
-                Spacer()
-                if candidate.kind == .passkey {
-                    Image(systemName: "person.badge.key.fill")
-                        .foregroundStyle(Color.accentColor)
-                } else if candidate.hasTOTP {
-                    Image(systemName: "timer")
-                        .foregroundStyle(.secondary)
-                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

@@ -577,13 +577,17 @@ struct StatusPillBadge: View {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.caption2.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
             text
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
         .foregroundStyle(tint)
         .padding(.horizontal, VaultTokens.Spacing.xs)
         .padding(.vertical, 3)
+        .fixedSize(horizontal: false, vertical: true)
         .background(tint.opacity(contrast == .increased ? 0.22 : 0.14), in: Capsule())
         .overlay {
             if contrast == .increased {
@@ -812,6 +816,7 @@ struct CopyableFieldRow: View {
                 Button(action: onToggleReveal) {
                     Image(systemName: isRevealed ? "eye.slash" : "eye")
                         .font(.body)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
                         .frame(
                             minWidth: VaultTokens.Spacing.minTouchTarget,

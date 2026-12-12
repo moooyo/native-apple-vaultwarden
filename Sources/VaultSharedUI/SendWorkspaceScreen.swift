@@ -48,7 +48,11 @@ public struct SendWorkspaceScreen: View {
         #if os(macOS)
         return true
         #else
-        return horizontalSizeClass == .regular && (availableWidth == 0 || availableWidth >= 680)
+        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
+        let meetsWidth = availableWidth == 0
+            ? !dynamicTypeSize.isAccessibilitySize
+            : availableWidth >= minSplitWidth
+        return horizontalSizeClass == .regular && meetsWidth
         #endif
     }
 
@@ -418,8 +422,70 @@ public struct SendWorkspaceScreen: View {
         let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
         let isUnavailable = isExpired || send.disabled
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let hasPills = send.hasPassword || send.disabled || isExpired
 
-        return HStack(spacing: VaultTokens.Spacing.md) {
+        let subtitleLayout = isAccessibility
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
+
+        let pillLayout = isAccessibility
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xxs))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
+
+        let subtitleView = subtitleLayout {
+            if isExpired {
+                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
+                if !isAccessibility {
+                    Text("·")
+                }
+                Text("Link expired", bundle: .module)
+            } else {
+                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
+                if !isAccessibility {
+                    Text("·")
+                }
+                if let maxAccess = send.maxAccessCount {
+                    Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
+                } else {
+                    Text("Views: \(send.accessCount)", bundle: .module)
+                }
+            }
+        }
+        .font(VaultTokens.Typography.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+        let pillsView = Group {
+            if hasPills {
+                pillLayout {
+                    if send.hasPassword {
+                        StatusPillBadge(
+                            text: Text("Password", bundle: .module),
+                            systemImage: "lock.fill",
+                            tint: .blue
+                        )
+                    }
+                    if send.disabled {
+                        StatusPillBadge(
+                            text: Text("Disabled", bundle: .module),
+                            systemImage: "nosign",
+                            tint: .secondary
+                        )
+                    }
+                    if isExpired {
+                        StatusPillBadge(
+                            text: Text("Expired", bundle: .module),
+                            systemImage: "clock.badge.exclamationmark",
+                            tint: VaultTokens.Colors.fair
+                        )
+                    }
+                }
+                .padding(.top, isAccessibility ? 2 : 0)
+            }
+        }
+
+        return HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
             Button {
                 if usesSplitLayout {
                     activeSplitSendID = send.id
@@ -427,74 +493,51 @@ public struct SendWorkspaceScreen: View {
                     selectedSend = send
                 }
             } label: {
-                HStack(spacing: VaultTokens.Spacing.md) {
-                    ItemTileBadge(
-                        symbolName: send.type.symbolName,
-                        monogram: send.name,
-                        accentColor: isUnavailable ? .secondary : send.type.accentColor,
-                        size: 36
-                    )
-
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        Text(send.name)
-                            .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-
-                        let subtitleLayout = dynamicTypeSize.isAccessibilitySize
-                            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
-                            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
-
-                        subtitleLayout {
-                            if isExpired {
-                                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                                if !dynamicTypeSize.isAccessibilitySize {
-                                    Text("·")
-                                }
-                                Text("Link expired", bundle: .module)
-                            } else {
-                                Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                                if !dynamicTypeSize.isAccessibilitySize {
-                                    Text("·")
-                                }
-                                if let maxAccess = send.maxAccessCount {
-                                    Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
-                                } else {
-                                    Text("Views: \(send.accessCount)", bundle: .module)
-                                }
-                            }
+                if isAccessibility {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                            ItemTileBadge(
+                                symbolName: send.type.symbolName,
+                                monogram: send.name,
+                                accentColor: isUnavailable ? .secondary : send.type.accentColor,
+                                size: 32
+                            )
+                            Text(send.name)
+                                .font(VaultTokens.Typography.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
 
-                        HStack(spacing: VaultTokens.Spacing.xs) {
-                            if send.hasPassword {
-                                StatusPillBadge(
-                                    text: Text("Password", bundle: .module),
-                                    systemImage: "lock.fill",
-                                    tint: .blue
-                                )
-                            }
-                            if send.disabled {
-                                StatusPillBadge(
-                                    text: Text("Disabled", bundle: .module),
-                                    systemImage: "nosign",
-                                    tint: .secondary
-                                )
-                            }
-                            if isExpired {
-                                StatusPillBadge(
-                                    text: Text("Expired", bundle: .module),
-                                    systemImage: "clock.badge.exclamationmark",
-                                    tint: VaultTokens.Colors.fair
-                                )
-                            }
-                        }
+                        subtitleView
+                        pillsView
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                } else {
+                    HStack(spacing: VaultTokens.Spacing.md) {
+                        ItemTileBadge(
+                            symbolName: send.type.symbolName,
+                            monogram: send.name,
+                            accentColor: isUnavailable ? .secondary : send.type.accentColor,
+                            size: 36
+                        )
 
-                    Spacer(minLength: VaultTokens.Spacing.xs)
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                            Text(send.name)
+                                .font(VaultTokens.Typography.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+
+                            subtitleView
+                            pillsView
+                        }
+
+                        Spacer(minLength: VaultTokens.Spacing.xs)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -586,6 +629,8 @@ public struct SendWorkspaceScreen: View {
 // MARK: - Send Detail Content & Sheet
 
 private struct SendDetailContent: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let send: PlaintextSend
     let shareURL: String?
     let isSubmitting: Bool
@@ -609,47 +654,74 @@ private struct SendDetailContent: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
-                HStack(spacing: VaultTokens.Spacing.md) {
-                    ItemTileBadge(
-                        symbolName: send.type.symbolName,
-                        monogram: send.name,
-                        accentColor: isUnavailable ? .secondary : send.type.accentColor,
-                        size: 44
-                    )
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+                        HStack {
+                            ItemTileBadge(
+                                symbolName: send.type.symbolName,
+                                monogram: send.name,
+                                accentColor: isUnavailable ? .secondary : send.type.accentColor,
+                                size: 40
+                            )
+                            Spacer()
+                            Button(action: onEdit) {
+                                Text("Edit", bundle: .module)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
                         Text(send.name)
                             .font(VaultTokens.Typography.title)
-                        // Invariant §9.6 #2: On macOS, expired tag stays inline on the subtitle row so header height never shifts;
-                        // on iOS/iPadOS, expired notice appears only as the footer below the first card (§6.6).
-                        HStack(spacing: VaultTokens.Spacing.xs) {
-                            send.type.labelText
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(.secondary)
-                            #if os(macOS)
-                            Text("·")
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(.secondary)
-                            Text(send.revisionDate, format: .dateTime.month(.abbreviated).day())
-                                .font(VaultTokens.Typography.footnote)
-                                .foregroundStyle(.secondary)
-                            if isExpired {
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        send.type.labelText
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(spacing: VaultTokens.Spacing.md) {
+                        ItemTileBadge(
+                            symbolName: send.type.symbolName,
+                            monogram: send.name,
+                            accentColor: isUnavailable ? .secondary : send.type.accentColor,
+                            size: 44
+                        )
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                            Text(send.name)
+                                .font(VaultTokens.Typography.title)
+                            // Invariant §9.6 #2: On macOS, expired tag stays inline on the subtitle row so header height never shifts;
+                            // on iOS/iPadOS, expired notice appears only as the footer below the first card (§6.6).
+                            HStack(spacing: VaultTokens.Spacing.xs) {
+                                send.type.labelText
+                                    .font(VaultTokens.Typography.footnote)
+                                    .foregroundStyle(.secondary)
+                                #if os(macOS)
                                 Text("·")
                                     .font(VaultTokens.Typography.footnote)
                                     .foregroundStyle(.secondary)
-                                Text("Expired · Recipients cannot open", bundle: .module)
-                                    .font(VaultTokens.Typography.footnote.weight(.medium))
-                                    .foregroundStyle(VaultTokens.Colors.fair)
+                                Text(send.revisionDate, format: .dateTime.month(.abbreviated).day())
+                                    .font(VaultTokens.Typography.footnote)
+                                    .foregroundStyle(.secondary)
+                                if isExpired {
+                                    Text("·")
+                                        .font(VaultTokens.Typography.footnote)
+                                        .foregroundStyle(.secondary)
+                                    Text("Expired · Recipients cannot open", bundle: .module)
+                                        .font(VaultTokens.Typography.footnote.weight(.medium))
+                                        .foregroundStyle(VaultTokens.Colors.fair)
+                                }
+                                #endif
                             }
-                            #endif
                         }
-                    }
-                    Spacer()
+                        Spacer()
 
-                    Button(action: onEdit) {
-                        Text("Edit", bundle: .module)
+                        Button(action: onEdit) {
+                            Text("Edit", bundle: .module)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
 
                 if let shareURL, !isUnavailable {

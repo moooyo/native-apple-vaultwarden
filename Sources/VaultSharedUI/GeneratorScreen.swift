@@ -265,8 +265,11 @@ public struct GeneratorScreen: View {
                     } label: {
                         Label {
                             Text("Regenerate", bundle: .module)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         } icon: {
                             Image(systemName: "arrow.clockwise")
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         }
                         #if os(macOS)
                         .frame(maxWidth: .infinity)

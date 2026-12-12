@@ -246,6 +246,7 @@ public struct UnlockScreen: View {
                             } label: {
                                 Image(systemName: "ellipsis")
                                     .font(.body.weight(.semibold))
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                     .foregroundStyle(.primary)
                                     .frame(width: 44, height: 44)
                                     .contentShape(Circle())
@@ -420,8 +421,9 @@ public struct UnlockScreen: View {
                     showPassword.toggle()
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 36, minHeight: 36)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
@@ -522,14 +524,19 @@ public struct UnlockScreen: View {
 
         return ZStack {
             if showsFrostedBackdrop {
-                // Pure-shape frosted workspace skeleton (NEVER renders real vault items)
-                VaultSkeletonBackdrop()
-                    .blur(radius: 12)
-                    .scaleEffect(reduceMotion ? 1.0 : 1.015)
+                if reduceTransparency {
+                    Color(nsColor: .windowBackgroundColor)
+                        .ignoresSafeArea()
+                } else {
+                    // Pure-shape frosted workspace skeleton (NEVER renders real vault items)
+                    VaultSkeletonBackdrop()
+                        .blur(radius: 12)
+                        .scaleEffect(reduceMotion ? 1.0 : 1.015)
 
-                Color(nsColor: .windowBackgroundColor)
-                    .opacity(0.46)
-                    .ignoresSafeArea()
+                    Color(nsColor: .windowBackgroundColor)
+                        .opacity(0.46)
+                        .ignoresSafeArea()
+                }
             }
 
             GeometryReader { proxy in

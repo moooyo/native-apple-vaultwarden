@@ -10,6 +10,7 @@ import VaultViewModels
 public struct SyncStatusScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private let viewModel: SyncStatusViewModel
     private let accountID: String
@@ -56,9 +57,17 @@ public struct SyncStatusScreen: View {
     // MARK: - Sync Summary Card
 
     private var syncSummaryCard: some View {
-        ConcentricRectangleCard {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let headerLayout = isAccessibility
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
+            : AnyLayout(HStackLayout())
+        let actionsLayout = isAccessibility
+            ? AnyLayout(VStackLayout(spacing: VaultTokens.Spacing.sm))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.sm))
+
+        return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                HStack {
+                headerLayout {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                         Text("Vault Synchronization", bundle: .module)
                             .font(VaultTokens.Typography.headline)
@@ -77,7 +86,9 @@ public struct SyncStatusScreen: View {
                         }
                     }
 
-                    Spacer()
+                    if !isAccessibility {
+                        Spacer()
+                    }
 
                     if viewModel.hasOutboxIssues {
                         StatusPillBadge(
@@ -92,7 +103,7 @@ public struct SyncStatusScreen: View {
                     outcomeSummaryView(outcome: outcome)
                 }
 
-                HStack(spacing: VaultTokens.Spacing.sm) {
+                actionsLayout {
                     ProminentActionButton(
                         "Sync Now",
                         bundle: .module,
@@ -111,7 +122,10 @@ public struct SyncStatusScreen: View {
                     } label: {
                         Text("Full Sync", bundle: .module)
                             #if !os(macOS)
-                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                            .frame(
+                                maxWidth: isAccessibility ? .infinity : nil,
+                                minHeight: VaultTokens.Spacing.minTouchTarget - 12
+                            )
                             #endif
                     }
                     .buttonStyle(.bordered)

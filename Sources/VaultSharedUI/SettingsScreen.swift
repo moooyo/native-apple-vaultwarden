@@ -79,7 +79,11 @@ public struct SettingsScreen: View {
 
     #if os(iOS)
     private var usesPadSplitLayout: Bool {
-        horizontalSizeClass == .regular && (availableWidth == 0 || availableWidth >= 680)
+        let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
+        let meetsWidth = availableWidth == 0
+            ? !dynamicTypeSize.isAccessibilitySize
+            : availableWidth >= minSplitWidth
+        return horizontalSizeClass == .regular && meetsWidth
     }
     #endif
 
@@ -157,7 +161,11 @@ public struct SettingsScreen: View {
 
     #if os(iOS)
     private func padSplitSettings(settingsModel: SettingsViewModel) -> some View {
-        let sidebarWidth: CGFloat = availableWidth > 0 ? min(260, max(242, availableWidth * 0.32)) : 248
+        let sidebarWidth: CGFloat = if dynamicTypeSize.isAccessibilitySize {
+            availableWidth > 0 ? min(340, max(300, availableWidth * 0.34)) : 310
+        } else {
+            availableWidth > 0 ? min(260, max(242, availableWidth * 0.32)) : 248
+        }
         return HStack(spacing: 0) {
             List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
                 let isSelected = (selectedPadCategory ?? .account) == category
@@ -259,21 +267,39 @@ public struct SettingsScreen: View {
     private var accountSection: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         return Section {
-            HStack(spacing: VaultTokens.Spacing.md) {
-                AccountInitialsAvatar(email: account.email, size: 42)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(account.email)
-                        .font(VaultTokens.Typography.headline)
-                        .lineLimit(isAccessibility ? 2 : 1)
-                    Text(displayHost(account.serverURL))
-                        .font(VaultTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(isAccessibility ? 2 : 1)
-                        .truncationMode(.middle)
+            if isAccessibility {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+                    AccountInitialsAvatar(email: account.email, size: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.email)
+                            .font(VaultTokens.Typography.headline)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(displayHost(account.serverURL))
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                Spacer()
+                .padding(.vertical, 2)
+            } else {
+                HStack(spacing: VaultTokens.Spacing.md) {
+                    AccountInitialsAvatar(email: account.email, size: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.email)
+                            .font(VaultTokens.Typography.headline)
+                            .lineLimit(1)
+                        Text(displayHost(account.serverURL))
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
             }
-            .padding(.vertical, 2)
 
             let syncLayout = isAccessibility
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.sm))

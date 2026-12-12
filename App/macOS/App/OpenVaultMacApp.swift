@@ -802,6 +802,7 @@ private struct OpenVaultCommands: Commands {
 
 private struct MacRootSceneView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var appState: MacAppState
 
@@ -851,15 +852,21 @@ private struct MacRootSceneView: View {
 
             case .locked(let account):
                 // Full-bleed frosted skeleton stays stationary while only the foreground lock controls
-                // scale down (0.96) and fade on unlock (§3.5).
+                // scale down (0.96) and fade on unlock (§3.5). Under Reduce Transparency, render an
+                // opaque window backdrop instead of a translucent blur scrim.
                 ZStack {
-                    VaultSkeletonBackdrop()
-                        .blur(radius: 12)
-                        .scaleEffect(reduceMotion ? 1.0 : 1.015)
+                    if reduceTransparency {
+                        Color(nsColor: .windowBackgroundColor)
+                            .ignoresSafeArea()
+                    } else {
+                        VaultSkeletonBackdrop()
+                            .blur(radius: 12)
+                            .scaleEffect(reduceMotion ? 1.0 : 1.015)
 
-                    Color(nsColor: .windowBackgroundColor)
-                        .opacity(0.46)
-                        .ignoresSafeArea()
+                        Color(nsColor: .windowBackgroundColor)
+                            .opacity(0.46)
+                            .ignoresSafeArea()
+                    }
                 }
                 .zIndex(1)
                 .transition(.opacity)
@@ -891,11 +898,16 @@ private struct MacRootSceneView: View {
                         // Swap to pure-shape frosted skeleton within 0.16s so cleared empty lists
                         // are never visible during the lock transition (§3.5).
                         ZStack {
-                            VaultSkeletonBackdrop()
-                                .blur(radius: 12)
-                            Color(nsColor: .windowBackgroundColor)
-                                .opacity(0.46)
-                                .ignoresSafeArea()
+                            if reduceTransparency {
+                                Color(nsColor: .windowBackgroundColor)
+                                    .ignoresSafeArea()
+                            } else {
+                                VaultSkeletonBackdrop()
+                                    .blur(radius: 12)
+                                Color(nsColor: .windowBackgroundColor)
+                                    .opacity(0.46)
+                                    .ignoresSafeArea()
+                            }
                         }
                         .transition(.opacity)
                     }
@@ -997,6 +1009,7 @@ private struct MacRootSceneView: View {
 private struct MacMainWorkspaceView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Bindable var appState: MacAppState
     let account: AccountInfo
     var isFrostingForLock: Bool = false
@@ -1072,10 +1085,10 @@ private struct MacMainWorkspaceView: View {
                 }
             }
         }
-        .blur(radius: ((!hasEntered || isFrostingForLock) && !reduceMotion) ? 12 : 0)
+        .blur(radius: ((!hasEntered || isFrostingForLock) && !reduceMotion && !reduceTransparency) ? 12 : 0)
         .overlay {
             Color(nsColor: .windowBackgroundColor)
-                .opacity((!hasEntered || isFrostingForLock) ? 0.46 : 0)
+                .opacity((!hasEntered || isFrostingForLock) ? (reduceTransparency ? 1.0 : 0.46) : 0)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
         }

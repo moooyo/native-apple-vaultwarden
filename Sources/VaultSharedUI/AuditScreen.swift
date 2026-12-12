@@ -7,6 +7,8 @@ import VaultViewModels
 /// Offline password health diagnostics screen displaying weak passwords, reused password
 /// clusters, insecure HTTP URLs, legacy user-keyed item counts, and manual per-item key upgrades.
 public struct AuditScreen: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private let viewModel: AuditViewModel
     private let accountID: String
 
@@ -247,8 +249,13 @@ public struct AuditScreen: View {
                         Divider()
                     }
                     let style = PasswordStrengthStyle(score: finding.score)
+                    let isAccessibility = dynamicTypeSize.isAccessibilitySize
+                    let headerLayout = isAccessibility
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
+                        : AnyLayout(HStackLayout())
+
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        HStack {
+                        headerLayout {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(finding.cipherName)
                                     .font(VaultTokens.Typography.body.weight(.medium))
@@ -258,7 +265,9 @@ public struct AuditScreen: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
-                            Spacer()
+                            if !isAccessibility {
+                                Spacer()
+                            }
                             StatusPillBadge(text: style.labelText, tint: style.color)
                         }
 
@@ -314,11 +323,18 @@ public struct AuditScreen: View {
                     if index > 0 {
                         Divider()
                     }
+                    let isAccessibility = dynamicTypeSize.isAccessibilitySize
+                    let headerLayout = isAccessibility
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
+                        : AnyLayout(HStackLayout())
+
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        HStack {
+                        headerLayout {
                             Text(finding.cipherName)
                                 .font(VaultTokens.Typography.body.weight(.medium))
-                            Spacer()
+                            if !isAccessibility {
+                                Spacer()
+                            }
                             if finding.missingTOTP {
                                 StatusPillBadge(
                                     text: Text("No 2FA", bundle: .module),

@@ -346,6 +346,7 @@ public struct ItemEditSheet: View {
                     showLoginPassword.toggle()
                 } label: {
                     Image(systemName: showLoginPassword ? "eye.slash" : "eye")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
@@ -545,6 +546,7 @@ public struct ItemEditSheet: View {
                     showCardCode.toggle()
                 } label: {
                     Image(systemName: showCardCode ? "eye.slash" : "eye")
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
