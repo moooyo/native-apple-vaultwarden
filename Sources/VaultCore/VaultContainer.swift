@@ -144,6 +144,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     var searchIndexCache: [String: [FoldedSearchSummary]] = [:]
     var metadataCache: [String: SnapshotMetadataCache] = [:]
     var summaryCacheGenerations: [String: UInt64] = [:]
+    var summaryCacheFullBuildCounts: [String: Int] = [:]
 
     /// Embedded SSH agent server state.
     var sshAgentServer: SSHAgentServer?
@@ -266,6 +267,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Inspection helper verifying whether `summaryCache` currently holds entries for `accountID`.
     package func hasCachedSummaries(accountID: String) -> Bool {
         summaryCache[accountID] != nil
+    }
+
+    /// Inspection helper returning how many full O(N) summary cache builds ran for `accountID`.
+    package func summaryCacheBuildCount(accountID: String) -> Int {
+        summaryCacheFullBuildCounts[accountID] ?? 0
     }
 
     /// Inspection helper verifying whether a real-time SignalR push task is active for `accountID`.

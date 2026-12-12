@@ -540,29 +540,29 @@ extension VaultDatabase {
             let storedPayloadJSON = queuedStmt.text(at: 1) ?? ""
             let superseded = rawOp != expected.opType.rawValue || storedPayloadJSON != expected.payloadJSON
 
-            if serverID != localID {
-                let remapCiphers = try prepareWrite("""
-                UPDATE cipher
-                SET folder_id = ?1
-                WHERE account_id = ?2 AND folder_id = ?3;
-                """)
-                try remapCiphers.bind(serverID, at: 1)
-                try remapCiphers.bind(accountID, at: 2)
-                try remapCiphers.bind(localID, at: 3)
-                try remapCiphers.stepDone()
-
-                let remapCipherOutbox = try prepareWrite("""
-                UPDATE outbox
-                SET folder_id = ?1
-                WHERE account_id = ?2 AND entity_type = 'cipher' AND folder_id = ?3;
-                """)
-                try remapCipherOutbox.bind(serverID, at: 1)
-                try remapCipherOutbox.bind(accountID, at: 2)
-                try remapCipherOutbox.bind(localID, at: 3)
-                try remapCipherOutbox.stepDone()
-            }
-
             if superseded && rawOp == OutboxOpType.delete.rawValue {
+                // Folder was deleted locally while create was in flight: clear any stale folder_id
+                // references instead of remapping ciphers onto a doomed server folder ID.
+                let clearCiphers = try prepareWrite("""
+                UPDATE cipher
+                SET folder_id = NULL
+                WHERE account_id = ?1 AND folder_id IN (?2, ?3);
+                """)
+                try clearCiphers.bind(accountID, at: 1)
+                try clearCiphers.bind(localID, at: 2)
+                try clearCiphers.bind(serverID, at: 3)
+                try clearCiphers.stepDone()
+
+                let clearCipherOutbox = try prepareWrite("""
+                UPDATE outbox
+                SET folder_id = NULL
+                WHERE account_id = ?1 AND entity_type = 'cipher' AND folder_id IN (?2, ?3);
+                """)
+                try clearCipherOutbox.bind(accountID, at: 1)
+                try clearCipherOutbox.bind(localID, at: 2)
+                try clearCipherOutbox.bind(serverID, at: 3)
+                try clearCipherOutbox.stepDone()
+
                 if serverID != localID {
                     let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
                     try removeLocal.bind(localID, at: 1)
@@ -593,12 +593,38 @@ extension VaultDatabase {
                 } else {
                     try upsertFoldersInCurrentTransaction([serverFolder])
                 }
-                if serverID != localID {
-                    let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
-                    try removeLocal.bind(localID, at: 1)
-                    try removeLocal.bind(accountID, at: 2)
-                    try removeLocal.stepDone()
-                }
+            } else {
+                try upsertFoldersInCurrentTransaction([serverFolder])
+            }
+
+            if serverID != localID {
+                let remapCiphers = try prepareWrite("""
+                UPDATE cipher
+                SET folder_id = ?1
+                WHERE account_id = ?2 AND folder_id = ?3;
+                """)
+                try remapCiphers.bind(serverID, at: 1)
+                try remapCiphers.bind(accountID, at: 2)
+                try remapCiphers.bind(localID, at: 3)
+                try remapCiphers.stepDone()
+
+                let remapCipherOutbox = try prepareWrite("""
+                UPDATE outbox
+                SET folder_id = ?1
+                WHERE account_id = ?2 AND entity_type = 'cipher' AND folder_id = ?3;
+                """)
+                try remapCipherOutbox.bind(serverID, at: 1)
+                try remapCipherOutbox.bind(accountID, at: 2)
+                try remapCipherOutbox.bind(localID, at: 3)
+                try remapCipherOutbox.stepDone()
+
+                let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
+                try removeLocal.bind(localID, at: 1)
+                try removeLocal.bind(accountID, at: 2)
+                try removeLocal.stepDone()
+            }
+
+            if superseded {
                 let advanceRow = try prepareWrite("""
                 UPDATE outbox
                 SET op_type = 'update', entity_id = ?1, issue = NULL
@@ -611,13 +637,6 @@ extension VaultDatabase {
                 return
             }
 
-            try upsertFoldersInCurrentTransaction([serverFolder])
-            if serverID != localID {
-                let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
-                try removeLocal.bind(localID, at: 1)
-                try removeLocal.bind(accountID, at: 2)
-                try removeLocal.stepDone()
-            }
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
         }
     }

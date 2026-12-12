@@ -50,6 +50,7 @@ extension VaultContainer {
     private func runRealtimePushLoop(accountID: String, lease: AccountSessionLease) async {
         var backoffSeconds: UInt64 = 1
         let maxBackoffSeconds: UInt64 = 60
+        var consecutiveQuickDisconnects = 0
 
         while !Task.isCancelled {
             guard let activeLease = sessionLeases[accountID],
@@ -71,13 +72,14 @@ extension VaultContainer {
                 bearer = try await authMiddleware.validBearer(
                     accountID: accountID,
                     expectedLease: lease,
+                    forceRefresh: consecutiveQuickDisconnects >= 2,
                     refreshHandler: { [weak self] accID, expected in
                         guard let self else { throw NetworkingError.accessTokenUnavailable }
                         return try await self.refreshAccessGrant(accountID: accID, lease: expected)
                     }
                 )
             } catch {
-                try? await Task.sleep(for: .seconds(backoffSeconds))
+                try? await Task.sleep(for: .milliseconds(Self.jitteredBackoffMilliseconds(baseSeconds: backoffSeconds)))
                 backoffSeconds = min(backoffSeconds * 2, maxBackoffSeconds)
                 continue
             }
@@ -99,15 +101,18 @@ extension VaultContainer {
                     signalRClients.removeValue(forKey: accountID)
                 }
                 await client.disconnect()
-                try? await Task.sleep(for: .seconds(backoffSeconds))
+                consecutiveQuickDisconnects += 1
+                try? await Task.sleep(for: .milliseconds(Self.jitteredBackoffMilliseconds(baseSeconds: backoffSeconds)))
                 backoffSeconds = min(backoffSeconds * 2, maxBackoffSeconds)
                 continue
             }
 
+            let connectedAt = ContinuousClock.now
             var receivedAnyNotification = false
             for await notification in stream {
                 if Task.isCancelled { break }
                 receivedAnyNotification = true
+                consecutiveQuickDisconnects = 0
                 backoffSeconds = 1
 
                 guard let currentLease = sessionLeases[accountID],
@@ -135,12 +140,27 @@ extension VaultContainer {
                 return
             }
 
-            let delay = receivedAnyNotification ? 1 : backoffSeconds
-            try? await Task.sleep(for: .seconds(delay))
-            if !receivedAnyNotification {
+            let connectionDuration = ContinuousClock.now - connectedAt
+            let stayedAlive = receivedAnyNotification || connectionDuration >= .seconds(30)
+            if stayedAlive {
+                consecutiveQuickDisconnects = 0
+                backoffSeconds = 1
+            } else {
+                consecutiveQuickDisconnects += 1
+            }
+
+            let delayBase = stayedAlive ? 1 : backoffSeconds
+            try? await Task.sleep(for: .milliseconds(Self.jitteredBackoffMilliseconds(baseSeconds: delayBase)))
+            if !stayedAlive {
                 backoffSeconds = min(backoffSeconds * 2, maxBackoffSeconds)
             }
         }
+    }
+
+    private static func jitteredBackoffMilliseconds(baseSeconds: UInt64) -> UInt64 {
+        let baseMS = baseSeconds * 1_000
+        let jitterCap = max(UInt64(250), baseMS / 4)
+        return baseMS + UInt64.random(in: 0...jitterCap)
     }
 
     private func processRealtimeNotification(

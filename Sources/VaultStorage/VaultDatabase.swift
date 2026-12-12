@@ -220,6 +220,9 @@ public actor VaultDatabase {
 
             if mode == .readWrite {
                 try exec(handle, "PRAGMA journal_mode = WAL;")
+                try exec(handle, "PRAGMA synchronous = NORMAL;")
+                try exec(handle, "PRAGMA wal_autocheckpoint = 1000;")
+                try exec(handle, "PRAGMA secure_delete = ON;")
                 applyFileProtectionIfNeeded(databaseURL: databaseURL)
                 try SchemaMigrations.migrate(handle)
             }

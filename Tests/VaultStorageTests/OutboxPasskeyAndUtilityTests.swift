@@ -450,4 +450,91 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(try await db.cipher(id: "local-cipher", accountID: "acct-1")?.folderID == "server-folder")
         #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == "server-folder")
     }
+
+    @Test("finalizeFolderOutboxWrite clears folder_id when folder create was superseded by local delete")
+    func finalizeFolderOutboxWriteSupersededByDeleteClearsReferences() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("folder-superseded-del.sqlite"),
+            passphrase: TestDBFactory.makePassphrase(0x4B)
+        )
+        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
+
+        try await db.upsertFolders([
+            FolderRow(id: "local-folder", accountID: "acct-1", encName: "2.temp|iv|mac", revisionDate: "2026-01-01T00:00:00Z"),
+        ])
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .create,
+                entityType: .folder,
+                entityID: "local-folder",
+                payloadJSON: "{\"name\":\"2.temp|iv|mac\"}"
+            )
+        )
+        let originalCreateOp = try #require(try await db.outbox(accountID: "acct-1").first)
+
+        // Cipher references local-folder before the folder is deleted locally while create is in flight.
+        let cipherInFolder = TestDBFactory.makeCipher(id: "local-cipher", folderID: "local-folder")
+        try await db.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .create,
+                entityType: .cipher,
+                entityID: "local-cipher",
+                payloadJSON: "{}"
+            ),
+            folderID: "local-folder",
+            localCipher: cipherInFolder
+        )
+        let cipherOp = try #require(try await db.outbox(accountID: "acct-1").first { $0.entityType == OutboxEntityType.cipher })
+
+        // Simulate concurrent local folder delete mutating the outbox row to op_type='delete' while POST was in flight.
+        try await db.inTransaction { database in
+            try database.deleteFolder(id: "local-folder", accountID: "acct-1")
+            // Re-insert folder_id on cipher & outbox row as if queued concurrently before delete finalized.
+            try database.upsertCiphers([cipherInFolder])
+        }
+        // Mark the folder outbox row as a superseded delete op (e.g. outbox row updated in place to delete).
+        try await db.enqueueOutbox(
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .delete,
+                entityType: .folder,
+                entityID: "local-folder",
+                payloadJSON: "{}"
+            )
+        )
+        let folderRows = try await db.outbox(accountID: "acct-1").filter { $0.entityType == .folder }
+        let deleteOp = try #require(folderRows.last)
+        let expectedCreateAtDeleteRow = OutboxRow(
+            id: deleteOp.id,
+            accountID: originalCreateOp.accountID,
+            opType: .create,
+            entityType: .folder,
+            entityID: "local-folder",
+            payloadJSON: originalCreateOp.payloadJSON,
+            lastKnownRevisionDate: nil,
+            issue: nil,
+            createdAt: nil
+        )
+
+        try await db.finalizeFolderOutboxWrite(
+            expected: expectedCreateAtDeleteRow,
+            serverFolder: FolderRow(
+                id: "server-folder-doomed",
+                accountID: "acct-1",
+                encName: "2.temp|iv|mac",
+                revisionDate: "2026-01-01T00:02:00Z"
+            )
+        )
+
+        // Ciphers and pending cipher outbox rows must NOT point to the doomed server folder ID!
+        #expect(try await db.cipher(id: "local-cipher", accountID: "acct-1")?.folderID == nil)
+        #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == nil)
+        let remainingDelete = try #require(try await db.outbox(accountID: "acct-1").first { $0.id == deleteOp.id })
+        #expect(remainingDelete.opType == .delete)
+        #expect(remainingDelete.entityID == "server-folder-doomed")
+    }
 }

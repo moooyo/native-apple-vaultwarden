@@ -33,6 +33,9 @@ public actor SignalRClient {
     public static let messagePackHandshakePayload = "{\"protocol\":\"messagepack\",\"version\":1}\u{1E}"
     public static let handshakePayload = jsonHandshakePayload
     public static let pingPayload = "{\"type\":6}\u{1E}"
+    /// Hard upper bound (1 MiB) for buffered incomplete SignalR WebSocket frames so a malformed
+    /// or adversarial server cannot exhaust process memory.
+    public static let maximumFrameBufferBytes = 1 * 1024 * 1024
 
     private enum ParsedFrame: Equatable {
         case handshake(error: String?)
@@ -198,6 +201,9 @@ public actor SignalRClient {
                     continue
                 }
                 textBuffer.append(chunk)
+                if textBuffer.utf8.count > Self.maximumFrameBufferBytes {
+                    return
+                }
                 while let separatorIndex = textBuffer.firstIndex(of: "\u{1E}") {
                     let frameText = String(textBuffer[..<separatorIndex])
                     textBuffer.removeSubrange(...separatorIndex)
@@ -233,6 +239,9 @@ public actor SignalRClient {
                 }
 
                 binaryBuffer.append(rawBytes)
+                if binaryBuffer.count > Self.maximumFrameBufferBytes {
+                    return
+                }
 
                 // SignalR always sends the handshake reply as JSON terminated by 0x1E (`{}\x1E`)
                 // before switching the stream to LEB128-prefixed MessagePack frames.

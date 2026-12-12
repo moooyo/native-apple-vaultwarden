@@ -85,6 +85,18 @@ struct VaultCoreTests {
         #expect(snapshot.archivedCount == 0)
         #expect(snapshot.trashedCount == 0)
         #expect(await harness.container.hasCachedSummaries(accountID: info.id) == true)
+        #expect(await harness.container.summaryCacheBuildCount(accountID: info.id) == 1)
+
+        // Warm the folded search index and verify folder + single-cipher mutations patch caches
+        // incrementally in O(1) without triggering a full O(N) summary rebuild.
+        let warmSearch = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "github",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(warmSearch.map(\.id) == ["cipher-github"])
 
         let createdFolder = try await harness.container.createFolder(accountID: info.id, name: "Engineering")
         let afterCreate = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
@@ -94,9 +106,54 @@ struct VaultCoreTests {
         let afterRename = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
         #expect(afterRename.folders.contains(where: { $0.id == createdFolder.id && $0.name == "Platform" }))
 
+        // Create, patch, search, and delete a single cipher — summaryCacheBuildCount must stay 1!
+        let createdSummary = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Incremental Cache Test",
+                folderID: createdFolder.id,
+                login: PlaintextLogin(
+                    username: "inc@example.com",
+                    password: "inc-password",
+                    uris: [PlaintextUri(uri: "https://inc.example.com")]
+                )
+            )
+        )
+        let afterCipherCreate = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(afterCipherCreate.summaries.contains(where: { $0.id == createdSummary.id && $0.folderID == createdFolder.id }))
+        let searchCreated = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "incremental",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(searchCreated.map(\.id) == [createdSummary.id])
+
+        _ = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(cipherID: createdSummary.id, name: "Incremental Renamed", favorite: true)
+        )
+        let searchPatched = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "renamed",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(searchPatched.map(\.id) == [createdSummary.id])
+        #expect(searchPatched.first?.favorite == true)
+
         try await harness.container.deleteFolder(accountID: info.id, folderID: createdFolder.id)
         let afterDelete = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
         #expect(!afterDelete.folders.contains(where: { $0.id == createdFolder.id }))
+        #expect(afterDelete.summaries.first(where: { $0.id == createdSummary.id })?.folderID == nil)
+
+        try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: createdSummary.id)
+        let afterCipherDelete = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
+        #expect(afterCipherDelete.summaries.count == 2)
+        #expect(await harness.container.summaryCacheBuildCount(accountID: info.id) == 1)
 
         let ghSummary = try #require(snapshot.summaries.first(where: { $0.id == "cipher-github" }))
         #expect(ghSummary.name == "GitHub Enterprise")

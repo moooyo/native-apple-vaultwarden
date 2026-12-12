@@ -1067,16 +1067,14 @@ extension VaultContainer {
                         try await database.deleteFolder(id: folderID, accountID: accountID)
                     } catch VaultStorageError.notFound {}
                 }
-                invalidateSummaryCache(accountID: accountID)
-                emit(.vaultChanged(accountID: accountID))
+                await postFolderDeleteRefresh(accountID: accountID, deletedFolderID: folderID)
                 return
             } catch let error as NetworkingError {
                 if case .httpStatus(404, _, _) = error {
                     try? await mutationCoordinator.run { [database] in
                         try? await database.deleteFolder(id: folderID, accountID: accountID)
                     }
-                    invalidateSummaryCache(accountID: accountID)
-                    emit(.vaultChanged(accountID: accountID))
+                    await postFolderDeleteRefresh(accountID: accountID, deletedFolderID: folderID)
                     return
                 }
                 if !Self.shouldQueueOffline(error) {
@@ -1104,8 +1102,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        invalidateSummaryCache(accountID: accountID)
-        emit(.vaultChanged(accountID: accountID))
+        await postFolderDeleteRefresh(accountID: accountID, deletedFolderID: folderID)
     }
 
     // MARK: - Sync, Outbox & Passkey Handoff
@@ -2119,9 +2116,20 @@ extension VaultContainer {
         if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
             summaryCache[accountID] = summaries
+            summaryCacheFullBuildCounts[accountID, default: 0] += 1
             searchIndexCache.removeValue(forKey: accountID)
         }
         return summaries
+    }
+
+    func makeFoldedSearchSummary(_ summary: CipherSummary) -> FoldedSearchSummary {
+        FoldedSearchSummary(
+            summary: summary,
+            foldedName: Self.foldForSearch(summary.name),
+            foldedSubtitle: summary.subtitle.map(Self.foldForSearch) ?? "",
+            foldedDomains: summary.domains.map(Self.foldForSearch),
+            foldedIconDomain: summary.iconDomain.map(Self.foldForSearch) ?? ""
+        )
     }
 
     func cachedSearchIndex(accountID: String) async throws -> [FoldedSearchSummary] {
@@ -2131,21 +2139,117 @@ extension VaultContainer {
 
         let summaries = try await cachedAllSummaries(accountID: accountID)
         let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
-        let index = summaries.map { summary in
-            FoldedSearchSummary(
-                summary: summary,
-                foldedName: Self.foldForSearch(summary.name),
-                foldedSubtitle: summary.subtitle.map(Self.foldForSearch) ?? "",
-                foldedDomains: summary.domains.map(Self.foldForSearch),
-                foldedIconDomain: summary.iconDomain.map(Self.foldForSearch) ?? ""
-            )
-        }
+        let index = summaries.map { makeFoldedSearchSummary($0) }
 
         if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
             searchIndexCache[accountID] = index
         }
         return index
+    }
+
+    /// Incrementally updates `summaryCache` and `searchIndexCache` for a small set of mutated
+    /// cipher IDs in O(k) decryptions instead of rebuilding the entire vault summary cache in O(N).
+    /// Falls back safely to full invalidation on concurrent generation races or DB errors.
+    func patchSummaryCache(
+        accountID: String,
+        changedCipherIDs: [String]
+    ) async {
+        let uniqueIDs = Set(changedCipherIDs)
+        guard !uniqueIDs.isEmpty else {
+            invalidateSummaryCache(accountID: accountID)
+            return
+        }
+
+        guard summaryCache[accountID] != nil else {
+            summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+            searchIndexCache.removeValue(forKey: accountID)
+            return
+        }
+
+        // Bump generation immediately so any in-flight full rebuild won't overwrite this patch.
+        let patchGeneration = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+        summaryCacheGenerations[accountID] = patchGeneration
+
+        do {
+            let outboxRows = try await database.outbox(accountID: accountID)
+            var pendingIDs = Set<String>()
+            var issueByEntityID: [String: OutboxIssue] = [:]
+            for op in outboxRows where op.entityType == .cipher {
+                pendingIDs.insert(op.entityID)
+                if let issue = op.issue {
+                    issueByEntityID[op.entityID] = issue
+                }
+            }
+
+            var resolvedIDs = Set<String>()
+            var inputs: [CipherRecordInput] = []
+            inputs.reserveCapacity(uniqueIDs.count)
+            for rawID in uniqueIDs {
+                let resolvedID = (try? await database.resolveCipherID(rawID, accountID: accountID)) ?? rawID
+                resolvedIDs.insert(rawID)
+                resolvedIDs.insert(resolvedID)
+                if let row = try await database.cipher(id: resolvedID, accountID: accountID),
+                   let input = try? Self.makeCipherRecordInput(
+                       from: row,
+                       hasPendingChanges: pendingIDs.contains(row.id),
+                       pendingIssue: issueByEntityID[row.id]
+                   ) {
+                    inputs.append(input)
+                }
+            }
+
+            let updatedSummaries: [CipherSummary]
+            if inputs.isEmpty {
+                updatedSummaries = []
+            } else {
+                updatedSummaries = try await keyring.decryptSummaries(
+                    accountID: accountID,
+                    records: inputs,
+                    onMissingKey: .placeholder()
+                )
+            }
+
+            // Re-verify generation and lock state after async suspension points.
+            guard (summaryCacheGenerations[accountID] ?? 0) == patchGeneration,
+                  await keyring.isUnlocked(accountID: accountID),
+                  var currentSummaries = summaryCache[accountID] else {
+                invalidateSummaryCache(accountID: accountID)
+                return
+            }
+
+            // Remove old entries for changed IDs (including local -> server alias replacements)
+            // and append freshly decrypted summaries.
+            let updatedIDs = Set(updatedSummaries.map(\.id))
+            let removeSet = resolvedIDs.union(updatedIDs)
+            currentSummaries.removeAll { removeSet.contains($0.id) }
+            currentSummaries.append(contentsOf: updatedSummaries)
+            summaryCache[accountID] = currentSummaries
+
+            if var currentIndex = searchIndexCache[accountID] {
+                currentIndex.removeAll { removeSet.contains($0.summary.id) }
+                currentIndex.append(contentsOf: updatedSummaries.map { makeFoldedSearchSummary($0) })
+                searchIndexCache[accountID] = currentIndex
+            }
+        } catch {
+            invalidateSummaryCache(accountID: accountID)
+        }
+    }
+
+    private func postFolderDeleteRefresh(
+        accountID: String,
+        deletedFolderID: String
+    ) async {
+        invalidateMetadataCache(accountID: accountID)
+        if let cached = summaryCache[accountID] {
+            let affectedCipherIDs = cached
+                .filter { $0.folderID == deletedFolderID }
+                .map(\.id)
+            if !affectedCipherIDs.isEmpty {
+                await patchSummaryCache(accountID: accountID, changedCipherIDs: affectedCipherIDs)
+            }
+        }
+        emit(.vaultChanged(accountID: accountID))
     }
 
     func hasPendingFolderCreate(accountID: String, folderID: String?) async -> Bool {
@@ -2370,7 +2474,7 @@ extension VaultContainer {
         accountID: String,
         changedCipherIDs: [String]
     ) async {
-        invalidateSummaryCache(accountID: accountID)
+        await patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
         if let engine = try? await syncEngine(for: accountID) {
             await engine.publishIncrementalDiff(
                 accountID: accountID,
