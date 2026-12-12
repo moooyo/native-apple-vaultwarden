@@ -485,6 +485,51 @@ extension VaultContainer {
         )
     }
 
+    /// Unlocks `accountID` using a 64-byte `SymmetricCryptoKey` already unwrapped inside the
+    /// same-PID macOS UI process that evaluated embedded `LAAuthenticationView` Touch ID.
+    public func unlockWithPreverifiedBiometricUserKey(
+        accountID: String,
+        userKeyData: Data
+    ) async throws -> AccountInfo {
+        var mutableBytes = userKeyData
+        defer { mutableBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard mutableBytes.count == 64, !mutableBytes.allSatisfy({ $0 == 0 }) else {
+            throw VaultCoreError.biometricFailed
+        }
+
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let session = try await requireSessionRow(accountID: accountID)
+        let (_, _, _, protectedPrivateKey, protectedOrgKeys) =
+            try await loadUnlockMaterials(for: accountRow)
+
+        let userKey: SymmetricCryptoKey
+        do {
+            userKey = try SymmetricCryptoKey(combined: mutableBytes)
+        } catch {
+            throw VaultCoreError.biometricFailed
+        }
+        defer { userKey.erase() }
+
+        let generation: UInt64
+        do {
+            generation = try await keyring.unlock(
+                accountID: accountID,
+                userKey: userKey,
+                protectedPrivateKey: protectedPrivateKey,
+                protectedOrgKeys: protectedOrgKeys
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return try await finishUnlock(
+            accountRow: accountRow,
+            session: session,
+            generation: generation
+        )
+    }
+
     public func enableBiometricUnlock(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let session = try await requireSessionRow(accountID: accountID)

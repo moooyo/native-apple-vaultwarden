@@ -1,5 +1,8 @@
+import Darwin
 import Foundation
 import LocalAuthentication
+import os
+import Security
 import VaultCoreAPI
 import VaultDesignSystem
 import VaultProtocol
@@ -19,6 +22,16 @@ private final class SendableLAContextBox: @unchecked Sendable {
 }
 
 enum MacBiometricAuth {
+    #if OPENVAULT_SIGNED_PROFILE
+    /// Single-use in-process registry holding the live evaluated `LAContext` between
+    /// `evaluateForUnlock` and `XPCVaultCoreClient.unlockWithBiometrics` so Secure Enclave
+    /// decryption runs in the exact same PID that evaluated `LAAuthenticationView`.
+    private static let evaluatedContexts = OSAllocatedUnfairLock<[Data: SendableLAContextBox]>(
+        initialState: [:]
+    )
+    private static let seAlgorithm: SecKeyAlgorithm = .eciesEncryptionStandardVariableIVX963SHA256AESGCM
+    #endif
+
     /// Creates a fresh `LAContext` configured for non-reused Touch ID evaluation.
     static func makeFreshContext() -> LAContext {
         let context = LAContext()
@@ -58,7 +71,7 @@ enum MacBiometricAuth {
                 guard succeeded else {
                     throw VaultCoreError.biometricFailed
                 }
-                return readExternalizedContext(box.context)
+                return captureContextToken(box.context)
             } onCancel: {
                 box.context.invalidate()
             }
@@ -99,7 +112,7 @@ enum MacBiometricAuth {
                 guard succeeded else {
                     throw VaultCoreError.biometricFailed
                 }
-                return readExternalizedContext(box.context)
+                return captureContextToken(box.context)
             } catch let coreError as VaultCoreError {
                 throw coreError
             } catch {
@@ -142,7 +155,7 @@ enum MacBiometricAuth {
                 guard succeeded else {
                     throw VaultCoreError.biometricFailed
                 }
-                return readExternalizedContext(box.context)
+                return captureContextToken(box.context)
             } onCancel: {
                 box.context.invalidate()
             }
@@ -184,7 +197,7 @@ enum MacBiometricAuth {
                 guard succeeded else {
                     throw VaultCoreError.biometricFailed
                 }
-                return readExternalizedContext(box.context)
+                return captureContextToken(box.context)
             } catch let coreError as VaultCoreError {
                 throw coreError
             } catch {
@@ -194,6 +207,126 @@ enum MacBiometricAuth {
             box.context.invalidate()
         }
     }
+
+    private static func captureContextToken(_ context: LAContext) -> Data? {
+        #if OPENVAULT_SIGNED_PROFILE
+        var uuid = UUID().uuid
+        let token = withUnsafeBytes(of: &uuid) { Data($0) }
+        let box = SendableLAContextBox(context)
+        evaluatedContexts.withLock { map in
+            map[token] = box
+        }
+        // Automatically expire unconsumed contexts after 15 seconds.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(15)) {
+            let expired = evaluatedContexts.withLock { $0.removeValue(forKey: token) }
+            expired?.context.invalidate()
+        }
+        return token
+        #else
+        return readExternalizedContext(context)
+        #endif
+    }
+
+    #if OPENVAULT_SIGNED_PROFILE
+    /// Unwraps the 64-byte vault user key from the shared Data Protection Keychain's
+    /// Secure Enclave biometric key inside the SAME process (`OpenVault.app`) that
+    /// evaluated the live `LAContext` (zero cross-PID rejection, zero second prompt).
+    static func unwrapSignedBiometricUserKey(
+        accountID: String,
+        token: Data?
+    ) async throws -> Data? {
+        guard let token,
+              let box = evaluatedContexts.withLock({ $0.removeValue(forKey: token) }) else {
+            return nil
+        }
+        defer { box.context.invalidate() }
+        box.context.interactionNotAllowed = true
+
+        let accessGroup = OpenVaultConstants.keychainAccessGroup
+        let service = OpenVaultConstants.keychainService
+        let wrappedAccount = "\(service).biometric-userkey.\(accountID)"
+        let keyTag = "\(service).biometric-sekey.\(accountID)"
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    // 1. Load wrapped ciphertext from shared Data Protection Keychain.
+                    let itemQuery: [String: Any] = [
+                        kSecClass as String: kSecClassGenericPassword,
+                        kSecAttrService as String: service,
+                        kSecAttrAccount as String: wrappedAccount,
+                        kSecAttrAccessGroup as String: accessGroup,
+                        kSecUseDataProtectionKeychain as String: true,
+                        kSecReturnData as String: true,
+                        kSecMatchLimit as String: kSecMatchLimitOne,
+                    ]
+                    var itemResult: CFTypeRef?
+                    let itemStatus = SecItemCopyMatching(itemQuery as CFDictionary, &itemResult)
+                    if itemStatus == errSecItemNotFound {
+                        return nil
+                    }
+                    guard itemStatus == errSecSuccess, let ciphertext = itemResult as? Data else {
+                        throw mapSecurityStatus(itemStatus)
+                    }
+
+                    // 2. Fetch Secure Enclave private key bound to the ALREADY-EVALUATED live LAContext.
+                    let keyQuery: [String: Any] = [
+                        kSecClass as String: kSecClassKey,
+                        kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                        kSecAttrApplicationTag as String: Data(keyTag.utf8),
+                        kSecAttrAccessGroup as String: accessGroup,
+                        kSecUseDataProtectionKeychain as String: true,
+                        kSecUseAuthenticationContext as String: box.context,
+                        kSecReturnRef as String: true,
+                    ]
+                    var keyResult: CFTypeRef?
+                    let keyStatus = SecItemCopyMatching(keyQuery as CFDictionary, &keyResult)
+                    if keyStatus == errSecItemNotFound {
+                        return nil
+                    }
+                    guard keyStatus == errSecSuccess, let keyRef = keyResult else {
+                        throw mapSecurityStatus(keyStatus)
+                    }
+                    let privateKey = keyRef as! SecKey
+
+                    guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, seAlgorithm) else {
+                        throw VaultCoreError.biometricUnavailable
+                    }
+
+                    var decryptError: Unmanaged<CFError>?
+                    guard let decrypted = SecKeyCreateDecryptedData(
+                        privateKey,
+                        seAlgorithm,
+                        ciphertext as CFData,
+                        &decryptError
+                    ) else {
+                        if let cfErr = decryptError?.takeRetainedValue() {
+                            throw mapLocalAuthenticationError(cfErr as Error, defaultError: .biometricFailed)
+                        }
+                        throw VaultCoreError.biometricFailed
+                    }
+
+                    let rawKey = decrypted as Data
+                    guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
+                        throw VaultCoreError.biometricFailed
+                    }
+                    return rawKey
+                })
+            }
+        }
+    }
+
+    private static func mapSecurityStatus(_ status: OSStatus) -> VaultCoreError {
+        switch status {
+        case errSecUserCanceled:
+            return .biometricCanceled
+        case errSecAuthFailed:
+            return .biometricFailed
+        default:
+            return .biometricUnavailable
+        }
+    }
+    #endif
 
     private static func readExternalizedContext(_ context: LAContext) -> Data? {
         let selector = NSSelectorFromString("externalizedContext")

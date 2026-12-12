@@ -156,6 +156,32 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         }
     }
 
+    func unlockWithPreverifiedBiometricUserKey(
+        _ accountID: String,
+        userKeyData: Data,
+        reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        Task { [compositionRoot] in
+            var copy = userKeyData
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            do {
+                let container = try await compositionRoot.container()
+                let account = try await container.unlockWithPreverifiedBiometricUserKey(
+                    accountID: accountID,
+                    userKeyData: copy
+                )
+                Self.replyEncoded(.account(account), to: reply)
+            } catch let coreError as VaultCoreError {
+                Self.replyEncoded(.error(coreError), to: reply)
+            } catch {
+                Self.replyEncoded(
+                    .error(.storage(LogRedaction.redact(error.localizedDescription))),
+                    to: reply
+                )
+            }
+        }
+    }
+
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
         let weakConnection = WeakXPCConnection(connection)
 

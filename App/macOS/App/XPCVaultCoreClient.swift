@@ -1,4 +1,5 @@
 import AuthenticationServices
+import Darwin
 import Foundation
 import os
 import VaultCoreAPI
@@ -24,6 +25,12 @@ protocol OpenVaultCoreXPCProtocol {
     func bootstrapWithDatabasePassphrase(
         _ passphrase: Data,
         reply: @escaping @Sendable (String?) -> Void
+    )
+
+    func unlockWithPreverifiedBiometricUserKey(
+        _ accountID: String,
+        userKeyData: Data,
+        reply: @escaping @Sendable (Data?, String?) -> Void
     )
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void)
@@ -414,6 +421,25 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         reason: String,
         externalizedContext: Data?
     ) async throws -> AccountInfo {
+        #if OPENVAULT_SIGNED_PROFILE
+        if var rawUserKey = try await MacBiometricAuth.unwrapSignedBiometricUserKey(
+            accountID: accountID,
+            token: externalizedContext
+        ) {
+            defer {
+                rawUserKey.withUnsafeMutableBytes { buf in
+                    if let base = buf.baseAddress, buf.count > 0 {
+                        _ = memset_s(base, buf.count, 0, buf.count)
+                    }
+                }
+            }
+            return try await sendPreverifiedBiometricUnlock(
+                accountID: accountID,
+                userKeyData: rawUserKey
+            )
+        }
+        #endif
+
         switch try await send(
             .unlockWithBiometrics(
                 accountID: accountID,
@@ -427,6 +453,72 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             throw Self.unexpectedResponseError("unlockWithBiometrics")
         }
     }
+
+    #if OPENVAULT_SIGNED_PROFILE
+    private func sendPreverifiedBiometricUnlock(
+        accountID: String,
+        userKeyData: Data
+    ) async throws -> AccountInfo {
+        let connectionBox = ensureConnection()
+        try await ensureBootstrapped(on: connectionBox)
+
+        let responseData: Data = try await withCheckedThrowingContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<Data, Error>) -> Void = { result in
+                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                    if alreadyResumed { return false }
+                    alreadyResumed = true
+                    return true
+                }
+                guard shouldResume else { return }
+                continuation.resume(with: result)
+            }
+
+            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
+                resumeOnce(
+                    .failure(
+                        VaultCoreError.storage(
+                            "XPC transport error: \(LogRedaction.redact(error.localizedDescription))"
+                        )
+                    )
+                )
+            }) as? OpenVaultCoreXPCProtocol else {
+                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
+                return
+            }
+
+            proxy.unlockWithPreverifiedBiometricUserKey(accountID, userKeyData: userKeyData) { data, errorMessage in
+                if let errorMessage {
+                    resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
+                    return
+                }
+                guard let data else {
+                    resumeOnce(.failure(VaultCoreError.storage("Empty XPC response payload.")))
+                    return
+                }
+                resumeOnce(.success(data))
+            }
+        }
+
+        let envelope: XPCResponseEnvelope
+        do {
+            envelope = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: responseData)
+        } catch {
+            throw VaultCoreError.storage(
+                "Failed to decode XPC response: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+
+        switch envelope {
+        case .account(let value):
+            return value
+        case .error(let coreError):
+            throw coreError
+        default:
+            throw Self.unexpectedResponseError("unlockWithPreverifiedBiometricUserKey")
+        }
+    }
+    #endif
 
     func enableBiometricUnlock(accountID: String) async throws {
         _ = try await send(.enableBiometricUnlock(accountID: accountID))

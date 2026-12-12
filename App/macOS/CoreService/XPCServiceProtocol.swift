@@ -40,6 +40,14 @@ protocol OpenVaultCoreXPCProtocol {
         reply: @escaping @Sendable (String?) -> Void
     )
 
+    /// Unlocks `accountID` using a 64-byte user key unwrapped by the foreground `OpenVault.app`
+    /// process using the live `LAContext` that evaluated its embedded `LAAuthenticationView`.
+    func unlockWithPreverifiedBiometricUserKey(
+        _ accountID: String,
+        userKeyData: Data,
+        reply: @escaping @Sendable (Data?, String?) -> Void
+    )
+
     /// Locks all accounts, erases in-memory key material, stops the SSH agent, checkpoints and
     /// closes SQLCipher cleanly, replies to the host app, and exits the XPC service process so
     /// the OS reclaims all virtual memory pages.

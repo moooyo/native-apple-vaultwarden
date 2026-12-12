@@ -269,6 +269,27 @@ struct VaultCoreTests {
         try await harness.container.disableBiometricUnlock(accountID: info.id)
         let afterDisable = try #require(try await harness.container.activeAccount())
         #expect(afterDisable.biometricEnabled == false)
+
+        // Pre-verified same-PID biometric unlock validates 64-byte non-zero key and unlocks vault.
+        await harness.container.lock(accountID: info.id)
+        await #expect(throws: VaultCoreError.biometricFailed) {
+            _ = try await harness.container.unlockWithPreverifiedBiometricUserKey(
+                accountID: info.id,
+                userKeyData: Data(repeating: 0, count: 64)
+            )
+        }
+        await #expect(throws: VaultCoreError.biometricFailed) {
+            _ = try await harness.container.unlockWithPreverifiedBiometricUserKey(
+                accountID: info.id,
+                userKeyData: Data(repeating: 0x11, count: 32)
+            )
+        }
+        let preverifiedKeyBytes = account.userKey.withCombinedBytes { Data($0) }
+        let preverifiedUnlocked = try await harness.container.unlockWithPreverifiedBiometricUserKey(
+            accountID: info.id,
+            userKeyData: preverifiedKeyBytes
+        )
+        #expect(preverifiedUnlocked.isUnlocked == true)
     }
 
     // MARK: - 2. Multi-Account Isolation & Switching
