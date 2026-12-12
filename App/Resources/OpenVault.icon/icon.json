@@ -28,15 +28,41 @@
     {
       "layers" : [
         {
-          "image-name" : "RibbonKey.png",
-          "name" : "Ribbon Key"
+          "image-name" : "KeyFront.png",
+          "name" : "Key Front"
         }
       ],
-      "name" : "Ribbon Key",
-      "shadow" : { "kind" : "none", "opacity" : 0 },
-      "specular" : false,
-      "translucency" : { "enabled" : false, "value" : 0 }
+      "name" : "Key Front",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.45
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.22
+      }
+    },
+    {
+      "layers" : [
+        {
+          "image-name" : "KeyBack.png",
+          "name" : "Key Back"
+        }
+      ],
+      "name" : "Key Back",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.4
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.18
+      }
     }
   ],
-  "supported-platforms" : { "squares" : "shared" }
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
 }
