@@ -475,4 +475,48 @@ struct SyncEngineCoreTests {
         await coordinator.clearAccount("acct-b")
         #expect(await spy.currentStore.isEmpty)
     }
+
+    @Test("Concurrent syncIfNeeded calls for the same account serialize single-flight without overlapping full syncs")
+    func perAccountSingleFlightSerialization() async throws {
+        let harness = try await SyncTestHarness()
+        defer { Task { await harness.cleanup() } }
+
+        let rev = RevisionDateResponse(milliseconds: 1_767_225_600_000)
+        let cipher = try await harness.makeEncryptedLoginCipher(id: "c-sf", name: "SingleFlight")
+        let profile = ProfileResponse(
+            id: harness.accountID,
+            email: "alice@example.com",
+            key: harness.protectedUserKey
+        )
+
+        actor ConcurrencyProbe {
+            var inFlight = 0
+            var maxConcurrent = 0
+            func enter() {
+                inFlight += 1
+                if inFlight > maxConcurrent { maxConcurrent = inFlight }
+            }
+            func leave() {
+                inFlight -= 1
+            }
+        }
+        let probe = ConcurrencyProbe()
+
+        await harness.api.setRevisionDateHandler { _, _ in rev }
+        await harness.api.setSyncHandler { _, _, _ in
+            await probe.enter()
+            try? await Task.sleep(for: .milliseconds(60))
+            await probe.leave()
+            return SyncResponse(profile: profile, ciphers: [cipher])
+        }
+
+        async let first = harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
+        async let second = harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
+        let (outcome1, outcome2) = try await (first, second)
+
+        #expect(await probe.maxConcurrent == 1)
+        // First call performs the full sync; second waits for it and short-circuits on identical revisionDate.
+        #expect(await harness.api.syncCallCount() == 1)
+        #expect([outcome1.skippedUnchanged, outcome2.skippedUnchanged].filter { $0 }.count == 1)
+    }
 }

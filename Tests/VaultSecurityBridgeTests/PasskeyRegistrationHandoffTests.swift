@@ -247,8 +247,9 @@ struct PasskeyRegistrationHandoffTests {
         #expect(first.quarantinedCount == 2)
         #expect(first.unreadableCount == 1)
 
-        // Rotated entry's Keychain secret was also cleaned up.
-        #expect(itemStore.rawValue(account: PasskeyRegistrationHandoff.sealedAccount(rotated.id), accessGroup: "group.handoff") == nil)
+        // Rotated entry's Keychain ciphertext is PRESERVED on quarantine so an already-attested
+        // passkey private key is never permanently destroyed until explicit purgeQuarantine().
+        #expect(itemStore.rawValue(account: PasskeyRegistrationHandoff.sealedAccount(rotated.id), accessGroup: "group.handoff") != nil)
 
         // Second scan: missingSecretReg reaches threshold (2) and self-heals into .quarantine!
         let second = try await handoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
@@ -258,10 +259,12 @@ struct PasskeyRegistrationHandoffTests {
         #expect(second.unreadableCount == 0)
         #expect(try await handoff.quarantinedCount() == 3)
 
-        // Purge quarantine cleans up all 3 .quarantine files while leaving healthy .pending intact.
+        // Explicit purgeQuarantine cleans up all 3 .quarantine files AND their preserved Keychain
+        // ciphertexts while leaving healthy .pending intact.
         let purged = try await handoff.purgeQuarantine()
         #expect(purged == 3)
         #expect(try await handoff.quarantinedCount() == 0)
+        #expect(itemStore.rawValue(account: PasskeyRegistrationHandoff.sealedAccount(rotated.id), accessGroup: "group.handoff") == nil)
         let afterPurge = try await handoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
         #expect(afterPurge.registrations == [healthy])
     }
@@ -342,17 +345,21 @@ struct PasskeyRegistrationHandoffTests {
 
         try await handoff.stage(reg, keyring: keyring)
 
-        // First acknowledge fails because Keychain delete fails -> marker must stay.
+        // First acknowledge atomically promotes .pending -> .acked before Keychain delete;
+        // when Keychain delete fails, .acked remains for retry and concurrent scanners never see
+        // an orphaned .pending marker to falsely self-quarantine.
         itemStore.injectNextRemoveError(.unavailable)
         await #expect(throws: SecurityBridgeError.unavailable) {
             try await handoff.acknowledge(id: reg.id)
         }
         let files = HandoffQueueFiles(directoryURL: dir)
-        #expect(try files.exists("\(reg.id).pending") == true)
+        #expect(try files.exists("\(reg.id).pending") == false)
+        #expect(try files.exists("\(reg.id).acked") == true)
 
-        // Retry succeeds -> both Keychain secret and marker are removed.
+        // Retry succeeds -> both Keychain secret and .acked marker are removed.
         try await handoff.acknowledge(id: reg.id)
         #expect(try files.exists("\(reg.id).pending") == false)
+        #expect(try files.exists("\(reg.id).acked") == false)
         #expect(itemStore.rawValue(account: PasskeyRegistrationHandoff.sealedAccount(reg.id), accessGroup: "group.handoff") == nil)
     }
 

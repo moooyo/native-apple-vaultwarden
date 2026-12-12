@@ -79,6 +79,10 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         SymmetricCryptoKey(storage: storage.isolatedCopy())
     }
 
+    public var isErased: Bool {
+        storage.isErased
+    }
+
     public func erase() {
         storage.erase()
     }

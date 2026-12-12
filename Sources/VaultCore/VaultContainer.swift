@@ -268,6 +268,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         summaryCache[accountID] != nil
     }
 
+    /// Inspection helper verifying whether a real-time SignalR push task is active for `accountID`.
+    package func hasActivePushTask(accountID: String) -> Bool {
+        pushTasks[accountID] != nil
+    }
+
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
@@ -284,6 +289,13 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             try await database.reopen(passphrase: passphrase)
         } catch {
             throw VaultCoreError.map(error)
+        }
+
+        // Restart SignalR real-time push for any accounts that remained unlocked across backgrounding.
+        for (accountID, lease) in sessionLeases {
+            if await keyring.isUnlocked(accountID: accountID) {
+                startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+            }
         }
     }
 

@@ -105,6 +105,12 @@ actor FakeVaultSyncAPI: VaultSyncAPI {
         self.deleteCipherHandler = handler
     }
 
+    func setCreateFolderHandler(
+        _ handler: @escaping @Sendable (FolderRequest, String, AccountSessionLease) async throws -> FolderResponse
+    ) {
+        self.createFolderHandler = handler
+    }
+
     func resetCalls() {
         calls.removeAll()
     }

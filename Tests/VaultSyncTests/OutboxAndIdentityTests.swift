@@ -589,4 +589,148 @@ struct OutboxAndIdentityTests {
         #expect(byID[localID] == .unconfirmedCreate)
         #expect(byID["c-stale-400"] == .updateConflict)
     }
+
+    @Test("flushOutbox flushes folder.create before lower-ID cipher.create and reverts pre-connect DNS/TCP errors")
+    func outboxFolderBeforeCipherAndPreConnectRevert() async throws {
+        let harness = try await SyncTestHarness()
+        defer { Task { await harness.cleanup() } }
+
+        try await harness.database.upsertAccount(
+            AccountRow(
+                id: harness.accountID,
+                email: "alice@example.com",
+                encUserKey: harness.protectedUserKey.stringValue
+            )
+        )
+
+        let nowStr = BitwardenJSON.formatISO8601Date(Date(timeIntervalSince1970: 1_767_225_600))
+        let localCipherID = "local-cipher-first"
+        let localFolderID = "local-folder-second"
+        let serverFolderID = "srv-folder-mapped"
+
+        // Persist local folder and cipher rows (simulating: cipher created offline first,
+        // folder created offline second, cipher moved into folder -> coalesced cipher.create keeps lower outbox id).
+        let encCipherName = try SymmetricCrypto.encrypt("Offline Cipher", using: harness.userKey)
+        let encFolderName = try SymmetricCrypto.encrypt("Offline Folder", using: harness.userKey)
+        try await harness.database.upsertFolders([
+            FolderRow(
+                id: localFolderID,
+                accountID: harness.accountID,
+                encName: encFolderName.stringValue,
+                revisionDate: nowStr
+            ),
+        ])
+        try await harness.database.upsertCiphers([
+            CipherRow(
+                id: localCipherID,
+                accountID: harness.accountID,
+                type: CipherType.login.rawValue,
+                folderID: localFolderID,
+                revisionDate: nowStr,
+                creationDate: nowStr,
+                encName: encCipherName.stringValue,
+                encBlob: "{}"
+            ),
+        ])
+
+        let cipherDraft = OutboxCipherPayload(
+            type: .login,
+            name: encCipherName,
+            folderId: localFolderID,
+            payload: CipherPayload()
+        )
+        try await harness.database.enqueueOutbox(
+            OutboxDraft(
+                accountID: harness.accountID,
+                opType: .create,
+                entityType: .cipher,
+                entityID: localCipherID,
+                payloadJSON: try cipherDraft.encodedJSON()
+            ),
+            folderID: localFolderID
+        )
+        let folderDraft = OutboxFolderPayload(name: encFolderName)
+        try await harness.database.enqueueOutbox(
+            OutboxDraft(
+                accountID: harness.accountID,
+                opType: .create,
+                entityType: .folder,
+                entityID: localFolderID,
+                payloadJSON: try folderDraft.encodedJSON()
+            )
+        )
+
+        actor OrderTracker {
+            var events: [String] = []
+            var receivedCipherFolderID: String?
+            var failCipherOnce = true
+            func record(_ event: String) { events.append(event) }
+            func setFolderID(_ id: String?) { receivedCipherFolderID = id }
+            func shouldFailCipher() -> Bool {
+                if failCipherOnce {
+                    failCipherOnce = false
+                    return true
+                }
+                return false
+            }
+        }
+        let tracker = OrderTracker()
+
+        await harness.api.setCreateFolderHandler { request, _, _ in
+            await tracker.record("folder.create")
+            return FolderResponse(
+                id: serverFolderID,
+                name: request.name,
+                revisionDate: Date(timeIntervalSince1970: 1_767_225_610)
+            )
+        }
+        await harness.api.setCreateCipherHandler { request, _, _ in
+            await tracker.record("cipher.create")
+            await tracker.setFolderID(request.folderId)
+            if await tracker.shouldFailCipher() {
+                // Definite pre-connect TCP refusal must revert in_flight -> pending (not .unconfirmedCreate).
+                throw NetworkingError.transport(
+                    code: URLError.cannotConnectToHost.rawValue,
+                    description: "Cannot connect to host"
+                )
+            }
+            return CipherResponse(
+                id: "srv-cipher-1",
+                folderId: request.folderId,
+                type: request.type,
+                name: request.name,
+                revisionDate: Date(timeIntervalSince1970: 1_767_225_620),
+                creationDate: Date(timeIntervalSince1970: 1_767_225_620)
+            )
+        }
+
+        // First flush: folder.create runs FIRST and succeeds; cipher.create hits pre-connect error and reverts cleanly.
+        do {
+            _ = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
+            Issue.record("Expected pre-connect transport error to propagate")
+        } catch let error as NetworkingError {
+            if case .transport(let code, _) = error {
+                #expect(code == URLError.cannotConnectToHost.rawValue)
+            } else {
+                Issue.record("Unexpected NetworkingError: \(error)")
+            }
+        }
+
+        let remainingAfterFirst = try await harness.database.outbox(accountID: harness.accountID)
+        #expect(remainingAfterFirst.count == 1)
+        #expect(remainingAfterFirst[0].entityID == localCipherID)
+        #expect(remainingAfterFirst[0].issue == nil)
+        let remappedFolder = try await harness.database.outboxFolderID(
+            id: remainingAfterFirst[0].id,
+            accountID: harness.accountID
+        )
+        #expect(remappedFolder == serverFolderID)
+
+        // Second flush succeeds with mapped server folder UUID.
+        let flushedSecond = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
+        #expect(flushedSecond == 1)
+        #expect(await tracker.events == ["folder.create", "cipher.create", "cipher.create"])
+        #expect(await tracker.receivedCipherFolderID == serverFolderID)
+        #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
+    }
 }

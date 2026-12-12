@@ -385,23 +385,8 @@ public final class HTTPTransport: Sendable {
             }
 
             // Definitely pre-connect DNS / TCP / TLS handshake failures (safe to retry even for cipher create).
-            switch urlError.code {
-            case .badURL,
-                 .unsupportedURL,
-                 .cannotFindHost,
-                 .dnsLookupFailed,
-                 .cannotConnectToHost,
-                 .secureConnectionFailed,
-                 .serverCertificateHasBadDate,
-                 .serverCertificateUntrusted,
-                 .serverCertificateHasUnknownRoot,
-                 .serverCertificateNotYetValid,
-                 .clientCertificateRejected,
-                 .clientCertificateRequired,
-                 .appTransportSecurityRequiresSecureConnection:
+            if Self.isDefinitePreConnectURLErrorCode(urlError.errorCode) {
                 return .transport(code: urlError.errorCode, description: urlError.localizedDescription)
-            default:
-                break
             }
 
             // Ambiguous / post-connect failures (timedOut, networkConnectionLost, badServerResponse,
@@ -419,5 +404,28 @@ public final class HTTPTransport: Sendable {
 
         let nsError = error as NSError
         return .transport(code: nsError.code, description: nsError.localizedDescription)
+    }
+
+    /// Returns `true` strictly for `URLError` codes that fail before any HTTP request bytes
+    /// can reach the remote server (DNS, TCP connect, or TLS handshake).
+    public static func isDefinitePreConnectURLErrorCode(_ rawCode: Int) -> Bool {
+        switch URLError.Code(rawValue: rawCode) {
+        case .badURL,
+             .unsupportedURL,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .cannotConnectToHost,
+             .secureConnectionFailed,
+             .serverCertificateHasBadDate,
+             .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid,
+             .clientCertificateRejected,
+             .clientCertificateRequired,
+             .appTransportSecurityRequiresSecureConnection:
+            return true
+        default:
+            return false
+        }
     }
 }

@@ -811,12 +811,21 @@ struct VaultCoreTests {
         #expect(stoppedSSH.isEnabled == false)
         #expect(stoppedSSH.isRunning == false)
 
-        // Background suspend closes SQLCipher; resume reopens cleanly.
+        // Background suspend closes SQLCipher and stops push; resume reopens and restarts push for unlocked accounts.
+        #expect(await harness.container.hasActivePushTask(accountID: info.id) == true)
         try await harness.container.suspendForBackground()
         #expect(await harness.database.isOpen == false)
+        #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
         try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
         #expect(await harness.database.isOpen == true)
+        #expect(await harness.container.hasActivePushTask(accountID: info.id) == true)
         #expect(try await harness.container.accounts().count == 1)
+
+        // Locking before suspend ensures resumeFromBackground does NOT restart push for locked accounts.
+        _ = await harness.container.lock(accountID: info.id)
+        try await harness.container.suspendForBackground()
+        try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
+        #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
     }
 
     // MARK: - 7. XPC Wire Protocol Codable Round-Trip & End-to-End Dispatch

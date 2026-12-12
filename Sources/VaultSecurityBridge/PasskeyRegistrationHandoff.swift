@@ -792,6 +792,15 @@ public actor PasskeyRegistrationHandoff {
                 continue
             }
 
+            if name.hasSuffix(".acked") {
+                let id = String(name.dropLast(".acked".count))
+                guard Self.isValidID(id) else { continue }
+                if (try? await keychain.removeSecret(account: Self.sealedAccount(id))) != nil {
+                    try? files.remove(name)
+                }
+                continue
+            }
+
             guard name.hasSuffix(".pending") else { continue }
             let id = String(name.dropLast(".pending".count))
             guard Self.isValidID(id) else { continue }
@@ -1046,19 +1055,23 @@ public actor PasskeyRegistrationHandoff {
 
     // MARK: - Acknowledgement & Quarantine Maintenance
 
-    /// Removes the Keychain ciphertext and `.pending` marker after durable SQLCipher import.
-    /// Retains the `.pending` marker if Keychain deletion fails so a later pass can finish cleanup.
+    /// Atomically transitions `.pending` -> `.acked` before deleting the Keychain ciphertext so
+    /// concurrent scanners never observe a `.pending` marker with a missing Keychain secret and
+    /// falsely self-quarantine it. Retains `.acked` if Keychain deletion fails so retry completes cleanup.
     public func acknowledge(id: String) async throws {
         guard Self.isValidID(id) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         let pending = Self.pendingName(id)
-        guard try files.exists(pending) else {
+        let acked = "\(id).acked"
+        if try files.exists(pending) {
+            try files.promote(pending, to: acked)
+        } else if try !files.exists(acked) {
             failureCounts.removeValue(forKey: id)
             return
         }
         try await keychain.removeSecret(account: Self.sealedAccount(id))
-        try files.remove(pending)
+        try files.remove(acked)
         failureCounts.removeValue(forKey: id)
     }
 
@@ -1067,11 +1080,17 @@ public actor PasskeyRegistrationHandoff {
         try files.names().filter(Self.isQuarantineFileName).count
     }
 
-    /// Removes all `.quarantine` markers from the queue directory and returns the removed count.
+    /// Explicitly removes all `.quarantine` markers AND their preserved Keychain ciphertexts.
     @discardableResult
-    public func purgeQuarantine() throws -> Int {
+    public func purgeQuarantine() async throws -> Int {
         let quarantined = try files.names().filter(Self.isQuarantineFileName)
         for name in quarantined {
+            if let dotRange = name.range(of: ".quarantine") {
+                let id = String(name[..<dotRange.lowerBound])
+                if Self.isValidID(id) {
+                    try? await keychain.removeSecret(account: Self.sealedAccount(id))
+                }
+            }
             try files.remove(name)
         }
         return quarantined.count
@@ -1125,9 +1144,11 @@ public actor PasskeyRegistrationHandoff {
         _ = removeKeychainSecret
     }
 
+    /// Moves an unreadable marker to `.quarantine` while PRESERVING its Keychain ciphertext so an
+    /// already-attested passkey private key is never permanently destroyed by a key/decoding mismatch.
+    /// Keychain ciphertexts are removed only upon explicit `purgeQuarantine()`.
     private func quarantineEntryAndCleanupSecret(id: String, sourceName: String) async throws {
         try files.quarantine(sourceName, to: Self.quarantineName(id))
-        try? await keychain.removeSecret(account: Self.sealedAccount(id))
         failureCounts.removeValue(forKey: id)
     }
 

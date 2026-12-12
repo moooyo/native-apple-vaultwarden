@@ -104,7 +104,12 @@ public struct SecretBox: ~Copyable, @unchecked Sendable {
 public final class ErasableBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private let storage: UnsafeMutableRawPointer
+    private var erased: Bool = false
     public let count: Int
+
+    public var isErased: Bool {
+        lock.withLock { erased }
+    }
 
     public init(count: Int) {
         precondition(count >= 0, "ErasableBuffer count must be non-negative")
@@ -162,18 +167,24 @@ public final class ErasableBuffer: @unchecked Sendable {
 
     public func erase() {
         lock.withLock {
+            erased = true
             SecureBytes.erase(UnsafeMutableRawBufferPointer(start: storage, count: count))
         }
     }
 
     public func isolatedCopy() -> ErasableBuffer {
         let copy = ErasableBuffer(count: count)
-        withUnsafeBytes { source in
+        let wasErased = lock.withLock { () -> Bool in
+            if erased { return true }
             copy.withUnsafeMutableBytes { destination in
-                if !source.isEmpty {
-                    destination.copyMemory(from: source)
+                if count > 0 {
+                    destination.copyMemory(from: UnsafeRawBufferPointer(start: storage, count: count))
                 }
             }
+            return false
+        }
+        if wasErased {
+            copy.erase()
         }
         return copy
     }

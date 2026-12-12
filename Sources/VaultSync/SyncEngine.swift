@@ -21,6 +21,20 @@ public actor SyncEngine {
     /// unrelated database mutations or network I/O.
     private let identityPublishCoordinator = VaultMutationCoordinator()
 
+    /// Per-account single-flight coordinators serializing `syncIfNeeded` and `flushOutbox`
+    /// across actor suspension points so overlapping manual syncs and SignalR pushes never
+    /// issue duplicate full syncs or race on outbox row flushes.
+    private var accountSyncCoordinators: [String: VaultMutationCoordinator] = [:]
+
+    private func syncCoordinator(for accountID: String) -> VaultMutationCoordinator {
+        if let existing = accountSyncCoordinators[accountID] {
+            return existing
+        }
+        let created = VaultMutationCoordinator()
+        accountSyncCoordinators[accountID] = created
+        return created
+    }
+
     /// Tracks the last published AutoFill credential identities per account and cipher.
     private var publishedIdentitiesByCipher: [String: [String: Set<PublishedCredentialIdentity>]] = [:]
     /// Accounts whose OS credential store has been initialized via `replaceAll` in this process.
@@ -80,6 +94,23 @@ public actor SyncEngine {
         accountID: String,
         lease: AccountSessionLease,
         forceFullSync: Bool = false
+    ) async throws -> SyncOutcome {
+        try validateLease(lease, for: accountID)
+        try Task.checkCancellation()
+        let coordinator = syncCoordinator(for: accountID)
+        return try await coordinator.run {
+            try await self.performSyncIfNeeded(
+                accountID: accountID,
+                lease: lease,
+                forceFullSync: forceFullSync
+            )
+        }
+    }
+
+    private func performSyncIfNeeded(
+        accountID: String,
+        lease: AccountSessionLease,
+        forceFullSync: Bool
     ) async throws -> SyncOutcome {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
@@ -576,11 +607,14 @@ public actor SyncEngine {
         lease: AccountSessionLease
     ) async throws -> Int {
         try validateLease(lease, for: accountID)
-        return try await flushOutboxInternal(
-            accountID: accountID,
-            lease: lease,
-            publishIdentities: true
-        )
+        let coordinator = syncCoordinator(for: accountID)
+        return try await coordinator.run {
+            try await self.flushOutboxInternal(
+                accountID: accountID,
+                lease: lease,
+                publishIdentities: true
+            )
+        }
     }
 
     private func flushOutboxInternal(
@@ -591,10 +625,22 @@ public actor SyncEngine {
         let rows = try await database.outbox(accountID: accountID)
         guard !rows.isEmpty else { return 0 }
 
+        // Topological ordering: flush `.folder` `.create` operations strictly before `.cipher`
+        // operations so a coalesced `cipher.create` referencing a later-created offline folder
+        // never reaches the server with an unmapped local folder UUID.
+        let orderedRows = rows.sorted { lhs, rhs in
+            let lhsPriority = (lhs.entityType == .folder && lhs.opType == .create) ? 0 : 1
+            let rhsPriority = (rhs.entityType == .folder && rhs.opType == .create) ? 0 : 1
+            if lhsPriority != rhsPriority {
+                return lhsPriority < rhsPriority
+            }
+            return lhs.id < rhs.id
+        }
+
         var flushedCount = 0
         var changedCipherIDs = Set<String>()
 
-        for row in rows {
+        for row in orderedRows {
             try Task.checkCancellation()
             guard row.issue == nil else { continue }
 
@@ -671,10 +717,15 @@ public actor SyncEngine {
             return nil
         }
 
-        let authoritativeFolderID = try? await database.outboxFolderID(
-            id: row.id,
-            accountID: accountID
-        )
+        let authoritativeFolderID: String?
+        do {
+            authoritativeFolderID = try await database.outboxFolderID(
+                id: row.id,
+                accountID: accountID
+            )
+        } catch VaultStorageError.notFound {
+            return nil
+        }
         var effectivePayload = decodedPayload
         effectivePayload.folderId = authoritativeFolderID
 
@@ -790,10 +841,15 @@ public actor SyncEngine {
             return nil
         }
 
-        let authoritativeFolderID = try? await database.outboxFolderID(
-            id: row.id,
-            accountID: accountID
-        )
+        let authoritativeFolderID: String?
+        do {
+            authoritativeFolderID = try await database.outboxFolderID(
+                id: row.id,
+                accountID: accountID
+            )
+        } catch VaultStorageError.notFound {
+            return nil
+        }
         var effectivePayload = decodedPayload
         effectivePayload.folderId = authoritativeFolderID
 
@@ -1613,11 +1669,12 @@ public actor SyncEngine {
              .invalidPathComponent,
              .encodingFailed:
             return true
+        case .transport(let code, _):
+            return HTTPTransport.isDefinitePreConnectURLErrorCode(code)
         case .cipherCreateUnconfirmed,
              .httpStatus,
              .twoFactorRequired,
              .decodingFailed,
-             .transport,
              .cancelled,
              .paginationUnsupported:
             return false

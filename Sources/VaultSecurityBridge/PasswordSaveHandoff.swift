@@ -281,6 +281,15 @@ public actor PasswordSaveHandoff {
                 continue
             }
 
+            if name.hasSuffix(".acked") {
+                let id = String(name.dropLast(".acked".count))
+                guard PasskeyRegistrationHandoff.isValidID(id) else { continue }
+                if (try? await keychain.removeSecret(account: Self.secretAccount(for: id))) != nil {
+                    try? files.remove(name)
+                }
+                continue
+            }
+
             guard name.hasSuffix(".pending") else { continue }
             let id = String(name.dropLast(".pending".count))
             guard PasskeyRegistrationHandoff.isValidID(id) else { continue }
@@ -326,8 +335,8 @@ public actor PasswordSaveHandoff {
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
                 } catch SecurityBridgeError.invalidHandoffEnvelope {
+                    // Preserve Keychain ciphertext on automatic quarantine until explicit purgeQuarantine().
                     try? files.quarantine(name, to: "\(id).quarantine")
-                    try? await keychain.removeSecret(account: Self.secretAccount(for: id))
                     continue
                 } catch {
                     // Transient Keychain error (e.g. device locked): keep staged password intact for retry.
@@ -338,7 +347,6 @@ public actor PasswordSaveHandoff {
                 guard let wire = String(data: secretData, encoding: .utf8),
                       let envelope = try? EncString(parsing: wire) else {
                     try? files.quarantine(name, to: "\(id).quarantine")
-                    try? await keychain.removeSecret(account: Self.secretAccount(for: id))
                     continue
                 }
                 do {
@@ -347,7 +355,6 @@ public actor PasswordSaveHandoff {
                     throw VaultKeyringError.locked
                 } catch {
                     try? files.quarantine(name, to: "\(id).quarantine")
-                    try? await keychain.removeSecret(account: Self.secretAccount(for: id))
                     continue
                 }
             }
@@ -367,7 +374,6 @@ public actor PasswordSaveHandoff {
                 }
             } catch {
                 try? files.quarantine(name, to: "\(id).quarantine")
-                try? await keychain.removeSecret(account: Self.secretAccount(for: id))
             }
         }
 
@@ -392,15 +398,39 @@ public actor PasswordSaveHandoff {
         )
     }
 
-    /// Removes the Keychain ciphertext and `.pending` marker after durable host-app import.
+    /// Atomically transitions `.pending` -> `.acked` before deleting the Keychain ciphertext
+    /// so concurrent readers never self-quarantine an in-progress acknowledgement.
     public func acknowledge(id: String) async throws {
         guard PasskeyRegistrationHandoff.isValidID(id) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         let pending = "\(id).pending"
-        guard try files.exists(pending) else { return }
+        let acked = "\(id).acked"
+        if try files.exists(pending) {
+            try files.promote(pending, to: acked)
+        } else if try !files.exists(acked) {
+            return
+        }
         try await keychain.removeSecret(account: Self.secretAccount(for: id))
-        try files.remove(pending)
+        try files.remove(acked)
+    }
+
+    /// Explicitly removes all `.quarantine` markers AND their preserved Keychain ciphertexts.
+    @discardableResult
+    public func purgeQuarantine() async throws -> Int {
+        let quarantined = try files.names().filter {
+            $0.hasSuffix(".quarantine") || $0.contains(".quarantine.")
+        }
+        for name in quarantined {
+            if let dotRange = name.range(of: ".quarantine") {
+                let id = String(name[..<dotRange.lowerBound])
+                if PasskeyRegistrationHandoff.isValidID(id) {
+                    try? await keychain.removeSecret(account: Self.secretAccount(for: id))
+                }
+            }
+            try files.remove(name)
+        }
+        return quarantined.count
     }
 
     /// Removes all queued password saves belonging to `accountID` (called on sign-out).
@@ -479,6 +509,10 @@ public actor PasswordSaveHandoff {
 
         do {
             try await keychain.addSecret(secretBytes, account: secretAccount, biometryGated: false)
+        } catch SecurityBridgeError.duplicate {
+            // Never delete the pre-existing valid Keychain entry on duplicate ID collision.
+            try? files.remove(staging)
+            throw SecurityBridgeError.duplicate
         } catch {
             if (try? await keychain.removeSecret(account: secretAccount)) != nil {
                 try? files.remove(staging)

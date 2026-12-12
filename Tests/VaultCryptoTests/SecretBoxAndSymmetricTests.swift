@@ -210,4 +210,28 @@ struct SecretBoxAndSymmetricTests {
         #expect(Data(base64Encoded: uriChecksum)?.count == 32)
         #expect(uriChecksum != LoginURIChecksum.encoded("https://example.com/logout"))
     }
+
+    @Test("SymmetricCrypto rejects use-after-erase keys with CryptoError.keyErased")
+    func symmetricCryptoRejectsErasedKey() throws {
+        let key = try SymmetricCryptoKey.random()
+        let ciphertext = try SymmetricCrypto.encrypt(Data("secret".utf8), using: key)
+        #expect(key.isErased == false)
+
+        key.erase()
+        #expect(key.isErased == true)
+
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCrypto.encrypt(Data("new-secret".utf8), using: key)
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCrypto.decrypt(ciphertext, using: key)
+        }
+
+        // An isolated copy of an already-erased key must remain erased and unusable.
+        let copy = key.isolatedCopy()
+        #expect(copy.isErased == true)
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCrypto.encrypt(Data("copy-secret".utf8), using: copy)
+        }
+    }
 }

@@ -72,7 +72,7 @@ public actor ConditionalPasskeyUpgradeTicketStore {
     public init(
         keychain: KeychainBridge,
         keychainAccount: String = OpenVaultConstants.KeychainAccount.conditionalPasskeyUpgradeTicket,
-        monotonicUptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        monotonicUptime: @escaping @Sendable () -> TimeInterval = { SystemMonotonicClock.continuousSeconds() },
         bootSessionID: @escaping @Sendable () -> String = { SystemBootSession.currentID() }
     ) {
         self.keychain = keychain

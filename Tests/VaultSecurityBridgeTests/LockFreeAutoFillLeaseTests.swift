@@ -156,4 +156,12 @@ struct LockFreeAutoFillLeaseTests {
         #expect(!bootID.isEmpty)
         #expect(UUID(uuidString: bootID) != nil)
     }
+
+    @Test("SystemMonotonicClock.continuousSeconds returns strictly positive non-decreasing timestamps")
+    func systemMonotonicClockContinuousSeconds() {
+        let t1 = SystemMonotonicClock.continuousSeconds()
+        let t2 = SystemMonotonicClock.continuousSeconds()
+        #expect(t1 > 0)
+        #expect(t2 >= t1)
+    }
 }

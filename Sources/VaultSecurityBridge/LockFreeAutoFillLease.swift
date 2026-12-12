@@ -2,6 +2,20 @@ import Darwin
 import Foundation
 import VaultProtocol
 
+/// Sleep-advancing monotonic clock helper using Darwin `CLOCK_MONOTONIC_RAW`
+/// (`mach_continuous_time`), preventing short security TTLs from freezing across device sleep.
+public enum SystemMonotonicClock {
+    public static func continuousSeconds() -> TimeInterval {
+        #if canImport(Darwin)
+        let nanos = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        if nanos > 0 {
+            return TimeInterval(nanos) / 1_000_000_000.0
+        }
+        #endif
+        return ProcessInfo.processInfo.systemUptime
+    }
+}
+
 /// Controls how the AutoFill credential provider extension authorizes vault access.
 public enum AutoFillAccessMode: String, Sendable, Codable, Equatable, Hashable {
     /// Extension can unlock independently using Secure Enclave biometrics even when
@@ -80,7 +94,7 @@ public actor LockFreeAutoFillLease {
     public init(
         keychain: KeychainBridge,
         keychainAccount: String = OpenVaultConstants.KeychainAccount.activeSessionID,
-        monotonicUptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        monotonicUptime: @escaping @Sendable () -> TimeInterval = { SystemMonotonicClock.continuousSeconds() },
         bootSessionID: @escaping @Sendable () -> String = { SystemBootSession.currentID() }
     ) {
         self.keychain = keychain

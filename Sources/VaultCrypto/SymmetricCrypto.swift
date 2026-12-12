@@ -6,6 +6,9 @@ public enum SymmetricCrypto {
     /// Encrypts `plaintext` with AES-256-CBC (PKCS#7) and authenticates `(iv || ciphertext)`
     /// with HMAC-SHA256 (`EncryptionType.aesCbc256_HmacSha256_B64`, type `2`).
     public static func encrypt(_ plaintext: Data, using key: SymmetricCryptoKey) throws -> EncString {
+        guard !key.isErased else {
+            throw CryptoError.keyErased
+        }
         let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
         let ciphertext = try key.withEncryptionBytes { encBytes in
             try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: iv)
@@ -28,6 +31,9 @@ public enum SymmetricCrypto {
 
     /// Verifies the HMAC-SHA256 tag in constant time before decrypting AES-256-CBC (type `2`).
     public static func decrypt(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
+        guard !key.isErased else {
+            throw CryptoError.keyErased
+        }
         guard encString.type == .aesCbc256_HmacSha256_B64 else {
             throw CryptoError.unsupportedEncStringType(encString.type.rawValue)
         }

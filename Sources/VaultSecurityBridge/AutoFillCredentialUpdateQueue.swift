@@ -213,6 +213,10 @@ public actor AutoFillCredentialUpdateQueue {
 
         do {
             try await keychain.addSecret(sealedEnvelope, account: secretAccount, biometryGated: false)
+        } catch SecurityBridgeError.duplicate {
+            // Never delete a pre-existing Keychain entry on duplicate ID collision.
+            try? files.remove(staging)
+            throw SecurityBridgeError.duplicate
         } catch {
             if (try? await keychain.removeSecret(account: secretAccount)) != nil {
                 try? files.remove(staging)
@@ -254,6 +258,15 @@ public actor AutoFillCredentialUpdateQueue {
                 let id = String(name.dropLast(".staging".count))
                 guard PasskeyRegistrationHandoff.isValidID(id) else { continue }
                 await cleanupStagingIfStale(name: name, id: id)
+                continue
+            }
+
+            if name.hasSuffix(".acked") {
+                let id = String(name.dropLast(".acked".count))
+                guard PasskeyRegistrationHandoff.isValidID(id) else { continue }
+                if (try? await keychain.removeSecret(account: Self.secretAccount(for: id))) != nil {
+                    try? files.remove(name)
+                }
                 continue
             }
 
@@ -342,15 +355,21 @@ public actor AutoFillCredentialUpdateQueue {
         )
     }
 
-    /// Removes the Keychain ciphertext and `.pending` marker after host-app processing.
+    /// Atomically transitions `.pending` -> `.acked` before deleting the Keychain ciphertext
+    /// so concurrent readers never self-quarantine an in-progress acknowledgement.
     public func acknowledge(id: String) async throws {
         guard PasskeyRegistrationHandoff.isValidID(id) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         let pending = "\(id).pending"
-        guard try files.exists(pending) else { return }
+        let acked = "\(id).acked"
+        if try files.exists(pending) {
+            try files.promote(pending, to: acked)
+        } else if try !files.exists(acked) {
+            return
+        }
         try await keychain.removeSecret(account: Self.secretAccount(for: id))
-        try files.remove(pending)
+        try files.remove(acked)
     }
 
     /// Removes all queued entries belonging to `accountID` (called on sign-out).
