@@ -107,8 +107,10 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
     case recordGeneratedSecret(accountID: String, value: String)
     case clearGeneratorHistory(accountID: String)
 
-    // AutoFill & SSH Agent
+    // AutoFill, Core Policy & SSH Agent
     case setAutoFillIndependentBiometric(enabled: Bool, accountID: String?)
+    case corePolicyPreferences
+    case updateCorePolicyPreferences(patch: CorePolicyPatch)
     case sshAgentStatus
     case setSSHAgentEnabled(enabled: Bool, useBitwardenCompatPath: Bool)
 }
@@ -141,6 +143,7 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case healthReport(VaultHealthReport)
     case cipherKeyUpgrade(CipherKeyUpgradeSummary)
     case generatorHistory([GeneratorHistoryItem])
+    case corePolicy(CorePolicySnapshot)
     case sshAgentStatus(SSHAgentStatus)
     case event(VaultSessionEvent)
     case error(VaultCoreError)
@@ -385,6 +388,10 @@ public enum XPCRequestDispatcher {
             case .setAutoFillIndependentBiometric(let enabled, let accountID):
                 try await service.setAutoFillIndependentBiometric(enabled, accountID: accountID)
                 return .void
+            case .corePolicyPreferences:
+                return .corePolicy(try await service.corePolicyPreferences())
+            case .updateCorePolicyPreferences(let patch):
+                return .corePolicy(try await service.updateCorePolicyPreferences(patch))
             case .sshAgentStatus:
                 return .sshAgentStatus(await service.sshAgentStatus())
             case .setSSHAgentEnabled(let enabled, let useBitwardenCompatPath):

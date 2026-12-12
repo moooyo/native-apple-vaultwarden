@@ -928,9 +928,25 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         history.removeAll()
     }
 
+    private var corePolicy = CorePolicySnapshot()
+
     public func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
-        _ = enabled
         _ = accountID
+        corePolicy.autoFillIndependentBiometric = enabled
+    }
+
+    public func corePolicyPreferences() async throws -> CorePolicySnapshot {
+        corePolicy
+    }
+
+    public func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        if let v = patch.autoFillIndependentBiometric { corePolicy.autoFillIndependentBiometric = v }
+        if let v = patch.conditionalPasskeyUpgradeEnabled { corePolicy.conditionalPasskeyUpgradeEnabled = v }
+        if let v = patch.copyCodeAfterFill { corePolicy.copyCodeAfterFill = v }
+        if let v = patch.sshAgentEnabled { corePolicy.sshAgentEnabled = v }
+        if let v = patch.sshAgentUseCompatPath { corePolicy.sshAgentUseCompatPath = v }
+        if let v = patch.sshApprovalPolicy { corePolicy.sshApprovalPolicy = v }
+        return corePolicy
     }
 
     public func sshAgentStatus() async -> SSHAgentStatus { sshStatus }

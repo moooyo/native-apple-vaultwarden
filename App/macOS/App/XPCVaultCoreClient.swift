@@ -871,6 +871,24 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         )
     }
 
+    func corePolicyPreferences() async throws -> CorePolicySnapshot {
+        switch try await send(.corePolicyPreferences) {
+        case .corePolicy(let snapshot):
+            return snapshot
+        default:
+            throw Self.unexpectedResponseError("corePolicyPreferences")
+        }
+    }
+
+    func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        switch try await send(.updateCorePolicyPreferences(patch: patch)) {
+        case .corePolicy(let snapshot):
+            return snapshot
+        default:
+            throw Self.unexpectedResponseError("updateCorePolicyPreferences")
+        }
+    }
+
     func sshAgentStatus() async -> SSHAgentStatus {
         do {
             if case .sshAgentStatus(let status) = try await send(.sshAgentStatus) {

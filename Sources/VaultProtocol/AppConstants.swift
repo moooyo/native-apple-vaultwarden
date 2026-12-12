@@ -4,15 +4,29 @@ import Foundation
 /// Cross-target constants shared by the main app, embedded XPC core service,
 /// and AutoFill credential provider extension.
 public enum OpenVaultConstants {
+    /// Configured shared App Group container identifier read from Info.plist when valid,
+    /// or `nil` when the current process does not hold an App Group (e.g. `OpenVault.app`
+    /// on macOS or unsigned `local` builds without a `TeamIdentifierPrefix`).
+    public static var configuredAppGroupID: String? {
+        guard let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
+              !configured.isEmpty,
+              !configured.contains("$(") else {
+            return nil
+        }
+        #if os(macOS)
+        // macOS App Group identifiers must carry a Team ID prefix (e.g. "ABCDE12345.dev.moooyo.openvault.shared").
+        // Reject unprefixed values produced when $(TeamIdentifierPrefix) expands empty in local builds.
+        if configured.hasPrefix("dev.") || configured.hasPrefix(".") {
+            return nil
+        }
+        #endif
+        return configured
+    }
+
     /// Shared App Group container identifier read from Info.plist when present
     /// (expands `$(TeamIdentifierPrefix)<bundleID>.shared` on macOS and `group.<bundleID>` on iOS).
     public static var appGroupID: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            return configured
-        }
-        return "group.dev.moooyo.openvault"
+        configuredAppGroupID ?? "group.dev.moooyo.openvault"
     }
 
     /// Shared Keychain access group read from Info.plist when present (signed profile),
@@ -89,7 +103,11 @@ public enum OpenVaultConstants {
         public static let customAPIURL = "openvault.server.customAPIURL"
 
         public static var defaults: UserDefaults {
-            UserDefaults(suiteName: OpenVaultConstants.appGroupID) ?? .standard
+            if let groupID = OpenVaultConstants.configuredAppGroupID,
+               let suite = UserDefaults(suiteName: groupID) {
+                return suite
+            }
+            return .standard
         }
 
         public static func isIndependentBiometricAutoFillEnabled(in defaults: UserDefaults = defaults) -> Bool {

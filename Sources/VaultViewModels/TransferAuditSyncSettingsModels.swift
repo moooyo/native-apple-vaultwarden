@@ -412,6 +412,22 @@ public enum SSHApprovalPolicy: String, Codable, Sendable, Equatable, Hashable, C
     case askEveryTime
     case cache15Minutes
     case untilVaultLocks
+
+    public var corePreference: SSHApprovalPolicyPreference {
+        switch self {
+        case .askEveryTime: return .askEveryTime
+        case .cache15Minutes: return .cache15Minutes
+        case .untilVaultLocks: return .untilVaultLocks
+        }
+    }
+
+    public init(corePreference: SSHApprovalPolicyPreference) {
+        switch corePreference {
+        case .askEveryTime: self = .askEveryTime
+        case .cache15Minutes: self = .cache15Minutes
+        case .untilVaultLocks: self = .untilVaultLocks
+        }
+    }
 }
 
 /// User-selected app language override.
@@ -490,6 +506,7 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != copyCodeAfterFill {
                 defaults.set(copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
+                syncCorePolicyIfNeeded(CorePolicyPatch(copyCodeAfterFill: copyCodeAfterFill))
             }
         }
     }
@@ -500,6 +517,9 @@ public final class SettingsViewModel {
                 defaults.set(
                     autoFillConditionalPasskeyUpgrade,
                     forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
+                )
+                syncCorePolicyIfNeeded(
+                    CorePolicyPatch(conditionalPasskeyUpgradeEnabled: autoFillConditionalPasskeyUpgrade)
                 )
             }
         }
@@ -544,6 +564,7 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != sshApprovalPolicy {
                 defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
+                syncCorePolicyIfNeeded(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy.corePreference))
             }
         }
     }
@@ -599,6 +620,7 @@ public final class SettingsViewModel {
     private let core: any VaultCoreServicing
     private let defaults: UserDefaults
     private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
+    private var isHydratingCorePolicy: Bool = false
 
     public init(
         core: any VaultCoreServicing,
@@ -689,10 +711,36 @@ public final class SettingsViewModel {
 
     // MARK: - Core-Backed Security Toggles
 
-    /// Loads current biometric state (from `account`) and SSH agent status from `core`.
+    /// Loads current biometric state (from `account`), SSH agent status, and core policy preferences from `core`.
     public func loadStatus(for account: AccountInfo?) async {
         biometricEnabled = account?.biometricEnabled ?? false
         sshAgentStatus = await core.sshAgentStatus()
+        if let policy = try? await core.corePolicyPreferences() {
+            isHydratingCorePolicy = true
+            defer { isHydratingCorePolicy = false }
+            copyCodeAfterFill = policy.copyCodeAfterFill
+            autoFillConditionalPasskeyUpgrade = policy.conditionalPasskeyUpgradeEnabled
+            autoFillIndependentBiometric = policy.autoFillIndependentBiometric
+            sshApprovalPolicy = SSHApprovalPolicy(corePreference: policy.sshApprovalPolicy)
+            defaults.set(policy.copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
+            defaults.set(
+                policy.conditionalPasskeyUpgradeEnabled,
+                forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
+            )
+            defaults.set(
+                policy.autoFillIndependentBiometric,
+                forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric
+            )
+            defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
+        }
+    }
+
+    private func syncCorePolicyIfNeeded(_ patch: CorePolicyPatch) {
+        guard !isHydratingCorePolicy else { return }
+        let service = core
+        Task {
+            _ = try? await service.updateCorePolicyPreferences(patch)
+        }
     }
 
     /// Enables or disables biometric unlock for `accountID`.

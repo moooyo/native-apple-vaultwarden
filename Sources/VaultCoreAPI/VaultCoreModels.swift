@@ -280,3 +280,64 @@ public enum CoreRuntimeProfile: String, Codable, Sendable, Equatable, Hashable, 
     /// Signed iOS and macOS builds using shared Data Protection Keychain & Secure Enclave access groups.
     case signed
 }
+
+/// Core-persisted SSH signing approval duration preference shared across Core and UI.
+public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case askEveryTime
+    case cache15Minutes
+    case untilVaultLocks
+}
+
+/// Core-owned policy preferences stored in SQLCipher `app_preference` and mirrored to the
+/// shared App Group `UserDefaults` for `OpenVaultAutoFill.appex` without granting `OpenVault.app`
+/// direct App Group entitlements.
+public struct CorePolicySnapshot: Codable, Sendable, Equatable {
+    public var autoFillIndependentBiometric: Bool
+    public var conditionalPasskeyUpgradeEnabled: Bool
+    public var copyCodeAfterFill: Bool
+    public var sshAgentEnabled: Bool
+    public var sshAgentUseCompatPath: Bool
+    public var sshApprovalPolicy: SSHApprovalPolicyPreference
+
+    public init(
+        autoFillIndependentBiometric: Bool = false,
+        conditionalPasskeyUpgradeEnabled: Bool = true,
+        copyCodeAfterFill: Bool = true,
+        sshAgentEnabled: Bool = false,
+        sshAgentUseCompatPath: Bool = false,
+        sshApprovalPolicy: SSHApprovalPolicyPreference = .askEveryTime
+    ) {
+        self.autoFillIndependentBiometric = autoFillIndependentBiometric
+        self.conditionalPasskeyUpgradeEnabled = conditionalPasskeyUpgradeEnabled
+        self.copyCodeAfterFill = copyCodeAfterFill
+        self.sshAgentEnabled = sshAgentEnabled
+        self.sshAgentUseCompatPath = sshAgentUseCompatPath
+        self.sshApprovalPolicy = sshApprovalPolicy
+    }
+}
+
+/// Partial update patch for `CorePolicySnapshot`.
+public struct CorePolicyPatch: Codable, Sendable, Equatable {
+    public var autoFillIndependentBiometric: Bool?
+    public var conditionalPasskeyUpgradeEnabled: Bool?
+    public var copyCodeAfterFill: Bool?
+    public var sshAgentEnabled: Bool?
+    public var sshAgentUseCompatPath: Bool?
+    public var sshApprovalPolicy: SSHApprovalPolicyPreference?
+
+    public init(
+        autoFillIndependentBiometric: Bool? = nil,
+        conditionalPasskeyUpgradeEnabled: Bool? = nil,
+        copyCodeAfterFill: Bool? = nil,
+        sshAgentEnabled: Bool? = nil,
+        sshAgentUseCompatPath: Bool? = nil,
+        sshApprovalPolicy: SSHApprovalPolicyPreference? = nil
+    ) {
+        self.autoFillIndependentBiometric = autoFillIndependentBiometric
+        self.conditionalPasskeyUpgradeEnabled = conditionalPasskeyUpgradeEnabled
+        self.copyCodeAfterFill = copyCodeAfterFill
+        self.sshAgentEnabled = sshAgentEnabled
+        self.sshAgentUseCompatPath = sshAgentUseCompatPath
+        self.sshApprovalPolicy = sshApprovalPolicy
+    }
+}

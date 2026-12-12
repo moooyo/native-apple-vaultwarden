@@ -5,7 +5,7 @@ import VaultProtocol
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 1
+    public static let currentVersion: Int = 2
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -46,6 +46,8 @@ public enum SchemaMigrations {
             switch version {
             case 1:
                 try applyV1Schema(db)
+            case 2:
+                try applyV2Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -324,6 +326,17 @@ public enum SchemaMigrations {
         END;
         """
 
+        try VaultDatabase.exec(db, ddl)
+    }
+
+    private static func applyV2Schema(_ db: OpaquePointer) throws {
+        let ddl = """
+        CREATE TABLE IF NOT EXISTS app_preference (
+            key TEXT PRIMARY KEY NOT NULL,
+            value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
         try VaultDatabase.exec(db, ddl)
     }
 }

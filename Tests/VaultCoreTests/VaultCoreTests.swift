@@ -884,6 +884,12 @@ struct VaultCoreTests {
                 exportPassword: "epw"
             ),
             .setSSHAgentEnabled(enabled: true, useBitwardenCompatPath: true),
+            .corePolicyPreferences,
+            .updateCorePolicyPreferences(patch: CorePolicyPatch(
+                conditionalPasskeyUpgradeEnabled: false,
+                copyCodeAfterFill: false,
+                sshApprovalPolicy: .cache15Minutes
+            )),
         ]
 
         for request in requests {
@@ -947,6 +953,14 @@ struct VaultCoreTests {
                 useBitwardenCompatPath: false,
                 indexedKeyCount: 2
             )),
+            .corePolicy(CorePolicySnapshot(
+                autoFillIndependentBiometric: true,
+                conditionalPasskeyUpgradeEnabled: false,
+                copyCodeAfterFill: false,
+                sshAgentEnabled: true,
+                sshAgentUseCompatPath: true,
+                sshApprovalPolicy: .untilVaultLocks
+            )),
             .event(.syncCompleted(accountID: "acct-1", outcome: sampleSyncOutcome)),
             .error(.network(statusCode: 429, message: "Too Many Requests")),
             .error(.conflict("Revision mismatch")),
@@ -970,6 +984,26 @@ struct VaultCoreTests {
 
         let emptyAccountsResp = await XPCRequestDispatcher.dispatch(.accounts, using: harness.container)
         #expect(emptyAccountsResp == .accounts([]))
+
+        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via XPC dispatcher.
+        let updatedPolicyResp = await XPCRequestDispatcher.dispatch(
+            .updateCorePolicyPreferences(patch: CorePolicyPatch(
+                conditionalPasskeyUpgradeEnabled: false,
+                copyCodeAfterFill: false,
+                sshApprovalPolicy: .cache15Minutes
+            )),
+            using: harness.container
+        )
+        guard case .corePolicy(let updatedPolicy) = updatedPolicyResp else {
+            Issue.record("Expected .corePolicy response, got \(updatedPolicyResp)")
+            return
+        }
+        #expect(updatedPolicy.conditionalPasskeyUpgradeEnabled == false)
+        #expect(updatedPolicy.copyCodeAfterFill == false)
+        #expect(updatedPolicy.sshApprovalPolicy == .cache15Minutes)
+
+        let reloadedPolicy = try await harness.container.corePolicyPreferences()
+        #expect(reloadedPolicy == updatedPolicy)
     }
 
     @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")

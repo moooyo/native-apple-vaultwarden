@@ -228,6 +228,49 @@ extension VaultDatabase {
         return rows
     }
 
+    // MARK: - Core Policy Preferences (`app_preference`)
+
+    /// Reads the raw JSON value stored for `key` in `app_preference`.
+    public func preferenceJSON(forKey key: String) throws -> String? {
+        let stmt = try prepare("SELECT value_json FROM app_preference WHERE key = ?1;")
+        try stmt.bind(key, at: 1)
+        guard try stmt.step() == .row else { return nil }
+        return stmt.text(at: 0)
+    }
+
+    /// Upserts a JSON-encoded preference value into `app_preference`.
+    public func setPreferenceJSON(
+        _ valueJSON: String,
+        forKey key: String,
+        at updatedAt: Date = Date()
+    ) throws {
+        try transaction {
+            let stmt = try prepareWrite("""
+            INSERT INTO app_preference (key, value_json, updated_at)
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at;
+            """)
+            try stmt.bind(key, at: 1)
+            try stmt.bind(valueJSON, at: 2)
+            try stmt.bind(updatedAt, at: 3)
+            try stmt.stepDone()
+        }
+    }
+
+    /// Returns all persisted preference key-value JSON pairs.
+    public func allPreferences() throws -> [String: String] {
+        let stmt = try prepare("SELECT key, value_json FROM app_preference;")
+        var result: [String: String] = [:]
+        while try stmt.step() == .row {
+            if let key = stmt.text(at: 0), let val = stmt.text(at: 1) {
+                result[key] = val
+            }
+        }
+        return result
+    }
+
     // MARK: - Sync State
 
     /// Reads the sync watermark row for `accountID`.

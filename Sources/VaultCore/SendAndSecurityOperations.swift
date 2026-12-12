@@ -595,6 +595,82 @@ extension VaultContainer {
         }
     }
 
+    // MARK: - Core Policy Preferences (`app_preference`)
+
+    private static let corePolicyPreferenceKey = "openvault.core.policy.v1"
+
+    public func corePolicyPreferences() async throws -> CorePolicySnapshot {
+        do {
+            if let raw = try await database.preferenceJSON(forKey: Self.corePolicyPreferenceKey),
+               let data = raw.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(CorePolicySnapshot.self, from: data) {
+                return decoded
+            }
+            return CorePolicySnapshot(
+                autoFillIndependentBiometric: autoFillAccessMode == .independentBiometric,
+                conditionalPasskeyUpgradeEnabled: true,
+                copyCodeAfterFill: true,
+                sshAgentEnabled: sshAgentEnabled,
+                sshAgentUseCompatPath: sshAgentUseBitwardenCompatPath,
+                sshApprovalPolicy: .askEveryTime
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        var current = try await corePolicyPreferences()
+        if let value = patch.autoFillIndependentBiometric {
+            current.autoFillIndependentBiometric = value
+        }
+        if let value = patch.conditionalPasskeyUpgradeEnabled {
+            current.conditionalPasskeyUpgradeEnabled = value
+        }
+        if let value = patch.copyCodeAfterFill {
+            current.copyCodeAfterFill = value
+        }
+        if let value = patch.sshAgentEnabled {
+            current.sshAgentEnabled = value
+        }
+        if let value = patch.sshAgentUseCompatPath {
+            current.sshAgentUseCompatPath = value
+        }
+        if let value = patch.sshApprovalPolicy {
+            current.sshApprovalPolicy = value
+        }
+
+        try await persistCorePolicySnapshot(current)
+        return current
+    }
+
+    func persistCorePolicySnapshot(_ snapshot: CorePolicySnapshot) async throws {
+        do {
+            let encoded = try JSONEncoder().encode(snapshot)
+            guard let json = String(data: encoded, encoding: .utf8) else {
+                throw VaultCoreError.storage("Failed to encode core policy snapshot.")
+            }
+            try await database.setPreferenceJSON(json, forKey: Self.corePolicyPreferenceKey, at: now())
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        // Mirror AutoFill-relevant booleans into the shared App Group UserDefaults when running
+        // in a process that holds the App Group (OpenVaultCore.xpc signed / OpenVault-iOS).
+        if let groupID = OpenVaultConstants.configuredAppGroupID,
+           let sharedDefaults = UserDefaults(suiteName: groupID) {
+            sharedDefaults.set(snapshot.copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
+            sharedDefaults.set(
+                snapshot.conditionalPasskeyUpgradeEnabled,
+                forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
+            )
+            sharedDefaults.set(
+                snapshot.autoFillIndependentBiometric,
+                forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric
+            )
+        }
+    }
+
     // MARK: - SSH Agent Integration & Public Identity Indexing
 
     public func sshAgentStatus() async -> SSHAgentStatus {
@@ -633,6 +709,9 @@ extension VaultContainer {
             }
             sshAgentEnabled = false
             sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
+            _ = try? await updateCorePolicyPreferences(
+                CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
+            )
             return await sshAgentStatus()
         }
 
@@ -678,6 +757,9 @@ extension VaultContainer {
         sshAgentServer = server
         sshAgentEnabled = true
         sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
+        _ = try? await updateCorePolicyPreferences(
+            CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
+        )
         return await sshAgentStatus()
     }
 

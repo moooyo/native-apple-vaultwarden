@@ -109,6 +109,8 @@ public protocol VaultToolsServicing: Sendable {
     func recordGeneratedSecret(accountID: String, value: String) async throws
     func clearGeneratorHistory(accountID: String) async throws
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
+    func corePolicyPreferences() async throws -> CorePolicySnapshot
+    func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
 }
 
 /// Embedded OpenSSH agent control operations.

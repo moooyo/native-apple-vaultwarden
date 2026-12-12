@@ -93,6 +93,7 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     var autoFillIndependentBiometricCalls: [(enabled: Bool, accountID: String?)] = []
     var autoFillIndependentBiometricError: Error?
+    var storedCorePolicy = CorePolicySnapshot()
 
     var signInRequests: [LoginRequest] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
@@ -789,6 +790,21 @@ actor MockVaultCoreService: VaultCoreServicing {
             throw autoFillIndependentBiometricError
         }
         autoFillIndependentBiometricCalls.append((enabled, accountID))
+        storedCorePolicy.autoFillIndependentBiometric = enabled
+    }
+
+    func corePolicyPreferences() async throws -> CorePolicySnapshot {
+        storedCorePolicy
+    }
+
+    func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        if let v = patch.autoFillIndependentBiometric { storedCorePolicy.autoFillIndependentBiometric = v }
+        if let v = patch.conditionalPasskeyUpgradeEnabled { storedCorePolicy.conditionalPasskeyUpgradeEnabled = v }
+        if let v = patch.copyCodeAfterFill { storedCorePolicy.copyCodeAfterFill = v }
+        if let v = patch.sshAgentEnabled { storedCorePolicy.sshAgentEnabled = v }
+        if let v = patch.sshAgentUseCompatPath { storedCorePolicy.sshAgentUseCompatPath = v }
+        if let v = patch.sshApprovalPolicy { storedCorePolicy.sshApprovalPolicy = v }
+        return storedCorePolicy
     }
 
     func sshAgentStatus() async -> SSHAgentStatus {

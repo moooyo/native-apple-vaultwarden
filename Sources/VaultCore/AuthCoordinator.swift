@@ -682,6 +682,9 @@ extension VaultContainer {
                 try? await autoFillLease.revoke()
             }
         }
+        _ = try? await updateCorePolicyPreferences(
+            CorePolicyPatch(autoFillIndependentBiometric: enabled)
+        )
     }
 
     public func lock(accountID: String) async {
