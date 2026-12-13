@@ -421,7 +421,8 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
     public func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws {}
 
     public func sendTwoFactorEmailCode(

@@ -62,7 +62,7 @@ final class IOSPlatformBridge: PlatformBridge {
     // MARK: - Document Import / Export / Send Picker
 
     func pickImportFile() async throws -> (data: Data, fileName: String)? {
-        cancelPendingDocumentOperations()
+        dismissActivePicker()
 
         guard let presenter = Self.topmostViewController() else {
             return nil
@@ -109,7 +109,7 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool {
-        cancelPendingDocumentOperations()
+        dismissActivePicker()
 
         guard let presenter = Self.topmostViewController() else {
             return false
@@ -140,7 +140,7 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     func pickSendFileURL() async throws -> URL? {
-        cancelPendingDocumentOperations()
+        dismissActivePicker()
 
         guard let presenter = Self.topmostViewController() else {
             return nil
@@ -185,12 +185,18 @@ final class IOSPlatformBridge: PlatformBridge {
         }
     }
 
-    /// Cancels any active document picker/exporter session and purges staged Send files
-    /// (e.g. on lock, sign-out, or scene teardown).
-    func cancelPendingDocumentOperations() {
+    /// Dismisses only an active document picker/exporter without deleting unrelated staged Send
+    /// or attachment files that another flow may still be uploading or awaiting reprompt on.
+    private func dismissActivePicker() {
         let current = activePickerSession
         activePickerSession = nil
         current?.cancelAndDismiss()
+    }
+
+    /// Cancels any active document picker/exporter or WebAuthn session and purges all staged
+    /// Send/attachment files (e.g. on lock, sign-out, or scene teardown).
+    func cancelPendingDocumentOperations() {
+        dismissActivePicker()
         activeWebAuthnSession?.cancel()
         activeWebAuthnSession = nil
         cleanupStagedSendFile(at: nil)
@@ -208,16 +214,23 @@ final class IOSPlatformBridge: PlatformBridge {
             throw VaultCoreError.invalidInput("No active window available for WebAuthn verification.")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let session = IOSWebAuthnAssertionSession(
-                challenge: challenge,
-                presentationAnchor: anchor
-            ) { [weak self] result in
-                self?.activeWebAuthnSession = nil
-                continuation.resume(with: result)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let session = IOSWebAuthnAssertionSession(
+                    challenge: challenge,
+                    presentationAnchor: anchor
+                ) { [weak self] result in
+                    self?.activeWebAuthnSession = nil
+                    continuation.resume(with: result)
+                }
+                self.activeWebAuthnSession = session
+                session.start()
             }
-            self.activeWebAuthnSession = session
-            session.start()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activeWebAuthnSession?.cancel()
+                self?.activeWebAuthnSession = nil
+            }
         }
     }
 
@@ -235,7 +248,8 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     /// Walks the active foreground `UIWindowScene`'s key window presentation stack so
-    /// `UIDocumentPickerViewController` presents cleanly even on top of nested SwiftUI `.sheet`s.
+    /// `UIDocumentPickerViewController` presents cleanly even on top of nested SwiftUI `.sheet`s,
+    /// skipping any view controller currently in the middle of being dismissed.
     private static func topmostViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
@@ -246,7 +260,7 @@ final class IOSPlatformBridge: PlatformBridge {
             ?? activeScene?.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden })
             ?? activeScene?.keyWindow
         var top = rootWindow?.rootViewController
-        while let presented = top?.presentedViewController {
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
             top = presented
         }
         return top

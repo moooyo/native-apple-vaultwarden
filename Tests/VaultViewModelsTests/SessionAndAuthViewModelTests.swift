@@ -468,10 +468,40 @@ struct LoginViewModelTests {
         await settingsVM.loadPendingDeviceApprovals(accountID: "acct-dev")
         #expect(settingsVM.pendingDeviceApprovals.count == 1)
 
-        try await settingsVM.respondToDeviceApproval(accountID: "acct-dev", requestID: "req-vm-2", approve: true)
+        try await settingsVM.respondToDeviceApproval(
+            accountID: "acct-dev",
+            requestID: "req-vm-2",
+            approve: true,
+            expectedFingerprintPhrase: "frost-grove-haven-ivory-joker"
+        )
         #expect(settingsVM.pendingDeviceApprovals.isEmpty)
         let recordedResponses = await mock.respondedDeviceApprovals
         #expect(recordedResponses.count == 1 && recordedResponses[0].requestID == "req-vm-2" && recordedResponses[0].approve)
+
+        // Regression: clearTransientSessionState wipes pending approvals & errors on account switch/lock.
+        await mock.setPendingDeviceApprovals([
+            PendingDeviceApproval(id: "req-stale", fingerprintPhrase: "alpha-bravo-charlie-delta-echo"),
+        ])
+        await settingsVM.loadPendingDeviceApprovals(accountID: "acct-dev")
+        #expect(settingsVM.pendingDeviceApprovals.count == 1)
+        settingsVM.clearTransientSessionState()
+        #expect(settingsVM.pendingDeviceApprovals.isEmpty)
+        #expect(settingsVM.errorMessage == nil)
+
+        // Regression: cancelTwoFactor wipes any active device-login session and notifies core.
+        let pending2 = PendingDeviceLoginRequest(
+            requestID: "req-vm-cancel-2fa",
+            email: "alice@example.com",
+            fingerprintPhrase: "kilo-lima-mike-november-oscar"
+        )
+        await mock.setPendingDeviceLogin(pending2, pollOutcomes: [.twoFactorRequired(providers: [.authenticator], details: [:])])
+        _ = await loginVM.startDeviceLogin()
+        _ = await loginVM.pollPendingDeviceLogin()
+        #expect(loginVM.pendingDeviceLogin?.requestID == "req-vm-cancel-2fa")
+        #expect(loginVM.twoFactorChallenge != nil)
+        loginVM.cancelTwoFactor()
+        #expect(loginVM.pendingDeviceLogin == nil)
+        #expect(loginVM.twoFactorChallenge == nil)
     }
 
     @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")

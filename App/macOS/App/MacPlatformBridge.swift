@@ -23,11 +23,13 @@ final class MacPlatformBridge: PlatformBridge {
         self.clipboard = clipboard
     }
 
-    /// Dismisses any open `NSOpenPanel` / `NSSavePanel` immediately (for example on lock,
-    /// sign-out, or account switch) so stale panels cannot read or export decrypted data.
+    /// Dismisses any open `NSOpenPanel` / `NSSavePanel` and cancels any active WebAuthn
+    /// assertion sheet immediately (for example on lock, sign-out, or account switch).
     func cancelActiveFilePanel() {
         activePanel?.cancel(nil)
         activePanel = nil
+        activeWebAuthnSession?.cancel()
+        activeWebAuthnSession = nil
     }
 
     private func localized(_ key: String.LocalizationValue) -> String {
@@ -201,16 +203,23 @@ final class MacPlatformBridge: PlatformBridge {
             throw VaultCoreError.invalidInput("No active window available for WebAuthn verification.")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let session = MacWebAuthnAssertionSession(
-                challenge: challenge,
-                presentationAnchor: anchor
-            ) { [weak self] result in
-                self?.activeWebAuthnSession = nil
-                continuation.resume(with: result)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let session = MacWebAuthnAssertionSession(
+                    challenge: challenge,
+                    presentationAnchor: anchor
+                ) { [weak self] result in
+                    self?.activeWebAuthnSession = nil
+                    continuation.resume(with: result)
+                }
+                self.activeWebAuthnSession = session
+                session.start()
             }
-            self.activeWebAuthnSession = session
-            session.start()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activeWebAuthnSession?.cancel()
+                self?.activeWebAuthnSession = nil
+            }
         }
     }
 }

@@ -149,6 +149,21 @@ struct AttachmentEndToEndTests {
                 repromptPassword: nil
             )
         }
+
+        // Security regression: replacing a modern keyed attachment's binary blob with an
+        // unauthenticated type-0 header MUST be rejected (no type-0 MAC downgrade).
+        var downgradedType0 = Data([0x00])
+        downgradedType0.append(Data(repeating: 0xAA, count: 16))
+        downgradedType0.append(Data(repeating: 0xBB, count: 32))
+        harness.server.setUploadedAttachmentBytes(downgradedType0, cipherID: created.id, attachmentID: attachmentID)
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.downloadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                attachmentID: attachmentID,
+                repromptPassword: nil
+            )
+        }
     }
 
     @Test("Reprompt, read-only, trashed guards, filename sanitization, and failed-upload orphan cleanup")

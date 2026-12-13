@@ -853,33 +853,25 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        let failure: (CheckedContinuation<(Data, HTTPURLResponse), Error>, Error)? = state.withLock { state in
+        enum Action {
+            case none
+            case fail(CheckedContinuation<(Data, HTTPURLResponse), Error>, Error)
+            case writeToFile(FileHandle)
+        }
+
+        let action: Action = state.withLock { state in
             guard !state.cancelled, !state.finished, state.httpResponse != nil else {
-                return nil
+                return .none
             }
             if let handle = state.outputFileHandle {
                 if data.count > maximumResponseBytes - state.bytesWritten {
                     state.finished = true
                     let cont = state.continuation
                     state.continuation = nil
-                    return cont.map { ($0, Self.responseTooLargeError) }
+                    return cont.map { .fail($0, Self.responseTooLargeError) } ?? .none
                 }
-                do {
-                    if !data.isEmpty {
-                        try handle.write(contentsOf: data)
-                        state.bytesWritten += data.count
-                    }
-                    return nil
-                } catch {
-                    state.finished = true
-                    let cont = state.continuation
-                    state.continuation = nil
-                    let mapped = NetworkingError.transport(
-                        code: -1,
-                        description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
-                    )
-                    return cont.map { ($0, mapped) }
-                }
+                state.bytesWritten += data.count
+                return data.isEmpty ? .none : .writeToFile(handle)
             }
 
             if data.count > maximumResponseBytes - state.buffer.count {
@@ -887,15 +879,33 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
                 state.buffer.removeAll(keepingCapacity: false)
                 let cont = state.continuation
                 state.continuation = nil
-                return cont.map { ($0, Self.responseTooLargeError) }
+                return cont.map { .fail($0, Self.responseTooLargeError) } ?? .none
             }
             state.buffer.append(data)
-            return nil
+            return .none
         }
 
-        if let (cont, error) = failure {
+        switch action {
+        case .none:
+            break
+        case .fail(let cont, let error):
             dataTask.cancel()
             cont.resume(throwing: error)
+        case .writeToFile(let handle):
+            // Perform blocking filesystem write outside the unfair lock. URLSession invokes
+            // `didReceive data` serially on its delegate queue, and `downloadToFile` keeps `handle`
+            // open until the task finishes or cancels.
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                let cont = claimContinuationForFailure()
+                dataTask.cancel()
+                let mapped = NetworkingError.transport(
+                    code: -1,
+                    description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
+                )
+                cont?.resume(throwing: mapped)
+            }
         }
     }
 

@@ -149,6 +149,7 @@ public final class SettingsViewModel {
         didSet {
             if oldValue != showWebsiteIcons {
                 defaults.set(showWebsiteIcons, forKey: Self.showWebsiteIconsKey)
+                onShowWebsiteIconsChanged?(showWebsiteIcons)
             }
         }
     }
@@ -259,6 +260,8 @@ public final class SettingsViewModel {
     private let defaults: UserDefaults
     private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     private var isHydratingCorePolicy: Bool = false
+    private var deviceApprovalGeneration: UInt64 = 0
+    public var onShowWebsiteIconsChanged: ((Bool) -> Void)?
 
     public init(
         core: any VaultCoreServicing,
@@ -504,13 +507,34 @@ public final class SettingsViewModel {
 
     // MARK: - Login with Device Approvals
 
+    /// Purges transient account-scoped session state (pending device approvals, in-flight status,
+    /// and errors) on lock, sign-out, or account switch so Account A's pending requests never leak
+    /// into Account B's Settings sheet.
+    public func clearTransientSessionState() {
+        deviceApprovalGeneration &+= 1
+        pendingDeviceApprovals = []
+        isLoadingDeviceApprovals = false
+        respondingDeviceApprovalID = nil
+        errorMessage = nil
+    }
+
     /// Refreshes pending Login with Device requests awaiting approval on `accountID`.
     public func loadPendingDeviceApprovals(accountID: String) async {
+        deviceApprovalGeneration &+= 1
+        let capturedGeneration = deviceApprovalGeneration
         isLoadingDeviceApprovals = true
-        defer { isLoadingDeviceApprovals = false }
+        errorMessage = nil
+        defer {
+            if deviceApprovalGeneration == capturedGeneration {
+                isLoadingDeviceApprovals = false
+            }
+        }
         do {
-            pendingDeviceApprovals = try await core.pendingDeviceApprovals(accountID: accountID)
+            let approvals = try await core.pendingDeviceApprovals(accountID: accountID)
+            guard deviceApprovalGeneration == capturedGeneration else { return }
+            pendingDeviceApprovals = approvals
         } catch {
+            guard deviceApprovalGeneration == capturedGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -519,12 +543,14 @@ public final class SettingsViewModel {
     public func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String? = nil
     ) async throws {
+        let capturedGeneration = deviceApprovalGeneration
         respondingDeviceApprovalID = requestID
         errorMessage = nil
         defer {
-            if respondingDeviceApprovalID == requestID {
+            if deviceApprovalGeneration == capturedGeneration, respondingDeviceApprovalID == requestID {
                 respondingDeviceApprovalID = nil
             }
         }
@@ -532,10 +558,13 @@ public final class SettingsViewModel {
             try await core.respondToDeviceApproval(
                 accountID: accountID,
                 requestID: requestID,
-                approve: approve
+                approve: approve,
+                expectedFingerprintPhrase: expectedFingerprintPhrase
             )
+            guard deviceApprovalGeneration == capturedGeneration else { return }
             pendingDeviceApprovals.removeAll { $0.id == requestID }
         } catch {
+            guard deviceApprovalGeneration == capturedGeneration else { throw error }
             errorMessage = error.localizedDescription
             throw error
         }

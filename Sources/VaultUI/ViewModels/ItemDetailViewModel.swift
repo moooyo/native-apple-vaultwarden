@@ -388,6 +388,8 @@ public final class ItemDetailViewModel {
         lastTOTPRefreshedAt = nil
         lastTOTPRefreshedCipherID = nil
         isLoading = false
+        isUploadingAttachment = false
+        activeAttachmentID = nil
         errorMessage = nil
     }
 }

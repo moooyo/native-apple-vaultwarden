@@ -74,6 +74,8 @@ public struct ItemDetailScreen: View {
     @State var showItemInfoPopover = false
     @State private var isLoadingEditDraft = false
     @State private var pendingRepromptAction: PendingRepromptAction?
+    @State private var stagedAttachmentUploadURL: URL?
+    @State private var pendingExportAttachment: DownloadedAttachment?
     @State var attachmentPendingDeletion: PlaintextAttachment?
     @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var toastMessage: String?
@@ -169,16 +171,46 @@ public struct ItemDetailScreen: View {
         .toolbar {
             detailToolbar
         }
-        .sheet(item: $pendingRepromptAction) { action in
+        .sheet(item: $pendingRepromptAction, onDismiss: {
+            // Clean up any staged upload file if the user dismissed the sheet (e.g. swipe-down)
+            // without completing the upload.
+            if let stagedURL = stagedAttachmentUploadURL {
+                stagedAttachmentUploadURL = nil
+                platformBridge.cleanupStagedSendFile(at: stagedURL)
+            }
+            // Present the OS save/export picker only after the reprompt sheet has fully dismissed
+            // so UIKit never drops `UIDocumentPickerViewController` on top of a dismissing sheet.
+            if let downloaded = pendingExportAttachment {
+                pendingExportAttachment = nil
+                let targetAccountID = viewModel.accountID
+                let targetCipherID = viewModel.cipherID
+                Task {
+                    do {
+                        let saved = try await platformBridge.saveExportFile(
+                            downloaded.data,
+                            suggestedName: downloaded.fileName
+                        )
+                        guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
+                            return
+                        }
+                        if saved {
+                            showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
+                        }
+                    } catch {
+                        guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
+                            return
+                        }
+                        showToast(error.localizedDescription)
+                    }
+                }
+            }
+        }) { action in
             RepromptPasswordSheet(
                 onVerify: { password in
                     try await performRepromptAction(action, password: password)
                 },
                 onCancel: {
-                    if case .uploadAttachment(let stagedURL) = action {
-                        platformBridge.cleanupStagedSendFile(at: stagedURL)
-                    }
-                    pendingRepromptAction = nil
+                    clearPendingRepromptAction()
                 }
             )
         }
@@ -764,10 +796,10 @@ public struct ItemDetailScreen: View {
             defer { isLoadingEditDraft = false }
             do {
                 let draft = try await viewModel.loadEditDraft()
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 onEdit(draft)
             } catch {
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
@@ -849,28 +881,34 @@ public struct ItemDetailScreen: View {
         switch action {
         case .reveal(let field):
             _ = try await viewModel.revealSecret(field, repromptPassword: password)
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
         case .copy(let field):
             let value = try await viewModel.fetchSecretForCopy(field, repromptPassword: password)
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             platformBridge.copySecret(value, lifetime: clipboardLifetime)
             recordUse()
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Copied", locale: locale))
         case .edit:
             let draft = try await viewModel.loadEditDraft(repromptPassword: password)
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             onEdit(draft)
         case .uploadAttachment(let fileURL):
-            defer { platformBridge.cleanupStagedSendFile(at: fileURL) }
+            // Keep `stagedAttachmentUploadURL` intact if reprompt password verification fails so
+            // the user can retry inside the sheet without losing the staged file; clean up on
+            // success or when the sheet dismisses.
             _ = try await viewModel.uploadAttachment(
                 fileURL: fileURL,
                 fileName: fileURL.lastPathComponent,
                 repromptPassword: password
             )
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            if stagedAttachmentUploadURL == fileURL {
+                stagedAttachmentUploadURL = nil
+            }
+            platformBridge.cleanupStagedSendFile(at: fileURL)
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
         case .downloadAttachment(let attachment):
@@ -878,30 +916,28 @@ public struct ItemDetailScreen: View {
                 id: attachment.id,
                 repromptPassword: password
             )
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            pendingExportAttachment = downloaded
             pendingRepromptAction = nil
-            let saved = try await platformBridge.saveExportFile(
-                downloaded.data,
-                suggestedName: downloaded.fileName
-            )
-            if saved {
-                showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
-            }
         case .deleteAttachment(let attachment):
             _ = try await viewModel.deleteAttachment(
                 id: attachment.id,
                 repromptPassword: password
             )
-            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
         }
     }
 
     private func clearPendingRepromptAction() {
-        if case .uploadAttachment(let stagedURL) = pendingRepromptAction {
+        if let stagedURL = stagedAttachmentUploadURL {
+            stagedAttachmentUploadURL = nil
+            platformBridge.cleanupStagedSendFile(at: stagedURL)
+        } else if case .uploadAttachment(let stagedURL) = pendingRepromptAction {
             platformBridge.cleanupStagedSendFile(at: stagedURL)
         }
+        pendingExportAttachment = nil
         pendingRepromptAction = nil
     }
 
@@ -914,11 +950,15 @@ public struct ItemDetailScreen: View {
                 guard let pickedURL = try await platformBridge.pickSendFileURL() else {
                     return
                 }
-                guard accountID == targetAccountID, cipherID == targetCipherID else {
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else {
                     platformBridge.cleanupStagedSendFile(at: pickedURL)
                     return
                 }
                 if viewModel.requiresReprompt {
+                    if let previous = stagedAttachmentUploadURL {
+                        platformBridge.cleanupStagedSendFile(at: previous)
+                    }
+                    stagedAttachmentUploadURL = pickedURL
                     pendingRepromptAction = .uploadAttachment(pickedURL)
                     return
                 }
@@ -927,17 +967,17 @@ public struct ItemDetailScreen: View {
                     fileURL: pickedURL,
                     fileName: pickedURL.lastPathComponent
                 )
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
             } catch {
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
     }
 
     func beginDownloadAttachment(_ attachment: PlaintextAttachment) {
-        guard viewModel.activeAttachmentID == nil else { return }
+        guard viewModel.activeAttachmentID == nil, !viewModel.isUploadingAttachment else { return }
         if viewModel.requiresReprompt {
             pendingRepromptAction = .downloadAttachment(attachment)
             return
@@ -947,23 +987,24 @@ public struct ItemDetailScreen: View {
         Task {
             do {
                 let downloaded = try await viewModel.downloadAttachment(id: attachment.id)
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 let saved = try await platformBridge.saveExportFile(
                     downloaded.data,
                     suggestedName: downloaded.fileName
                 )
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 if saved {
                     showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
                 }
             } catch {
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }
     }
 
     func beginDeleteAttachment(_ attachment: PlaintextAttachment) {
-        guard viewModel.activeAttachmentID == nil else { return }
+        guard viewModel.activeAttachmentID == nil, !viewModel.isUploadingAttachment else { return }
         if viewModel.requiresReprompt {
             pendingRepromptAction = .deleteAttachment(attachment)
             return
@@ -973,10 +1014,10 @@ public struct ItemDetailScreen: View {
         Task {
             do {
                 _ = try await viewModel.deleteAttachment(id: attachment.id)
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
             } catch {
-                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(error.localizedDescription)
             }
         }

@@ -549,7 +549,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
             // Section 2: Sorted Blind-Index Array
             let indexSealed = try Self.preadExact(fd: fd, offset: indexOffset, length: indexLen)
-            let indexPlain = try OVSnapFormat.open(
+            var indexPlain = try OVSnapFormat.open(
                 indexSealed,
                 key: perFileKey,
                 aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
@@ -558,6 +558,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                     pageIndex: 0
                 )
             )
+            var indexCommitted = false
+            defer {
+                if !indexCommitted {
+                    indexPlain.withUnsafeMutableBytes(SecureBytes.erase)
+                }
+            }
             guard indexPlain.count % OVSnapFormat.blindEntryBytes == 0 else {
                 throw SecurityBridgeError.invalidHandoffEnvelope
             }
@@ -603,7 +609,13 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 ))
                 cursor += OVSnapFormat.slotDescriptorBytes
             }
-            let idHashTable = dirPlain.subdata(in: cursor..<dirPlain.count)
+            var idHashTable = dirPlain.subdata(in: cursor..<dirPlain.count)
+            var idHashCommitted = false
+            defer {
+                if !idHashCommitted {
+                    idHashTable.withUnsafeMutableBytes(SecureBytes.erase)
+                }
+            }
 
             // Section 4: Page Table
             let ptSealed = try Self.preadExact(fd: fd, offset: ptOffset, length: ptLen)
@@ -670,6 +682,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 blindIndexBytes: indexPlain,
                 idHashTableBytes: idHashTable
             ))
+            indexCommitted = true
+            idHashCommitted = true
         } catch {
             _ = Darwin.close(fd)
             derivedFileKey?.erase()

@@ -54,6 +54,7 @@ public enum COSEEncrypt0 {
 
     // RFC 9052 Table 2 common header parameter labels.
     private static let headerAlg = CBOR.int(1)
+    private static let headerCrit = CBOR.int(2)
     private static let headerKeyID = CBOR.int(4)
     private static let headerIV = CBOR.int(5)
 
@@ -126,6 +127,9 @@ public enum COSEEncrypt0 {
         let symmetricKey = try extractSymmetricKey(from: keyBytes, for: algorithm)
 
         var protectedMap = protectedHeaders
+        guard protectedMap[headerIV] == nil else {
+            throw CryptoError.encryptionFailed
+        }
         protectedMap[headerAlg] = .int(algorithm.rawValue)
         let protectedBytes = CBOR.map(protectedMap).encoded()
 
@@ -290,15 +294,21 @@ public enum COSEEncrypt0 {
             }
         }
 
-        func lookup(_ label: CBOR) -> CBOR? {
-            protectedMap[label] ?? unprotectedMap[label]
+        // RFC 9052 Section 3.1: fail closed on any unrecognized critical header parameters (`crit`, label 2).
+        if protectedMap[headerCrit] != nil || unprotectedMap[headerCrit] != nil {
+            throw CryptoError.unsupportedEncStringType(EncryptionType.coseEncrypt0_B64.rawValue)
         }
 
-        guard let rawAlg = lookup(headerAlg)?.intValue else {
+        // RFC 9052 Section 3.1: `alg` (label 1) MUST be cryptographically authenticated in the protected header.
+        guard let rawAlg = protectedMap[headerAlg]?.intValue else {
             throw CryptoError.invalidEncString
         }
         guard let algorithm = COSEEncryptAlgorithm(rawValue: rawAlg) else {
             throw CryptoError.unsupportedEncStringType(EncryptionType.coseEncrypt0_B64.rawValue)
+        }
+
+        func lookup(_ label: CBOR) -> CBOR? {
+            protectedMap[label] ?? unprotectedMap[label]
         }
 
         guard let iv = lookup(headerIV)?.bytesValue,
@@ -348,7 +358,8 @@ public enum COSEEncrypt0 {
         let required = algorithm.keyByteCount
         switch algorithm {
         case .a128GCM:
-            guard keyBytes.count == 16 || keyBytes.count == 32 || keyBytes.count == 64 else {
+            // Never silently truncate a 32-byte or 64-byte key down to 16 bytes across algorithms.
+            guard keyBytes.count == 16 else {
                 throw CryptoError.invalidKeyLength
             }
         case .a256GCM, .chacha20Poly1305:

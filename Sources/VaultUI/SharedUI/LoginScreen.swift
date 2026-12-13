@@ -424,7 +424,7 @@ public struct LoginScreen: View {
                     }
                     .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
-                    .disabled(viewModel.isSubmitting)
+                    .disabled(viewModel.isSubmitting || isPerformingWebAuthn)
                 }
 
                 let isWebAuthn = viewModel.isWebAuthnTwoFactorActive
@@ -704,6 +704,7 @@ public struct LoginScreen: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 220)
+                .disabled(viewModel.isSubmitting || isPerformingWebAuthn)
             }
 
             if viewModel.twoFactorProvider == .webAuthn {
@@ -1001,6 +1002,7 @@ public struct LoginScreen: View {
                         Text("Verification Method", bundle: .module)
                     }
                     .pickerStyle(.segmented)
+                    .disabled(viewModel.isSubmitting || isPerformingWebAuthn)
                 } else if let provider = viewModel.twoFactorProvider {
                     HStack {
                         Text("Method", bundle: .module)
@@ -1123,7 +1125,7 @@ public struct LoginScreen: View {
                     #if !os(macOS)
                     .controlSize(.large)
                     #endif
-                    .disabled(viewModel.isSubmitting)
+                    .disabled(viewModel.isSubmitting || isPerformingWebAuthn)
 
                     // Reserve Resend Email button height at the foot so switching methods never shifts layout
                     // and Authenticator mode never shows an empty gap between visible buttons (§5.1, §9.6 #4)
@@ -1222,6 +1224,9 @@ public struct LoginScreen: View {
                 guard let tokenJSON = try await platformBridge.performWebAuthnTwoFactorAssertion(challenge) else {
                     return
                 }
+                guard viewModel.activeWebAuthnChallenge == challenge else {
+                    return
+                }
                 let outcome = await viewModel.submitWebAuthnAssertion(tokenJSON)
                 if case .authenticated = outcome {
                     authSuccessCount &+= 1
@@ -1230,6 +1235,7 @@ public struct LoginScreen: View {
                     authFailureCount &+= 1
                 }
             } catch {
+                guard viewModel.activeWebAuthnChallenge == challenge else { return }
                 viewModel.errorMessage = error.localizedDescription
                 authFailureCount &+= 1
             }
@@ -1272,6 +1278,10 @@ public struct LoginScreen: View {
                     )
             }
 
+            if let error = viewModel.errorMessage {
+                ErrorBannerView(message: error)
+            }
+
             HStack(spacing: VaultTokens.Spacing.sm) {
                 ProgressView()
                     .controlSize(.small)
@@ -1294,24 +1304,31 @@ public struct LoginScreen: View {
         .padding(VaultTokens.Spacing.xl)
         .frame(minWidth: 340, maxWidth: 420)
         .task(id: pending.requestID) {
+            var consecutiveErrors = 0
             while !Task.isCancelled && viewModel.pendingDeviceLogin?.requestID == pending.requestID {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, viewModel.pendingDeviceLogin?.requestID == pending.requestID else {
                     break
                 }
                 let outcome = await viewModel.pollPendingDeviceLogin()
-                if case .authenticated = outcome {
+                switch outcome {
+                case .authenticated:
                     authSuccessCount &+= 1
                     onAuthenticated()
-                    break
-                } else if case .twoFactorRequired = outcome {
-                    break
-                } else if case .denied = outcome {
+                    return
+                case .twoFactorRequired:
+                    return
+                case .denied, .expired:
                     authFailureCount &+= 1
-                    break
-                } else if case .expired = outcome {
-                    authFailureCount &+= 1
-                    break
+                    return
+                case .pending:
+                    consecutiveErrors = 0
+                case nil:
+                    consecutiveErrors += 1
+                    if consecutiveErrors >= 5 {
+                        authFailureCount &+= 1
+                        return
+                    }
                 }
             }
         }

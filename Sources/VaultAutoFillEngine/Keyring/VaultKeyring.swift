@@ -1615,7 +1615,19 @@ public actor VaultKeyring {
         recipientPublicKeySPKI: Data
     ) throws -> EncString {
         let context = try requireContext(for: accountID)
-        var rawUserKey = context.userKey.withCombinedBytes { Data($0) }
+        // Legacy 32-byte UserKey accounts use a synthetic expanded MAC key locally; refuse to
+        // export it as a modern 64-byte key to avoid corrupting legacy decryption on other devices.
+        guard !context.isLegacyUserKey else {
+            throw VaultKeyringError.unsupportedEncryptionType(EncryptionType.aesCbc256_B64.rawValue)
+        }
+        var rawUserKey: Data
+        do {
+            rawUserKey = try context.userKey.withLiveCombinedBytes { Data($0) }
+        } catch CryptoError.keyErased {
+            throw VaultKeyringError.locked
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
         defer { rawUserKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
         do {
@@ -1840,7 +1852,7 @@ public actor VaultKeyring {
             } catch CryptoError.decryptionFailed {
                 return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
             }
-        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
+        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64, .coseEncrypt0_B64:
             return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
         default:
             throw CryptoError.unsupportedEncStringType(protectedUserKey.type.rawValue)

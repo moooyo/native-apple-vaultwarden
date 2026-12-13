@@ -113,7 +113,12 @@ private actor UIStubCoreService: VaultCoreServicing {
     ) async throws -> DeviceLoginPollOutcome { .expired }
     func cancelDeviceLogin(requestID: String) async {}
     func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] { [] }
-    func respondToDeviceApproval(accountID: String, requestID: String, approve: Bool) async throws {}
+    func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool,
+        expectedFingerprintPhrase: String?
+    ) async throws {}
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -488,6 +493,25 @@ struct Phase4VaultUITests {
             #expect(style.localizedLabel(locale: en) == entry.enLabel)
             #expect(style.localizedLabel(locale: zhHans) == entry.zhLabel)
         }
+    }
+
+    // MARK: - WebsiteIconCache Hardening
+
+    @Test("WebsiteIconCache rejects non-HTTP URI schemes and clears activeAccountID on clear()")
+    @MainActor
+    func websiteIconCacheSchemeFilteringAndClear() {
+        #expect(WebsiteIconCache.normalizedKey(for: "https://GitHub.com/login") == "github.com")
+        #expect(WebsiteIconCache.normalizedKey(for: "http://example.org:8080/app") == "example.org")
+        #expect(WebsiteIconCache.normalizedKey(for: "example.com/path") == "example.com")
+        #expect(WebsiteIconCache.normalizedKey(for: "androidapp://com.bank.secret") == nil)
+        #expect(WebsiteIconCache.normalizedKey(for: "ssh://prod.internal.example") == nil)
+        #expect(WebsiteIconCache.normalizedKey(for: "javascript://alert(1)") == nil)
+
+        let cache = WebsiteIconCache(core: UIStubCoreService(), isEnabled: true)
+        cache.configure(accountID: "acct-1", enabled: true)
+        #expect(cache.activeAccountID == "acct-1")
+        cache.clear()
+        #expect(cache.activeAccountID == nil)
     }
 
     // MARK: - GeneratorViewModel

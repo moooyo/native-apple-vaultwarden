@@ -886,22 +886,20 @@ public actor BitwardenAPIClient {
             guard let uploadURL else {
                 throw NetworkingError.invalidServerURL
             }
-            let validated = try environment.validateExternalURL(uploadURL)
-            // Keep server SPKI pinning and custom headers only when the upload target shares a host
-            // with the configured Bitwarden server; external storage hosts (e.g. Azure Blob Storage)
-            // present their own TLS chain and must never receive private homelab proxy headers.
-            let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
+            // Validate full (scheme, host, port) origin so private homelab proxy headers and SPKI
+            // pinning are strictly scoped to the configured Bitwarden server origin.
+            let (validated, isSameOrigin) = try environment.validateDownloadURL(uploadURL)
             var request = makeRequest(
                 url: validated,
                 method: "PUT",
                 contentType: "application/octet-stream",
-                includeCustomHeaders: applyPin
+                includeCustomHeaders: isSameOrigin
             )
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: applyPin
+                applyServerPin: isSameOrigin
             )
             try validateHTTPStatus(response, data: data)
         }
@@ -999,22 +997,20 @@ public actor BitwardenAPIClient {
             guard let uploadURL else {
                 throw NetworkingError.invalidServerURL
             }
-            let validated = try environment.validateExternalURL(uploadURL)
-            // Keep server SPKI pinning and custom headers only when the upload target shares a host
-            // with the configured Bitwarden server; external storage hosts (e.g. Azure Blob Storage)
-            // present their own TLS chain and must never receive private homelab proxy headers.
-            let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
+            // Validate full (scheme, host, port) origin so private homelab proxy headers and SPKI
+            // pinning are strictly scoped to the configured Bitwarden server origin.
+            let (validated, isSameOrigin) = try environment.validateDownloadURL(uploadURL)
             var request = makeRequest(
                 url: validated,
                 method: "PUT",
                 contentType: "application/octet-stream",
-                includeCustomHeaders: applyPin
+                includeCustomHeaders: isSameOrigin
             )
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: applyPin
+                applyServerPin: isSameOrigin
             )
             try validateHTTPStatus(response, data: data)
         }

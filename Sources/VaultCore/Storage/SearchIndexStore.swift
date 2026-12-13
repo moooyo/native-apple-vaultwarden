@@ -281,6 +281,24 @@ public actor VaultSearchIndexDatabase {
             guard !VaultDatabase.isInMemoryPath(databaseURL) else {
                 throw error
             }
+            // Only unlink & rebuild on key mismatch or corruption; never delete a live DB on
+            // transient lock contention (`database is locked` / `busy`) or suspension.
+            switch error {
+            case VaultStorageError.suspended,
+                 VaultStorageError.readOnlyDatabase,
+                 VaultStorageError.encryptionUnavailable:
+                throw error
+            case VaultStorageError.openFailed(let message),
+                 VaultStorageError.prepareFailed(let message),
+                 VaultStorageError.stepFailed(let message),
+                 VaultStorageError.migrationFailed(_, let message):
+                let lower = message.lowercased()
+                if lower.contains("locked") || lower.contains("busy") {
+                    throw error
+                }
+            default:
+                break
+            }
             removeFiles(at: databaseURL)
             return try VaultSearchIndexDatabase(databaseURL: databaseURL, key: key)
         }
