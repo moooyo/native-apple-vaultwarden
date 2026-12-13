@@ -185,8 +185,9 @@ extension VaultDatabase {
                         entity_id = ?3,
                         folder_id = ?4,
                         payload_json = ?5,
-                        last_known_revision_date = ?6
-                    WHERE id = ?7 AND account_id = ?8;
+                        last_known_revision_date = ?6,
+                        base_payload_json = ?7
+                    WHERE id = ?8 AND account_id = ?9;
                     """)
                     try rewrite.bind(operation.opType.rawValue, at: 1)
                     try rewrite.bind(operation.entityType.rawValue, at: 2)
@@ -194,8 +195,9 @@ extension VaultDatabase {
                     try rewrite.bind(folderID, at: 4)
                     try rewrite.bind(operation.payloadJSON, at: 5)
                     try rewrite.bind(operation.lastKnownRevisionDate, at: 6)
-                    try rewrite.bind(existingOutboxID, at: 7)
-                    try rewrite.bind(accountID, at: 8)
+                    try rewrite.bind(operation.basePayloadJSON, at: 7)
+                    try rewrite.bind(existingOutboxID, at: 8)
+                    try rewrite.bind(accountID, at: 9)
                     try rewrite.stepDone()
                 }
                 return true

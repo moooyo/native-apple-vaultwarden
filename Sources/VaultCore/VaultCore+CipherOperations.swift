@@ -851,6 +851,7 @@ extension VaultContainer {
             payload: encrypted.payload
         )
         let payloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
+        let basePayloadJSON = Self.encodeBaseOutboxPayload(from: existing)
         let outboxDraft = OutboxDraft(
             accountID: accountID,
             opType: .update,
@@ -858,6 +859,7 @@ extension VaultContainer {
             entityID: existing.id,
             payloadJSON: payloadJSON,
             lastKnownRevisionDate: existing.revisionDate,
+            basePayloadJSON: basePayloadJSON,
             issue: nil
         )
 

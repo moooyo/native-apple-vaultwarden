@@ -232,6 +232,7 @@ public enum SchemaMigrations {
             folder_id TEXT,
             payload_json TEXT NOT NULL,
             last_known_revision_date TEXT,
+            base_payload_json TEXT,
             issue TEXT,
             created_at REAL NOT NULL,
             FOREIGN KEY(account_id) REFERENCES account(id) ON DELETE CASCADE

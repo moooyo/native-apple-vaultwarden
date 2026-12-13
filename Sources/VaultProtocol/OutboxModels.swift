@@ -31,6 +31,9 @@ public struct OutboxDraft: Codable, Sendable, Equatable {
     public let entityID: String
     public let payloadJSON: String
     public let lastKnownRevisionDate: String?
+    /// Encrypted `OutboxCipherPayload` JSON of the last synced server revision captured before
+    /// the first offline update, enabling deterministic field-level 3-way merge on sync conflict.
+    public let basePayloadJSON: String?
     public let issue: OutboxIssue?
 
     public init(
@@ -40,6 +43,7 @@ public struct OutboxDraft: Codable, Sendable, Equatable {
         entityID: String,
         payloadJSON: String,
         lastKnownRevisionDate: String? = nil,
+        basePayloadJSON: String? = nil,
         issue: OutboxIssue? = nil
     ) {
         self.accountID = accountID
@@ -48,6 +52,7 @@ public struct OutboxDraft: Codable, Sendable, Equatable {
         self.entityID = entityID
         self.payloadJSON = payloadJSON
         self.lastKnownRevisionDate = lastKnownRevisionDate
+        self.basePayloadJSON = basePayloadJSON
         self.issue = issue
     }
 }
@@ -61,6 +66,8 @@ public struct OutboxRow: Identifiable, Codable, Sendable, Equatable {
     public let entityID: String
     public let payloadJSON: String
     public let lastKnownRevisionDate: String?
+    /// Encrypted `OutboxCipherPayload` JSON of the common-ancestor server revision, when captured.
+    public let basePayloadJSON: String?
     public let issue: OutboxIssue?
     public let createdAt: Date?
 
@@ -72,6 +79,7 @@ public struct OutboxRow: Identifiable, Codable, Sendable, Equatable {
         entityID: String,
         payloadJSON: String,
         lastKnownRevisionDate: String? = nil,
+        basePayloadJSON: String? = nil,
         issue: OutboxIssue? = nil,
         createdAt: Date? = nil
     ) {
@@ -82,6 +90,7 @@ public struct OutboxRow: Identifiable, Codable, Sendable, Equatable {
         self.entityID = entityID
         self.payloadJSON = payloadJSON
         self.lastKnownRevisionDate = lastKnownRevisionDate
+        self.basePayloadJSON = basePayloadJSON
         self.issue = issue
         self.createdAt = createdAt
     }

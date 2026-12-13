@@ -432,6 +432,9 @@ extension VaultContainer {
                     payload: encrypted.payload
                 )
                 let payloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
+                let basePayloadJSON = opType == .update
+                    ? existingRow.flatMap(Self.encodeBaseOutboxPayload(from:))
+                    : nil
                 let outboxDraft = OutboxDraft(
                     accountID: accountID,
                     opType: opType,
@@ -439,6 +442,7 @@ extension VaultContainer {
                     entityID: entityID,
                     payloadJSON: payloadJSON,
                     lastKnownRevisionDate: lastKnownRevision,
+                    basePayloadJSON: basePayloadJSON,
                     issue: nil
                 )
 
@@ -1115,6 +1119,40 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.invalidInput("Failed to encode outbox cipher payload.")
         }
+    }
+
+    /// Captures an encrypted `OutboxCipherPayload` JSON snapshot of `row` to store in
+    /// `outbox.base_payload_json` as the common ancestor for field-level 3-way sync merge.
+    static func encodeBaseOutboxPayload(from row: CipherRow) -> String? {
+        guard let cipherType = CipherType(rawValue: row.type),
+              let rawEncName = row.encName,
+              let encName = try? EncString(parsing: rawEncName) else {
+            return nil
+        }
+        let encNotes = row.encNotes.flatMap { try? EncString(parsing: $0) }
+        let encKey = row.encCipherKey.flatMap { try? EncString(parsing: $0) }
+        let payload: CipherPayload
+        if let blob = row.encBlob, !blob.isEmpty {
+            guard let decoded = try? CipherPayload.decode(from: blob) else {
+                return nil
+            }
+            payload = decoded
+        } else {
+            payload = CipherPayload()
+        }
+
+        let base = OutboxCipherPayload(
+            type: cipherType,
+            name: encName,
+            notes: encNotes,
+            folderId: row.folderID,
+            organizationId: row.organizationID,
+            favorite: row.favorite,
+            reprompt: row.reprompt,
+            key: encKey,
+            payload: payload
+        )
+        return try? base.encodedJSON()
     }
 
     static func encodeOutboxFolderPayload(_ payload: OutboxFolderPayload) throws -> String {

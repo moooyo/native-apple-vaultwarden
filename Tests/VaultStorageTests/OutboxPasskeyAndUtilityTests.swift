@@ -41,15 +41,31 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(try await db.outbox(accountID: "acct-1").isEmpty)
         #expect(try await db.cipher(id: "local-1", accountID: "acct-1") == nil)
 
-        // 3. update + update -> preserves first lastKnownRevisionDate
+        // 3. update + update -> preserves first lastKnownRevisionDate and first basePayloadJSON
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "srv-1")])
         try await db.enqueueAndCoalesceOutbox(
-            OutboxDraft(accountID: "acct-1", opType: .update, entityType: .cipher, entityID: "srv-1", payloadJSON: "{\"u\":1}", lastKnownRevisionDate: "2026-01-01T00:00:00Z"),
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .update,
+                entityType: .cipher,
+                entityID: "srv-1",
+                payloadJSON: "{\"u\":1}",
+                lastKnownRevisionDate: "2026-01-01T00:00:00Z",
+                basePayloadJSON: "{\"base\":0}"
+            ),
             folderID: "f-a",
             localCipher: TestDBFactory.makeCipher(id: "srv-1", folderID: "f-a")
         )
         try await db.enqueueAndCoalesceOutbox(
-            OutboxDraft(accountID: "acct-1", opType: .update, entityType: .cipher, entityID: "srv-1", payloadJSON: "{\"u\":2}", lastKnownRevisionDate: "2026-02-02T00:00:00Z"),
+            OutboxDraft(
+                accountID: "acct-1",
+                opType: .update,
+                entityType: .cipher,
+                entityID: "srv-1",
+                payloadJSON: "{\"u\":2}",
+                lastKnownRevisionDate: "2026-02-02T00:00:00Z",
+                basePayloadJSON: "{\"base\":1}"
+            ),
             folderID: "f-b",
             localCipher: TestDBFactory.makeCipher(id: "srv-1", folderID: "f-b")
         )
@@ -58,7 +74,35 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(afterUpdateUpdate[0].opType == .update)
         #expect(afterUpdateUpdate[0].payloadJSON == "{\"u\":2}")
         #expect(afterUpdateUpdate[0].lastKnownRevisionDate == "2026-01-01T00:00:00Z")
+        #expect(afterUpdateUpdate[0].basePayloadJSON == "{\"base\":0}")
         #expect(try await db.outboxFolderID(id: afterUpdateUpdate[0].id, accountID: "acct-1") == "f-b")
+
+        // 3b. applyMergedCipherOutbox CAS updates payload, basePayloadJSON, revision, and cipher atomically
+        let mergedApplied = try await db.applyMergedCipherOutbox(
+            expected: afterUpdateUpdate[0],
+            mergedPayloadJSON: "{\"u\":3}",
+            mergedFolderID: "f-merged",
+            newLastKnownRevisionDate: "2026-03-03T00:00:00Z",
+            newBasePayloadJSON: "{\"base\":remote}",
+            mergedCipherRow: TestDBFactory.makeCipher(id: "srv-1", folderID: "f-merged")
+        )
+        #expect(mergedApplied == true)
+        // Stale snapshot CAS must fail cleanly.
+        let staleMerge = try await db.applyMergedCipherOutbox(
+            expected: afterUpdateUpdate[0],
+            mergedPayloadJSON: "{\"u\":4}",
+            mergedFolderID: nil,
+            newLastKnownRevisionDate: "2026-04-04T00:00:00Z",
+            newBasePayloadJSON: "{\"base\":stale}",
+            mergedCipherRow: TestDBFactory.makeCipher(id: "srv-1")
+        )
+        #expect(staleMerge == false)
+        let afterMerge = try await db.outbox(accountID: "acct-1")
+        #expect(afterMerge[0].payloadJSON == "{\"u\":3}")
+        #expect(afterMerge[0].lastKnownRevisionDate == "2026-03-03T00:00:00Z")
+        #expect(afterMerge[0].basePayloadJSON == "{\"base\":remote}")
+        #expect(try await db.outboxFolderID(id: afterMerge[0].id, accountID: "acct-1") == "f-merged")
+        #expect(try await db.cipher(id: "srv-1", accountID: "acct-1")?.folderID == "f-merged")
 
         // 4. update + delete -> collapses to single delete and deletes local cipher
         try await db.enqueueAndCoalesceOutbox(

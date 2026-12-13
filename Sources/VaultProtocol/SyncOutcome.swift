@@ -17,6 +17,8 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
     public let syncedCollections: Int
     /// Number of `.unconfirmedCreate` outbox rows matched and reconciled atomically.
     public let reconciledCreates: Int
+    /// Number of offline cipher update conflicts automatically resolved via field-level 3-way merge.
+    public let mergedConflicts: Int
     /// Number of queued outbox operations successfully flushed to the server.
     public let flushedOutboxOperations: Int
     /// Redacted diagnostic messages for soft-failed / dropped wire records.
@@ -35,6 +37,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         syncedOrganizations: Int = 0,
         syncedCollections: Int = 0,
         reconciledCreates: Int = 0,
+        mergedConflicts: Int = 0,
         flushedOutboxOperations: Int = 0,
         droppedMessages: [String] = [],
         accountKeyChanged: Bool = false,
@@ -47,6 +50,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         self.syncedOrganizations = syncedOrganizations
         self.syncedCollections = syncedCollections
         self.reconciledCreates = reconciledCreates
+        self.mergedConflicts = mergedConflicts
         self.flushedOutboxOperations = flushedOutboxOperations
         self.droppedMessages = droppedMessages
         self.accountKeyChanged = accountKeyChanged

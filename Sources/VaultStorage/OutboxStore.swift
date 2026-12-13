@@ -98,7 +98,7 @@ extension VaultDatabase {
     public func outbox(accountID: String) throws -> [OutboxRow] {
         let sql = """
         SELECT id, account_id, op_type, entity_type, entity_id, payload_json,
-               last_known_revision_date, issue, created_at, folder_id
+               last_known_revision_date, base_payload_json, issue, created_at, folder_id
         FROM outbox
         WHERE account_id = ?1
         ORDER BY id ASC;
@@ -185,7 +185,7 @@ extension VaultDatabase {
         try transaction {
             let stmt = try prepareWrite("""
             UPDATE outbox
-            SET issue = ?9
+            SET issue = ?10
             WHERE id = ?1
               AND account_id = ?2
               AND op_type = ?3
@@ -193,7 +193,8 @@ extension VaultDatabase {
               AND entity_id = ?5
               AND payload_json = ?6
               AND last_known_revision_date IS ?7
-              AND issue IS ?8;
+              AND base_payload_json IS ?8
+              AND issue IS ?9;
             """)
             try stmt.bind(expected.id, at: 1)
             try stmt.bind(expected.accountID, at: 2)
@@ -202,10 +203,84 @@ extension VaultDatabase {
             try stmt.bind(expected.entityID, at: 5)
             try stmt.bind(expected.payloadJSON, at: 6)
             try stmt.bind(expected.lastKnownRevisionDate, at: 7)
-            try stmt.bind(expected.issue?.rawValue, at: 8)
-            try stmt.bind(issue?.rawValue, at: 9)
+            try stmt.bind(expected.basePayloadJSON, at: 8)
+            try stmt.bind(expected.issue?.rawValue, at: 9)
+            try stmt.bind(issue?.rawValue, at: 10)
             try stmt.stepDone()
             return try changes() == 1
+        }
+    }
+
+    /// Atomically applies the result of a field-level 3-way merge onto a queued cipher update
+    /// outbox row using strict compare-and-swap against `expected`.
+    ///
+    /// Updates the outbox row's `payload_json`, `folder_id`, `last_known_revision_date`, and
+    /// `base_payload_json` (rebased onto the merged remote ancestor), upserts `mergedCipherRow`,
+    /// and replaces its blind indexes inside a single transaction. Returns `false` without
+    /// modifying any table if a concurrent local edit modified the outbox row in the meantime.
+    @discardableResult
+    public func applyMergedCipherOutbox(
+        expected: OutboxRow,
+        mergedPayloadJSON: String,
+        mergedFolderID: String?,
+        newLastKnownRevisionDate: String,
+        newBasePayloadJSON: String,
+        mergedCipherRow: CipherRow,
+        blindIndexes: [BlindIndexEntry]? = nil
+    ) throws -> Bool {
+        guard expected.entityType == .cipher,
+              expected.opType == .update,
+              mergedCipherRow.accountID == expected.accountID,
+              mergedCipherRow.id == expected.entityID else {
+            throw VaultStorageError.stepFailed("Merged outbox cipher mismatch")
+        }
+
+        return try transaction {
+            let updateStmt = try prepareWrite("""
+            UPDATE outbox
+            SET payload_json = ?10,
+                folder_id = ?11,
+                last_known_revision_date = ?12,
+                base_payload_json = ?13,
+                issue = NULL
+            WHERE id = ?1
+              AND account_id = ?2
+              AND op_type = ?3
+              AND entity_type = ?4
+              AND entity_id = ?5
+              AND payload_json = ?6
+              AND last_known_revision_date IS ?7
+              AND base_payload_json IS ?8
+              AND issue IS ?9;
+            """)
+            try updateStmt.bind(expected.id, at: 1)
+            try updateStmt.bind(expected.accountID, at: 2)
+            try updateStmt.bind(expected.opType.rawValue, at: 3)
+            try updateStmt.bind(expected.entityType.rawValue, at: 4)
+            try updateStmt.bind(expected.entityID, at: 5)
+            try updateStmt.bind(expected.payloadJSON, at: 6)
+            try updateStmt.bind(expected.lastKnownRevisionDate, at: 7)
+            try updateStmt.bind(expected.basePayloadJSON, at: 8)
+            try updateStmt.bind(expected.issue?.rawValue, at: 9)
+            try updateStmt.bind(mergedPayloadJSON, at: 10)
+            try updateStmt.bind(mergedFolderID, at: 11)
+            try updateStmt.bind(newLastKnownRevisionDate, at: 12)
+            try updateStmt.bind(newBasePayloadJSON, at: 13)
+            try updateStmt.stepDone()
+
+            guard try changes() == 1 else {
+                return false
+            }
+
+            try upsertCiphersInCurrentTransaction([mergedCipherRow])
+            if let blindIndexes {
+                try replaceBlindIndexesInCurrentTransaction(
+                    accountID: expected.accountID,
+                    cipherID: mergedCipherRow.id,
+                    entries: blindIndexes
+                )
+            }
+            return true
         }
     }
 
@@ -461,6 +536,7 @@ extension VaultDatabase {
             SET op_type = 'update',
                 entity_id = ?1,
                 last_known_revision_date = ?2,
+                base_payload_json = NULL,
                 issue = NULL
             WHERE id = ?3 AND account_id = ?4;
             """)
@@ -755,8 +831,8 @@ extension VaultDatabase {
         let stmt = try prepareWrite("""
         INSERT INTO outbox (
             account_id, op_type, entity_type, entity_id, folder_id,
-            payload_json, last_known_revision_date, issue, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);
+            payload_json, last_known_revision_date, base_payload_json, issue, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
         """)
         try stmt.bind(op.accountID, at: 1)
         try stmt.bind(op.opType.rawValue, at: 2)
@@ -765,8 +841,9 @@ extension VaultDatabase {
         try stmt.bind(folderID, at: 5)
         try stmt.bind(op.payloadJSON, at: 6)
         try stmt.bind(op.lastKnownRevisionDate, at: 7)
-        try stmt.bind(op.issue?.rawValue, at: 8)
-        try stmt.bind(createdAt, at: 9)
+        try stmt.bind(op.basePayloadJSON, at: 8)
+        try stmt.bind(op.issue?.rawValue, at: 9)
+        try stmt.bind(createdAt, at: 10)
         try stmt.stepDone()
         return try lastInsertRowID()
     }
@@ -793,7 +870,7 @@ extension VaultDatabase {
     ) throws -> [OutboxStoredRow] {
         let sql = """
         SELECT id, account_id, op_type, entity_type, entity_id, payload_json,
-               last_known_revision_date, issue, created_at, folder_id
+               last_known_revision_date, base_payload_json, issue, created_at, folder_id
         FROM outbox
         WHERE account_id = ?1 AND entity_type = ?2 AND entity_id = ?3
         ORDER BY id ASC;
@@ -852,7 +929,8 @@ extension VaultDatabase {
                 opType: .create,
                 folderID: latest.folderID,
                 payloadJSON: latest.row.payloadJSON,
-                lastKnownRevisionDate: nil
+                lastKnownRevisionDate: nil,
+                basePayloadJSON: nil
             )
         } else if let deletion = rows.last(where: { $0.row.opType == .delete }) {
             try updateOutboxRowInCurrentTransaction(
@@ -861,7 +939,8 @@ extension VaultDatabase {
                 opType: .delete,
                 folderID: nil,
                 payloadJSON: deletion.row.payloadJSON,
-                lastKnownRevisionDate: nil
+                lastKnownRevisionDate: nil,
+                basePayloadJSON: nil
             )
         } else if let latest = rows.last {
             try updateOutboxRowInCurrentTransaction(
@@ -870,7 +949,8 @@ extension VaultDatabase {
                 opType: .update,
                 folderID: latest.folderID,
                 payloadJSON: latest.row.payloadJSON,
-                lastKnownRevisionDate: first.row.lastKnownRevisionDate
+                lastKnownRevisionDate: first.row.lastKnownRevisionDate,
+                basePayloadJSON: first.row.basePayloadJSON
             )
         }
 
@@ -888,19 +968,25 @@ extension VaultDatabase {
         opType: OutboxOpType,
         folderID: String?,
         payloadJSON: String,
-        lastKnownRevisionDate: String?
+        lastKnownRevisionDate: String?,
+        basePayloadJSON: String?
     ) throws {
         let stmt = try prepareWrite("""
         UPDATE outbox
-        SET op_type = ?1, folder_id = ?2, payload_json = ?3, last_known_revision_date = ?4
-        WHERE id = ?5 AND account_id = ?6;
+        SET op_type = ?1,
+            folder_id = ?2,
+            payload_json = ?3,
+            last_known_revision_date = ?4,
+            base_payload_json = ?5
+        WHERE id = ?6 AND account_id = ?7;
         """)
         try stmt.bind(opType.rawValue, at: 1)
         try stmt.bind(folderID, at: 2)
         try stmt.bind(payloadJSON, at: 3)
         try stmt.bind(lastKnownRevisionDate, at: 4)
-        try stmt.bind(id, at: 5)
-        try stmt.bind(accountID, at: 6)
+        try stmt.bind(basePayloadJSON, at: 5)
+        try stmt.bind(id, at: 6)
+        try stmt.bind(accountID, at: 7)
         try stmt.stepDone()
     }
 
@@ -936,7 +1022,7 @@ extension VaultDatabase {
         while try stmt.step() == .row {
             let rawOp = stmt.text(at: 2) ?? ""
             let rawEntity = stmt.text(at: 3) ?? ""
-            let rawIssue = stmt.text(at: 7)
+            let rawIssue = stmt.text(at: 8)
 
             guard let opType = OutboxOpType(rawValue: rawOp) else {
                 throw VaultStorageError.stepFailed("Unknown outbox op_type: \(rawOp)")
@@ -962,10 +1048,11 @@ extension VaultDatabase {
                 entityID: stmt.text(at: 4) ?? "",
                 payloadJSON: stmt.text(at: 5) ?? "",
                 lastKnownRevisionDate: stmt.text(at: 6),
+                basePayloadJSON: stmt.text(at: 7),
                 issue: issue,
-                createdAt: stmt.date(at: 8)
+                createdAt: stmt.date(at: 9)
             )
-            rows.append(OutboxStoredRow(row: row, folderID: stmt.text(at: 9)))
+            rows.append(OutboxStoredRow(row: row, folderID: stmt.text(at: 10)))
         }
         return rows
     }
