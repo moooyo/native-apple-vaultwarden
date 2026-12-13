@@ -45,17 +45,22 @@ public struct VaultItemRow: View, Equatable {
         let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
         #if os(macOS)
-        let usesSelectedAccentPalette = false
+        let titleColor: Color = .primary
+        let subtitleColor: Color = .secondary
+        let badgeAccent: Color = summary.type.accentColor
+        let starColor: Color = VaultTokens.Colors.pinned
+        let selectedBadgeOnAccent: Color? = nil
         #else
-        let usesSelectedAccentPalette = isSelected
-        #endif
         let onAccent = VaultTokens.Colors.onAccentForeground(
             colorScheme: colorScheme,
             contrast: contrast
         )
-        let titleColor: Color = usesSelectedAccentPalette ? onAccent : .primary
-        let subtitleColor: Color = usesSelectedAccentPalette ? onAccent.opacity(0.84) : .secondary
-        let badgeAccent: Color = usesSelectedAccentPalette ? onAccent : summary.type.accentColor
+        let titleColor: Color = isSelected ? onAccent : .primary
+        let subtitleColor: Color = isSelected ? onAccent.opacity(0.84) : .secondary
+        let badgeAccent: Color = isSelected ? onAccent : summary.type.accentColor
+        let starColor: Color = isSelected ? onAccent : VaultTokens.Colors.pinned
+        let selectedBadgeOnAccent: Color? = isSelected ? onAccent : nil
+        #endif
 
         Group {
             if isAccessibility {
@@ -77,7 +82,7 @@ public struct VaultItemRow: View, Equatable {
                             Image(systemName: "star.fill")
                                 .font(.caption)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .foregroundStyle(usesSelectedAccentPalette ? onAccent : VaultTokens.Colors.pinned)
+                                .foregroundStyle(starColor)
                                 .accessibilityLabel(Text("Pinned", bundle: .module))
                         }
 
@@ -93,7 +98,7 @@ public struct VaultItemRow: View, Equatable {
                     }
 
                     if hasIndicators {
-                        indicatorBadges(onAccent: usesSelectedAccentPalette ? onAccent : nil)
+                        indicatorBadges(onAccent: selectedBadgeOnAccent)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .padding(.top, 2)
                     }
@@ -118,7 +123,7 @@ public struct VaultItemRow: View, Equatable {
                             if summary.favorite {
                                 Image(systemName: "star.fill")
                                     .font(.caption)
-                                    .foregroundStyle(usesSelectedAccentPalette ? onAccent : VaultTokens.Colors.pinned)
+                                    .foregroundStyle(starColor)
                                     .accessibilityLabel(Text("Pinned", bundle: .module))
                             }
                         }
@@ -136,7 +141,7 @@ public struct VaultItemRow: View, Equatable {
 
                     Spacer(minLength: VaultTokens.Spacing.sm)
 
-                    indicatorBadges(onAccent: usesSelectedAccentPalette ? onAccent : nil)
+                    indicatorBadges(onAccent: selectedBadgeOnAccent)
                 }
             }
         }
@@ -177,17 +182,19 @@ public struct VaultItemRow: View, Equatable {
             return Text("\(identityLabel) · \(summary.name)", bundle: .module)
         case .sshKey:
             let sshLabel = VaultSharedStrings.localized("SSH Key", locale: locale)
-            let algo = inferredSSHAlgorithm
-            return Text("\(sshLabel) · \(algo)", bundle: .module)
+            if let algo = inferredSSHAlgorithm {
+                return Text("\(sshLabel) · \(algo)", bundle: .module)
+            }
+            return Text(sshLabel)
         }
     }
 
-    private var inferredSSHAlgorithm: String {
+    private var inferredSSHAlgorithm: String? {
         let combined = "\(summary.name) \(summary.subtitle ?? "")".lowercased()
         if combined.contains("ed25519") { return "ed25519" }
         if combined.contains("ecdsa") { return "ecdsa" }
         if combined.contains("rsa") { return "rsa" }
-        return "ed25519"
+        return nil
     }
 
     @ViewBuilder

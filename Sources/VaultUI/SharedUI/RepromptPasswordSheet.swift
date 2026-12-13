@@ -152,10 +152,12 @@ public struct RepromptPasswordSheet: View {
                 }
             }
         }
-        #if os(macOS)
-        .frame(width: 420, height: 220)
-        #else
         .interactiveDismissDisabled(isVerifying)
+        #if os(macOS)
+        .frame(width: 420)
+        .frame(minHeight: 240, idealHeight: 270)
+        .macScreenCaptureProtected()
+        #else
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationSizing(.form)

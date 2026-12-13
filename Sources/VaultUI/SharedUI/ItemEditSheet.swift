@@ -207,9 +207,11 @@ public struct ItemEditSheet: View {
                 }
             }
         }
-        #if os(iOS)
-        .frame(minHeight: horizontalSizeClass == .regular ? 580 : nil)
         .interactiveDismissDisabled(viewModel.isSaving)
+        #if os(macOS)
+        .macScreenCaptureProtected()
+        #else
+        .frame(minHeight: horizontalSizeClass == .regular ? 580 : nil)
         .presentationDragIndicator(.visible)
         .presentationSizing(.form)
         #endif

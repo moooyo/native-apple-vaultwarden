@@ -191,17 +191,15 @@ final class MacBoardSnapshots {
             )
 
         case "Mac-Settings":
-            NavigationStack {
-                SettingsScreen(
-                    settingsModel: fixture.settingsModel,
-                    syncModel: fixture.syncModel,
-                    auditModel: fixture.auditModel,
-                    transferModel: fixture.transferModel,
-                    sessionModel: fixture.sessionModel,
-                    account: fixture.activeAccount,
-                    folders: fixture.activeListModel.folders
-                )
-            }
+            SettingsScreen(
+                settingsModel: fixture.settingsModel,
+                syncModel: fixture.syncModel,
+                auditModel: fixture.auditModel,
+                transferModel: fixture.transferModel,
+                sessionModel: fixture.sessionModel,
+                account: fixture.activeAccount,
+                folders: fixture.activeListModel.folders
+            )
 
         case "Mac-Transfer":
             NavigationStack {
@@ -466,28 +464,6 @@ private struct ReviewThreeColumnWorkspace: View {
                 .padding(.horizontal, VaultTokens.Spacing.sm)
                 .padding(.vertical, VaultTokens.Spacing.md)
             }
-
-            Divider()
-
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                Image(systemName: "person.crop.circle.fill")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(account.email)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    Text(account.serverURL)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "lock.fill")
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, VaultTokens.Spacing.md)
-            .padding(.vertical, VaultTokens.Spacing.sm)
-            .background(.bar)
         }
     }
 
@@ -544,9 +520,13 @@ private struct ReviewThreeColumnWorkspace: View {
                     .font(VaultTokens.Typography.headline)
                 Spacer()
                 if selectedSection == .trash {
-                    Button("Empty Trash", role: .destructive) {}
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    Button(role: .destructive) {} label: {
+                        Text("Empty Trash")
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(VaultTokens.Colors.weak)
+                    .controlSize(.small)
                 } else {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .foregroundStyle(.secondary)
@@ -594,7 +574,10 @@ private struct ReviewThreeColumnWorkspace: View {
                     clipboardLifetime: 60,
                     onEdit: { _ in },
                     onTrash: {},
-                    onArchive: {}
+                    onArchive: {},
+                    onToggleFavorite: {},
+                    onRestore: selectedSection == .trash ? {} : nil,
+                    onDeletePermanently: selectedSection == .trash ? {} : nil
                 )
             }
         } else {

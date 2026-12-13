@@ -113,16 +113,10 @@ extension ItemDetailScreen {
             if hasUsername {
                 Divider()
             }
-            let isRevealed = viewModel.isRevealed(.password)
-            let displayed = viewModel.revealedValues[.password]
-                ?? String(repeating: "•", count: max(8, min(login.passwordLength ?? 12, 24)))
-            CopyableFieldRow(
+            secretRow(
                 label: Text("Password", bundle: .module),
-                value: displayed,
-                isSecret: true,
-                isRevealed: isRevealed,
-                onCopy: { copySecretField(.password) },
-                onToggleReveal: { toggleReveal(.password) }
+                placeholder: String(repeating: "•", count: max(8, min(login.passwordLength ?? 12, 24))),
+                field: .password
             )
         }
 
@@ -216,7 +210,9 @@ extension ItemDetailScreen {
 
                 Spacer()
             }
-            .frame(minHeight: 36)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(minHeight: 38)
             .accessibilityElement(children: .combine)
             #else
             HStack(spacing: VaultTokens.Spacing.sm) {
@@ -311,15 +307,10 @@ extension ItemDetailScreen {
                 }
 
                 if hasNumber {
-                    let isRevealed = viewModel.isRevealed(.cardNumber)
-                    let displayed = viewModel.revealedValues[.cardNumber] ?? card.maskedNumber ?? "••••"
-                    CopyableFieldRow(
+                    secretRow(
                         label: Text("Card Number", bundle: .module),
-                        value: displayed,
-                        isSecret: true,
-                        isRevealed: isRevealed,
-                        onCopy: { copySecretField(.cardNumber) },
-                        onToggleReveal: { toggleReveal(.cardNumber) }
+                        placeholder: card.maskedNumber ?? "••••",
+                        field: .cardNumber
                     )
                     if hasAfterNumber { Divider() }
                 }
@@ -335,15 +326,10 @@ extension ItemDetailScreen {
                 }
 
                 if hasCode {
-                    let isRevealed = viewModel.isRevealed(.cardCode)
-                    let displayed = viewModel.revealedValues[.cardCode] ?? "•••"
-                    CopyableFieldRow(
+                    secretRow(
                         label: Text("Security Code", bundle: .module),
-                        value: displayed,
-                        isSecret: true,
-                        isRevealed: isRevealed,
-                        onCopy: { copySecretField(.cardCode) },
-                        onToggleReveal: { toggleReveal(.cardCode) }
+                        placeholder: "•••",
+                        field: .cardCode
                     )
                 }
             }
@@ -358,46 +344,54 @@ extension ItemDetailScreen {
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " ")
 
-        ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                if !fullName.isEmpty {
-                    CopyableFieldRow(
-                        label: Text("Full Name", bundle: .module),
-                        value: fullName,
-                        onCopy: { copySecret(fullName) }
-                    )
-                }
-                if let username = identity.username, !username.isEmpty {
-                    Divider()
-                    CopyableFieldRow(
-                        label: Text("Username", bundle: .module),
-                        value: username,
-                        onCopy: { copySecret(username) }
-                    )
-                }
-                if let company = identity.company, !company.isEmpty {
-                    Divider()
-                    CopyableFieldRow(
-                        label: Text("Company", bundle: .module),
-                        value: company,
-                        onCopy: { copySecret(company) }
-                    )
-                }
-                if let email = identity.email, !email.isEmpty {
-                    Divider()
-                    CopyableFieldRow(
-                        label: Text("Email", bundle: .module),
-                        value: email,
-                        onCopy: { copySecret(email) }
-                    )
-                }
-                if let phone = identity.phone, !phone.isEmpty {
-                    Divider()
-                    CopyableFieldRow(
-                        label: Text("Phone", bundle: .module),
-                        value: phone,
-                        onCopy: { copySecret(phone) }
-                    )
+        let hasName = !fullName.isEmpty
+        let hasUsername = identity.username?.isEmpty == false
+        let hasCompany = identity.company?.isEmpty == false
+        let hasEmail = identity.email?.isEmpty == false
+        let hasPhone = identity.phone?.isEmpty == false
+
+        if hasName || hasUsername || hasCompany || hasEmail || hasPhone {
+            ConcentricRectangleCard {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    if hasName {
+                        CopyableFieldRow(
+                            label: Text("Full Name", bundle: .module),
+                            value: fullName,
+                            onCopy: { copySecret(fullName) }
+                        )
+                    }
+                    if let username = identity.username, !username.isEmpty {
+                        if hasName { Divider() }
+                        CopyableFieldRow(
+                            label: Text("Username", bundle: .module),
+                            value: username,
+                            onCopy: { copySecret(username) }
+                        )
+                    }
+                    if let company = identity.company, !company.isEmpty {
+                        if hasName || hasUsername { Divider() }
+                        CopyableFieldRow(
+                            label: Text("Company", bundle: .module),
+                            value: company,
+                            onCopy: { copySecret(company) }
+                        )
+                    }
+                    if let email = identity.email, !email.isEmpty {
+                        if hasName || hasUsername || hasCompany { Divider() }
+                        CopyableFieldRow(
+                            label: Text("Email", bundle: .module),
+                            value: email,
+                            onCopy: { copySecret(email) }
+                        )
+                    }
+                    if let phone = identity.phone, !phone.isEmpty {
+                        if hasName || hasUsername || hasCompany || hasEmail { Divider() }
+                        CopyableFieldRow(
+                            label: Text("Phone", bundle: .module),
+                            value: phone,
+                            onCopy: { copySecret(phone) }
+                        )
+                    }
                 }
             }
         }
@@ -430,45 +424,30 @@ extension ItemDetailScreen {
             ConcentricRectangleCard {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     if identity.hasSSN {
-                        let isRevealed = viewModel.isRevealed(.identitySSN)
-                        let displayed = viewModel.revealedValues[.identitySSN] ?? "•••-••-••••"
-                        CopyableFieldRow(
+                        secretRow(
                             label: Text("Social Security Number", bundle: .module),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecretField(.identitySSN) },
-                            onToggleReveal: { toggleReveal(.identitySSN) }
+                            placeholder: "•••-••-••••",
+                            field: .identitySSN
                         )
                     }
                     if identity.hasPassportNumber {
                         if identity.hasSSN {
                             Divider()
                         }
-                        let isRevealed = viewModel.isRevealed(.identityPassportNumber)
-                        let displayed = viewModel.revealedValues[.identityPassportNumber] ?? "••••••••"
-                        CopyableFieldRow(
+                        secretRow(
                             label: Text("Passport Number", bundle: .module),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecretField(.identityPassportNumber) },
-                            onToggleReveal: { toggleReveal(.identityPassportNumber) }
+                            placeholder: "••••••••",
+                            field: .identityPassportNumber
                         )
                     }
                     if identity.hasLicenseNumber {
                         if identity.hasSSN || identity.hasPassportNumber {
                             Divider()
                         }
-                        let isRevealed = viewModel.isRevealed(.identityLicenseNumber)
-                        let displayed = viewModel.revealedValues[.identityLicenseNumber] ?? "••••••••"
-                        CopyableFieldRow(
+                        secretRow(
                             label: Text("License Number", bundle: .module),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecretField(.identityLicenseNumber) },
-                            onToggleReveal: { toggleReveal(.identityLicenseNumber) }
+                            placeholder: "••••••••",
+                            field: .identityLicenseNumber
                         )
                     }
                 }
@@ -494,7 +473,7 @@ extension ItemDetailScreen {
                 }
 
                 if let fingerprint = sshKey.keyFingerprint, !fingerprint.isEmpty {
-                    Divider()
+                    if sshKey.publicKey?.isEmpty == false { Divider() }
                     CopyableFieldRow(
                         label: Text("Key Fingerprint", bundle: .module),
                         value: fingerprint,
@@ -507,16 +486,11 @@ extension ItemDetailScreen {
                 }
 
                 if sshKey.hasPrivateKey {
-                    Divider()
-                    let isRevealed = viewModel.isRevealed(.sshPrivateKey)
-                    let displayed = viewModel.revealedValues[.sshPrivateKey] ?? "••••••••••••••••"
-                    CopyableFieldRow(
+                    if sshKey.publicKey?.isEmpty == false || sshKey.keyFingerprint?.isEmpty == false { Divider() }
+                    secretRow(
                         label: Text("Private Key", bundle: .module),
-                        value: displayed,
-                        isSecret: true,
-                        isRevealed: isRevealed,
-                        onCopy: { copySecretField(.sshPrivateKey) },
-                        onToggleReveal: { toggleReveal(.sshPrivateKey) }
+                        placeholder: "••••••••••••••••",
+                        field: .sshPrivateKey
                     )
                 }
             }
@@ -525,7 +499,7 @@ extension ItemDetailScreen {
 
     // MARK: - Notes Section (redacted until revealed or copied JIT)
 
-    func notesSection(isSecureNote: Bool) -> some View {
+    func notesSection() -> some View {
         let isRevealed = viewModel.isRevealed(.notes)
         let revealedText = viewModel.revealedValues[.notes]
 
@@ -589,8 +563,10 @@ extension ItemDetailScreen {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(named: Text("Copy", bundle: .module)) {
                 copySecretField(.notes)
-                copiedNoteTrigger &+= 1
-                copiedNoteBadge = true
+                if !viewModel.requiresReprompt || isRevealed {
+                    copiedNoteTrigger &+= 1
+                    copiedNoteBadge = true
+                }
             }
         }
     }
@@ -615,15 +591,10 @@ extension ItemDetailScreen {
                     case .hidden:
                         if field.hasHiddenValue && canViewPassword {
                             let kind = SecretFieldKind.customField(index: field.index)
-                            let isRevealed = viewModel.isRevealed(kind)
-                            let displayed = viewModel.revealedValues[kind] ?? "••••••••"
-                            CopyableFieldRow(
+                            secretRow(
                                 label: fieldName.isEmpty ? Text("Hidden Field", bundle: .module) : Text(verbatim: fieldName),
-                                value: displayed,
-                                isSecret: true,
-                                isRevealed: isRevealed,
-                                onCopy: { copySecretField(kind) },
-                                onToggleReveal: { toggleReveal(kind) }
+                                placeholder: "••••••••",
+                                field: kind
                             )
                         } else {
                             LabeledContent {
@@ -694,15 +665,10 @@ extension ItemDetailScreen {
                             Divider()
                         }
                         let kind = SecretFieldKind.passwordHistory(index: index)
-                        let isRevealed = viewModel.isRevealed(kind)
-                        let displayed = viewModel.revealedValues[kind] ?? "••••••••••••"
-                        CopyableFieldRow(
+                        secretRow(
                             label: Text(date, style: .date),
-                            value: displayed,
-                            isSecret: true,
-                            isRevealed: isRevealed,
-                            onCopy: { copySecretField(kind) },
-                            onToggleReveal: { toggleReveal(kind) }
+                            placeholder: "••••••••••••",
+                            field: kind
                         )
                     }
                 }
@@ -714,17 +680,24 @@ extension ItemDetailScreen {
         }
     }
 
-    private func metadataSection(cipher: CipherDetailView) -> some View {
-        ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                Text("Item Info", bundle: .module)
-                    .font(VaultTokens.Typography.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
-
-                itemInfoRows(cipher: cipher)
-            }
-        }
+    private func secretRow(
+        label: Text,
+        placeholder: String,
+        field: SecretFieldKind
+    ) -> some View {
+        let isRevealed = viewModel.isRevealed(field)
+        let displayed = viewModel.revealedValues[field] ?? placeholder
+        return CopyableFieldRow(
+            label: label,
+            value: displayed,
+            isSecret: true,
+            isRevealed: isRevealed,
+            requiresReprompt: viewModel.requiresReprompt,
+            onCopy: { copySecretField(field) },
+            onToggleReveal: { toggleReveal(field) },
+            onBeginHoverReveal: { beginHoverReveal(field) },
+            onEndHoverReveal: { endHoverReveal(field) }
+        )
     }
 
     func macItemInfoPopover(cipher: CipherDetailView) -> some View {
@@ -812,7 +785,6 @@ struct DetailLiveTOTPRow: View {
             let stepBucket = Int64(floor(context.date.timeIntervalSince1970)) / period
             Group {
                 #if os(macOS)
-                let isHighlighted = isHovering || isRowFocused
                 HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
                     Text("Verification Code", bundle: .module)
                         .font(VaultTokens.Typography.subheadline)
@@ -837,21 +809,12 @@ struct DetailLiveTOTPRow: View {
                 .padding(.vertical, 6)
                 .frame(minHeight: 38)
                 .background(
-                    isHighlighted ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
+                    isHovering ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
                 .contentShape(Rectangle())
-                .focusable()
-                .focused($isRowFocused)
                 .onHover { hovering in
                     isHovering = hovering
-                }
-                .onKeyPress(.return) {
-                    if let snapshot = viewModel.currentTOTP {
-                        onCopy(snapshot.code)
-                        return .handled
-                    }
-                    return .ignored
                 }
                 #else
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {

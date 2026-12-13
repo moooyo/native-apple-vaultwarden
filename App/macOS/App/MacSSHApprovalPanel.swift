@@ -464,28 +464,27 @@ private struct SSHApprovalPanelView: View {
                         dismissWithAnimation { onDeny() }
                     } label: {
                         Text("Cancel")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 14)
                             .frame(height: 30)
+                            .background(
+                                contrast == .increased
+                                    ? VaultTokens.Colors.cardBackground
+                                    : VaultTokens.Colors.subtleFill,
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(
+                                        contrast == .increased
+                                            ? VaultTokens.Colors.highContrastBorder
+                                            : VaultTokens.Colors.separator.opacity(0.7),
+                                        lineWidth: contrast == .increased ? 1 : 0.5
+                                    )
+                            }
                     }
                     .buttonStyle(.plain)
-                    .background {
-                        if reduceTransparency || contrast == .increased {
-                            Capsule()
-                                .fill(VaultTokens.Colors.cardBackground)
-                                .overlay {
-                                    Capsule()
-                                        .strokeBorder(
-                                            contrast == .increased
-                                                ? VaultTokens.Colors.highContrastBorder
-                                                : VaultTokens.Colors.separator,
-                                            lineWidth: contrast == .increased ? 1 : 0.5
-                                        )
-                                }
-                        }
-                    }
-                    .modifier(SSHConditionalGlassCapsuleModifier(enabled: !reduceTransparency && contrast != .increased))
                     .keyboardShortcut(.cancelAction)
                     .disabled(phase == .approved || isClosing)
                 }
@@ -954,8 +953,10 @@ private struct SSHApprovalPanelView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isPasswordFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                    lineWidth: isPasswordFocused ? 1.5 : 0.5
+                    isPasswordFocused
+                        ? Color.accentColor.opacity(0.85)
+                        : (contrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
+                    lineWidth: isPasswordFocused ? 1.5 : (contrast == .increased ? 1 : 0.5)
                 )
         }
         .vaultShake(trigger: passwordFailCount)
@@ -1141,18 +1142,6 @@ private struct SSHApprovalPanelView: View {
         }
         Task { @MainActor in
             isPasswordFocused = true
-        }
-    }
-}
-
-private struct SSHConditionalGlassCapsuleModifier: ViewModifier {
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content
         }
     }
 }

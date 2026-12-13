@@ -108,6 +108,12 @@ public final class ItemDetailViewModel {
         }
     }
 
+    /// Explicitly hides a single secret field and purges its cached revealed plaintext.
+    public func hideSecret(_ field: SecretFieldKind) {
+        revealedFields.remove(field)
+        revealedValues.removeValue(forKey: field)
+    }
+
     /// Hides all currently revealed fields and purges cached revealed values.
     /// Call on app backgrounding, lock, and item switches.
     public func hideAllSecrets() {

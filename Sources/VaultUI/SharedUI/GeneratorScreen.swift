@@ -447,6 +447,10 @@ public struct GeneratorScreen: View {
                 Text("Avoid Ambiguous Characters", bundle: .module)
             }
 
+            if viewModel.passwordOptions.includeDigits || viewModel.passwordOptions.includeSymbols {
+                Divider()
+            }
+
             if viewModel.passwordOptions.includeDigits {
                 let effectiveMinSymbols = viewModel.passwordOptions.includeSymbols
                     ? viewModel.passwordOptions.minSymbols
@@ -455,7 +459,17 @@ public struct GeneratorScreen: View {
                     value: $viewModel.passwordOptions.minDigits,
                     in: 0...max(0, viewModel.passwordOptions.length - effectiveMinSymbols)
                 ) {
+                    #if os(macOS)
+                    HStack {
+                        Text("Minimum Numbers", bundle: .module)
+                        Spacer()
+                        Text("\(viewModel.passwordOptions.minDigits)")
+                            .font(VaultTokens.Typography.monospacedSecret)
+                            .monospacedDigit()
+                    }
+                    #else
                     Text("Minimum Numbers: \(viewModel.passwordOptions.minDigits)", bundle: .module)
+                    #endif
                 }
             }
 
@@ -467,7 +481,17 @@ public struct GeneratorScreen: View {
                     value: $viewModel.passwordOptions.minSymbols,
                     in: 0...max(0, viewModel.passwordOptions.length - effectiveMinDigits)
                 ) {
+                    #if os(macOS)
+                    HStack {
+                        Text("Minimum Symbols", bundle: .module)
+                        Spacer()
+                        Text("\(viewModel.passwordOptions.minSymbols)")
+                            .font(VaultTokens.Typography.monospacedSecret)
+                            .monospacedDigit()
+                    }
+                    #else
                     Text("Minimum Symbols: \(viewModel.passwordOptions.minSymbols)", bundle: .module)
+                    #endif
                 }
             }
         }

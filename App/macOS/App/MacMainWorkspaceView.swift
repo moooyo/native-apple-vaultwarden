@@ -123,8 +123,37 @@ struct MacMainWorkspaceView: View {
                 hasEntered = true
             }
         }
-        .overlay(alignment: .bottom) {
-            MacWorkspaceToastOverlay(appState: appState, account: account)
+        .environment(\.vaultToastCoordinator, appState.toastCoordinator)
+        .vaultToastHost(coordinator: appState.toastCoordinator)
+        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, _ in
+            guard let banner = appState.vaultListModel.undoBanner else { return }
+            let bannerID = banner.id
+            appState.toastCoordinator.show(
+                message: appState.undoBannerMessage(banner.kind),
+                id: bannerID,
+                undoTitle: appState.localized("Undo"),
+                onUndo: {
+                    Task {
+                        try? await appState.vaultListModel.performUndo(accountID: account.id)
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                    }
+                },
+                onDismiss: {
+                    if appState.vaultListModel.undoBanner?.id == bannerID {
+                        appState.vaultListModel.dismissUndoBanner()
+                    }
+                }
+            )
+        }
+        .sheet(item: $appState.pendingRepromptCopy) { request in
+            RepromptPasswordSheet(
+                onVerify: { password in
+                    try await appState.performPendingRepromptCopy(request, password: password)
+                },
+                onCancel: {
+                    appState.pendingRepromptCopy = nil
+                }
+            )
         }
         // New / Edit Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
         .sheet(item: Binding(
@@ -165,6 +194,7 @@ struct MacMainWorkspaceView: View {
         }
         // Dedicated Import / Export modal sheet (§7.10)
         .sheet(item: $appState.transferSheetMode) { mode in
+            let isTransferBusy = appState.transferModel.isImporting || appState.transferModel.isExporting
             NavigationStack {
                 TransferScreen(
                     viewModel: appState.transferModel,
@@ -180,10 +210,14 @@ struct MacMainWorkspaceView: View {
                             appState.transferSheetMode = nil
                         }
                         .keyboardShortcut(.cancelAction)
+                        .disabled(isTransferBusy)
                     }
                 }
             }
-            .frame(width: 560, height: mode == .importVault ? 300 : 440)
+            .interactiveDismissDisabled(isTransferBusy)
+            .macScreenCaptureProtected()
+            .frame(width: 560)
+            .frame(minHeight: mode == .importVault ? 420 : 520, idealHeight: mode == .importVault ? 460 : 560)
         }
         .alert("New Folder", isPresented: $appState.isPresentingNewFolderAlert) {
             TextField("Folder name", text: $appState.newFolderName)
@@ -339,70 +373,14 @@ private struct ConditionalBlurModifier: ViewModifier {
     }
 }
 
-/// Isolated toast / undo banner overlay so transient feedback never re-evaluates workspace columns.
-private struct MacWorkspaceToastOverlay: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let appState: MacAppState
-    let account: AccountInfo
-
-    var body: some View {
-        Group {
-            if let resultToast = appState.resultToastMessage {
-                VaultToastBanner(message: resultToast) {
-                    appState.resultToastMessage = nil
-                }
-                .id(resultToast)
-                .padding(.bottom, 24)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-            } else if let banner = appState.vaultListModel.undoBanner {
-                VaultToastBanner(
-                    message: appState.undoBannerMessage(banner.kind),
-                    undoTitle: appState.localized("Undo"),
-                    onUndo: {
-                        Task {
-                            try? await appState.vaultListModel.performUndo(accountID: account.id)
-                            await appState.refreshRecentActiveSummaries(accountID: account.id)
-                        }
-                    },
-                    onDismiss: {
-                        appState.vaultListModel.dismissUndoBanner()
-                    }
-                )
-                .id(banner.id)
-                .padding(.bottom, 24)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-                .task(id: banner.id) {
-                    let duration: Duration = VaultAccessibility.isVoiceOverRunning
-                        ? .seconds(12)
-                        : VaultMotion.undoToastDuration
-                    try? await Task.sleep(for: duration)
-                    guard !Task.isCancelled else { return }
-                    if appState.vaultListModel.undoBanner?.id == banner.id {
-                        appState.vaultListModel.dismissUndoBanner()
-                    }
-                }
-            }
-        }
-        .onChange(of: appState.vaultListModel.undoBanner?.id) { _, newBannerID in
-            if newBannerID != nil {
-                appState.resultToastMessage = nil
-            }
-        }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.vaultListModel.undoBanner?.id)
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: appState.resultToastMessage)
-    }
-}
-
 // MARK: Sidebar Column (§1.1 #10, §7)
 
 private struct MacSidebarColumnView: View {
-    @Environment(\.openSettings) private var openSettings
     @Bindable var appState: MacAppState
     let account: AccountInfo
 
     var body: some View {
-        VStack(spacing: 0) {
-            List(selection: $appState.sidebarSelection) {
+        List(selection: $appState.sidebarSelection) {
                 Section {
                     Label("All Items", systemImage: "tray.full.fill")
                         .badge(appState.vaultListModel.totalActiveCount)
@@ -486,6 +464,9 @@ private struct MacSidebarColumnView: View {
                     Label("Generator", systemImage: "wand.and.stars")
                         .tag(MacSidebarDestination.generator)
 
+                    Label("Password Health", systemImage: "shield.lefthalf.filled")
+                        .tag(MacSidebarDestination.audit)
+
                     let pendingOutboxCount = appState.syncModel.pendingOutbox.count
                     Label {
                         Text("Sync Status")
@@ -512,75 +493,5 @@ private struct MacSidebarColumnView: View {
                 }
             }
             .listStyle(.sidebar)
-
-            Divider()
-
-            sidebarAccountFooter
-        }
-    }
-
-    /// Sidebar bottom account row & upward Account Menu (§0, §1.1 #2, §7)
-    private var sidebarAccountFooter: some View {
-        HStack(spacing: 6) {
-            Menu {
-                Section {
-                    Text(account.email)
-                    Text(account.serverURL)
-                }
-
-                Divider()
-
-                Button("Settings…") {
-                    openSettings()
-                }
-                .keyboardShortcut(",", modifiers: .command)
-
-                Button("Import…") {
-                    appState.transferSheetMode = .importVault
-                }
-
-                Button("Export…") {
-                    appState.transferSheetMode = .exportVault
-                }
-
-                Divider()
-
-                Button("Lock Vault") {
-                    appState.lockVault()
-                }
-                .keyboardShortcut("l", modifiers: .command)
-            } label: {
-                HStack(spacing: 8) {
-                    AccountInitialsAvatar(email: account.email, size: 26)
-                    Text(account.email)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 4)
-                .frame(height: 34)
-                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            .menuStyle(.button)
-            .menuIndicator(.hidden)
-            .buttonStyle(.plain)
-
-            Button {
-                appState.lockVault()
-            } label: {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Lock Vault (⌘L)")
-            .accessibilityLabel("Lock Vault")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
     }
 }

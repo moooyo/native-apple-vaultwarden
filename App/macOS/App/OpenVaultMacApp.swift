@@ -143,6 +143,12 @@ private struct OpenVaultCommands: Commands {
             .keyboardShortcut("k", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
+            Button("Find") {
+                appState.focusSearch()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
             Button("Vault Audit") {
                 appState.sidebarSelection = .audit
             }
@@ -155,13 +161,20 @@ private struct OpenVaultCommands: Commands {
 
             Divider()
 
-            let isTrashSelection = appState.sidebarSelection == .trash
+            let selected = appState.selectedSummary
+            let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
+            let hasActiveSelection = appState.sessionModel.phase.isUnlocked && selected != nil && !isTrashSelection
 
             Button("Edit") {
                 appState.editCommandTrigger &+= 1
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
+            .disabled(!hasActiveSelection)
+
+            Button(selected?.favorite == true ? "Unpin" : "Pin") {
+                appState.toggleSelectedFavorite()
+            }
+            .disabled(!hasActiveSelection)
 
             Button("Item Info") {
                 appState.infoCommandTrigger &+= 1
@@ -175,19 +188,19 @@ private struct OpenVaultCommands: Commands {
                 appState.copySelectedUsername()
             }
             .keyboardShortcut("u", modifiers: [.shift, .command])
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!hasActiveSelection || selected?.type != .login || (selected?.subtitle?.isEmpty ?? true))
 
             Button("Copy Password") {
                 appState.copySelectedPassword()
             }
             .keyboardShortcut("c", modifiers: [.shift, .command])
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!hasActiveSelection || selected?.type != .login)
 
             Button("Copy Verification Code") {
                 appState.copySelectedTOTP()
             }
             .keyboardShortcut("c", modifiers: [.option, .command])
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil)
+            .disabled(!hasActiveSelection || selected?.hasTOTP != true)
 
             Button("Generate & Copy Password") {
                 guard case .unlocked(let account) = appState.sessionModel.phase else { return }
@@ -208,15 +221,15 @@ private struct OpenVaultCommands: Commands {
 
             Divider()
 
-            Button("Archive") {
+            Button(selected?.isArchived == true ? "Unarchive" : "Archive") {
                 appState.archiveSelectedItem()
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
+            .disabled(!hasActiveSelection)
 
             Button("Move to Trash", role: .destructive) {
                 appState.trashSelectedItem()
             }
-            .disabled(!appState.sessionModel.phase.isUnlocked || appState.vaultListModel.selectedCipherID == nil || isTrashSelection)
+            .disabled(!hasActiveSelection)
 
             Divider()
 
@@ -662,41 +675,42 @@ private struct MacSettingsHostView: View {
     var body: some View {
         Group {
             if let account = appState.sessionModel.activeAccount {
-                NavigationStack {
-                    SettingsScreen(
-                        settingsModel: appState.settingsModel,
-                        syncModel: appState.syncModel,
-                        auditModel: appState.auditModel,
-                        transferModel: appState.transferModel,
-                        sessionModel: appState.sessionModel,
-                        account: account,
-                        folders: appState.vaultListModel.folders,
-                        itemCount: appState.vaultListModel.totalActiveCount,
-                        onCreateFolder: { name in
-                            _ = try? await appState.vaultListModel.createFolder(accountID: account.id, name: name)
-                        },
-                        onRenameFolder: { id, name in
-                            _ = try? await appState.vaultListModel.renameFolder(
-                                accountID: account.id,
-                                folderID: id,
-                                name: name
-                            )
-                        },
-                        onDeleteFolder: { id in
-                            try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: id)
-                        },
-                        onSelectAuditCipher: { cipherID in
-                            appState.navigateToCipher(id: cipherID)
-                            NSApp.activate(ignoringOtherApps: true)
-                            openWindow(id: "main")
-                        },
-                        onAddAccount: {
-                            addAccountLoginModel = LoginViewModel(core: appState.core)
-                            appState.isPresentingAddAccountSheet = true
-                        }
-                    )
-                }
-                .frame(width: 680, height: 560)
+                SettingsScreen(
+                    settingsModel: appState.settingsModel,
+                    syncModel: appState.syncModel,
+                    auditModel: appState.auditModel,
+                    transferModel: appState.transferModel,
+                    sessionModel: appState.sessionModel,
+                    account: account,
+                    folders: appState.vaultListModel.folders,
+                    itemCount: appState.vaultListModel.totalActiveCount,
+                    onCreateFolder: { name in
+                        _ = try? await appState.vaultListModel.createFolder(accountID: account.id, name: name)
+                    },
+                    onRenameFolder: { id, name in
+                        _ = try? await appState.vaultListModel.renameFolder(
+                            accountID: account.id,
+                            folderID: id,
+                            name: name
+                        )
+                    },
+                    onDeleteFolder: { id in
+                        try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: id)
+                    },
+                    onSelectAuditCipher: { cipherID in
+                        appState.navigateToCipher(id: cipherID)
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "main")
+                    },
+                    onAddAccount: {
+                        addAccountLoginModel = LoginViewModel(core: appState.core)
+                        appState.isPresentingAddAccountSheet = true
+                    },
+                    onLockVault: {
+                        appState.lockVault()
+                    }
+                )
+                .frame(width: 620, height: 520)
                 .sheet(
                     isPresented: $appState.isPresentingAddAccountSheet,
                     onDismiss: {
@@ -727,6 +741,7 @@ private struct MacSettingsHostView: View {
                             )
                         }
                         .frame(width: 560, height: 540)
+                        .macScreenCaptureProtected()
                     }
                 }
             } else {
@@ -795,6 +810,7 @@ struct MacSettingsWindowConfigurator: NSViewRepresentable {
 
     @MainActor
     private static func configure(_ window: NSWindow) {
+        window.sharingType = .none
         window.styleMask.remove(.resizable)
         window.standardWindowButton(.miniaturizeButton)?.isEnabled = false
         window.standardWindowButton(.zoomButton)?.isEnabled = false

@@ -486,8 +486,10 @@ public struct LoginScreen: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        focusedField == .server ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
-                        lineWidth: focusedField == .server ? 1.5 : 0.5
+                        focusedField == .server
+                            ? Color.accentColor.opacity(0.85)
+                            : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
+                        lineWidth: focusedField == .server ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                     )
             }
 
@@ -511,8 +513,10 @@ public struct LoginScreen: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        focusedField == .email ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
-                        lineWidth: focusedField == .email ? 1.5 : 0.5
+                        focusedField == .email
+                            ? Color.accentColor.opacity(0.85)
+                            : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
+                        lineWidth: focusedField == .email ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                     )
             }
 
@@ -563,8 +567,10 @@ public struct LoginScreen: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(
-                        focusedField == .password ? Color.accentColor.opacity(0.75) : VaultTokens.Colors.separator,
-                        lineWidth: focusedField == .password ? 1.5 : 0.5
+                        focusedField == .password
+                            ? Color.accentColor.opacity(0.85)
+                            : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
+                        lineWidth: focusedField == .password ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                     )
             }
 

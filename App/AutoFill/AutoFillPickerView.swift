@@ -262,6 +262,7 @@ struct AutoFillPickerView: View {
                 #else
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close", action: onCancel)
+                        .keyboardShortcut(.cancelAction)
                 }
                 #endif
             }

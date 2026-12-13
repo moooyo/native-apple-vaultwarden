@@ -358,8 +358,10 @@ struct SendEditorSheet: View {
                 cleanupStagedSendFileFallback(selectedFileURL)
             }
         }
-        #if os(iOS)
         .interactiveDismissDisabled(viewModel.isSubmitting)
+        #if os(macOS)
+        .macScreenCaptureProtected()
+        #else
         .presentationDragIndicator(.visible)
         #endif
     }
