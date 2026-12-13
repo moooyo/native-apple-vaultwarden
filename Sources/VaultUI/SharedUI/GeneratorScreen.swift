@@ -45,7 +45,7 @@ public struct GeneratorScreen: View {
         Group {
             #if os(macOS)
             HStack(spacing: 0) {
-                generatorMainScroll(viewModel: viewModel, includeInlineHistory: false)
+                generatorMainScroll(viewModel: viewModel)
 
                 if showHistoryInspector {
                     Divider()
@@ -76,7 +76,7 @@ public struct GeneratorScreen: View {
                 }
             }
             #else
-            generatorMainScroll(viewModel: viewModel, includeInlineHistory: false)
+            generatorMainScroll(viewModel: viewModel)
                 .toolbar {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
@@ -187,8 +187,7 @@ public struct GeneratorScreen: View {
     }
 
     private func generatorMainScroll(
-        viewModel: GeneratorViewModel,
-        includeInlineHistory: Bool
+        viewModel: GeneratorViewModel
     ) -> some View {
         @Bindable var viewModel = viewModel
 
@@ -211,10 +210,6 @@ public struct GeneratorScreen: View {
                 }
 
                 optionsCard(viewModel: viewModel)
-
-                if includeInlineHistory {
-                    historyCard(viewModel: viewModel)
-                }
             }
             .frame(maxWidth: 560)
             .frame(maxWidth: .infinity)
@@ -510,7 +505,17 @@ public struct GeneratorScreen: View {
                 value: $viewModel.passphraseOptions.wordCount,
                 in: PassphraseGenerator.validWordCountRange
             ) {
+                #if os(macOS)
+                HStack {
+                    Text("Words", bundle: .module)
+                    Spacer()
+                    Text("\(viewModel.passphraseOptions.wordCount)")
+                        .font(VaultTokens.Typography.monospacedSecret)
+                        .monospacedDigit()
+                }
+                #else
                 Text("Words: \(viewModel.passphraseOptions.wordCount)", bundle: .module)
+                #endif
             }
 
             HStack {
@@ -570,7 +575,17 @@ public struct GeneratorScreen: View {
                     value: $viewModel.usernameRandomLength,
                     in: UsernameGenerator.validRandomLengthRange
                 ) {
+                    #if os(macOS)
+                    HStack {
+                        Text("Tag Length", bundle: .module)
+                        Spacer()
+                        Text("\(viewModel.usernameRandomLength)")
+                            .font(VaultTokens.Typography.monospacedSecret)
+                            .monospacedDigit()
+                    }
+                    #else
                     Text("Tag Length: \(viewModel.usernameRandomLength)", bundle: .module)
+                    #endif
                 }
 
             case .catchAllEmail:
@@ -605,7 +620,17 @@ public struct GeneratorScreen: View {
                         value: $viewModel.usernameDigitCount,
                         in: UsernameGenerator.validDigitCountRange
                     ) {
+                        #if os(macOS)
+                        HStack {
+                            Text("Digits", bundle: .module)
+                            Spacer()
+                            Text("\(viewModel.usernameDigitCount)")
+                                .font(VaultTokens.Typography.monospacedSecret)
+                                .monospacedDigit()
+                        }
+                        #else
                         Text("Digits: \(viewModel.usernameDigitCount)", bundle: .module)
+                        #endif
                     }
                 }
             }
@@ -639,7 +664,7 @@ public struct GeneratorScreen: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    if viewModel.isLoadingHistory {
+                    if viewModel.isLoadingHistory && viewModel.history.isEmpty {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.top, 24)
@@ -664,47 +689,6 @@ public struct GeneratorScreen: View {
         .background(VaultTokens.Colors.groupedBackground)
     }
     #endif
-
-    private func historyCard(viewModel: GeneratorViewModel) -> some View {
-        ConcentricRectangleCard {
-            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                HStack {
-                    Text("History", bundle: .module)
-                        .font(VaultTokens.Typography.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.isHeader)
-
-                    Spacer()
-
-                    if !viewModel.history.isEmpty {
-                        Button(role: .destructive) {
-                            showClearHistoryConfirmation = true
-                        } label: {
-                            Text("Clear", bundle: .module)
-                                .font(VaultTokens.Typography.footnote.weight(.medium))
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-
-                if viewModel.isLoadingHistory {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                } else if viewModel.history.isEmpty {
-                    Text("Generated values you copy appear here.", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(viewModel.history.enumerated()), id: \.element.id) { index, item in
-                        if index > 0 {
-                            Divider()
-                        }
-                        historyRow(item: item)
-                    }
-                }
-            }
-        }
-    }
 
     #if !os(macOS)
     private func mobileHistorySheet(viewModel: GeneratorViewModel) -> some View {

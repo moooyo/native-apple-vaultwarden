@@ -66,7 +66,11 @@ extension SettingsScreen {
                     Circle()
                         .fill(syncDotColor)
                         .frame(width: 7, height: 7)
-                    if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
+                    if syncModel.errorMessage != nil {
+                        Text("Sync failed", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    } else if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
                         Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
@@ -192,13 +196,17 @@ extension SettingsScreen {
                             .accessibilityAddTraits(.isSelected)
                     } else {
                         Button {
+                            guard !isSwitchingAccount else { return }
+                            isSwitchingAccount = true
                             Task {
+                                defer { isSwitchingAccount = false }
                                 await sessionModel.switchAccount(candidate.id)
                             }
                         } label: {
                             rowContent
                         }
                         .buttonStyle(.plain)
+                        .disabled(isSwitchingAccount)
                     }
                 }
 
@@ -230,6 +238,9 @@ extension SettingsScreen {
     func customEndpointsSection(settingsModel: SettingsViewModel) -> some View {
         @Bindable var settingsModel = settingsModel
 
+        let hasInvalidEndpoint = !SettingsViewModel.isValidCustomEndpointURL(settingsModel.customIdentityURL)
+            || !SettingsViewModel.isValidCustomEndpointURL(settingsModel.customAPIURL)
+
         Section {
             TextField(
                 text: $settingsModel.customIdentityURL,
@@ -259,10 +270,18 @@ extension SettingsScreen {
         } header: {
             Text("Custom Server Endpoints", bundle: .module)
         } footer: {
-            Text(
-                "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
-                bundle: .module
-            )
+            if hasInvalidEndpoint {
+                Text(
+                    "Enter a valid http:// or https:// URL (or leave blank to derive endpoints from the server URL).",
+                    bundle: .module
+                )
+                .foregroundStyle(VaultTokens.Colors.weak)
+            } else {
+                Text(
+                    "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
+                    bundle: .module
+                )
+            }
         }
     }
 
@@ -458,6 +477,7 @@ extension SettingsScreen {
             } label: {
                 Text("Before using key", bundle: .module)
             }
+            .disabled(!(status?.isEnabled ?? false) || settingsModel.isUpdatingSSHAgent)
 
             if let status {
                 Toggle(
@@ -516,6 +536,10 @@ extension SettingsScreen {
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .foregroundStyle(.secondary)
+                                #if os(macOS)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                                #endif
                         }
                         .buttonStyle(.plain)
                         .help(Text("Copy socket path", bundle: .module))

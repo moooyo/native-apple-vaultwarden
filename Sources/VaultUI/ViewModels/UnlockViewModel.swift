@@ -221,9 +221,9 @@ public final class UnlockViewModel {
         errorMessage = nil
     }
 
-    /// Switches back to biometric mode (when biometrics are available) and clears password errors.
+    /// Switches back to biometric mode (when biometrics are available and retries remain) and clears password errors.
     public func switchToBiometricInput() {
-        guard account.biometricEnabled, !biometricUnavailable else { return }
+        guard account.biometricEnabled, !biometricUnavailable, canRetryBiometrics else { return }
         showPasswordInput = false
         errorMessage = nil
     }

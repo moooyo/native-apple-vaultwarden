@@ -162,9 +162,17 @@ extension ItemDetailScreen {
                                 .font(.subheadline.weight(.semibold))
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 .foregroundStyle(Color.accentColor)
+                                #if os(macOS)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                                #else
                                 .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                #endif
                         }
                         .buttonStyle(.plain)
+                        #if os(macOS)
+                        .help(Text("Open website", bundle: .module))
+                        #endif
                         .accessibilityLabel(Text("Open website", bundle: .module))
                     }
                 }
@@ -522,7 +530,10 @@ extension ItemDetailScreen {
                         Image(systemName: isRevealed ? "eye.slash" : "eye")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                            #if !os(macOS)
+                            #if os(macOS)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                            #else
                             .frame(
                                 minWidth: VaultTokens.Spacing.minTouchTarget,
                                 minHeight: VaultTokens.Spacing.minTouchTarget
@@ -531,6 +542,13 @@ extension ItemDetailScreen {
                             #endif
                     }
                     .buttonStyle(.plain)
+                    #if os(macOS)
+                    .help(
+                        isRevealed
+                            ? Text("Hide", bundle: .module)
+                            : Text("Reveal", bundle: .module)
+                    )
+                    #endif
                     .accessibilityLabel(
                         isRevealed
                             ? Text("Hide", bundle: .module)
@@ -564,10 +582,11 @@ extension ItemDetailScreen {
             }
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(named: Text("Copy", bundle: .module)) {
-                copySecretField(.notes)
-                if !viewModel.requiresReprompt || isRevealed {
-                    copiedNoteTrigger &+= 1
-                    copiedNoteBadge = true
+                Task { @MainActor in
+                    if await copySecretFieldAsync(.notes) {
+                        copiedNoteTrigger &+= 1
+                        copiedNoteBadge = true
+                    }
                 }
             }
         }
@@ -695,7 +714,7 @@ extension ItemDetailScreen {
             isSecret: true,
             isRevealed: isRevealed,
             requiresReprompt: viewModel.requiresReprompt,
-            onCopy: { copySecretField(field) },
+            onCopyAsync: { await copySecretFieldAsync(field) },
             onToggleReveal: { toggleReveal(field) },
             onBeginHoverReveal: { beginHoverReveal(field) },
             onEndHoverReveal: { endHoverReveal(field) }

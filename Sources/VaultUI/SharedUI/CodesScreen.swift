@@ -264,83 +264,110 @@ public struct CodesScreen: View {
     private func macCodesWorkspace(entries: [TOTPEntry]) -> some View {
         let activeEntry = entries.first(where: { $0.id == selectedEntryID }) ?? entries.first
 
-        return HStack(spacing: 0) {
-            List(selection: $selectedEntryID) {
-                ForEach(entries) { entry in
-                    HStack(spacing: 10) {
-                        ItemTileBadge(
-                            symbolName: entry.summary.type.symbolName,
-                            monogram: entry.summary.name,
-                            accentColor: entry.summary.type.accentColor,
-                            size: 30
-                        )
+        return VStack(spacing: 0) {
+            if let error = viewModel.errorMessage {
+                ErrorBannerView(message: error) {
+                    Task { await viewModel.load(accountID: accountID, at: Date()) }
+                }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
+                .padding(.vertical, VaultTokens.Spacing.sm)
+                Divider()
+            }
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.summary.name)
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
-                            if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
+            HStack(spacing: 0) {
+                List(selection: $selectedEntryID) {
+                    ForEach(entries) { entry in
+                        HStack(spacing: 10) {
+                            ItemTileBadge(
+                                symbolName: entry.summary.type.symbolName,
+                                monogram: entry.summary.name,
+                                accentColor: entry.summary.type.accentColor,
+                                size: 30
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.summary.name)
+                                    .font(.system(size: 13, weight: .semibold))
                                     .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 6)
-
-                        MacCodeRowLiveCluster(
-                            snapshot: entry.snapshot,
-                            isCopied: Binding(
-                                get: { copiedCipherID == entry.id },
-                                set: { presented in
-                                    if !presented && copiedCipherID == entry.id {
-                                        copiedCipherID = nil
-                                    }
+                                if let subtitle = entry.summary.subtitle, !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
-                            ),
-                            copyTrigger: copyTrigger
-                        )
-                    }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAction(named: Text("Copy Verification Code", bundle: .module)) {
-                        copyCode(entry)
-                    }
-                    .tag(entry.id)
-                    .contextMenu {
-                        Button {
+                            }
+
+                            Spacer(minLength: 6)
+
+                            MacCodeRowLiveCluster(
+                                snapshot: entry.snapshot,
+                                isCopied: Binding(
+                                    get: { copiedCipherID == entry.id },
+                                    set: { presented in
+                                        if !presented && copiedCipherID == entry.id {
+                                            copiedCipherID = nil
+                                        }
+                                    }
+                                ),
+                                copyTrigger: copyTrigger
+                            )
+                        }
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
                             copyCode(entry)
-                        } label: {
-                            Label {
-                                Text("Copy Verification Code", bundle: .module)
-                            } icon: {
-                                Image(systemName: "doc.on.doc")
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAction(named: Text("Copy Verification Code", bundle: .module)) {
+                            copyCode(entry)
+                        }
+                        .tag(entry.id)
+                        .contextMenu {
+                            Button {
+                                copyCode(entry)
+                            } label: {
+                                Label {
+                                    Text("Copy Verification Code", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "doc.on.doc")
+                                }
                             }
                         }
                     }
                 }
-            }
-            .listStyle(.inset)
-            .frame(minWidth: 280, idealWidth: 300, maxWidth: 360)
-
-            Divider()
-
-            if let entry = activeEntry {
-                macSelectedCodeDetail(entry: entry)
-            } else {
-                ContentUnavailableView {
-                    Label {
-                        Text("Select a Verification Code", bundle: .module)
-                    } icon: {
-                        Image(systemName: "timer")
+                .listStyle(.inset)
+                .onKeyPress(.return) {
+                    if let activeEntry {
+                        copyCode(activeEntry)
+                        return .handled
                     }
-                } description: {
-                    Text("Choose a code to view or copy it.", bundle: .module)
+                    return .ignored
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 280, idealWidth: 300, maxWidth: 360)
+
+                Divider()
+
+                if let entry = activeEntry {
+                    macSelectedCodeDetail(entry: entry)
+                } else {
+                    ContentUnavailableView {
+                        Label {
+                            Text("Select a Verification Code", bundle: .module)
+                        } icon: {
+                            Image(systemName: "timer")
+                        }
+                    } description: {
+                        Text("Choose a code to view or copy it.", bundle: .module)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+        }
+        .onChange(of: entries.map(\.id), initial: true) { _, ids in
+            if let current = selectedEntryID, ids.contains(current) {
+                return
+            }
+            selectedEntryID = ids.first
         }
     }
 

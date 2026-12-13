@@ -114,13 +114,28 @@ enum MacTransferSheetMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-struct MacPendingRepromptCopy: Identifiable {
-    let id = UUID()
-    let accountID: String
-    let cipherID: String
-    let field: SecretFieldKind
-    let context: String
-    let toastMessage: String
+enum MacPendingRepromptAction: Identifiable {
+    case copy(
+        id: UUID = UUID(),
+        accountID: String,
+        cipherID: String,
+        field: SecretFieldKind,
+        context: String,
+        toastMessage: String
+    )
+    case edit(
+        id: UUID = UUID(),
+        accountID: String,
+        cipherID: String
+    )
+
+    var id: UUID {
+        switch self {
+        case .copy(let id, _, _, _, _, _),
+             .edit(let id, _, _):
+            return id
+        }
+    }
 }
 
 // MARK: - Shared App Composition Root
@@ -147,13 +162,16 @@ final class MacAppState {
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let toastCoordinator = VaultToastCoordinator()
-    var pendingRepromptCopy: MacPendingRepromptCopy?
+    var pendingRepromptAction: MacPendingRepromptAction?
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
     private var hasStartedSession: Bool = false
     private var autoSyncTask: Task<Void, Never>?
     private var lastAutoSyncedGeneration: UUID?
+    private var lastActiveAccountID: String?
+    private var phaseTransitionTask: Task<Void, Never>?
+    private var vaultChangeTask: Task<Void, Never>?
 
     // Shared UI command & sheet state driven from menu bar shortcuts and main workspace.
     var preflightIssue: CoreAgentPreflightIssue?
@@ -225,11 +243,40 @@ final class MacAppState {
             }
         )
         sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
+        bridge.localeProvider = { [weak self] in self?.localeOverride }
+        bridge.contentGenerationProvider = { [weak self] in
+            self?.sessionModel.contentGeneration ?? UUID()
+        }
         core.setPreflightIssueHandler { [weak self] issue in
             self?.preflightIssue = issue
         }
         sessionModel.onContentGenerationRotated = { [weak self] in
             self?.handleContentGenerationChanged()
+        }
+        sessionModel.onPhaseChanged = { [weak self] oldPhase, newPhase in
+            guard let self else { return }
+            // Skip metadata-only refreshes (e.g. `lastSyncedAt` updates) for the same unlocked account.
+            if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
+               oldAccount.id == newAccount.id {
+                return
+            }
+            self.phaseTransitionTask?.cancel()
+            self.phaseTransitionTask = Task { @MainActor [weak self] in
+                await self?.handlePhaseChanged()
+            }
+        }
+        sessionModel.onVaultChanged = { [weak self] in
+            guard let self, case .unlocked(let account) = self.sessionModel.phase else { return }
+            self.vaultChangeTask?.cancel()
+            self.vaultChangeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.vaultListModel.load(accountID: account.id)
+                await self.refreshRecentActiveSummaries(accountID: account.id)
+                if self.sidebarSelection == .codes {
+                    await self.codesModel.load(accountID: account.id)
+                }
+                await self.syncModel.loadOutbox(accountID: account.id)
+            }
         }
         settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
             self?.timeoutMonitor.notePolicyChanged()
@@ -307,10 +354,6 @@ final class MacAppState {
         hasStarted = true
 
         timeoutMonitor.start()
-        globalHotKeyManager.registerLockVaultHotKey { [weak self] in
-            guard let self, self.sessionModel.phase.isUnlocked else { return }
-            self.lockVault()
-        }
         await retryPreflightAndStart()
     }
 
@@ -369,25 +412,33 @@ final class MacAppState {
     func handleContentGenerationChanged() {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
+        platformBridge.cancelActiveFilePanel()
+        sshApprovalPresenter.cancelAll()
+        globalHotKeyManager.unregister()
 
         cachedUnlockModel = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
+        vaultChangeTask?.cancel()
+        vaultChangeTask = nil
         lastAutoSyncedGeneration = nil
         activeEditModel?.clear()
         activeEditModel = nil
         transferSheetMode = nil
         isPresentingAddAccountSheet = false
         isPresentingNewFolderAlert = false
+        newFolderName = ""
         renamingFolder = nil
+        renameFolderName = ""
         deletingFolder = nil
         isSearchPresented = false
-        pendingRepromptCopy = nil
+        pendingRepromptAction = nil
         toastCoordinator.dismiss()
         resultToastTask?.cancel()
         resultToastMessage = nil
         recentActiveSummaries = []
 
+        vaultListModel.searchQuery = ""
         vaultListModel.clear()
         itemDetailModel.clear()
         codesModel.clear()
@@ -401,7 +452,15 @@ final class MacAppState {
     func handlePhaseChanged() async {
         switch sessionModel.phase {
         case .unlocked(let account):
+            if lastActiveAccountID != nil && lastActiveAccountID != account.id {
+                sidebarSelection = .allItems
+            }
+            lastActiveAccountID = account.id
             timeoutMonitor.noteUnlocked(accountID: account.id)
+            globalHotKeyManager.registerLockVaultHotKey { [weak self] in
+                guard let self, self.sessionModel.phase.isUnlocked else { return }
+                self.lockVault()
+            }
             await settingsModel.loadStatus(for: account)
             await applySidebarSelection(sidebarSelection ?? .allItems, accountID: account.id)
             await refreshRecentActiveSummaries(accountID: account.id)
@@ -410,6 +469,11 @@ final class MacAppState {
             scheduleAutoSyncIfNeeded(for: account)
 
         case .locked(let account):
+            if lastActiveAccountID != nil && lastActiveAccountID != account.id {
+                sidebarSelection = .allItems
+            }
+            lastActiveAccountID = account.id
+            globalHotKeyManager.unregister()
             autoSyncTask?.cancel()
             autoSyncTask = nil
             lastAutoSyncedGeneration = nil
@@ -418,6 +482,11 @@ final class MacAppState {
             // `corePolicyPreferences()` RPCs, which would immediately respawn `OpenVaultCore.xpc`.
 
         case .signedOut, .loading:
+            if case .signedOut = sessionModel.phase {
+                lastActiveAccountID = nil
+                sidebarSelection = .allItems
+            }
+            globalHotKeyManager.unregister()
             autoSyncTask?.cancel()
             autoSyncTask = nil
             lastAutoSyncedGeneration = nil
@@ -567,6 +636,35 @@ final class MacAppState {
         )
     }
 
+    /// Loads and opens the edit sheet directly for `summary` (avoiding races with async detail
+    /// selection loads when invoked from a list row context menu).
+    func beginEditingCipher(accountID: String, summary: CipherSummary) {
+        guard !summary.isTrashed else { return }
+        if itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.edit == false {
+            return
+        }
+        vaultListModel.selectedCipherID = summary.id
+        if summary.reprompt != 0 {
+            pendingRepromptAction = .edit(accountID: accountID, cipherID: summary.id)
+            return
+        }
+        Task {
+            do {
+                let detail = try await core.cipherDetail(accountID: accountID, cipherID: summary.id)
+                guard detail.edit, detail.deletedDate == nil else { return }
+                let draft = try await core.cipherEditDraft(
+                    accountID: accountID,
+                    cipherID: summary.id,
+                    repromptPassword: nil
+                )
+                guard case .unlocked(let current) = sessionModel.phase, current.id == accountID else { return }
+                beginEditing(cipher: draft, repromptPassword: nil)
+            } catch {
+                showResultToast(error.localizedDescription)
+            }
+        }
+    }
+
     func dismissEditSheet() {
         activeEditModel?.clear()
         activeEditModel = nil
@@ -574,12 +672,16 @@ final class MacAppState {
 
     func navigateToCipher(id cipherID: String) {
         guard case .unlocked(let account) = sessionModel.phase else { return }
+        vaultListModel.searchQuery = ""
+        isSearchPresented = false
         sidebarSelection = .allItems
         vaultListModel.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil)
         vaultListModel.selectedCipherID = cipherID
         Task {
             if !vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
                 await vaultListModel.load(accountID: account.id)
+            } else {
+                await vaultListModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
             }
             vaultListModel.selectedCipherID = cipherID
         }
@@ -589,8 +691,42 @@ final class MacAppState {
         guard case .unlocked = sessionModel.phase else { return }
         if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.isSearchPresented = true
+            }
+        } else {
+            isSearchPresented = true
         }
-        isSearchPresented = true
+    }
+
+    func deleteFolder(accountID: String, folderID: String) async {
+        do {
+            try await vaultListModel.deleteFolder(accountID: accountID, folderID: folderID)
+            if sidebarSelection == .folder(folderID) {
+                sidebarSelection = .allItems
+            }
+        } catch {
+            showResultToast(error.localizedDescription)
+        }
+    }
+
+    /// Generates and copies a password without mutating the Generator screen's active mode.
+    @discardableResult
+    func generateAndCopyPassword(accountID: String, showToast: Bool = true) -> Bool {
+        let generated = generatorModel.generatePasswordWithoutMutatingMode()
+        guard !generated.isEmpty else { return false }
+        platformBridge.copySecret(
+            generated,
+            lifetime: settingsModel.clipboardLifetime.timeInterval
+        )
+        if showToast {
+            showResultToast(localized("Copied generated password"))
+        }
+        Task {
+            await generatorModel.recordSecret(generated, accountID: accountID)
+        }
+        return true
     }
 
     var selectedSummary: CipherSummary? {
@@ -671,7 +807,7 @@ final class MacAppState {
         toastMessage: String
     ) {
         if reprompt != 0 {
-            pendingRepromptCopy = MacPendingRepromptCopy(
+            pendingRepromptAction = .copy(
                 accountID: accountID,
                 cipherID: cipherID,
                 field: field,
@@ -696,20 +832,32 @@ final class MacAppState {
         }
     }
 
-    func performPendingRepromptCopy(
-        _ request: MacPendingRepromptCopy,
+    func performPendingRepromptAction(
+        _ action: MacPendingRepromptAction,
         password: String
     ) async throws {
-        let secret = try await core.revealSecret(
-            accountID: request.accountID,
-            cipherID: request.cipherID,
-            field: request.field,
-            repromptPassword: password
-        )
-        platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
-        try? await core.recordUse(accountID: request.accountID, cipherID: request.cipherID, context: request.context)
-        pendingRepromptCopy = nil
-        showResultToast(request.toastMessage)
+        switch action {
+        case .copy(_, let accountID, let cipherID, let field, let context, let toastMessage):
+            let secret = try await core.revealSecret(
+                accountID: accountID,
+                cipherID: cipherID,
+                field: field,
+                repromptPassword: password
+            )
+            platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+            try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+            pendingRepromptAction = nil
+            showResultToast(toastMessage)
+
+        case .edit(_, let accountID, let cipherID):
+            let draft = try await core.cipherEditDraft(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: password
+            )
+            pendingRepromptAction = nil
+            beginEditing(cipher: draft, repromptPassword: draft.reprompt != 0 ? password : nil)
+        }
     }
 
     func copySelectedTOTP() {
@@ -744,6 +892,7 @@ final class MacAppState {
             return
         }
         if let active = try? await core.vaultSnapshot(accountID: accountID, scope: .active) {
+            vaultListModel.updateActiveCounts(from: active.summaries)
             recentActiveSummaries = active.summaries
                 .sorted { lhs, rhs in
                     if lhs.revisionDate != rhs.revisionDate {

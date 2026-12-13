@@ -12,6 +12,9 @@ public struct LoginScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let viewModel: LoginViewModel
     private let onAuthenticated: () -> Void
@@ -61,6 +64,9 @@ public struct LoginScreen: View {
                     focusedField = .twoFactorCode
                 }
             }
+        }
+        .onChange(of: viewModel.twoFactorProvider) { _, _ in
+            emailResentBanner = false
         }
         .alert(
             Text("Other Server", bundle: .module),
@@ -382,6 +388,7 @@ public struct LoginScreen: View {
                     }
                     .padding(14)
                     .frame(width: 280)
+                    .macScreenCaptureProtected()
                 }
 
                 Spacer()
@@ -391,15 +398,19 @@ public struct LoginScreen: View {
                         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
                             viewModel.cancelTwoFactor()
                         }
+                        Task { @MainActor in
+                            focusedField = .password
+                        }
                     } label: {
                         Text("Back", bundle: .module)
                     }
                     .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
+                    .disabled(viewModel.isSubmitting)
                 }
 
                 let isActive = viewModel.canSubmit || viewModel.isSubmitting
-                let useDarkHCBlack = isActive && colorScheme == .dark && colorSchemeContrast == .increased
+                let useDarkHCBlack = isActive && controlActiveState == .key && colorScheme == .dark && colorSchemeContrast == .increased
                 Button {
                     submitLogin()
                 } label: {
@@ -517,6 +528,7 @@ public struct LoginScreen: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .textContentType(.emailAddress)
+                .autocorrectionDisabled()
                 .focused($focusedField, equals: .email)
                 .onSubmit { focusedField = .password }
             }
@@ -554,19 +566,33 @@ public struct LoginScreen: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .textContentType(.password)
+                .autocorrectionDisabled()
+                .privacySensitive()
                 .focused($focusedField, equals: .password)
                 .onSubmit {
                     submitLogin()
                 }
 
                 Button {
+                    let wasFocused = (focusedField == .password)
                     showPassword.toggle()
+                    if wasFocused {
+                        Task { @MainActor in
+                            focusedField = .password
+                        }
+                    }
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .foregroundStyle(.secondary)
                         .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(
+                    showPassword
+                        ? Text("Hide password", bundle: .module)
+                        : Text("Show password", bundle: .module)
+                )
                 .accessibilityLabel(
                     showPassword
                         ? Text("Hide password", bundle: .module)
@@ -586,6 +612,7 @@ public struct LoginScreen: View {
                         lineWidth: focusedField == .password ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                     )
             }
+            .vaultShake(trigger: authFailureCount)
 
             HStack {
                 Spacer()
@@ -641,9 +668,12 @@ public struct LoginScreen: View {
             .font(VaultTokens.Typography.monospacedCode)
             .multilineTextAlignment(.center)
             .textContentType(.oneTimeCode)
+            .autocorrectionDisabled()
+            .privacySensitive()
             .environment(\.layoutDirection, .leftToRight)
             .focused($focusedField, equals: .twoFactorCode)
             .frame(width: 220)
+            .vaultShake(trigger: authFailureCount)
             .onSubmit {
                 submitLogin()
             }
@@ -664,6 +694,7 @@ public struct LoginScreen: View {
                 HStack {
                     Spacer(minLength: 0)
                     Button {
+                        emailResentBanner = false
                         Task {
                             await viewModel.requestEmailCode()
                             if viewModel.errorMessage == nil {

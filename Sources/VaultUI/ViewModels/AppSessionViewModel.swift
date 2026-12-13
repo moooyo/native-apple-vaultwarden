@@ -48,6 +48,13 @@ public final class AppSessionViewModel {
     /// decrypted ViewModels and clipboard state reliably.
     @ObservationIgnored public var onContentGenerationRotated: (@MainActor () -> Void)?
 
+    /// Optional hook invoked synchronously whenever `phase` changes, allowing app-lifetime
+    /// coordinators to react to lock/unlock/sign-out transitions even when no main scene is mounted.
+    @ObservationIgnored public var onPhaseChanged: (@MainActor (_ oldPhase: SessionPhase, _ newPhase: SessionPhase) -> Void)?
+
+    /// Optional hook invoked synchronously whenever `vaultChangeRevision` increments.
+    @ObservationIgnored public var onVaultChanged: (@MainActor () -> Void)?
+
     private let core: any VaultCoreServicing
     private var eventTask: Task<Void, Never>?
 
@@ -192,12 +199,14 @@ public final class AppSessionViewModel {
         case .syncCompleted(let accountID, _):
             if activeAccount?.id == accountID {
                 vaultChangeRevision &+= 1
+                onVaultChanged?()
             }
             await refreshAccounts()
 
         case .vaultChanged(let accountID):
             if activeAccount?.id == accountID {
                 vaultChangeRevision &+= 1
+                onVaultChanged?()
             }
         }
     }
@@ -221,6 +230,9 @@ public final class AppSessionViewModel {
         }
 
         self.phase = nextPhase
+        if nextPhase != previousPhase {
+            onPhaseChanged?(previousPhase, nextPhase)
+        }
     }
 
     private func shouldRotateGeneration(from oldPhase: SessionPhase, to newPhase: SessionPhase) -> Bool {

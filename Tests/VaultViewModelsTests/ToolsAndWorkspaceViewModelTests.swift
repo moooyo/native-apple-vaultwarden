@@ -660,22 +660,37 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(vm.shouldTriggerTimeout(for: .sleep) == false)
 
         // Dedicated lockOnSleepOrScreenLock toggle drives shouldLock(for:) (§7.11)
+        // and always resolves to `.lock` even when `timeoutAction` is `.signOut`.
         vm.autoLockPolicy = .minutes(15)
+        vm.timeoutAction = .signOut
         vm.lockOnSleepOrScreenLock = true
         #expect(vm.shouldLock(for: .sleep) == true)
         #expect(vm.shouldLock(for: .screenLock) == true)
         #expect(vm.shouldLock(for: .background) == false)
+        #expect(vm.effectiveTimeoutAction(for: .sleep) == .lock)
+        #expect(vm.effectiveTimeoutAction(for: .screenLock) == .lock)
+        #expect(vm.effectiveTimeoutAction(for: .background) == nil)
+
+        // Explicit `.onSleep` policy still honors `.signOut`.
+        vm.autoLockPolicy = .onSleep
+        #expect(vm.effectiveTimeoutAction(for: .sleep) == .signOut)
+        vm.autoLockPolicy = .minutes(15)
 
         vm.lockOnSleepOrScreenLock = false
         #expect(vm.shouldLock(for: .sleep) == false)
         #expect(vm.shouldLock(for: .screenLock) == false)
+        #expect(vm.effectiveTimeoutAction(for: .sleep) == nil)
 
-        // Custom server endpoints persist and clear cleanly
+        // Custom server endpoints persist valid URLs, ignore invalid URLs, and clear cleanly
         vm.customIdentityURL = "  https://id.custom.example  "
         vm.customAPIURL = "https://api.custom.example"
+        vm.customIdentityURL = "not-a-valid-url"
         let endpointsReloaded = SettingsViewModel(core: mock, defaults: defaults)
         #expect(endpointsReloaded.customIdentityURL == "https://id.custom.example")
         #expect(endpointsReloaded.customAPIURL == "https://api.custom.example")
+        #expect(SettingsViewModel.isValidCustomEndpointURL("https://id.custom.example") == true)
+        #expect(SettingsViewModel.isValidCustomEndpointURL("not-a-valid-url") == false)
+        #expect(SettingsViewModel.isValidCustomEndpointURL("") == true)
 
         endpointsReloaded.customIdentityURL = ""
         endpointsReloaded.customAPIURL = "   "
@@ -715,6 +730,19 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(calls.count == 1)
         #expect(calls[0].accountID == "acct-1")
         #expect(calls[0].forceFullSync == true)
+    }
+
+    @Test("GeneratorViewModel.generatePasswordWithoutMutatingMode preserves active mode and generatedValue")
+    func generatePasswordPreservesActiveMode() {
+        let vm = GeneratorViewModel()
+        vm.mode = .passphrase
+        let passphrase = vm.generate()
+        #expect(!passphrase.isEmpty)
+
+        let quickPassword = vm.generatePasswordWithoutMutatingMode()
+        #expect(!quickPassword.isEmpty)
+        #expect(vm.mode == .passphrase)
+        #expect(vm.generatedValue == passphrase)
     }
 
     @Test("Transfer, Audit, Generator, Settings, and ItemEdit enforce clear fencing, timeout recomputation, option clamping, and linkedID hygiene")

@@ -503,6 +503,10 @@ struct UnlockViewModelTests {
         #expect(vm.showPasswordInput == true)
         #expect(vm.canRetryBiometrics == false)
 
+        // Switching back to biometrics is ignored while retry limit is exhausted
+        vm.switchToBiometricInput()
+        #expect(vm.showPasswordInput == true)
+
         // Third attempt is blocked locally without invoking core again
         let countBefore = await mock.biometricUnlockCallCount
         let result = await vm.unlockWithBiometrics(reason: "Unlock vault")

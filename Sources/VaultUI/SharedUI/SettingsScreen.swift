@@ -32,10 +32,13 @@ public struct SettingsScreen: View {
     let onLockVault: (() -> Void)?
 
     @State var showSignOutConfirmation = false
+    @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
     @State var copiedSocketTrigger = 0
     #if os(macOS)
     @State private var selectedMacTab: MacSettingsTab = .general
+    @State private var hoveredMacTab: MacSettingsTab?
+    @FocusState private var focusedMacTab: MacSettingsTab?
     #elseif os(iOS)
     @State private var selectedPadCategory: PadSettingsCategory? = .account
     @State private var availableWidth: CGFloat = 0
@@ -206,8 +209,10 @@ public struct SettingsScreen: View {
     private func macTabbedSettings(settingsModel: SettingsViewModel) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: VaultTokens.Spacing.xs) {
-                ForEach(MacSettingsTab.allCases) { tab in
+                ForEach(Array(MacSettingsTab.allCases.enumerated()), id: \.element.id) { index, tab in
                     let isSelected = selectedMacTab == tab
+                    let isHovered = hoveredMacTab == tab
+                    let isFocused = focusedMacTab == tab
                     Button {
                         selectedMacTab = tab
                     } label: {
@@ -224,11 +229,16 @@ public struct SettingsScreen: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(
-                            isSelected ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14) : Color.clear,
+                            isSelected
+                                ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14)
+                                : (isHovered ? VaultTokens.Colors.subtleFill.opacity(0.7) : Color.clear),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
                         .overlay {
-                            if isSelected && contrast == .increased {
+                            if isFocused {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                            } else if isSelected && contrast == .increased {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
                             }
@@ -236,6 +246,11 @@ public struct SettingsScreen: View {
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .focused($focusedMacTab, equals: tab)
+                    .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                    .onHover { hovering in
+                        hoveredMacTab = hovering ? tab : (hoveredMacTab == tab ? nil : hoveredMacTab)
+                    }
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
@@ -281,9 +296,18 @@ public struct SettingsScreen: View {
                     }
                     .formStyle(.grouped)
                 case .sync:
-                    SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+                    SyncStatusScreen(
+                        viewModel: syncModel,
+                        accountID: account.id,
+                        showsNavigationTitle: false
+                    )
                 case .autoFill:
                     Form {
+                        if let error = settingsModel.errorMessage {
+                            Section {
+                                ErrorBannerView(message: error)
+                            }
+                        }
                         autoFillSection
                     }
                     .formStyle(.grouped)

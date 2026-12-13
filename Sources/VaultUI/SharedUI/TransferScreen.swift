@@ -12,6 +12,7 @@ public enum TransferWorkspaceMode: String, CaseIterable, Sendable, Equatable, Ha
 /// and explicit cleartext & exclusion disclosures before writing export files (§5.16, §7.10).
 public struct TransferScreen: View {
     @Environment(\.platformBridge) private var platformBridge
+    @Environment(\.scenePhase) private var scenePhase
 
     private let viewModel: TransferViewModel
     private let accountID: String
@@ -104,6 +105,18 @@ public struct TransferScreen: View {
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(navigationTitleText)
+        .onChange(of: selectedMode) { _, _ in
+            fileOperationError = nil
+            viewModel.errorMessage = nil
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                confirmExportPassword = ""
+                viewModel.importPassword = ""
+                viewModel.exportMasterPassword = ""
+                viewModel.exportEncryptionPassword = ""
+            }
+        }
         .onDisappear {
             // Release any imported plaintext ciphers or export bytes from UI memory once dismissed.
             confirmExportPassword = ""

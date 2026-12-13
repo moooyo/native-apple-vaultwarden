@@ -314,12 +314,11 @@ public struct AuditScreen: View {
                     .contentShape(Rectangle())
 
                     if let onSelectCipher {
-                        Button {
+                        AuditInteractiveRowButton {
                             onSelectCipher(finding.cipherID)
                         } label: {
                             rowContent
                         }
-                        .buttonStyle(.plain)
                         .accessibilityElement(children: .combine)
                     } else {
                         rowContent
@@ -353,7 +352,7 @@ public struct AuditScreen: View {
                             let entries = Array(zip(group.cipherIDs, group.cipherNames))
                             VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                                 ForEach(entries, id: \.0) { cipherID, cipherName in
-                                    Button {
+                                    AuditInteractiveRowButton {
                                         onSelectCipher(cipherID)
                                     } label: {
                                         HStack(spacing: VaultTokens.Spacing.sm) {
@@ -372,7 +371,6 @@ public struct AuditScreen: View {
                                         #endif
                                         .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         } else {
@@ -439,12 +437,11 @@ public struct AuditScreen: View {
                     .contentShape(Rectangle())
 
                     if let onSelectCipher {
-                        Button {
+                        AuditInteractiveRowButton {
                             onSelectCipher(finding.cipherID)
                         } label: {
                             rowContent
                         }
-                        .buttonStyle(.plain)
                         .accessibilityElement(children: .combine)
                     } else {
                         rowContent
@@ -453,5 +450,42 @@ public struct AuditScreen: View {
                 }
             }
         }
+    }
+}
+
+private struct AuditInteractiveRowButton<Label: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    #if os(macOS)
+    @State private var isHovering = false
+    @FocusState private var isFocused: Bool
+    #endif
+
+    var body: some View {
+        Button(action: action) {
+            label()
+                #if os(macOS)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(
+                    isHovering ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay {
+                    if isFocused {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                    }
+                }
+                #endif
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .focused($isFocused)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        #endif
     }
 }

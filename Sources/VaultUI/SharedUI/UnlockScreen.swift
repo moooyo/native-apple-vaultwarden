@@ -80,7 +80,11 @@ public struct UnlockScreen: View {
             return nil
         }
         if vmError == VaultCoreError.biometricFailed.localizedDescription {
+            #if os(macOS)
+            return VaultSharedStrings.localized("Touch ID Not Recognized", locale: locale)
+            #else
             return VaultSharedStrings.localized("Face ID Not Recognized", locale: locale)
+            #endif
         }
         return vmError
     }
@@ -171,9 +175,11 @@ public struct UnlockScreen: View {
         .onChange(of: controlActiveState) { _, newState in
             if newState == .key {
                 isMacStageFocused = !viewModel.showPasswordInput
-                localBiometricFailCount = 0
-                if !viewModel.didUnlock
-                    && !viewModel.showPasswordInput
+                if viewModel.showPasswordInput {
+                    Task { @MainActor in
+                        isPasswordFieldFocused = true
+                    }
+                } else if !viewModel.didUnlock
                     && viewModel.account.biometricEnabled
                     && viewModel.canRetryBiometrics
                     && !isBiometricScanning {
@@ -838,7 +844,9 @@ public struct UnlockScreen: View {
                 submitPassword()
             }
             .onKeyPress(.escape) {
-                if viewModel.password.isEmpty && viewModel.account.biometricEnabled {
+                if viewModel.password.isEmpty
+                    && viewModel.account.biometricEnabled
+                    && viewModel.canRetryBiometrics {
                     withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28)) {
                         viewModel.switchToBiometricInput()
                     }
@@ -849,6 +857,7 @@ public struct UnlockScreen: View {
                 }
                 return .ignored
             }
+            .privacySensitive()
 
             Button {
                 submitPassword()
@@ -1052,10 +1061,12 @@ public struct UnlockScreen: View {
                 case .biometricFailed:
                     localBiometricFailCount &+= 1
                     #if os(macOS)
-                    localBiometricError = VaultSharedStrings.localized(
+                    let message = VaultSharedStrings.localized(
                         "Try Again",
                         locale: locale
                     )
+                    localBiometricError = message
+                    viewModel.recordLocalBiometricFailure(message: message)
                     #else
                     let message = VaultSharedStrings.localized(
                         "Face ID Not Recognized",

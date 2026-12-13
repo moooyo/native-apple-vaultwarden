@@ -115,6 +115,22 @@ final class MacSSHApprovalPresenter {
         }
     }
 
+    /// Immediately cancels every active, dwelling, or queued SSH approval panel (e.g. on lock,
+    /// sign-out, or account switch) so stale approval UI cannot survive session rotation.
+    func cancelAll() {
+        let waiters = pendingWaiters
+        pendingWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume(returning: false)
+        }
+        if let activeResolution {
+            activeResolution(.denied)
+        } else {
+            tearDownActivePanel()
+        }
+        tearDownDwellingPanels()
+    }
+
     func present(_ request: XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO {
         let requestID = request.requestID
 
@@ -150,11 +166,13 @@ final class MacSSHApprovalPresenter {
                 let resolve: @MainActor (XPCSSHApprovalDecisionDTO) -> Void = { [weak self] decision in
                     guard !hasResumed else { return }
                     hasResumed = true
-                    if case .approved = decision {
-                        // Detach the panel so the approved checkmark dwells on screen while
-                        // SSH signing proceeds immediately without waiting for dismissal.
+                    if case .approved = decision, request.isVaultLocked {
+                        // Detach the panel so the approved checkmark dwells on screen after
+                        // locked-vault authentication succeeded, while SSH signing proceeds immediately.
                         self?.detachActivePanelForDwell()
                     } else {
+                        // For denied/canceled decisions and unlocked-vault Touch ID handoffs
+                        // (where Core still evaluates hardware Touch ID), tear down immediately.
                         self?.tearDownActivePanel()
                     }
                     continuation.resume(returning: decision)
@@ -437,6 +455,7 @@ private struct SSHApprovalPanelView: View {
     @State private var isClosing: Bool = false
     @State private var showPasswordField: Bool = false
     @State private var passwordDraft: String = ""
+    @State private var passwordRevision: Int = 0
     @State private var passwordError: String?
     @State private var passwordFailCount: Int = 0
     @State private var authTask: Task<Void, Never>?
@@ -490,14 +509,21 @@ private struct SSHApprovalPanelView: View {
                 }
                 .frame(height: 30)
 
-                // Single grouped opaque card (cornerRadius 22, all text 15pt per §7.14)
-                VStack(spacing: 0) {
-                    peerRow
-                    cardDivider
-                    keyRow
-                    cardDivider
-                    durationRow
+                // Single grouped opaque card (cornerRadius 22, all text 15pt per §7.14).
+                // Scrollable only when very long peer paths exceed available vertical space so
+                // the Touch ID / password / error slot below is never clipped.
+                ScrollView(.vertical) {
+                    VStack(spacing: 0) {
+                        peerRow
+                        cardDivider
+                        keyRow
+                        cardDivider
+                        durationRow
+                    }
                 }
+                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 280)
                 .background(
                     VaultTokens.Colors.cardBackground.opacity(contrast == .increased ? 1.0 : 0.88),
                     in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -891,6 +917,7 @@ private struct SSHApprovalPanelView: View {
                 .focused($isPasswordFocused)
                 .disabled(phase == .verifying || phase == .approved)
                 .onChange(of: passwordDraft) { _, newValue in
+                    passwordRevision &+= 1
                     if !newValue.isEmpty {
                         passwordError = nil
                     }
@@ -899,6 +926,9 @@ private struct SSHApprovalPanelView: View {
                     submitPasswordFallback()
                 }
                 .onKeyPress(.escape) {
+                    // When the vault is locked, Escape should cancel the panel via the Cancel
+                    // button's `.cancelAction` shortcut instead of hiding the password box.
+                    guard !request.isVaultLocked else { return .ignored }
                     if passwordDraft.isEmpty {
                         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
                             showPasswordField = false
@@ -974,8 +1004,13 @@ private struct SSHApprovalPanelView: View {
 
         // For unlocked vaults, OpenVaultCore.app (never UI) evaluates hardware Touch ID
         // immediately after this panel returns the user's chosen approval duration.
+        // Do not flash a premature "Approved" checkmark before Core finishes Touch ID.
         if !request.isVaultLocked {
-            completeApproval()
+            onApprovalCommitted()
+            passwordDraft = ""
+            let chosen = request.peer.isCodeSigned ? selectedDuration.dto : .once
+            phase = .verifying
+            onApprove(chosen)
             return
         }
 
@@ -1053,15 +1088,26 @@ private struct SSHApprovalPanelView: View {
                 guard !Task.isCancelled else { return }
                 phase = .waiting
                 passwordFailCount &+= 1
-                let errorText = localizedString("Incorrect master password")
+                let errorText: String
+                if let coreError = error as? VaultCoreError {
+                    switch coreError {
+                    case .invalidCredentials:
+                        errorText = localizedString("Incorrect master password")
+                    default:
+                        errorText = coreError.localizedDescription
+                    }
+                } else {
+                    errorText = error.localizedDescription
+                }
                 passwordError = errorText
                 VaultAccessibility.announce(errorText)
+                let failedRevision = passwordRevision
                 clearTask?.cancel()
                 clearTask = Task { @MainActor in
                     if !reduceMotion {
                         try? await Task.sleep(for: .milliseconds(500))
                     }
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, passwordRevision == failedRevision else { return }
                     let err = passwordError
                     passwordDraft = ""
                     passwordError = err

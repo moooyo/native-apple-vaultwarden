@@ -11,6 +11,9 @@ public struct RepromptPasswordSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let title: Text
     private let message: Text
@@ -93,7 +96,10 @@ public struct RepromptPasswordSheet: View {
                         } label: {
                             Image(systemName: showPassword ? "eye.slash" : "eye")
                                 .foregroundStyle(.secondary)
-                                #if !os(macOS)
+                                #if os(macOS)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                                #else
                                 .frame(
                                     minWidth: VaultTokens.Spacing.minTouchTarget,
                                     minHeight: VaultTokens.Spacing.minTouchTarget
@@ -103,6 +109,13 @@ public struct RepromptPasswordSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isVerifying)
+                        #if os(macOS)
+                        .help(
+                            showPassword
+                                ? Text("Hide password", bundle: .module)
+                                : Text("Show password", bundle: .module)
+                        )
+                        #endif
                         .accessibilityLabel(
                             showPassword
                                 ? Text("Hide password", bundle: .module)
@@ -142,7 +155,7 @@ public struct RepromptPasswordSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let isEnabled = !password.isEmpty && !isVerifying
                     #if os(macOS)
-                    let useDarkHCBlack = isEnabled && colorScheme == .dark && contrast == .increased
+                    let useDarkHCBlack = isEnabled && controlActiveState == .key && colorScheme == .dark && contrast == .increased
                     Button {
                         submit()
                     } label: {

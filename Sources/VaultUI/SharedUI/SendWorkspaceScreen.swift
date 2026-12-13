@@ -7,7 +7,9 @@ import VaultPrimitives
 /// and confirmed deletion.
 public struct SendWorkspaceScreen: View {
     @Environment(\.platformBridge) private var platformBridge
-    #if !os(macOS)
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #else
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
 
@@ -21,6 +23,7 @@ public struct SendWorkspaceScreen: View {
     @State private var activeSplitSendID: String?
     @State private var availableWidth: CGFloat = 0
     @State private var isPresentingCreateSheet = false
+    @State private var lastHandledCreateTrigger: Int = 0
     @State private var editingSend: PlaintextSend?
     @State private var pendingDeleteSend: PlaintextSend?
     @State private var copiedSendID: String?
@@ -166,8 +169,15 @@ public struct SendWorkspaceScreen: View {
                 activeSplitSendID = viewModel.filteredSends.first?.id
             }
         }
+        .onAppear {
+            if createTrigger > lastHandledCreateTrigger {
+                lastHandledCreateTrigger = createTrigger
+                isPresentingCreateSheet = true
+            }
+        }
         .onChange(of: createTrigger) { _, newValue in
-            if newValue > 0 {
+            if newValue > lastHandledCreateTrigger {
+                lastHandledCreateTrigger = newValue
                 isPresentingCreateSheet = true
             }
         }
@@ -376,6 +386,13 @@ public struct SendWorkspaceScreen: View {
                 }
             }
         }
+        .onChange(of: viewModel.filteredSends.map(\.id), initial: true) { _, ids in
+            guard usesSplitLayout else { return }
+            if let current = activeSplitSendID, ids.contains(current) {
+                return
+            }
+            activeSplitSendID = ids.first
+        }
         #else
         Group {
             if usesSplitLayout {
@@ -544,15 +561,10 @@ public struct SendWorkspaceScreen: View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let hasPills = send.hasPassword || send.disabled || isExpired
         #if os(macOS)
-        let titleColor: Color = .primary
-        let subtitleColor: Color = .secondary
-        let badgeAccent: Color = isUnavailable ? .secondary : send.type.accentColor
-        let passwordPillTint: Color = .blue
-        let disabledPillTint: Color = .secondary
-        let expiredPillTint: Color = VaultTokens.Colors.fair
-        let linkIconColor: Color = Color.accentColor
+        let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id && controlActiveState == .key
         #else
         let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id
+        #endif
         let onAccent = VaultTokens.Colors.onAccentForeground(
             colorScheme: colorScheme,
             contrast: contrast
@@ -564,7 +576,6 @@ public struct SendWorkspaceScreen: View {
         let disabledPillTint: Color = isSelectedAccentRow ? onAccent : .secondary
         let expiredPillTint: Color = isSelectedAccentRow ? onAccent : VaultTokens.Colors.fair
         let linkIconColor: Color = isSelectedAccentRow ? onAccent : Color.accentColor
-        #endif
 
         let useVerticalSubtitle = isAccessibility || usesSplitLayout
         let subtitleLayout = useVerticalSubtitle

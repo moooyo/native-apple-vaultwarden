@@ -24,6 +24,7 @@ final class MacSessionTimeoutMonitor {
     private var distributedObserver: (any NSObjectProtocol)?
     private var watchdogTask: Task<Void, Never>?
     private var lastActivityRecordedAt: ContinuousClock.Instant?
+    private var sleepStartedAt: ContinuousClock.Instant?
     private var isRunning: Bool = false
     private var isExecutingTimeoutAction: Bool = false
 
@@ -67,7 +68,7 @@ final class MacSessionTimeoutMonitor {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.handleSystemEvent(.sleep)
+                    self?.handleWillSleep()
                 }
             },
             workspaceCenter.addObserver(
@@ -76,7 +77,7 @@ final class MacSessionTimeoutMonitor {
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.evaluateTimeoutNow()
+                    self?.handleDidWake()
                 }
             },
             workspaceCenter.addObserver(
@@ -153,11 +154,13 @@ final class MacSessionTimeoutMonitor {
 
         watchdogTask?.cancel()
         watchdogTask = nil
+        sleepStartedAt = nil
     }
 
     /// Records a fresh monotonic deadline whenever an account transitions into `.unlocked`.
     func noteUnlocked(accountID: String) {
         let now = clock.now
+        sleepStartedAt = nil
         lastActivityRecordedAt = now
         settingsModel.recordActivity(for: accountID, at: now)
     }
@@ -183,13 +186,30 @@ final class MacSessionTimeoutMonitor {
         settingsModel.recordActivity(for: account.id, at: now)
     }
 
-    private func handleSystemEvent(_ event: AutoLockSystemEvent) {
-        guard case .unlocked(let account) = sessionModel.phase else { return }
-        guard settingsModel.shouldLock(for: event) else { return }
-        triggerTimeoutAction(for: account.id)
+    private func handleWillSleep() {
+        sleepStartedAt = clock.now
+        handleSystemEvent(.sleep)
     }
 
-    private func evaluateTimeoutNow() {
+    private func handleDidWake() {
+        let sleptSeconds: TimeInterval
+        if let sleepStartedAt {
+            let elapsed = sleepStartedAt.duration(to: clock.now)
+            sleptSeconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        } else {
+            sleptSeconds = 0
+        }
+        sleepStartedAt = nil
+        evaluateTimeoutNow(additionalIdleSeconds: max(0, sleptSeconds))
+    }
+
+    private func handleSystemEvent(_ event: AutoLockSystemEvent) {
+        guard case .unlocked(let account) = sessionModel.phase else { return }
+        guard let action = settingsModel.effectiveTimeoutAction(for: event) else { return }
+        triggerTimeoutAction(for: account.id, action: action)
+    }
+
+    private func evaluateTimeoutNow(additionalIdleSeconds: TimeInterval = 0) {
         guard case .unlocked(let account) = sessionModel.phase else { return }
 
         switch settingsModel.autoLockPolicy {
@@ -200,7 +220,7 @@ final class MacSessionTimeoutMonitor {
                 return
             }
             if settingsModel.isSessionExpired(for: account.id, at: now) {
-                triggerTimeoutAction(for: account.id)
+                triggerTimeoutAction(for: account.id, action: settingsModel.timeoutAction)
             }
 
         case .onSystemIdle(let minutes):
@@ -209,8 +229,8 @@ final class MacSessionTimeoutMonitor {
                 .combinedSessionState,
                 eventType: CGEventType(rawValue: ~0)!
             )
-            if idleSeconds >= thresholdSeconds {
-                triggerTimeoutAction(for: account.id)
+            if max(idleSeconds, additionalIdleSeconds) >= thresholdSeconds {
+                triggerTimeoutAction(for: account.id, action: settingsModel.timeoutAction)
             }
 
         case .immediately, .onSleep, .onScreenLock, .onRestart, .never:
@@ -218,14 +238,13 @@ final class MacSessionTimeoutMonitor {
         }
     }
 
-    private func triggerTimeoutAction(for accountID: String) {
+    private func triggerTimeoutAction(for accountID: String, action: TimeoutAction) {
         guard !isExecutingTimeoutAction else { return }
         isExecutingTimeoutAction = true
 
         settingsModel.clearTimeout(for: accountID)
         onBeforeTimeoutAction?()
 
-        let action = settingsModel.timeoutAction
         Task { @MainActor [weak self] in
             defer { self?.isExecutingTimeoutAction = false }
             guard let self else { return }

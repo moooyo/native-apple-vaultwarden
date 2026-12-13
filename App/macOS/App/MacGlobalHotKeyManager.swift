@@ -12,6 +12,8 @@ final class MacGlobalHotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var onLockVault: (@MainActor () -> Void)?
 
+    var isRegistered: Bool { hotKeyRef != nil }
+
     isolated deinit {
         unregister()
     }
@@ -70,7 +72,7 @@ final class MacGlobalHotKeyManager {
     }
 
     private static let hotKeyCallback: EventHandlerUPP = { _, event, userData in
-        guard let event, let userData else { return noErr }
+        guard let event, let userData else { return OSStatus(eventNotHandledErr) }
         var hotKeyID = EventHotKeyID()
         let status = GetEventParameter(
             event,
@@ -81,7 +83,11 @@ final class MacGlobalHotKeyManager {
             nil,
             &hotKeyID
         )
-        guard status == noErr else { return noErr }
+        guard status == noErr,
+              hotKeyID.signature == MacGlobalHotKeyManager.hotKeySignature,
+              hotKeyID.id == MacGlobalHotKeyManager.lockHotKeyID else {
+            return OSStatus(eventNotHandledErr)
+        }
         let signature = hotKeyID.signature
         let id = hotKeyID.id
         let manager = Unmanaged<MacGlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()

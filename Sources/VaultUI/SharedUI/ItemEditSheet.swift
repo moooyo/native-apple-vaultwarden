@@ -11,6 +11,9 @@ public struct ItemEditSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -32,9 +35,46 @@ public struct ItemEditSheet: View {
     @State private var saveSuccessHapticTrigger = 0
     @State private var saveErrorHapticTrigger = 0
     @FocusState private var isNameFieldFocused: Bool
+    @FocusState private var isLoginPasswordFocused: Bool
+    @FocusState private var isCardCodeFocused: Bool
 
     private var currentFormSignature: String {
-        "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(viewModel.loginURIs.map(\.uri).joined(separator: ","))|\(viewModel.cardNumber)|\(viewModel.cardCode)|\(viewModel.identityFirstName)|\(viewModel.identityLastName)|\(viewModel.sshPrivateKey)|\(viewModel.fields.map { "\($0.name):\($0.value)" }.joined(separator: ","))"
+        let uris = viewModel.loginURIs.map { "\($0.uri)#\($0.match?.rawValue ?? -1)" }.joined(separator: ",")
+        let fields = viewModel.fields.map { "\($0.type.rawValue):\($0.name):\($0.value)" }.joined(separator: ",")
+        let card = [
+            viewModel.cardholderName,
+            viewModel.cardBrand,
+            viewModel.cardNumber,
+            viewModel.cardExpMonth,
+            viewModel.cardExpYear,
+            viewModel.cardCode,
+        ].joined(separator: "|")
+        let identity = [
+            viewModel.identityTitle,
+            viewModel.identityFirstName,
+            viewModel.identityMiddleName,
+            viewModel.identityLastName,
+            viewModel.identityUsername,
+            viewModel.identityCompany,
+            viewModel.identitySSN,
+            viewModel.identityPassportNumber,
+            viewModel.identityLicenseNumber,
+            viewModel.identityEmail,
+            viewModel.identityPhone,
+            viewModel.identityAddress1,
+            viewModel.identityAddress2,
+            viewModel.identityAddress3,
+            viewModel.identityCity,
+            viewModel.identityState,
+            viewModel.identityPostalCode,
+            viewModel.identityCountry,
+        ].joined(separator: "|")
+        let ssh = [
+            viewModel.sshPrivateKey,
+            viewModel.sshPublicKey,
+            viewModel.sshKeyFingerprint,
+        ].joined(separator: "|")
+        return "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(uris)|\(card)|\(identity)|\(ssh)|\(fields)"
     }
 
     private var hasUnsavedChanges: Bool {
@@ -137,7 +177,7 @@ public struct ItemEditSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let isSaveEnabled = viewModel.isValid && !viewModel.isSaving
                     #if os(macOS)
-                    let useDarkHCBlack = isSaveEnabled && colorScheme == .dark && contrast == .increased
+                    let useDarkHCBlack = isSaveEnabled && controlActiveState == .key && colorScheme == .dark && contrast == .increased
                     Button {
                         hasAttemptedSave = true
                         saveItem()
@@ -441,6 +481,7 @@ public struct ItemEditSheet: View {
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 #endif
+                .focused($isLoginPasswordFocused)
                 .onSubmit {
                     if viewModel.isValid {
                         saveItem()
@@ -449,16 +490,32 @@ public struct ItemEditSheet: View {
 
                 if viewModel.canViewPassword {
                     Button {
+                        let wasFocused = isLoginPasswordFocused
                         showLoginPassword.toggle()
+                        if wasFocused {
+                            Task { @MainActor in
+                                isLoginPasswordFocused = true
+                            }
+                        }
                     } label: {
                         Image(systemName: showLoginPassword ? "eye.slash" : "eye")
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(.secondary)
-                            #if !os(macOS)
+                            #if os(macOS)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                            #else
                             .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                             #endif
                     }
                     .buttonStyle(.plain)
+                    #if os(macOS)
+                    .help(
+                        showLoginPassword
+                            ? Text("Hide password", bundle: .module)
+                            : Text("Show password", bundle: .module)
+                    )
+                    #endif
                     .accessibilityLabel(
                         showLoginPassword
                             ? Text("Hide password", bundle: .module)
@@ -474,11 +531,17 @@ public struct ItemEditSheet: View {
                         Image(systemName: "wand.and.stars")
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(Color.accentColor)
-                            #if !os(macOS)
+                            #if os(macOS)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                            #else
                             .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                             #endif
                     }
                     .buttonStyle(.plain)
+                    #if os(macOS)
+                    .help(Text("Generate password", bundle: .module))
+                    #endif
                     .accessibilityLabel(Text("Generate password", bundle: .module))
                 }
             }
@@ -559,7 +622,10 @@ public struct ItemEditSheet: View {
                         } label: {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.red)
-                                #if !os(macOS)
+                                #if os(macOS)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                                #else
                                 .frame(
                                     minWidth: VaultTokens.Spacing.minTouchTarget,
                                     minHeight: VaultTokens.Spacing.minTouchTarget
@@ -568,6 +634,9 @@ public struct ItemEditSheet: View {
                                 #endif
                         }
                         .buttonStyle(.plain)
+                        #if os(macOS)
+                        .help(Text("Remove website", bundle: .module))
+                        #endif
                         .accessibilityLabel(Text("Remove website", bundle: .module))
                     }
 
@@ -681,19 +750,36 @@ public struct ItemEditSheet: View {
                 .textInputAutocapitalization(.never)
                 #endif
                 .disabled(!viewModel.canViewPassword)
+                .focused($isCardCodeFocused)
 
                 if viewModel.canViewPassword {
                     Button {
+                        let wasFocused = isCardCodeFocused
                         showCardCode.toggle()
+                        if wasFocused {
+                            Task { @MainActor in
+                                isCardCodeFocused = true
+                            }
+                        }
                     } label: {
                         Image(systemName: showCardCode ? "eye.slash" : "eye")
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(.secondary)
-                            #if !os(macOS)
+                            #if os(macOS)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                            #else
                             .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
                             #endif
                     }
                     .buttonStyle(.plain)
+                    #if os(macOS)
+                    .help(
+                        showCardCode
+                            ? Text("Hide secret", bundle: .module)
+                            : Text("Reveal secret", bundle: .module)
+                    )
+                    #endif
                     .accessibilityLabel(
                         showCardCode
                             ? Text("Hide secret", bundle: .module)

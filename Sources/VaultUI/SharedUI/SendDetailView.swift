@@ -326,6 +326,10 @@ struct SendDetailContent: View {
             .frame(maxWidth: .infinity)
             .padding(VaultTokens.Spacing.lg)
         }
+        .onChange(of: send.id) { _, _ in
+            copiedLink = false
+            copiedText = false
+        }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
     }
 
