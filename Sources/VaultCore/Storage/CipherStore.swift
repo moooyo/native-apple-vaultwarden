@@ -59,6 +59,7 @@ extension VaultDatabase {
             enc_cipher_key = excluded.enc_cipher_key;
         """
         let stmt = try prepareWrite(sql)
+        var dirtyByAccount: [String: ProjectionTargetSet] = [:]
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -79,6 +80,16 @@ extension VaultDatabase {
             try stmt.bind(row.encCipherKey, at: 17)
             try stmt.stepDone()
             try stmt.reset()
+
+            var targets = dirtyByAccount[row.accountID] ?? [.autofillSnapshot, .osCredentialStore]
+            if row.type == CipherType.sshKey.rawValue {
+                targets.insert(.sshIdentities)
+            }
+            dirtyByAccount[row.accountID] = targets
+        }
+
+        for (accountID, targets) in dirtyByAccount {
+            try bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: targets)
         }
     }
 
@@ -149,6 +160,10 @@ extension VaultDatabase {
             if try changes() == 0 {
                 throw VaultStorageError.notFound
             }
+            try bumpVaultRevisionInCurrentTransaction(
+                accountID: accountID,
+                dirtyTargets: .allCipherProjections
+            )
         }
     }
 
@@ -188,6 +203,10 @@ extension VaultDatabase {
         if try changes() == 0 {
             throw VaultStorageError.notFound
         }
+        try bumpVaultRevisionInCurrentTransaction(
+            accountID: accountID,
+            dirtyTargets: .allCipherProjections
+        )
     }
 
     /// Updates `folder_id` and `favorite` classification fields on a cipher.
@@ -226,6 +245,10 @@ extension VaultDatabase {
         if try changes() == 0 {
             throw VaultStorageError.notFound
         }
+        try bumpVaultRevisionInCurrentTransaction(
+            accountID: accountID,
+            dirtyTargets: [.autofillSnapshot]
+        )
     }
 
     func collectCipherRows(from stmt: SQLiteStatement) throws -> [CipherRow] {

@@ -735,7 +735,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        await publishAutoFillRecentsBestEffort(accountID: accountID)
+        await reconcileProjections(accountID: accountID, targets: [.autofillRecents])
     }
 
     // MARK: - Internal Helpers
@@ -969,60 +969,109 @@ extension VaultContainer {
         changedCipherIDs: [String]
     ) async {
         await patchSummaryCache(accountID: accountID, changedCipherIDs: changedCipherIDs)
+        var skipOSStoreInReconcile = false
         if let engine = try? await syncEngine(for: accountID) {
             await engine.publishIncrementalDiff(
                 accountID: accountID,
                 changedCipherIDs: changedCipherIDs
             )
+            // Incremental OS identity diff already ran; mark cursor caught up if revision advanced.
+            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
+               rev > 0 {
+                try? await database.advanceProjectionCursor(
+                    accountID: accountID,
+                    target: .osCredentialStore,
+                    appliedRevision: rev,
+                    at: now()
+                )
+                skipOSStoreInReconcile = true
+            }
         }
-        await publishAutoFillSnapshotBestEffort(accountID: accountID)
-        if sshAgentEnabled {
-            await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
-        }
+        let targets: Set<ProjectionTarget> = skipOSStoreInReconcile
+            ? [.autofillSnapshot, .autofillRecents, .sshIdentities]
+            : Set(ProjectionTarget.allCases)
+        await reconcileProjections(accountID: accountID, targets: targets)
         emit(.vaultChanged(accountID: accountID))
     }
 
-    /// Lightweight hot-path recents publisher writing ONLY `<AppGroup>/snapshots/<accountTag>/recents.ovrec`
-    /// so `recordUse` updates AutoFill recency immediately without rewriting full `.ovsnap` pages.
-    func publishAutoFillRecentsBestEffort(accountID: String) async {
-        guard let snapshotStore,
-              await keyring.isUnlocked(accountID: accountID) else {
-            return
-        }
-        guard let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
-            return
+    /// Reconciles all out-of-date external projections for `accountID` through the single-flight,
+    /// revision-driven `ProjectionCoordinator`.
+    func reconcileProjections(
+        accountID: String,
+        targets: Set<ProjectionTarget>? = nil,
+        forceTargets: Set<ProjectionTarget> = []
+    ) async {
+        let handlers = ProjectionCoordinator.Handlers(
+            publishAutoFillSnapshot: { [weak self] acctID in
+                guard let self else { return false }
+                return await self.performAutoFillSnapshotPublish(accountID: acctID)
+            },
+            publishAutoFillRecents: { [weak self] acctID in
+                guard let self else { return false }
+                return await self.performAutoFillRecentsPublish(accountID: acctID)
+            },
+            publishSSHIdentities: { [weak self] acctID in
+                guard let self else { return false }
+                return await self.performSSHIdentitiesProjectionPublish(accountID: acctID)
+            },
+            publishOSCredentialStore: { [weak self] acctID in
+                guard let self else { return false }
+                return await self.performOSCredentialStoreProjectionPublish(accountID: acctID)
+            }
+        )
+        await projectionCoordinator.reconcile(
+            accountID: accountID,
+            targets: targets,
+            forceTargets: forceTargets,
+            handlers: handlers
+        )
+    }
+
+    private func performAutoFillRecentsPublish(accountID: String) async -> Bool {
+        guard let snapshotStore else { return true }
+        guard await keyring.isUnlocked(accountID: accountID),
+              let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
+            return false
         }
         defer { snapshotKey.erase() }
 
         let recentIDs = (try? await database.recentItemIDs(accountID: accountID, limit: 100)) ?? []
-        try? await snapshotStore.publishRecents(
-            accountID: accountID,
-            recentCipherIDs: recentIDs,
-            snapshotKey: snapshotKey
-        )
-    }
-
-    /// Single-flight coalesced full `.ovsnap` publisher per `(container, accountID)`.
-    /// Overlapping publish requests fold into at most one trailing rerun so burst mutations never
-    /// race or write redundant multi-page snapshots.
-    func publishAutoFillSnapshotBestEffort(accountID: String) async {
-        guard snapshotStore != nil else { return }
-        let key = SnapshotPublishCoordinator.Key(
-            containerID: ObjectIdentifier(self),
-            accountID: accountID
-        )
-        await SnapshotPublishCoordinator.shared.coalesce(key: key) { [weak self] in
-            await self?.performAutoFillSnapshotPublish(accountID: accountID)
+        do {
+            try await snapshotStore.publishRecents(
+                accountID: accountID,
+                recentCipherIDs: recentIDs,
+                snapshotKey: snapshotKey
+            )
+            return true
+        } catch SecurityBridgeError.notFound {
+            // No `.ovsnap` exists yet — publish a full snapshot instead so recents is captured.
+            return await performAutoFillSnapshotPublish(accountID: accountID)
+        } catch {
+            return false
         }
     }
 
-    private func performAutoFillSnapshotPublish(accountID: String) async {
-        guard let snapshotStore,
-              await keyring.isUnlocked(accountID: accountID) else {
-            return
+    private func performSSHIdentitiesProjectionPublish(accountID: String) async -> Bool {
+        guard sshAgentEnabled else { return true }
+        guard await keyring.isUnlocked(accountID: accountID) else { return false }
+        await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+        return true
+    }
+
+    private func performOSCredentialStoreProjectionPublish(accountID: String) async -> Bool {
+        guard await keyring.isUnlocked(accountID: accountID) else { return false }
+        guard let engine = try? await syncEngine(for: accountID) else { return false }
+        await engine.publishIncrementalDiff(accountID: accountID, changedCipherIDs: [])
+        return true
+    }
+
+    private func performAutoFillSnapshotPublish(accountID: String) async -> Bool {
+        guard let snapshotStore else { return true }
+        guard await keyring.isUnlocked(accountID: accountID) else {
+            return false
         }
         guard let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
-            return
+            return false
         }
         defer { snapshotKey.erase() }
 
@@ -1030,7 +1079,7 @@ extension VaultContainer {
               let orgRows = try? await database.organizations(accountID: accountID),
               let activeRows = try? await database.ciphers(accountID: accountID, scope: .active),
               let blindRows = try? await database.allActiveBlindIndexes(accountID: accountID) else {
-            return
+            return false
         }
 
         let recentIDs = (try? await database.recentItemIDs(accountID: accountID, limit: 100)) ?? []
@@ -1073,53 +1122,11 @@ extension VaultContainer {
             blindEntries: snapshotBlinds,
             publishedAt: now()
         )
-        _ = try? await snapshotStore.publish(input, snapshotKey: snapshotKey)
-    }
-}
-
-/// Per-container, per-account single-flight coalescer for full `.ovsnap` snapshot publishes.
-private actor SnapshotPublishCoordinator {
-    struct Key: Hashable, Sendable {
-        let containerID: ObjectIdentifier
-        let accountID: String
-    }
-
-    private struct Slot {
-        var inFlight: Bool = false
-        var needsRerun: Bool = false
-        var waiters: [CheckedContinuation<Void, Never>] = []
-    }
-
-    static let shared = SnapshotPublishCoordinator()
-    private var slots: [Key: Slot] = [:]
-
-    func coalesce(
-        key: Key,
-        publish: @Sendable () async -> Void
-    ) async {
-        if slots[key]?.inFlight == true {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                slots[key]?.needsRerun = true
-                slots[key]?.waiters.append(continuation)
-            }
-            return
-        }
-
-        slots[key] = Slot(inFlight: true, needsRerun: false, waiters: [])
-        while true {
-            await publish()
-            guard var current = slots[key] else { return }
-            if current.needsRerun {
-                current.needsRerun = false
-                slots[key] = current
-                continue
-            }
-            let waiters = current.waiters
-            slots.removeValue(forKey: key)
-            for waiter in waiters {
-                waiter.resume()
-            }
-            return
+        do {
+            _ = try await snapshotStore.publish(input, snapshotKey: snapshotKey)
+            return true
+        } catch {
+            return false
         }
     }
 }

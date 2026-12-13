@@ -28,6 +28,7 @@ extension VaultDatabase {
             try insert.bind(context, at: 3)
             try insert.bind(usedAt, at: 4)
             try insert.stepDone()
+            let updatedRecent = try changes() > 0
 
             let trim = try prepareWrite("""
             DELETE FROM recent_use
@@ -41,6 +42,14 @@ extension VaultDatabase {
             """)
             try trim.bind(accountID, at: 1)
             try trim.stepDone()
+
+            if updatedRecent {
+                try bumpVaultRevisionInCurrentTransaction(
+                    accountID: accountID,
+                    dirtyTargets: [.autofillRecents],
+                    at: usedAt
+                )
+            }
         }
     }
 

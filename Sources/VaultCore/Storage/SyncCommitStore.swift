@@ -215,6 +215,20 @@ extension VaultDatabase {
             if let syncState = batch.syncState {
                 try setSyncStateInCurrentTransaction(syncState)
             }
+
+            let touchedProjectionData = !batch.upsertCiphers.isEmpty
+                || !batch.deleteCipherIDs.isEmpty
+                || !batch.unconfirmedCreateReconciliations.isEmpty
+                || !batch.visibilityUpdates.isEmpty
+                || !batch.classificationUpdates.isEmpty
+                || !batch.blindIndexesByCipherID.isEmpty
+                || batch.organizations != nil
+            if touchedProjectionData {
+                try bumpVaultRevisionInCurrentTransaction(
+                    accountID: batch.accountID,
+                    dirtyTargets: .allCipherProjections
+                )
+            }
         }
     }
 
