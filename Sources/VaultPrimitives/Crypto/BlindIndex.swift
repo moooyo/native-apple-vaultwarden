@@ -482,7 +482,7 @@ public enum BlindIndex {
             }
             var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             guard inet_ntop(AF_INET, &addr4, &buffer, socklen_t(buffer.count)) != nil else { return nil }
-            return String(cString: buffer)
+            return decodeNullTerminatedUTF8(buffer)
         }) {
             return ipv4
         }
@@ -503,12 +503,18 @@ public enum BlindIndex {
                guard inet_pton(AF_INET6, cString, &addr6) == 1 else { return nil }
                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                guard inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(buffer.count)) != nil else { return nil }
-               return String(cString: buffer).lowercased()
+               return decodeNullTerminatedUTF8(buffer).lowercased()
            }) {
             return ipv6 + zoneSuffix
         }
 
         return nil
+    }
+
+    private static func decodeNullTerminatedUTF8(_ buffer: [CChar]) -> String {
+        let length = buffer.firstIndex(of: 0) ?? buffer.count
+        let bytes = buffer[..<length].map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     static func isIPAddress(_ host: String) -> Bool {
