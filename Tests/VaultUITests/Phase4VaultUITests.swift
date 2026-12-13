@@ -483,9 +483,9 @@ struct Phase4VaultUITests {
         #expect(vm.history.first?.value == password)
 
         vm.mode = .passphrase
-        vm.passphraseOptions = PassphraseOptions(wordCount: 5, separator: "-", capitalize: true, includeNumber: true)
+        vm.passphraseOptions = PassphraseOptions(wordCount: 5, separator: ".", capitalize: true, includeNumber: true)
         let passphrase = vm.generate()
-        #expect(passphrase.split(separator: "-").count == 5)
+        #expect(passphrase.split(separator: ".").count == 5)
         #expect(vm.entropyBits > 50)
 
         vm.mode = .username
