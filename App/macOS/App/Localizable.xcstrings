@@ -3283,6 +3283,236 @@
           }
         }
       }
+    },
+    "Unarchived \"%@\"": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消归档“%@”"
+          }
+        }
+      }
+    },
+    "Archived %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档于 %@"
+          }
+        }
+      }
+    },
+    "Archived %@ · %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档于 %@ · %@"
+          }
+        }
+      }
+    },
+    "Password Health": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码健康"
+          }
+        }
+      }
+    },
+    "Sync Status": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步状态"
+          }
+        }
+      }
+    },
+    "Edit…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑…"
+          }
+        }
+      }
+    },
+    "Display": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示"
+          }
+        }
+      }
+    },
+    "Apple Platform": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 平台"
+          }
+        }
+      }
+    },
+    "Unsigned Process": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未签名进程"
+          }
+        }
+      }
+    },
+    "Team %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "团队 %@"
+          }
+        }
+      }
+    },
+    "PID %lld": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PID %lld"
+          }
+        }
+      }
+    },
+    "Retry": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
+          }
+        }
+      }
+    },
+    "Open Login Items Settings": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开登录项设置"
+          }
+        }
+      }
+    },
+    "Import file exceeds the 32 MiB size limit.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入文件超过 32 MiB 大小限制。"
+          }
+        }
+      }
+    },
+    "Move OpenVault to Applications": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 OpenVault 移至“应用程序”"
+          }
+        }
+      }
+    },
+    "Background Service Approval Required": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要批准后台服务"
+          }
+        }
+      }
+    },
+    "Background Service Unavailable": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台服务不可用"
+          }
+        }
+      }
+    },
+    "OpenVault is running from a temporary App Translocation path. Move OpenVault.app into /Applications and relaunch so macOS can register the background core service.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault 正在临时路径（App Translocation）下运行。请将 OpenVault.app 移至“/Applications”并重新打开，以便 macOS 注册后台核心服务。"
+          }
+        }
+      }
+    },
+    "OpenVault is running from a read-only disk image or volume. Copy OpenVault.app into /Applications and relaunch.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault 正在只读磁盘映像或卷宗中运行。请将 OpenVault.app 拷贝至“/Applications”并重新打开。"
+          }
+        }
+      }
+    },
+    "OpenVault Core is disabled in Login Items. Enable OpenVault in System Settings -> General -> Login Items & Extensions, then return to OpenVault.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault Core 在登录项中已被停用。请在“系统设置 → 通用 → 登录项与扩展”中启用 OpenVault，然后返回应用。"
+          }
+        }
+      }
+    },
+    "OpenVault Core requires approval in System Settings -> General -> Login Items & Extensions.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault Core 需要在“系统设置 → 通用 → 登录项与扩展”中批准后才能运行。"
+          }
+        }
+      }
+    },
+    "OpenVault Core background service did not become enabled after registration.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault Core 后台服务在注册后未能成功启用。"
+          }
+        }
+      }
+    },
+    "OpenVault Core background service reported an unknown registration state.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenVault Core 后台服务返回了未知的注册状态。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

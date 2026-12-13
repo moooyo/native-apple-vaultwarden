@@ -8,6 +8,9 @@ struct SendEditorSheet: View {
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     let viewModel: SendWorkspaceViewModel
     let accountID: String
@@ -38,10 +41,17 @@ struct SendEditorSheet: View {
 
     private var hasUnsavedChanges: Bool {
         if let existing {
+            let expirationChanged = hasExpirationDate != (existing.expirationDate != nil)
+                || (hasExpirationDate && existing.expirationDate != expirationDate)
+            let maxAccessChanged = hasMaxAccessCount != (existing.maxAccessCount != nil)
+                || (hasMaxAccessCount && existing.maxAccessCount != maxAccessCount)
             return name != existing.name
                 || textContent != (existing.text ?? "")
                 || textHidden != existing.textHidden
                 || notes != (existing.notes ?? "")
+                || deletionDate != existing.deletionDate
+                || expirationChanged
+                || maxAccessChanged
                 || !password.isEmpty
                 || disabled != existing.disabled
                 || hideEmail != existing.hideEmail
@@ -49,6 +59,8 @@ struct SendEditorSheet: View {
         return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !textContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || selectedFileURL != nil
+            || hasExpirationDate
+            || hasMaxAccessCount
             || !password.isEmpty
             || !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -89,6 +101,9 @@ struct SendEditorSheet: View {
     private var canSave: Bool {
         guard !viewModel.isSubmitting else { return false }
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if hasMaxAccessCount {
+            guard let parsed = Int(maxAccessCountText), parsed > 0 else { return false }
+        }
         if existing == nil && sendType == .file && selectedFileURL == nil {
             return false
         }
@@ -317,7 +332,7 @@ struct SendEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     #if os(macOS)
-                    let useDarkHCBlack = canSave && colorScheme == .dark && contrast == .increased
+                    let useDarkHCBlack = canSave && controlActiveState == .key && colorScheme == .dark && contrast == .increased
                     Button {
                         submit()
                     } label: {
@@ -374,6 +389,7 @@ struct SendEditorSheet: View {
                 }
             }
             .onAppear {
+                viewModel.errorMessage = nil
                 if existing == nil {
                     Task { @MainActor in
                         isNameFieldFocused = true
@@ -463,15 +479,6 @@ struct SendEditorSheet: View {
         )
 
         Task {
-            defer {
-                if let stagedFileURL {
-                    platformBridge.cleanupStagedSendFile(at: stagedFileURL)
-                    cleanupStagedSendFileFallback(stagedFileURL)
-                    if selectedFileURL == stagedFileURL {
-                        selectedFileURL = nil
-                    }
-                }
-            }
             do {
                 if let existing {
                     _ = try await viewModel.updateSend(
@@ -487,6 +494,15 @@ struct SendEditorSheet: View {
                     )
                     if let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
                         platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
+                    }
+                }
+                // Only clean up the staged file after upload succeeds so failed uploads can be retried.
+                // Cancellation cleanup still runs in `.onDisappear`.
+                if let stagedFileURL {
+                    platformBridge.cleanupStagedSendFile(at: stagedFileURL)
+                    cleanupStagedSendFileFallback(stagedFileURL)
+                    if selectedFileURL == stagedFileURL {
+                        selectedFileURL = nil
                     }
                 }
                 onDismiss()

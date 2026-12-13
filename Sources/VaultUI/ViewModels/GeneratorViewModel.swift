@@ -132,6 +132,12 @@ public final class GeneratorViewModel {
         }
     }
 
+    /// Generates a password using the current `passwordOptions` without mutating `mode` or
+    /// overwriting the currently displayed `generatedValue` (for quick-generate commands).
+    public func generatePasswordWithoutMutatingMode() -> String {
+        (try? PasswordGenerator.generate(options: passwordOptions, random: random)) ?? ""
+    }
+
     /// Generates a new value for the active `mode` and updates live `entropyBits` and `strengthLevel`.
     @discardableResult
     public func generate() -> String {

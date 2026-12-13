@@ -80,31 +80,36 @@ struct OpenVaultMacApp: App {
 // MARK: - Optional Locale Modifier
 
 private struct OptionalLocaleModifier: ViewModifier {
+    @Environment(\.locale) private var systemLocale
     let locale: Locale?
 
     func body(content: Content) -> some View {
-        if let locale {
-            content.environment(\.locale, locale)
-        } else {
-            content
-        }
+        content.environment(\.locale, locale ?? systemLocale)
     }
 }
 
 // MARK: - Complete Menu Commands (§7.13)
 
 private struct OpenVaultCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
     let appState: MacAppState
+
+    private func revealMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "main")
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Item") {
+                revealMainWindow()
                 appState.beginCreatingNewItem()
             }
             .keyboardShortcut("n", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("New Folder") {
+                revealMainWindow()
                 appState.newFolderName = ""
                 appState.isPresentingNewFolderAlert = true
             }
@@ -112,6 +117,7 @@ private struct OpenVaultCommands: Commands {
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("New Send") {
+                revealMainWindow()
                 appState.sidebarSelection = .send
                 appState.createSendTrigger &+= 1
             }
@@ -120,11 +126,13 @@ private struct OpenVaultCommands: Commands {
             Divider()
 
             Button("Import…") {
+                revealMainWindow()
                 appState.transferSheetMode = .importVault
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("Export…") {
+                revealMainWindow()
                 appState.transferSheetMode = .exportVault
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
@@ -138,23 +146,20 @@ private struct OpenVaultCommands: Commands {
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("Search Vault") {
+                revealMainWindow()
                 appState.focusSearch()
             }
             .keyboardShortcut("k", modifiers: .command)
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
-            Button("Find") {
-                appState.focusSearch()
-            }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
-
             Button("Vault Audit") {
+                revealMainWindow()
                 appState.sidebarSelection = .audit
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("Sync Status") {
+                revealMainWindow()
                 appState.sidebarSelection = .sync
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
@@ -164,12 +169,16 @@ private struct OpenVaultCommands: Commands {
             let selected = appState.selectedSummary
             let isTrashSelection = appState.sidebarSelection == .trash || selected?.isTrashed == true
             let hasActiveSelection = appState.sessionModel.phase.isUnlocked && selected != nil && !isTrashSelection
+            let isSelectedReadOnly = selected != nil
+                && appState.itemDetailModel.cipher?.id == selected?.id
+                && appState.itemDetailModel.cipher?.edit == false
 
             Button("Edit") {
+                revealMainWindow()
                 appState.editCommandTrigger &+= 1
             }
             .keyboardShortcut("e", modifiers: .command)
-            .disabled(!hasActiveSelection)
+            .disabled(!hasActiveSelection || isSelectedReadOnly)
 
             Button(selected?.favorite == true ? "Unpin" : "Pin") {
                 appState.toggleSelectedFavorite()
@@ -177,6 +186,7 @@ private struct OpenVaultCommands: Commands {
             .disabled(!hasActiveSelection)
 
             Button("Item Info") {
+                revealMainWindow()
                 appState.infoCommandTrigger &+= 1
             }
             .keyboardShortcut("i", modifiers: .command)
@@ -204,17 +214,7 @@ private struct OpenVaultCommands: Commands {
 
             Button("Generate & Copy Password") {
                 guard case .unlocked(let account) = appState.sessionModel.phase else { return }
-                appState.generatorModel.mode = .password
-                let generated = appState.generatorModel.generate()
-                guard !generated.isEmpty else { return }
-                appState.platformBridge.copySecret(
-                    generated,
-                    lifetime: appState.settingsModel.clipboardLifetime.timeInterval
-                )
-                appState.showResultToast(appState.localized("Copied generated password"))
-                Task {
-                    await appState.generatorModel.recordSecret(generated, accountID: account.id)
-                }
+                appState.generateAndCopyPassword(accountID: account.id, showToast: true)
             }
             .keyboardShortcut("g", modifiers: [.option, .command])
             .disabled(!appState.sessionModel.phase.isUnlocked)
@@ -462,20 +462,6 @@ private struct MacRootSceneView: View {
                     displayedPhase = newPhase
                 }
             }
-            Task {
-                await appState.handlePhaseChanged()
-            }
-        }
-        .onChange(of: appState.sessionModel.vaultChangeRevision) { _, _ in
-            guard case .unlocked(let account) = appState.sessionModel.phase else { return }
-            Task {
-                await appState.vaultListModel.load(accountID: account.id)
-                await appState.refreshRecentActiveSummaries(accountID: account.id)
-                if appState.sidebarSelection == .codes {
-                    await appState.codesModel.load(accountID: account.id)
-                }
-                await appState.syncModel.loadOutbox(accountID: account.id)
-            }
         }
     }
 }
@@ -492,11 +478,11 @@ private struct MacCoreAgentPreflightView: View {
             OpenVaultAppIconTile(size: 64)
 
             VStack(spacing: VaultTokens.Spacing.sm) {
-                Text(issue.title)
+                Text(LocalizedStringKey(issue.title))
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(.primary)
 
-                Text(issue.message)
+                Text(LocalizedStringKey(issue.message))
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -566,13 +552,14 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
 
         var pendingMode: MacRootWindowChromeMode = .loading
         private var appliedMode: MacRootWindowChromeMode?
+        private weak var configuredWindow: NSWindow?
         private var savedWorkspaceFrame: NSRect?
 
         func apply(mode: MacRootWindowChromeMode, to window: NSWindow, allowAnimation: Bool) {
             guard mode != .loading else { return }
-            guard appliedMode != mode else { return }
+            guard appliedMode != mode || configuredWindow !== window else { return }
 
-            let previousMode = appliedMode
+            let previousMode = configuredWindow === window ? appliedMode : nil
             let shouldAnimate = allowAnimation && previousMode != nil
 
             if previousMode == .mainWorkspace && mode == .compactLogin {
@@ -580,6 +567,7 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
             }
 
             appliedMode = mode
+            configuredWindow = window
 
             switch mode {
             case .loading:
@@ -704,7 +692,7 @@ private struct MacSettingsHostView: View {
                         )
                     },
                     onDeleteFolder: { id in
-                        try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: id)
+                        await appState.deleteFolder(accountID: account.id, folderID: id)
                     },
                     onSelectAuditCipher: { cipherID in
                         appState.navigateToCipher(id: cipherID)

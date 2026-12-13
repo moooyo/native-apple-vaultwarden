@@ -150,6 +150,9 @@ public struct ProminentActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.isEnabled) private var isEnabled
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let title: Text
     private let systemImage: String?
@@ -208,7 +211,7 @@ public struct ProminentActionButton: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
 
             #if os(macOS)
-            if activeButton && colorScheme == .dark && colorSchemeContrast == .increased {
+            if activeButton && controlActiveState == .key && colorScheme == .dark && colorSchemeContrast == .increased {
                 label.foregroundStyle(Color.black)
             } else {
                 label

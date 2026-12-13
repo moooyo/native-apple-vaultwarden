@@ -202,13 +202,27 @@ public final class SettingsViewModel {
         }
     }
 
+    /// Returns `true` when `raw` is empty (no override) or a valid `http(s)` URL with a host.
+    public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     public var customIdentityURL: String {
         didSet {
             if oldValue != customIdentityURL {
                 let trimmed = customIdentityURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     defaults.removeObject(forKey: OpenVaultConstants.Preference.customIdentityURL)
-                } else {
+                } else if Self.isValidCustomEndpointURL(trimmed) {
                     defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customIdentityURL)
                 }
             }
@@ -221,7 +235,7 @@ public final class SettingsViewModel {
                 let trimmed = customAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty {
                     defaults.removeObject(forKey: OpenVaultConstants.Preference.customAPIURL)
-                } else {
+                } else if Self.isValidCustomEndpointURL(trimmed) {
                     defaults.set(trimmed, forKey: OpenVaultConstants.Preference.customAPIURL)
                 }
             }
@@ -516,13 +530,20 @@ public final class SettingsViewModel {
     /// Returns `true` when `event` should lock the vault taking both `autoLockPolicy`
     /// and the dedicated `lockOnSleepOrScreenLock` toggle into account (§7.11).
     public func shouldLock(for event: AutoLockSystemEvent) -> Bool {
+        effectiveTimeoutAction(for: event) != nil
+    }
+
+    /// Resolves the concrete timeout action to run for `event`, or `nil` if no action applies.
+    /// When triggered solely by `lockOnSleepOrScreenLock` (and not by `autoLockPolicy`),
+    /// always returns `.lock` rather than `.signOut`.
+    public func effectiveTimeoutAction(for event: AutoLockSystemEvent) -> TimeoutAction? {
         if shouldTriggerTimeout(for: event) {
-            return true
+            return timeoutAction
         }
         if lockOnSleepOrScreenLock && (event == .sleep || event == .screenLock) {
-            return true
+            return .lock
         }
-        return false
+        return nil
     }
 
     public func clearTimeout(for accountID: String) {

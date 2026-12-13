@@ -237,10 +237,11 @@ struct MacVaultListColumnView: View {
 
             Divider()
 
-            Button("Edit…") {
-                appState.vaultListModel.selectedCipherID = summary.id
-                Task { @MainActor in
-                    appState.editCommandTrigger &+= 1
+            let isReadOnly = appState.itemDetailModel.cipher?.id == summary.id
+                && appState.itemDetailModel.cipher?.edit == false
+            if !isReadOnly {
+                Button("Edit…") {
+                    appState.beginEditingCipher(accountID: account.id, summary: summary)
                 }
             }
 

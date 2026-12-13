@@ -630,6 +630,7 @@ struct CopyableFieldRow: View {
     let requiresReprompt: Bool
     let monospaced: Bool
     let onCopy: () -> Void
+    let onCopyAsync: (() async -> Bool)?
     let onToggleReveal: (() -> Void)?
     let onBeginHoverReveal: (() -> Void)?
     let onEndHoverReveal: (() -> Void)?
@@ -641,7 +642,8 @@ struct CopyableFieldRow: View {
         isRevealed: Bool = true,
         requiresReprompt: Bool = false,
         monospaced: Bool = false,
-        onCopy: @escaping () -> Void,
+        onCopy: @escaping () -> Void = {},
+        onCopyAsync: (() async -> Bool)? = nil,
         onToggleReveal: (() -> Void)? = nil,
         onBeginHoverReveal: (() -> Void)? = nil,
         onEndHoverReveal: (() -> Void)? = nil
@@ -653,6 +655,7 @@ struct CopyableFieldRow: View {
         self.requiresReprompt = requiresReprompt
         self.monospaced = monospaced
         self.onCopy = onCopy
+        self.onCopyAsync = onCopyAsync
         self.onToggleReveal = onToggleReveal
         self.onBeginHoverReveal = onBeginHoverReveal
         self.onEndHoverReveal = onEndHoverReveal
@@ -702,7 +705,10 @@ struct CopyableFieldRow: View {
                         onTruncationChanged: { truncated in
                             isTruncated = truncated
                             if !truncated {
+                                hoverDelayTask?.cancel()
                                 showLargeType = false
+                            } else {
+                                scheduleLargeTypeIfEligible(immediate: isRowFocused)
                             }
                         }
                     )
@@ -755,6 +761,9 @@ struct CopyableFieldRow: View {
                 set: { newValue in
                     if !newValue {
                         showLargeType = false
+                        if !isHovering && !isRowFocused && isSecret && !requiresReprompt {
+                            onEndHoverReveal?()
+                        }
                     }
                 }
             ),
@@ -785,14 +794,8 @@ struct CopyableFieldRow: View {
             hoverDelayTask?.cancel()
             if hovering && isSecret && !requiresReprompt && !VaultAccessibility.isVoiceOverRunning {
                 onBeginHoverReveal?()
-                hoverDelayTask = Task {
-                    try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
-                    guard !Task.isCancelled else { return }
-                    if isActiveHighlight && effectiveRevealed && isTruncated {
-                        showLargeType = true
-                    }
-                }
-            } else if !isRowFocused {
+                scheduleLargeTypeIfEligible(immediate: false)
+            } else if !isRowFocused && !showLargeType {
                 showLargeType = false
                 if isSecret && !requiresReprompt {
                     onEndHoverReveal?()
@@ -803,15 +806,20 @@ struct CopyableFieldRow: View {
             hoverDelayTask?.cancel()
             if focused && isSecret && !requiresReprompt && !VaultAccessibility.isVoiceOverRunning {
                 onBeginHoverReveal?()
-                // On keyboard focus, reveal non-focus-stealing large-type popover immediately when truncated (§7.4).
-                if effectiveRevealed && isTruncated {
-                    showLargeType = true
-                }
-            } else if !isHovering {
+                scheduleLargeTypeIfEligible(immediate: true)
+            } else if !isHovering && !showLargeType {
                 showLargeType = false
                 if isSecret && !requiresReprompt {
                     onEndHoverReveal?()
                 }
+            }
+        }
+        .onChange(of: effectiveRevealed) { _, revealed in
+            if revealed {
+                scheduleLargeTypeIfEligible(immediate: isRowFocused)
+            } else {
+                hoverDelayTask?.cancel()
+                showLargeType = false
             }
         }
         .onDisappear {
@@ -830,16 +838,12 @@ struct CopyableFieldRow: View {
             macAccessibilityRevealed = false
         }
         .onChange(of: value) { _, _ in
-            hoverDelayTask?.cancel()
-            if isSecret && effectiveRevealed && isActiveHighlight && isTruncated {
-                hoverDelayTask = Task {
-                    try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
-                    guard !Task.isCancelled else { return }
-                    if isActiveHighlight && effectiveRevealed && isTruncated {
-                        showLargeType = true
-                    }
+            if isSecret && effectiveRevealed && isActiveHighlight {
+                if isTruncated {
+                    scheduleLargeTypeIfEligible(immediate: isRowFocused)
                 }
             } else {
+                hoverDelayTask?.cancel()
                 showLargeType = false
             }
         }
@@ -869,7 +873,41 @@ struct CopyableFieldRow: View {
         }
     }
 
+    private func scheduleLargeTypeIfEligible(immediate: Bool) {
+        guard isSecret,
+              !requiresReprompt,
+              !VaultAccessibility.isVoiceOverRunning,
+              isActiveHighlight,
+              effectiveRevealed,
+              isTruncated else {
+            return
+        }
+        guard !showLargeType else { return }
+        hoverDelayTask?.cancel()
+        if immediate {
+            showLargeType = true
+            return
+        }
+        hoverDelayTask = Task { @MainActor in
+            try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
+            guard !Task.isCancelled else { return }
+            if isActiveHighlight && effectiveRevealed && isTruncated {
+                showLargeType = true
+            }
+        }
+    }
+
     private func triggerCopy() {
+        if let onCopyAsync {
+            Task { @MainActor in
+                let copied = await onCopyAsync()
+                if copied {
+                    copyTrigger &+= 1
+                    isCopied = true
+                }
+            }
+            return
+        }
         onCopy()
         if !requiresReprompt || isRevealed {
             copyTrigger &+= 1
@@ -881,10 +919,20 @@ struct CopyableFieldRow: View {
     private var iosRowBody: some View {
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Button {
-                onCopy()
-                if !requiresReprompt || isRevealed {
-                    copyTrigger &+= 1
-                    isCopied = true
+                if let onCopyAsync {
+                    Task { @MainActor in
+                        let copied = await onCopyAsync()
+                        if copied {
+                            copyTrigger &+= 1
+                            isCopied = true
+                        }
+                    }
+                } else {
+                    onCopy()
+                    if !requiresReprompt || isRevealed {
+                        copyTrigger &+= 1
+                        isCopied = true
+                    }
                 }
             } label: {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {

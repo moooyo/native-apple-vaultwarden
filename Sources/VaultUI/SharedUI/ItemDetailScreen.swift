@@ -736,23 +736,30 @@ public struct ItemDetailScreen: View {
     }
 
     func copySecretField(_ field: SecretFieldKind) {
+        Task {
+            _ = await copySecretFieldAsync(field)
+        }
+    }
+
+    @discardableResult
+    func copySecretFieldAsync(_ field: SecretFieldKind) async -> Bool {
         if let cached = viewModel.revealedValues[field] {
             platformBridge.copySecret(cached, lifetime: clipboardLifetime)
             recordUse()
-            return
+            return true
         }
         if viewModel.requiresReprompt {
             pendingRepromptAction = .copy(field)
-            return
+            return false
         }
-        Task {
-            do {
-                let value = try await viewModel.fetchSecretForCopy(field)
-                platformBridge.copySecret(value, lifetime: clipboardLifetime)
-                recordUse()
-            } catch {
-                showToast(error.localizedDescription)
-            }
+        do {
+            let value = try await viewModel.fetchSecretForCopy(field)
+            platformBridge.copySecret(value, lifetime: clipboardLifetime)
+            recordUse()
+            return true
+        } catch {
+            showToast(error.localizedDescription)
+            return false
         }
     }
 

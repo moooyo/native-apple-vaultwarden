@@ -494,7 +494,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 presentPicker(
                     candidates: [],
                     status: error.localizedDescription,
-                    statusKind: .info,
+                    statusKind: .error,
                     activeSearchQuery: "",
                     onRetryUnlock: { [weak self] in
                         self?.retryPickerUnlock()
@@ -582,7 +582,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 presentPicker(
                     candidates: [],
                     status: error.localizedDescription,
-                    statusKind: .info,
+                    statusKind: .error,
                     activeSearchQuery: "",
                     onRetryUnlock: retryAction
                 )
@@ -1172,6 +1172,9 @@ private struct AutoFillPickerContainerView: View {
         )
 
         picker
+            #if os(macOS)
+            .macScreenCaptureProtected()
+            #endif
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let onRetryUnlock {
                     Group {

@@ -10,6 +10,9 @@ public struct VaultItemRow: View, Equatable {
     @Environment(\.locale) private var locale
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let summary: CipherSummary
     private let showUsername: Bool
@@ -45,22 +48,19 @@ public struct VaultItemRow: View, Equatable {
         let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
         #if os(macOS)
-        let titleColor: Color = .primary
-        let subtitleColor: Color = .secondary
-        let badgeAccent: Color = summary.type.accentColor
-        let starColor: Color = VaultTokens.Colors.pinned
-        let selectedBadgeOnAccent: Color? = nil
+        let isActiveSelected = isSelected && controlActiveState == .key
         #else
+        let isActiveSelected = isSelected
+        #endif
         let onAccent = VaultTokens.Colors.onAccentForeground(
             colorScheme: colorScheme,
             contrast: contrast
         )
-        let titleColor: Color = isSelected ? onAccent : .primary
-        let subtitleColor: Color = isSelected ? onAccent.opacity(0.84) : .secondary
-        let badgeAccent: Color = isSelected ? onAccent : summary.type.accentColor
-        let starColor: Color = isSelected ? onAccent : VaultTokens.Colors.pinned
-        let selectedBadgeOnAccent: Color? = isSelected ? onAccent : nil
-        #endif
+        let titleColor: Color = isActiveSelected ? onAccent : .primary
+        let subtitleColor: Color = isActiveSelected ? onAccent.opacity(0.84) : .secondary
+        let badgeAccent: Color = isActiveSelected ? onAccent : summary.type.accentColor
+        let starColor: Color = isActiveSelected ? onAccent : VaultTokens.Colors.pinned
+        let selectedBadgeOnAccent: Color? = isActiveSelected ? onAccent : nil
 
         Group {
             if isAccessibility {

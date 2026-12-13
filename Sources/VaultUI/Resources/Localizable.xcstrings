@@ -9467,6 +9467,66 @@
           }
         }
       }
+    },
+    "Touch ID Not Recognized": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能识别触控 ID"
+          }
+        }
+      }
+    },
+    "Sync failed": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步失败"
+          }
+        }
+      }
+    },
+    "Words": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单词数"
+          }
+        }
+      }
+    },
+    "Tag Length": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签长度"
+          }
+        }
+      }
+    },
+    "Digits": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字位数"
+          }
+        }
+      }
+    },
+    "Enter a valid http:// or https:// URL (or leave blank to derive endpoints from the server URL).": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入有效的 http:// 或 https:// 地址（留空则自动从服务器地址推导）。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -9,18 +9,24 @@ public struct SyncStatusScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
 
     private let viewModel: SyncStatusViewModel
     private let accountID: String
+    private let showsNavigationTitle: Bool
 
     @State private var syncHapticTrigger = 0
 
     public init(
         viewModel: SyncStatusViewModel,
-        accountID: String
+        accountID: String,
+        showsNavigationTitle: Bool = true
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
+        self.showsNavigationTitle = showsNavigationTitle
     }
 
     private var queuedOutboxRows: [OutboxRow] {
@@ -31,7 +37,11 @@ public struct SyncStatusScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.lg) {
                 if let error = viewModel.errorMessage {
-                    ErrorBannerView(message: error)
+                    ErrorBannerView(message: error) {
+                        Task {
+                            _ = try? await viewModel.sync(accountID: accountID, forceFullSync: false)
+                        }
+                    }
                 }
 
                 syncSummaryCard
@@ -54,7 +64,7 @@ public struct SyncStatusScreen: View {
         }
         #endif
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .navigationTitle(Text("Sync Status", bundle: .module))
+        .modifier(SyncOptionalNavigationTitle(showsTitle: showsNavigationTitle))
         .vaultHaptic(.lightImpact, trigger: syncHapticTrigger)
         .task(id: accountID) {
             await viewModel.loadOutbox(accountID: accountID)
@@ -239,7 +249,10 @@ public struct SyncStatusScreen: View {
                             .disabled(viewModel.isResolvingOutbox)
 
                             #if os(macOS)
-                            let useDarkHighContrast = colorScheme == .dark && contrast == .increased && !viewModel.isResolvingOutbox
+                            let useDarkHighContrast = controlActiveState == .key
+                                && colorScheme == .dark
+                                && contrast == .increased
+                                && !viewModel.isResolvingOutbox
                             Button {
                                 syncHapticTrigger &+= 1
                                 resolve(row: row, action: .keepLocalCopy)
@@ -393,6 +406,18 @@ public struct SyncStatusScreen: View {
                 outboxID: row.id,
                 action: action
             )
+        }
+    }
+}
+
+private struct SyncOptionalNavigationTitle: ViewModifier {
+    let showsTitle: Bool
+
+    func body(content: Content) -> some View {
+        if showsTitle {
+            content.navigationTitle(Text("Sync Status", bundle: .module))
+        } else {
+            content
         }
     }
 }

@@ -22,6 +22,7 @@ struct MacMenuBarPopoverView: View {
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var liveTOTPCodes: [String: CachedMenuBarTOTP] = [:]
+    @State private var isPopoverVisible: Bool = false
     @FocusState private var isSearchFocused: Bool
 
     private var statusPillTitle: LocalizedStringKey {
@@ -67,7 +68,11 @@ struct MacMenuBarPopoverView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
 
-                    if account.biometricEnabled {
+                    if let error = unlockModel.errorMessage {
+                        ErrorBannerView(message: error)
+                    }
+
+                    if account.biometricEnabled && !unlockModel.biometricUnavailable {
                         ProminentActionButton(
                             title: appState.localized("Unlock with Touch ID"),
                             systemImage: "touchid",
@@ -119,7 +124,22 @@ struct MacMenuBarPopoverView: View {
         }
         .frame(width: 380)
         .macScreenCaptureProtected()
+        .onAppear {
+            isPopoverVisible = true
+        }
+        .onDisappear {
+            isPopoverVisible = false
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
+            copiedKey = nil
+            quickQuery = ""
+            quickResults = []
+            selectedRowID = nil
+            liveTOTPCodes = [:]
+        }
         .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
+            copiedResetTask?.cancel()
+            copiedResetTask = nil
             quickQuery = ""
             quickResults = []
             selectedRowID = nil
@@ -162,6 +182,7 @@ struct MacMenuBarPopoverView: View {
             }
         }
         .task(id: quickQuery) {
+            selectedRowID = nil
             let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 quickResults = []
@@ -225,7 +246,7 @@ struct MacMenuBarPopoverView: View {
             menuFooterButton(
                 title: "Lock Vault",
                 systemImage: "lock.fill",
-                shortcutHint: "⇧⌘L"
+                shortcutHint: appState.globalHotKeyManager.isRegistered ? "⇧⌘L" : nil
             ) {
                 appState.lockVault()
             }
@@ -271,14 +292,18 @@ struct MacMenuBarPopoverView: View {
         if !trimmed.isEmpty {
             return Array(quickResults.prefix(8))
         }
-        let source = appState.recentActiveSummaries.isEmpty
-            ? appState.vaultListModel.summaries
-            : appState.recentActiveSummaries
-        return Array(source.prefix(7))
+        return Array(appState.recentActiveSummaries.prefix(7))
+    }
+
+    private func resolvedActiveRowID(in items: [CipherSummary]) -> String? {
+        if let selectedRowID, items.contains(where: { $0.id == selectedRowID }) {
+            return selectedRowID
+        }
+        return items.first?.id
     }
 
     private func quickItemRow(summary: CipherSummary, accountID: String) -> some View {
-        let isActive = (selectedRowID ?? displayedQuickItems.first?.id) == summary.id
+        let isActive = resolvedActiveRowID(in: displayedQuickItems) == summary.id
 
         return HStack(spacing: 8) {
             Button {
@@ -330,7 +355,6 @@ struct MacMenuBarPopoverView: View {
             .accessibilityAction(named: Text("Copy Verification Code")) {
                 guard summary.hasTOTP else { return }
                 copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
-                VaultAccessibility.announce(appState.localized("Copied verification code"))
             }
 
             if isActive {
@@ -381,7 +405,7 @@ struct MacMenuBarPopoverView: View {
                     .accessibilityLabel("Copy Password")
                 }
 
-                if summary.hasTOTP {
+                if summary.hasTOTP && isPopoverVisible {
                     // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7).
                     // Periodic 1-second TimelineView keeps TOTP codes fresh across 30-second boundaries while open.
                     TimelineView(.periodic(from: .now, by: 1)) { context in
@@ -393,7 +417,6 @@ struct MacMenuBarPopoverView: View {
                             .map(formatSixDigitCode)
                         Button {
                             copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
-                            VaultAccessibility.announce(appState.localized("Copied verification code"))
                         } label: {
                             Group {
                                 if isCopied {
@@ -461,14 +484,16 @@ struct MacMenuBarPopoverView: View {
     private func moveSelection(delta: Int) {
         let items = displayedQuickItems
         guard !items.isEmpty else { return }
-        let currentIndex = items.firstIndex { $0.id == (selectedRowID ?? items.first?.id) } ?? 0
+        let activeID = resolvedActiveRowID(in: items)
+        let currentIndex = items.firstIndex { $0.id == activeID } ?? 0
         let nextIndex = max(0, min(items.count - 1, currentIndex + delta))
         selectedRowID = items[nextIndex].id
     }
 
     private func copyActiveRowPrimarySecret(accountID: String) {
         let items = displayedQuickItems
-        guard let target = items.first(where: { $0.id == (selectedRowID ?? items.first?.id) }) else {
+        let activeID = resolvedActiveRowID(in: items)
+        guard let target = items.first(where: { $0.id == activeID }) else {
             return
         }
         if target.type == .login {
@@ -480,7 +505,6 @@ struct MacMenuBarPopoverView: View {
             )
         } else if target.hasTOTP {
             copyTOTP(accountID: accountID, cipherID: target.id, key: "\(target.id)-c")
-            VaultAccessibility.announce(appState.localized("Copied verification code"))
         } else {
             appState.navigateToCipher(id: target.id)
             openMainWindow()
@@ -559,20 +583,14 @@ struct MacMenuBarPopoverView: View {
                     context: "menubar.totp"
                 )
                 flashCopied(key)
+                VaultAccessibility.announce(appState.localized("Copied verification code"))
             }
         }
     }
 
     private func generateAndCopyPassword(accountID: String) {
-        let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
-        appState.generatorModel.mode = .password
-        let generated = appState.generatorModel.generate()
-        guard !generated.isEmpty else { return }
-
-        appState.platformBridge.copySecret(generated, lifetime: lifetime)
-        flashCopied("gen")
-        Task {
-            await appState.generatorModel.recordSecret(generated, accountID: accountID)
+        if appState.generateAndCopyPassword(accountID: accountID, showToast: false) {
+            flashCopied("gen")
         }
     }
 

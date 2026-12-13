@@ -195,6 +195,12 @@ public final class VaultListViewModel {
         }
     }
 
+    /// Updates active sidebar/filter badge counts from an externally fetched `.active` snapshot
+    /// (for example after restoring from Trash or unarchiving from Archive while in a non-active scope).
+    public func updateActiveCounts(from activeSummaries: [CipherSummary]) {
+        recomputeActiveCounts(from: activeSummaries)
+    }
+
     /// Loads the vault snapshot for `scope` and applies unified `core.searchSummaries(...)`
     /// whenever a non-empty `searchQuery` is active.
     public func load(accountID: String) async {

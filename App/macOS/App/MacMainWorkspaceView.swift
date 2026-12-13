@@ -150,13 +150,13 @@ struct MacMainWorkspaceView: View {
                 }
             )
         }
-        .sheet(item: $appState.pendingRepromptCopy) { request in
+        .sheet(item: $appState.pendingRepromptAction) { action in
             RepromptPasswordSheet(
                 onVerify: { password in
-                    try await appState.performPendingRepromptCopy(request, password: password)
+                    try await appState.performPendingRepromptAction(action, password: password)
                 },
                 onCancel: {
-                    appState.pendingRepromptCopy = nil
+                    appState.pendingRepromptAction = nil
                 }
             )
         }
@@ -287,10 +287,7 @@ struct MacMainWorkspaceView: View {
                 guard let folder = appState.deletingFolder else { return }
                 appState.deletingFolder = nil
                 Task {
-                    try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
-                    if appState.sidebarSelection == .folder(folder.id) {
-                        appState.sidebarSelection = .allItems
-                    }
+                    await appState.deleteFolder(accountID: account.id, folderID: folder.id)
                 }
             }
         } message: {
@@ -304,6 +301,7 @@ struct MacMainWorkspaceView: View {
                 Task {
                     do {
                         _ = try await appState.vaultListModel.emptyTrash(accountID: account.id)
+                        appState.itemDetailModel.clear()
                         await appState.refreshRecentActiveSummaries(accountID: account.id)
                         appState.showResultToast(appState.localized("Trash emptied"))
                     } catch {
@@ -360,21 +358,19 @@ struct MacMainWorkspaceView: View {
             await appState.vaultListModel.search(accountID: account.id)
         }
         .task(id: account.id) {
+            guard !appState.vaultListModel.isLoading else { return }
             await appState.applySidebarSelection(appState.sidebarSelection ?? .allItems, accountID: account.id)
         }
     }
 }
 
-/// Applies `.blur(radius:)` only when non-zero so resting views avoid an offscreen compositing pass.
+/// Applies `.blur(radius:)` unconditionally with a stable view identity so toggling between
+/// blurred and clear states never tears down the underlying `NavigationSplitView`.
 private struct ConditionalBlurModifier: ViewModifier {
     let radius: CGFloat
 
     func body(content: Content) -> some View {
-        if radius > 0 {
-            content.blur(radius: radius)
-        } else {
-            content
-        }
+        content.blur(radius: radius)
     }
 }
 
@@ -426,13 +422,10 @@ private struct MacSidebarColumnView: View {
                                 Button("Delete Folder", role: .destructive) {
                                     if folder.itemCount == 0 {
                                         Task {
-                                            try? await appState.vaultListModel.deleteFolder(
+                                            await appState.deleteFolder(
                                                 accountID: account.id,
                                                 folderID: folder.id
                                             )
-                                            if appState.sidebarSelection == .folder(folder.id) {
-                                                appState.sidebarSelection = .allItems
-                                            }
                                         }
                                     } else {
                                         appState.deletingFolder = folder

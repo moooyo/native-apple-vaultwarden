@@ -11,6 +11,7 @@ enum AutoFillStatusKind: Equatable {
     case busy
     case info
     case success
+    case error
 }
 
 struct AutoFillPickerView: View {
@@ -96,12 +97,17 @@ struct AutoFillPickerView: View {
 
                 if let statusMessage, !statusMessage.isEmpty {
                     let isSuccess = statusKind == .success
+                    let isError = statusKind == .error
                     Section {
                         HStack(spacing: VaultTokens.Spacing.sm) {
                             switch statusKind {
                             case .success:
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(VaultTokens.Colors.strong)
+                                    .accessibilityHidden(true)
+                            case .error:
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(VaultTokens.Colors.weak)
                                     .accessibilityHidden(true)
                             case .busy:
                                 ProgressView()
@@ -113,15 +119,17 @@ struct AutoFillPickerView: View {
                                     .accessibilityHidden(true)
                             }
                             Text(statusMessage)
-                                .font(VaultTokens.Typography.footnote.weight(isSuccess ? .semibold : .regular))
-                                .foregroundStyle(isSuccess ? .primary : .secondary)
+                                .font(VaultTokens.Typography.footnote.weight((isSuccess || isError) ? .semibold : .regular))
+                                .foregroundStyle((isSuccess || isError) ? .primary : .secondary)
                             Spacer(minLength: 0)
                         }
                         .accessibilityElement(children: .combine)
                         .listRowBackground(
                             isSuccess
                                 ? VaultTokens.Colors.strong.opacity(0.12)
-                                : VaultTokens.Colors.subtleFill.opacity(0.6)
+                                : (isError
+                                    ? VaultTokens.Colors.weak.opacity(0.12)
+                                    : VaultTokens.Colors.subtleFill.opacity(0.6))
                         )
                         .onAppear {
                             VaultAccessibility.announce(statusMessage)
@@ -229,6 +237,8 @@ struct AutoFillPickerView: View {
             #if os(iOS)
             .listStyle(.insetGrouped)
             .scrollEdgeEffectStyle(.soft, for: .top)
+            #else
+            .listStyle(.inset)
             #endif
             .safeAreaInset(edge: .top, spacing: 0) {
                 if isSearchingOther {
@@ -251,8 +261,8 @@ struct AutoFillPickerView: View {
                 }
                 return .handled
             }
-            .navigationTitle("OpenVault")
             #if os(iOS)
+            .navigationTitle("OpenVault")
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
@@ -270,8 +280,13 @@ struct AutoFillPickerView: View {
                 }
                 #else
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close", action: onCancel)
-                        .keyboardShortcut(.cancelAction)
+                    if isSearchingOther {
+                        // Omit `.cancelAction` while inline search is open so Escape clears/exits search first.
+                        Button("Close", action: onCancel)
+                    } else {
+                        Button("Close", action: onCancel)
+                            .keyboardShortcut(.cancelAction)
+                    }
                 }
                 #endif
             }
