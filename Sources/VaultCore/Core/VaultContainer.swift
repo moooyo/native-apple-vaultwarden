@@ -162,6 +162,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         masterPasswordUnlockGenerations[accountID] ?? 0
     }
 
+    /// Per-account `HKDF(UserKey)`-encrypted derived SQLCipher search index databases
+    /// (`index-<acctTag>.sqlite`). Opened strictly while the account is unlocked, closed on lock
+    /// or background suspension, and deleted on sign-out.
+    var searchIndexDatabases: [String: VaultSearchIndexDatabase] = [:]
+
     /// Active SignalR push listeners per unlocked account.
     var pushTasks: [String: Task<Void, Never>] = [:]
     var signalRClients: [String: SignalRClient] = [:]
@@ -290,6 +295,77 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         pushTasks[accountID] != nil
     }
 
+    /// Inspection helper verifying whether `accountID`'s `UserKey`-encrypted search index DB is open.
+    package func hasOpenSearchIndexDatabase(accountID: String) -> Bool {
+        searchIndexDatabases[accountID] != nil
+    }
+
+    /// Returns (opening lazily if needed) the per-account `HKDF(UserKey)`-encrypted SQLCipher
+    /// search index database for an unlocked account.
+    func searchIndexDatabase(for accountID: String) async throws -> VaultSearchIndexDatabase {
+        try await requireUnlocked(accountID: accountID)
+        if let existing = searchIndexDatabases[accountID], await existing.isOpen {
+            return existing
+        }
+
+        let indexKey: ErasableBuffer
+        do {
+            indexKey = try await keyring.deriveSearchIndexDatabaseKey(accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+        defer { indexKey.erase() }
+
+        let indexURL: URL
+        if let dir = database.searchIndexDirectoryURL {
+            indexURL = VaultSearchIndexDatabase.databaseURL(for: accountID, in: dir)
+        } else {
+            indexURL = URL(fileURLWithPath: ":memory:")
+        }
+
+        let opened: VaultSearchIndexDatabase
+        do {
+            opened = try VaultSearchIndexDatabase.openOrRecreate(databaseURL: indexURL, key: indexKey)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        // Re-verify account did not lock across any suspension points before installing.
+        guard await keyring.isUnlocked(accountID: accountID) else {
+            try? await opened.suspendAndClose()
+            throw VaultCoreError.locked
+        }
+        if let previous = searchIndexDatabases.removeValue(forKey: accountID) {
+            try? await previous.suspendAndClose()
+        }
+        searchIndexDatabases[accountID] = opened
+        return opened
+    }
+
+    /// Closes and releases `accountID`'s `UserKey`-encrypted search index database handle.
+    func closeSearchIndexDatabase(accountID: String) async {
+        if let indexDB = searchIndexDatabases.removeValue(forKey: accountID) {
+            try? await indexDB.suspendAndClose()
+        }
+    }
+
+    /// Closes and releases all open `UserKey`-encrypted search index database handles.
+    func closeAllSearchIndexDatabases() async {
+        let openDBs = Array(searchIndexDatabases.values)
+        searchIndexDatabases.removeAll(keepingCapacity: false)
+        for indexDB in openDBs {
+            try? await indexDB.suspendAndClose()
+        }
+    }
+
+    /// Closes and permanently deletes `accountID`'s derived search index files from disk (sign-out).
+    func deleteSearchIndexDatabase(accountID: String) async {
+        await closeSearchIndexDatabase(accountID: accountID)
+        if let dir = database.searchIndexDirectoryURL {
+            VaultSearchIndexDatabase.removeFiles(for: accountID, in: dir)
+        }
+    }
+
     // MARK: - Per-Account Session FSM & AutoFill Access Mode
 
     static let autoFillAccessModePreferenceKeyPrefix = "autoFillAccessMode."
@@ -369,6 +445,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     public func suspendForBackground() async throws {
         stopAllRealtimePush()
+        await closeAllSearchIndexDatabases()
         do {
             try await database.suspendAndClose()
         } catch {

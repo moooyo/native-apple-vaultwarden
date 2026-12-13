@@ -18,13 +18,17 @@ import VaultAutoFillEngine
 ///   key body, `passkeys[].keyValue`, `type == .hidden` custom fields, `passwordHistory`, and
 ///   any `notes` or custom fields on `reprompt != 0` items.
 public enum SearchIndexDocumentBuilder {
-    private static let hashVersionTag = Data("ov-search-index-v1".utf8)
+    private static let hashVersionTag = Data("ov-search-index-v2".utf8)
 
     /// Computes a deterministic SHA-256 content hash over all encrypted columns and metadata
     /// that affect the derived search index document for `row`.
     public static func contentHash(for row: CipherRow, folderName: String?) -> Data {
         var hasher = SHA256()
         hasher.update(data: hashVersionTag)
+        var typeLE = Int64(row.type).littleEndian
+        withUnsafeBytes(of: &typeLE) { hasher.update(bufferPointer: $0) }
+        var favoriteByte: UInt8 = row.favorite ? 1 : 0
+        withUnsafeBytes(of: &favoriteByte) { hasher.update(bufferPointer: $0) }
         updateOptionalField(&hasher, row.encName)
         updateOptionalField(&hasher, row.encNotes)
         updateOptionalField(&hasher, row.encBlob)
@@ -140,9 +144,23 @@ public enum SearchIndexDocumentBuilder {
         let fieldsText = fieldParts.joined(separator: " ")
         let domainsText = domains.joined(separator: " ")
 
+        let resolvedScope: VaultScope
+        if cipher.deletedDate != nil {
+            resolvedScope = .trashed
+        } else if cipher.archivedDate != nil {
+            resolvedScope = .archived
+        } else {
+            resolvedScope = .active
+        }
+
         return CipherSearchIndexEntry(
             cipherID: cipherID,
             contentHash: contentHash,
+            scope: resolvedScope,
+            cipherType: cipher.type,
+            folderID: cipher.folderID,
+            favorite: cipher.favorite,
+            collectionIDs: cipher.collectionIDs,
             name: name,
             subtitle: subtitle,
             uris: urisText,
@@ -435,11 +453,13 @@ extension VaultContainer {
             uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) }
         )
 
+        let indexDB = try await searchIndexDatabase(for: accountID)
+
         let rows: [CipherRow]
         let existingHashes: [String: Data]
         do {
             rows = try await database.ciphers(accountID: accountID, scope: .all)
-            existingHashes = try await database.searchIndexContentHashes(accountID: accountID)
+            existingHashes = try await indexDB.contentHashes()
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -462,11 +482,7 @@ extension VaultContainer {
         if changedRows.isEmpty {
             if !staleIDs.isEmpty {
                 do {
-                    try await database.upsertSearchIndexEntries(
-                        accountID: accountID,
-                        entries: [],
-                        removingCipherIDs: staleIDs
-                    )
+                    try await indexDB.upsertEntries([], removingCipherIDs: staleIDs)
                 } catch {
                     throw VaultCoreError.map(error)
                 }
@@ -505,9 +521,8 @@ extension VaultContainer {
             }
 
             do {
-                try await database.upsertSearchIndexEntries(
-                    accountID: accountID,
-                    entries: batchEntries,
+                try await indexDB.upsertEntries(
+                    batchEntries,
                     removingCipherIDs: pendingRemovals
                 )
             } catch {
@@ -559,10 +574,10 @@ extension VaultContainer {
             try await syncSearchIndex(accountID: accountID)
         }
 
+        let indexDB = try await searchIndexDatabase(for: accountID)
         let orderedIDs: [String]
         do {
-            orderedIDs = try await database.searchCipherIDs(
-                accountID: accountID,
+            orderedIDs = try await indexDB.searchCipherIDs(
                 query: trimmed,
                 scope: scope,
                 typeFilter: typeFilter,
@@ -660,11 +675,9 @@ extension VaultContainer {
             currentSummaries.removeAll { removeSet.contains($0.id) }
             summaryCache[accountID] = currentSummaries
         }
-        try? await database.upsertSearchIndexEntries(
-            accountID: accountID,
-            entries: [],
-            removingCipherIDs: Array(removeSet)
-        )
+        if let indexDB = try? await searchIndexDatabase(for: accountID) {
+            try? await indexDB.upsertEntries([], removingCipherIDs: Array(removeSet))
+        }
     }
 
     /// Incrementally updates `summaryCache` and the encrypted FTS5 search index for a small set
@@ -768,9 +781,9 @@ extension VaultContainer {
             let removedIDs = Array(resolvedIDs.subtracting(updatedRowIDs))
 
             if !searchEntries.isEmpty || !removedIDs.isEmpty {
-                try await database.upsertSearchIndexEntries(
-                    accountID: accountID,
-                    entries: searchEntries,
+                let indexDB = try await searchIndexDatabase(for: accountID)
+                try await indexDB.upsertEntries(
+                    searchEntries,
                     removingCipherIDs: removedIDs
                 )
             }

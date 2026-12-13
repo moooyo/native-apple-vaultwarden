@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 5
+    public static let currentVersion: Int = 6
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -54,6 +54,8 @@ public enum SchemaMigrations {
                 try applyV4Schema(db)
             case 5:
                 try applyV5Schema(db)
+            case 6:
+                try applyV6Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -324,8 +326,6 @@ public enum SchemaMigrations {
                 WHERE account_id = OLD.account_id AND organization_id = OLD.id
             );
         END;
-
-        \(searchIndexSchemaDDL)
         """
 
         try VaultDatabase.exec(db, ddl)
@@ -418,51 +418,24 @@ public enum SchemaMigrations {
         try VaultDatabase.exec(db, rebuild)
     }
 
-    /// V5 schema upgrade: adds encrypted FTS5 trigram full-field search tables (`cipher_fts` and
-    /// `cipher_search_meta`) plus automatic cleanup triggers on cipher/account deletion.
+    /// V5 schema upgrade (historical): previously added FTS5 tables to the main DB.
+    /// Superseded by V6 which moves decrypted search metadata into a per-account
+    /// `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase`.
     private static func applyV5Schema(_ db: OpaquePointer) throws {
-        try VaultDatabase.exec(db, searchIndexSchemaDDL)
+        _ = db
     }
 
-    private static let searchIndexSchemaDDL = """
-    CREATE TABLE IF NOT EXISTS cipher_search_meta (
-        account_id TEXT NOT NULL,
-        cipher_id TEXT NOT NULL,
-        content_hash BLOB NOT NULL,
-        name_folded TEXT NOT NULL,
-        subtitle_folded TEXT NOT NULL,
-        domains_folded TEXT NOT NULL,
-        PRIMARY KEY (account_id, cipher_id)
-    );
-
-    CREATE VIRTUAL TABLE IF NOT EXISTS cipher_fts USING fts5(
-        account_id UNINDEXED,
-        cipher_id UNINDEXED,
-        name,
-        subtitle,
-        uris,
-        folder,
-        fields,
-        notes,
-        tokenize = 'trigram case_sensitive 0 remove_diacritics 1'
-    );
-
-    CREATE TRIGGER IF NOT EXISTS cipher_search_cleanup_on_cipher_delete AFTER DELETE ON cipher BEGIN
-        DELETE FROM cipher_fts WHERE rowid IN (
-            SELECT rowid FROM cipher_search_meta
-            WHERE account_id = OLD.account_id AND cipher_id = OLD.id
-        );
-        DELETE FROM cipher_search_meta
-        WHERE account_id = OLD.account_id AND cipher_id = OLD.id;
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS cipher_search_cleanup_on_account_delete AFTER DELETE ON account BEGIN
-        DELETE FROM cipher_fts WHERE rowid IN (
-            SELECT rowid FROM cipher_search_meta
-            WHERE account_id = OLD.id
-        );
-        DELETE FROM cipher_fts WHERE account_id = OLD.id;
-        DELETE FROM cipher_search_meta WHERE account_id = OLD.id;
-    END;
-    """
+    /// V6 schema upgrade: purges any legacy plaintext `cipher_fts` / `cipher_search_meta` tables
+    /// and triggers from the device-Keychain-encrypted main database (under `PRAGMA secure_delete = ON`)
+    /// so decrypted titles, usernames, URIs, and notes live strictly inside the per-account
+    /// `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase`.
+    private static func applyV6Schema(_ db: OpaquePointer) throws {
+        let cleanupDDL = """
+        DROP TRIGGER IF EXISTS cipher_search_cleanup_on_cipher_delete;
+        DROP TRIGGER IF EXISTS cipher_search_cleanup_on_account_delete;
+        DROP TABLE IF EXISTS cipher_fts;
+        DROP TABLE IF EXISTS cipher_search_meta;
+        """
+        try VaultDatabase.exec(db, cleanupDDL)
+    }
 }
