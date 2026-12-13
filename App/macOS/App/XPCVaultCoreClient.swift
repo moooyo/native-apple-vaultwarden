@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Darwin
+import Distributed
 import Foundation
 import os
 import VaultCoreAPI
@@ -141,12 +142,30 @@ private protocol OpenVaultExtendedClientCallbackXPCProtocol: OpenVaultClientCall
 
 // MARK: - XPC Vault Core Client
 
-/// Host-app XPC client implementing `VaultCoreServicing` over the embedded
-/// `OpenVaultCore.xpc` service with push session events, SSH approval callbacks,
-/// sandbox-crossing file-handle transfer, and immediate memory reclamation on lock.
-final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
+/// Host-app XPC client implementing `VaultCoreServicing` via a Swift `distributed actor`
+/// (`VaultCoreDistributedActor` + `XPCDistributedActorSystem`) over the embedded
+/// `OpenVaultCore.xpc` service with compact binary wire framing, push session events,
+/// SSH approval callbacks, sandbox-crossing file-handle transfer, and immediate memory
+/// reclamation on lock.
+final class XPCVaultCoreClient: VaultCoreServicing, XPCDistributedTransport, @unchecked Sendable {
     typealias SSHApprovalHandler = @MainActor @Sendable (XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO
     typealias CancelSSHApprovalHandler = @MainActor @Sendable (String) -> Void
+
+    private static let idempotentReconnectMethods: Set<String> = [
+        "accounts",
+        "activeAccount",
+        "vaultSnapshot",
+        "searchSummaries",
+        "cipherDetail",
+        "totpCode",
+        "activeTOTPCodes",
+        "pendingOutbox",
+        "listSends",
+        "healthReport",
+        "generatorHistory",
+        "corePolicyPreferences",
+        "sshAgentStatus",
+    ]
 
     private final class SendableXPCConnectionBox: @unchecked Sendable {
         let id = UUID()
@@ -163,6 +182,27 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
         var sshApprovalHandler: SSHApprovalHandler?
         var cancelSSHApprovalHandler: CancelSSHApprovalHandler?
+    }
+
+    /// Weak transport bridge preventing a retain cycle between `XPCVaultCoreClient` and
+    /// its owned `XPCDistributedActorSystem`.
+    private final class TransportBridge: XPCDistributedTransport, @unchecked Sendable {
+        weak var client: XPCVaultCoreClient?
+
+        func sendInvocation(
+            _ data: Data,
+            targetIdentifier: String,
+            fileHandle: XPCSendableFileHandle?
+        ) async throws -> Data {
+            guard let client else {
+                throw VaultCoreError.storage("XPCVaultCoreClient was deallocated before invocation completed.")
+            }
+            return try await client.sendInvocation(
+                data,
+                targetIdentifier: targetIdentifier,
+                fileHandle: fileHandle
+            )
+        }
     }
 
     private final class CallbackExportedObject: NSObject, OpenVaultExtendedClientCallbackXPCProtocol, @unchecked Sendable {
@@ -203,12 +243,19 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let callbackObject = CallbackExportedObject()
     private let hostCredentialStore = MacHostCredentialIdentityStore()
+    private let actorSystem: XPCDistributedActorSystem
+    private let remoteCore: VaultCoreDistributedActor
     private let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault",
         category: "XPCVaultCoreClient"
     )
 
     init(sshApprovalHandler: SSHApprovalHandler? = nil) {
+        let bridge = TransportBridge()
+        let system = XPCDistributedActorSystem(transport: bridge)
+        self.actorSystem = system
+        self.remoteCore = try! VaultCoreDistributedActor.resolve(id: .coreService, using: system)
+        bridge.client = self
         callbackObject.client = self
         state.withLock { $0.sshApprovalHandler = sshApprovalHandler }
     }
@@ -260,41 +307,21 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     }
 
     func accounts() async throws -> [AccountInfo] {
-        switch try await send(.accounts) {
-        case .accounts(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("accounts")
-        }
+        try await remoteCore.accounts()
     }
 
     func activeAccount() async throws -> AccountInfo? {
-        switch try await send(.activeAccount) {
-        case .activeAccount(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("activeAccount")
-        }
+        try await remoteCore.activeAccount()
     }
 
     func switchActiveAccount(accountID: String) async throws -> AccountInfo {
-        switch try await send(.switchActiveAccount(accountID: accountID)) {
-        case .account(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("switchActiveAccount")
-        }
+        try await remoteCore.switchActiveAccount(accountID: accountID)
     }
 
     // MARK: - Auth & Unlock
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
-        switch try await send(.signIn(request: request)) {
-        case .loginOutcome(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("signIn")
-        }
+        try await remoteCore.signIn(request)
     }
 
     func sendTwoFactorEmailCode(
@@ -304,14 +331,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         email: String,
         password: String
     ) async throws {
-        _ = try await send(
-            .sendTwoFactorEmailCode(
-                serverURL: serverURL,
-                identityURL: identityURL,
-                apiURL: apiURL,
-                email: email,
-                password: password
-            )
+        try await remoteCore.sendTwoFactorEmailCode(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            email: email,
+            password: password
         )
     }
 
@@ -321,23 +346,16 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         apiURL: String?,
         email: String
     ) async throws {
-        _ = try await send(
-            .requestPasswordHint(
-                serverURL: serverURL,
-                identityURL: identityURL,
-                apiURL: apiURL,
-                email: email
-            )
+        try await remoteCore.requestPasswordHint(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            email: email
         )
     }
 
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
-        switch try await send(.unlockWithMasterPassword(accountID: accountID, password: password)) {
-        case .account(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("unlockWithMasterPassword")
-        }
+        try await remoteCore.unlockWithMasterPassword(accountID: accountID, password: password)
     }
 
     func unlockWithBiometrics(
@@ -347,18 +365,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     ) async throws -> AccountInfo {
         let authRequestID = UUID()
         return try await withTaskCancellationHandler {
-            switch try await send(
-                .unlockWithBiometrics(
+            try await XPCInvocationContext.$biometricRequestID.withValue(authRequestID) {
+                try await remoteCore.unlockWithBiometrics(
                     accountID: accountID,
                     reason: reason,
-                    externalizedContext: externalizedContext,
-                    authRequestID: authRequestID
+                    externalizedContext: externalizedContext
                 )
-            ) {
-            case .account(let value):
-                return value
-            default:
-                throw Self.unexpectedResponseError("unlockWithBiometrics")
             }
         } onCancel: {
             self.sendCancelBiometricAuth(requestID: authRequestID)
@@ -375,21 +387,16 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     }
 
     func enableBiometricUnlock(accountID: String) async throws {
-        _ = try await send(.enableBiometricUnlock(accountID: accountID))
+        try await remoteCore.enableBiometricUnlock(accountID: accountID)
     }
 
     func disableBiometricUnlock(accountID: String) async throws {
-        _ = try await send(.disableBiometricUnlock(accountID: accountID))
+        try await remoteCore.disableBiometricUnlock(accountID: accountID)
     }
 
     @discardableResult
     func lock(accountID: String) async -> LockResult {
-        let result: LockResult
-        if case .lockResult(let value) = try? await send(.lock(accountID: accountID)) {
-            result = value
-        } else {
-            result = LockResult()
-        }
+        let result = (try? await remoteCore.lock(accountID: accountID)) ?? LockResult()
         if !result.anyAccountRemainsUnlocked {
             await shutdownAndInvalidateForLock(restoreSSHListener: result.sshAgentShouldStayListening)
         }
@@ -398,29 +405,19 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
 
     @discardableResult
     func lockAll() async -> LockResult {
-        let result: LockResult
-        if case .lockResult(let value) = try? await send(.lockAll) {
-            result = value
-        } else {
-            result = LockResult()
-        }
+        let result = (try? await remoteCore.lockAll()) ?? LockResult()
         await shutdownAndInvalidateForLock(restoreSSHListener: result.sshAgentShouldStayListening)
         return result
     }
 
     func signOut(accountID: String) async throws {
-        _ = try await send(.signOut(accountID: accountID))
+        try await remoteCore.signOut(accountID: accountID)
     }
 
     // MARK: - Summary-First Vault & Unified Search
 
     func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
-        switch try await send(.vaultSnapshot(accountID: accountID, scope: scope)) {
-        case .vaultSnapshot(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("vaultSnapshot")
-        }
+        try await remoteCore.vaultSnapshot(accountID: accountID, scope: scope)
     }
 
     func searchSummaries(
@@ -430,31 +427,19 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         typeFilter: CipherType?,
         folderID: String?
     ) async throws -> [CipherSummary] {
-        switch try await send(
-            .searchSummaries(
-                accountID: accountID,
-                query: query,
-                scope: scope,
-                typeFilter: typeFilter,
-                folderID: folderID
-            )
-        ) {
-        case .cipherSummaries(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("searchSummaries")
-        }
+        try await remoteCore.searchSummaries(
+            accountID: accountID,
+            query: query,
+            scope: scope,
+            typeFilter: typeFilter,
+            folderID: folderID
+        )
     }
 
     // MARK: - Redacted JIT Single-Item Inspection & Mutations
 
     func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
-        switch try await send(.cipherDetail(accountID: accountID, cipherID: cipherID)) {
-        case .cipherDetail(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("cipherDetail")
-        }
+        try await remoteCore.cipherDetail(accountID: accountID, cipherID: cipherID)
     }
 
     func cipherEditDraft(
@@ -462,18 +447,11 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         cipherID: String,
         repromptPassword: String?
     ) async throws -> CipherEditDraft {
-        switch try await send(
-            .cipherEditDraft(
-                accountID: accountID,
-                cipherID: cipherID,
-                repromptPassword: repromptPassword
-            )
-        ) {
-        case .cipherEditDraft(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("cipherEditDraft")
-        }
+        try await remoteCore.cipherEditDraft(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
     }
 
     func revealSecret(
@@ -482,132 +460,80 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         field: SecretFieldKind,
         repromptPassword: String?
     ) async throws -> String {
-        switch try await send(
-            .revealSecret(
-                accountID: accountID,
-                cipherID: cipherID,
-                field: field,
-                repromptPassword: repromptPassword
-            )
-        ) {
-        case .secret(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("revealSecret")
-        }
+        try await remoteCore.revealSecret(
+            accountID: accountID,
+            cipherID: cipherID,
+            field: field,
+            repromptPassword: repromptPassword
+        )
     }
 
     func totpCode(accountID: String, cipherID: String, at date: Date) async throws -> TOTPCodeSnapshot {
-        switch try await send(.totpCode(accountID: accountID, cipherID: cipherID, at: date)) {
-        case .totpCode(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("totpCode")
-        }
+        try await remoteCore.totpCode(accountID: accountID, cipherID: cipherID, at: date)
     }
 
     func activeTOTPCodes(accountID: String, at date: Date) async throws -> [TOTPCodeSnapshot] {
-        switch try await send(.activeTOTPCodes(accountID: accountID, at: date)) {
-        case .totpCodes(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("activeTOTPCodes")
-        }
+        try await remoteCore.activeTOTPCodes(accountID: accountID, at: date)
     }
 
     func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary {
-        switch try await send(.createCipher(accountID: accountID, draft: draft)) {
-        case .cipherSummary(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("createCipher")
-        }
+        try await remoteCore.createCipher(accountID: accountID, draft: draft)
     }
 
     func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
-        switch try await send(.patchCipher(accountID: accountID, patch: patch)) {
-        case .cipherSummary(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("patchCipher")
-        }
+        try await remoteCore.patchCipher(accountID: accountID, patch: patch)
     }
 
     func trashCipher(accountID: String, cipherID: String) async throws {
-        _ = try await send(.trashCipher(accountID: accountID, cipherID: cipherID))
+        try await remoteCore.trashCipher(accountID: accountID, cipherID: cipherID)
     }
 
     func restoreCipher(accountID: String, cipherID: String) async throws {
-        _ = try await send(.restoreCipher(accountID: accountID, cipherID: cipherID))
+        try await remoteCore.restoreCipher(accountID: accountID, cipherID: cipherID)
     }
 
     func archiveCipher(accountID: String, cipherID: String) async throws {
-        _ = try await send(.archiveCipher(accountID: accountID, cipherID: cipherID))
+        try await remoteCore.archiveCipher(accountID: accountID, cipherID: cipherID)
     }
 
     func unarchiveCipher(accountID: String, cipherID: String) async throws {
-        _ = try await send(.unarchiveCipher(accountID: accountID, cipherID: cipherID))
+        try await remoteCore.unarchiveCipher(accountID: accountID, cipherID: cipherID)
     }
 
     func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
-        _ = try await send(.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID))
+        try await remoteCore.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
     }
 
     func emptyTrash(accountID: String) async throws -> Int {
-        switch try await send(.emptyTrash(accountID: accountID)) {
-        case .count(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("emptyTrash")
-        }
+        try await remoteCore.emptyTrash(accountID: accountID)
     }
 
     func recordUse(accountID: String, cipherID: String, context: String) async throws {
-        _ = try await send(.recordUse(accountID: accountID, cipherID: cipherID, context: context))
+        try await remoteCore.recordUse(accountID: accountID, cipherID: cipherID, context: context)
     }
 
     // MARK: - Folders
 
     func createFolder(accountID: String, name: String) async throws -> FolderSummary {
-        switch try await send(.createFolder(accountID: accountID, name: name)) {
-        case .folderSummary(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("createFolder")
-        }
+        try await remoteCore.createFolder(accountID: accountID, name: name)
     }
 
     func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary {
-        switch try await send(.renameFolder(accountID: accountID, folderID: folderID, name: name)) {
-        case .folderSummary(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("renameFolder")
-        }
+        try await remoteCore.renameFolder(accountID: accountID, folderID: folderID, name: name)
     }
 
     func deleteFolder(accountID: String, folderID: String) async throws {
-        _ = try await send(.deleteFolder(accountID: accountID, folderID: folderID))
+        try await remoteCore.deleteFolder(accountID: accountID, folderID: folderID)
     }
 
     // MARK: - Sync & Outbox
 
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
-        switch try await send(.sync(accountID: accountID, forceFullSync: forceFullSync)) {
-        case .syncOutcome(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("sync")
-        }
+        try await remoteCore.sync(accountID: accountID, forceFullSync: forceFullSync)
     }
 
     func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
-        switch try await send(.pendingOutbox(accountID: accountID)) {
-        case .outboxRows(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("pendingOutbox")
-        }
+        try await remoteCore.pendingOutbox(accountID: accountID)
     }
 
     func resolveOutboxIssue(
@@ -615,29 +541,21 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         outboxID: Int64,
         action: OutboxResolutionAction
     ) async throws {
-        _ = try await send(
-            .resolveOutboxIssue(accountID: accountID, outboxID: outboxID, action: action)
+        try await remoteCore.resolveOutboxIssue(
+            accountID: accountID,
+            outboxID: outboxID,
+            action: action
         )
     }
 
     func drainPasskeyHandoffs(accountID: String) async throws -> Int {
-        switch try await send(.drainPasskeyHandoffs(accountID: accountID)) {
-        case .count(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("drainPasskeyHandoffs")
-        }
+        try await remoteCore.drainPasskeyHandoffs(accountID: accountID)
     }
 
     // MARK: - Sends
 
     func listSends(accountID: String) async throws -> [PlaintextSend] {
-        switch try await send(.listSends(accountID: accountID)) {
-        case .sends(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("listSends")
-        }
+        try await remoteCore.listSends(accountID: accountID)
     }
 
     func createSend(
@@ -667,14 +585,13 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             }
         }
 
-        switch try await send(
-            .createSend(accountID: accountID, draft: draft, fileURL: fileURL),
-            fileHandle: openedHandle
-        ) {
-        case .send(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("createSend")
+        let sendableHandle = openedHandle.map(XPCSendableFileHandle.init)
+        return try await XPCInvocationContext.$fileHandle.withValue(sendableHandle) {
+            try await remoteCore.createSend(
+                accountID: accountID,
+                draft: draft,
+                originalFileName: fileURL?.lastPathComponent
+            )
         }
     }
 
@@ -683,25 +600,15 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         sendID: String,
         draft: SendDraftInput
     ) async throws -> PlaintextSend {
-        switch try await send(.updateSend(accountID: accountID, sendID: sendID, draft: draft)) {
-        case .send(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("updateSend")
-        }
+        try await remoteCore.updateSend(accountID: accountID, sendID: sendID, draft: draft)
     }
 
     func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
-        switch try await send(.removeSendPassword(accountID: accountID, sendID: sendID)) {
-        case .send(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("removeSendPassword")
-        }
+        try await remoteCore.removeSendPassword(accountID: accountID, sendID: sendID)
     }
 
     func deleteSend(accountID: String, sendID: String) async throws {
-        _ = try await send(.deleteSend(accountID: accountID, sendID: sendID))
+        try await remoteCore.deleteSend(accountID: accountID, sendID: sendID)
     }
 
     // MARK: - Transfer, Audit & Security Tools
@@ -713,7 +620,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         password: String?,
         destinationFolderID: String?
     ) async throws -> TransferImportSummary {
-        // Stream import payloads via FileHandle so large exports never inline base64 into the 4 MiB JSON envelope.
+        // Stream import payloads via FileHandle so large exports never inline into the 4 MiB XPC frame.
         var tempURL: URL?
         var fileHandle: FileHandle?
         defer {
@@ -743,20 +650,15 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             inlineData = data
         }
 
-        switch try await send(
-            .importVault(
+        let sendableHandle = fileHandle.map(XPCSendableFileHandle.init)
+        return try await XPCInvocationContext.$fileHandle.withValue(sendableHandle) {
+            try await remoteCore.importVault(
                 accountID: accountID,
                 data: inlineData,
                 format: format,
                 password: password,
                 destinationFolderID: destinationFolderID
-            ),
-            fileHandle: fileHandle
-        ) {
-        case .importSummary(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("importVault")
+            )
         }
     }
 
@@ -766,118 +668,71 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload {
-        switch try await send(
-            .exportVault(
-                accountID: accountID,
-                masterPassword: masterPassword,
-                format: format,
-                exportPassword: exportPassword
-            )
-        ) {
-        case .exportPayload(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("exportVault")
-        }
+        try await remoteCore.exportVault(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            format: format,
+            exportPassword: exportPassword
+        )
     }
 
     func healthReport(accountID: String) async throws -> VaultHealthReport {
-        switch try await send(.healthReport(accountID: accountID)) {
-        case .healthReport(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("healthReport")
-        }
+        try await remoteCore.healthReport(accountID: accountID)
     }
 
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        switch try await send(.upgradeLegacyCipherKeys(accountID: accountID)) {
-        case .cipherKeyUpgrade(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("upgradeLegacyCipherKeys")
-        }
+        try await remoteCore.upgradeLegacyCipherKeys(accountID: accountID)
     }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
-        switch try await send(.generatorHistory(accountID: accountID)) {
-        case .generatorHistory(let value):
-            return value
-        default:
-            throw Self.unexpectedResponseError("generatorHistory")
-        }
+        try await remoteCore.generatorHistory(accountID: accountID)
     }
 
     func recordGeneratedSecret(accountID: String, value: String) async throws {
-        _ = try await send(.recordGeneratedSecret(accountID: accountID, value: value))
+        try await remoteCore.recordGeneratedSecret(accountID: accountID, value: value)
     }
 
     func clearGeneratorHistory(accountID: String) async throws {
-        _ = try await send(.clearGeneratorHistory(accountID: accountID))
+        try await remoteCore.clearGeneratorHistory(accountID: accountID)
     }
 
     // MARK: - AutoFill, SSH Agent & Lifecycle
 
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws {
-        _ = try await send(
-            .setAutoFillIndependentBiometric(
-                enabled: enabled,
-                accountID: accountID
-            )
-        )
+        try await remoteCore.setAutoFillIndependentBiometric(enabled, accountID: accountID)
     }
 
     func corePolicyPreferences() async throws -> CorePolicySnapshot {
-        switch try await send(.corePolicyPreferences) {
-        case .corePolicy(let snapshot):
-            return snapshot
-        default:
-            throw Self.unexpectedResponseError("corePolicyPreferences")
-        }
+        try await remoteCore.corePolicyPreferences()
     }
 
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
-        switch try await send(.updateCorePolicyPreferences(patch: patch)) {
-        case .corePolicy(let snapshot):
-            return snapshot
-        default:
-            throw Self.unexpectedResponseError("updateCorePolicyPreferences")
-        }
+        try await remoteCore.updateCorePolicyPreferences(patch)
     }
 
     func sshAgentStatus() async -> SSHAgentStatus {
         do {
-            if case .sshAgentStatus(let status) = try await send(.sshAgentStatus) {
-                return status
-            }
+            return try await remoteCore.sshAgentStatus()
         } catch {
             logger.notice("Unable to query SSH agent status: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return SSHAgentStatus(
+                isEnabled: false,
+                isRunning: false,
+                socketPath: "",
+                useBitwardenCompatPath: false,
+                indexedKeyCount: 0
+            )
         }
-        return SSHAgentStatus(
-            isEnabled: false,
-            isRunning: false,
-            socketPath: "",
-            useBitwardenCompatPath: false,
-            indexedKeyCount: 0
-        )
     }
 
     func setSSHAgentEnabled(
         _ enabled: Bool,
         useBitwardenCompatPath: Bool
     ) async throws -> SSHAgentStatus {
-        let result: SSHAgentStatus
-        switch try await send(
-            .setSSHAgentEnabled(
-                enabled: enabled,
-                useBitwardenCompatPath: useBitwardenCompatPath
-            )
-        ) {
-        case .sshAgentStatus(let status):
-            result = status
-        default:
-            throw Self.unexpectedResponseError("setSSHAgentEnabled")
-        }
+        let result = try await remoteCore.setSSHAgentEnabled(
+            enabled,
+            useBitwardenCompatPath: useBitwardenCompatPath
+        )
         await MacSSHBridgeServiceController.syncRegistration(enabled: enabled)
         return result
     }
@@ -885,15 +740,44 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     func signSSHBridgeRequest(
         _ request: SSHBridgeSignRequest
     ) async throws -> SSHBridgeSignResponse {
-        switch try await send(.signSSHBridgeRequest(request: request)) {
-        case .sshBridgeSignResponse(let response):
-            return response
-        default:
-            throw Self.unexpectedResponseError("signSSHBridgeRequest")
-        }
+        try await remoteCore.signSSHBridgeRequest(request)
     }
 
-    // MARK: - XPC Connection Management & Transport
+    // MARK: - XPCDistributedTransport & Connection Management
+
+    func sendInvocation(
+        _ data: Data,
+        targetIdentifier: String,
+        fileHandle: XPCSendableFileHandle?
+    ) async throws -> Data {
+        let allowDyingPIDRetry = Self.isIdempotentForReconnectRetry(targetIdentifier: targetIdentifier)
+        do {
+            let connectionBox = ensureConnection()
+            return try await performInvoke(
+                on: connectionBox,
+                requestData: data,
+                fileHandle: fileHandle?.handle
+            )
+        } catch let firstError where allowDyingPIDRetry && fileHandle == nil {
+            // If an idempotent RPC landed while a previous XPC PID was finishing `shutdownForLock`,
+            // invalidate the stale connection, back off 40ms, and retry once on a fresh launchd PID.
+            let staleBox = state.withLock { s -> SendableXPCConnectionBox? in
+                let box = s.connectionBox
+                s.connectionBox = nil
+                s.connectionEpoch &+= 1
+                return box
+            }
+            staleBox?.connection.invalidate()
+            try? await Task.sleep(for: .milliseconds(40))
+            guard !Task.isCancelled else { throw firstError }
+            let freshBox = ensureConnection()
+            return try await performInvoke(
+                on: freshBox,
+                requestData: data,
+                fileHandle: nil
+            )
+        }
+    }
 
     private func ensureConnection() -> SendableXPCConnectionBox {
         state.withLock { s in
@@ -943,63 +827,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    private func send(
-        _ envelope: XPCRequestEnvelope,
-        fileHandle: FileHandle? = nil
-    ) async throws -> XPCResponseEnvelope {
-        let requestData: Data
-        do {
-            requestData = try XPCWireCodec.encode(envelope)
-        } catch {
-            throw VaultCoreError.invalidInput(
-                "Failed to encode XPC request: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
-
-        let allowDyingPIDRetry = Self.isIdempotentForReconnectRetry(envelope)
-        let responseData: Data
-        do {
-            let connectionBox = ensureConnection()
-            responseData = try await performInvoke(
-                on: connectionBox,
-                requestData: requestData,
-                fileHandle: fileHandle
-            )
-        } catch let firstError where allowDyingPIDRetry && fileHandle == nil {
-            // If an idempotent RPC landed while a previous XPC PID was finishing `shutdownForLock`,
-            // invalidate the stale connection, back off 40ms, and retry once on a fresh launchd PID.
-            let staleBox = state.withLock { s -> SendableXPCConnectionBox? in
-                let box = s.connectionBox
-                s.connectionBox = nil
-                s.connectionEpoch &+= 1
-                return box
-            }
-            staleBox?.connection.invalidate()
-            try? await Task.sleep(for: .milliseconds(40))
-            guard !Task.isCancelled else { throw firstError }
-            let freshBox = ensureConnection()
-            responseData = try await performInvoke(
-                on: freshBox,
-                requestData: requestData,
-                fileHandle: nil
-            )
-        }
-
-        let decoded: XPCResponseEnvelope
-        do {
-            decoded = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: responseData)
-        } catch {
-            throw VaultCoreError.storage(
-                "Failed to decode XPC response: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
-
-        if case .error(let coreError) = decoded {
-            throw coreError
-        }
-        return decoded
-    }
-
     private func performInvoke(
         on connectionBox: SendableXPCConnectionBox,
         requestData: Data,
@@ -1044,31 +871,14 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
     }
 
-    private static func isIdempotentForReconnectRetry(_ envelope: XPCRequestEnvelope) -> Bool {
-        switch envelope {
-        case .accounts,
-             .activeAccount,
-             .vaultSnapshot,
-             .searchSummaries,
-             .cipherDetail,
-             .totpCode,
-             .activeTOTPCodes,
-             .pendingOutbox,
-             .listSends,
-             .healthReport,
-             .generatorHistory,
-             .corePolicyPreferences,
-             .sshAgentStatus:
-            return true
-        default:
-            return false
-        }
+    private static func isIdempotentForReconnectRetry(targetIdentifier: String) -> Bool {
+        idempotentReconnectMethods.contains(
+            XPCDistributedActorSystem.methodName(for: targetIdentifier)
+        )
     }
 
     /// Requests a clean memory-reclaiming shutdown of `OpenVaultCore.xpc` and invalidates
     /// the local `NSXPCConnection` so the OS immediately reclaims all XPC virtual memory pages.
-    /// When `restoreSSHListener` is `true`, schedules a clean cold-start ping so a fresh
-    /// zero-key PID resumes SSH Unix-socket listening with an empty `VaultKeyring`.
     private func shutdownAndInvalidateForLock(restoreSSHListener: Bool = false) async {
         let (connectionBox, nextEpoch) = state.withLock { s -> (SendableXPCConnectionBox?, UInt64) in
             let current = s.connectionBox
@@ -1204,9 +1014,5 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             await store.execute(command)
             finish()
         }
-    }
-
-    private static func unexpectedResponseError(_ operation: String) -> VaultCoreError {
-        .storage("Unexpected XPC response envelope for \(operation).")
     }
 }

@@ -1,7 +1,9 @@
+import Distributed
 import Foundation
 import Testing
 import VaultAudit
 import VaultCore
+import VaultCoreAPI
 import VaultCrypto
 import VaultFido2
 import VaultGenerators
@@ -192,7 +194,7 @@ struct VaultCoreTests {
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-github")
         #expect(detail.login?.hasPassword == true)
         #expect(detail.hasNotes == true)
-        let encodedDetailBytes = try XPCWireCodec.encode(XPCResponseEnvelope.cipherDetail(detail))
+        let encodedDetailBytes = try XPCWireCodec.encode(detail)
         let encodedDetailString = String(decoding: encodedDetailBytes, as: UTF8.self)
         #expect(!encodedDetailString.contains("gh-secret-password-99"))
         #expect(!encodedDetailString.contains("Private recovery notes"))
@@ -884,167 +886,321 @@ struct VaultCoreTests {
         #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
     }
 
-    // MARK: - 7. XPC Wire Protocol Codable Round-Trip & End-to-End Dispatch
+    // MARK: - 7. Compact Binary Codec & Distributed Actor Round-Trip
 
-    @Test("XPCRequestEnvelope & XPCResponseEnvelope Codable round-trip and dispatcher verification")
-    func xpcWireProtocolRoundTripAndDispatch() async throws {
-        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+    @Test("XPCBinaryCodec round-trip, compactness, determinism, and hostile input bounds")
+    func xpcBinaryCodecRoundTripCompactnessAndBounds() async throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000.5)
+        let sampleUUID = UUID()
+        let sampleURL = try #require(URL(string: "https://vault.example.com/identity/connect/token?scope=api"))
 
-        let requests: [XPCRequestEnvelope] = [
-            .accounts,
-            .activeAccount,
-            .switchActiveAccount(accountID: "acct-1"),
-            .signIn(request: LoginRequest(
-                serverURL: "https://vault.example.com",
-                email: "user@example.com",
-                password: "pw",
-                twoFactorProvider: .authenticator,
-                twoFactorToken: "654321",
-                rememberTwoFactor: true
-            )),
-            .unlockWithBiometrics(
-                accountID: "acct-1",
-                reason: "Unlock",
-                externalizedContext: Data([0x01, 0x02, 0x03])
-            ),
-            .vaultSnapshot(accountID: "acct-1", scope: .active),
-            .searchSummaries(
-                accountID: "acct-1",
-                query: "github",
-                scope: .active,
-                typeFilter: .login,
-                folderID: "fld-1"
-            ),
-            .revealSecret(accountID: "acct-1", cipherID: "c-1", field: .customField(index: 0), repromptPassword: nil),
-            .cipherEditDraft(accountID: "acct-1", cipherID: "c-1", repromptPassword: nil),
-            .patchCipher(accountID: "acct-1", patch: CipherPatch(cipherID: "c-1", favorite: true)),
-            .totpCode(accountID: "acct-1", cipherID: "c-1", at: fixedDate),
-            .resolveOutboxIssue(accountID: "acct-1", outboxID: 42, action: .keepLocalCopy),
-            .exportVault(
-                accountID: "acct-1",
-                masterPassword: "pw",
-                format: .bitwardenEncryptedJSON,
-                exportPassword: "epw"
-            ),
-            .setSSHAgentEnabled(enabled: true, useBitwardenCompatPath: true),
-            .corePolicyPreferences,
-            .updateCorePolicyPreferences(patch: CorePolicyPatch(
-                conditionalPasskeyUpgradeEnabled: false,
-                copyCodeAfterFill: false,
-                sshApprovalPolicy: .cache15Minutes
-            )),
-        ]
-
-        for request in requests {
-            let encoded = try XPCWireCodec.encode(request)
-            let decoded = try XPCWireCodec.decode(XPCRequestEnvelope.self, from: encoded)
-            #expect(decoded == request)
+        // 1. Complex nested struct with primitives, edge integers, Data, Date, UUID, URL, optionals, Int/String dictionaries, and Unicode.
+        struct CodecProbe: Codable, Equatable {
+            struct Inner: Codable, Equatable {
+                let flagTrue: Bool
+                let flagFalse: Bool
+                let floatVal: Float
+                let doubleVal: Double
+                let optionalPresent: String?
+                let optionalNil: String?
+            }
+            let minInt64: Int64
+            let maxInt64: Int64
+            let negOne: Int
+            let zero: Int
+            let maxUInt64: UInt64
+            let rawBytes: Data
+            let emptyBytes: Data
+            let timestamp: Date
+            let identifier: UUID
+            let endpoint: URL
+            let unicodeText: String
+            let emptyArray: [String]
+            let stringMap: [String: String]
+            let intMap: [Int: String]
+            let inner: Inner
         }
 
-        let sampleAccount = AccountInfo(
-            id: "acct-1",
-            email: "user@example.com",
+        let probe = CodecProbe(
+            minInt64: Int64.min,
+            maxInt64: Int64.max,
+            negOne: -1,
+            zero: 0,
+            maxUInt64: UInt64.max,
+            rawBytes: Data((0..<256).map { UInt8($0) }),
+            emptyBytes: Data(),
+            timestamp: fixedDate,
+            identifier: sampleUUID,
+            endpoint: sampleURL,
+            unicodeText: "OpenVault 密码库 🔐 e\u{0301} \u{0000} end",
+            emptyArray: [],
+            stringMap: ["zebra": "1", "alpha": "2", "middle": "3"],
+            intMap: [-10: "neg", 0: "zero", 42: "answer"],
+            inner: CodecProbe.Inner(
+                flagTrue: true,
+                flagFalse: false,
+                floatVal: -123.25,
+                doubleVal: 987654321.125,
+                optionalPresent: "present",
+                optionalNil: nil
+            )
+        )
+
+        let encodedProbeA = try XPCBinaryCodec.encode(probe)
+        let encodedProbeB = try XPCBinaryCodec.encode(probe)
+        #expect(encodedProbeA == encodedProbeB) // Deterministic across repeated encodes.
+        #expect(Array(encodedProbeA.prefix(5)) == [0x4F, 0x56, 0x58, 0x42, 0x01])
+        let decodedProbe = try XPCBinaryCodec.decode(CodecProbe.self, from: encodedProbeA)
+        #expect(decodedProbe == probe)
+
+        // 2. Round-trip every VaultCoreError case losslessly.
+        let allErrors: [VaultCoreError] = [
+            .locked,
+            .notAuthenticated,
+            .accountNotFound,
+            .invalidCredentials,
+            .twoFactorRequired,
+            .network(statusCode: 429, message: "Too Many Requests"),
+            .network(statusCode: nil, message: "DNS resolution failed"),
+            .offline,
+            .conflict("Revision mismatch"),
+            .keyChanged,
+            .biometricUnavailable,
+            .biometricCanceled,
+            .biometricFallbackToPassword,
+            .biometricFailed,
+            .storage("Disk full"),
+            .crypto("Invalid MAC"),
+            .transfer("Malformed CSV"),
+            .invalidInput("Missing field"),
+            .sshAgentError("Peer denied"),
+        ]
+        for coreError in allErrors {
+            let reply = XPCInvocationReply.coreError(coreError)
+            let bytes = try XPCWireCodec.encode(reply)
+            let decoded = try XPCWireCodec.decode(XPCInvocationReply.self, from: bytes)
+            #expect(decoded == reply)
+        }
+
+        // 3. Round-trip core domain models & verify binary compactness against JSON.
+        let loginReq = LoginRequest(
             serverURL: "https://vault.example.com",
-            kdfType: .argon2id,
-            kdfIterations: 3,
-            kdfMemory: 64,
-            kdfParallelism: 4,
-            isActive: true,
-            isUnlocked: true,
-            biometricEnabled: true,
-            isKdfBelowRecommendation: false,
-            lastSyncedAt: fixedDate
+            identityURL: "https://id.example.com",
+            apiURL: nil,
+            email: "user@example.com",
+            password: "pw",
+            twoFactorProvider: .authenticator,
+            twoFactorToken: "654321",
+            rememberTwoFactor: true
         )
-        let sampleSyncOutcome = SyncOutcome(
-            skippedUnchanged: false,
-            syncedCiphers: 12,
-            deletedCiphers: 1,
-            syncedFolders: 3,
-            syncedOrganizations: 1,
-            syncedCollections: 2,
-            reconciledCreates: 1,
-            flushedOutboxOperations: 2,
-            droppedMessages: ["warning"],
-            accountKeyChanged: false,
-            revisionDate: "2026-01-01T00:00:00.000Z"
-        )
-        let sampleResponses: [XPCResponseEnvelope] = [
-            .void,
-            .accounts([sampleAccount]),
-            .activeAccount(sampleAccount),
-            .loginOutcome(.twoFactorRequired(providers: [.authenticator, .email], details: ["Email": "u@e.com"])),
-            .totpCode(TOTPCodeSnapshot(cipherID: "c-1", code: "123456", secondsRemaining: 18, period: 30)),
-            .syncOutcome(sampleSyncOutcome),
-            .importSummary(TransferImportSummary(
-                importedFolderCount: 1,
-                importedCipherCount: 1,
-                skippedCount: 0,
-                warnings: []
-            )),
-            .exportPayload(TransferExportPayload(
-                data: Data("{\"items\":[]}".utf8),
-                suggestedFileExtension: "json",
-                isEncrypted: false,
-                excludedAttachmentsCount: 1,
-                excludedTrashCount: 2
-            )),
-            .cipherKeyUpgrade(CipherKeyUpgradeSummary(upgradedCount: 5, skippedCount: 1, stoppedEarly: false)),
-            .sshAgentStatus(SSHAgentStatus(
-                isEnabled: true,
-                isRunning: true,
-                socketPath: "/tmp/agent.sock",
-                useBitwardenCompatPath: false,
-                indexedKeyCount: 2
-            )),
-            .corePolicy(CorePolicySnapshot(
-                autoFillIndependentBiometric: true,
-                conditionalPasskeyUpgradeEnabled: false,
-                copyCodeAfterFill: false,
-                sshAgentEnabled: true,
-                sshAgentUseCompatPath: true,
-                sshApprovalPolicy: .untilVaultLocks
-            )),
-            .event(.syncCompleted(accountID: "acct-1", outcome: sampleSyncOutcome)),
-            .error(.network(statusCode: 429, message: "Too Many Requests")),
-            .error(.conflict("Revision mismatch")),
-        ]
+        #expect(try XPCWireCodec.decode(LoginRequest.self, from: try XPCWireCodec.encode(loginReq)) == loginReq)
 
-        for response in sampleResponses {
-            let encoded = try XPCWireCodec.encode(response)
-            let decoded = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: encoded)
-            #expect(decoded == response)
+        let sampleSummaries: [CipherSummary] = (0..<25).map { idx in
+            CipherSummary(
+                id: "cipher-\(idx)",
+                accountID: "acct-1",
+                type: .login,
+                name: "Service Entry \(idx)",
+                subtitle: "user\(idx)@example.com",
+                folderID: idx % 2 == 0 ? "fld-1" : nil,
+                organizationID: nil,
+                favorite: idx % 3 == 0,
+                reprompt: 0,
+                hasTOTP: idx % 2 == 0,
+                hasPasskey: false,
+                hasAttachments: false,
+                domains: ["service\(idx).example.com", "auth.service\(idx).example.com"],
+                iconDomain: "service\(idx).example.com",
+                revisionDate: fixedDate,
+                deletedDate: nil,
+                archivedDate: nil
+            )
+        }
+        let sampleSnapshot = VaultSnapshot(
+            accountID: "acct-1",
+            summaries: sampleSummaries,
+            folders: [FolderSummary(id: "fld-1", accountID: "acct-1", name: "Work", itemCount: 13, revisionDate: fixedDate)],
+            organizations: [],
+            collections: [],
+            pendingOutboxCount: 1,
+            outboxIssuesCount: 0,
+            archivedCount: 2,
+            trashedCount: 3
+        )
+        let binarySnapshot = try XPCWireCodec.encode(sampleSnapshot)
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.dateEncodingStrategy = .millisecondsSince1970
+        let jsonSnapshot = try jsonEncoder.encode(sampleSnapshot)
+        #expect(binarySnapshot.count < jsonSnapshot.count)
+        #expect(try XPCWireCodec.decode(VaultSnapshot.self, from: binarySnapshot) == sampleSnapshot)
+
+        let sampleDetail = CipherDetailView(
+            id: "cipher-1",
+            type: .login,
+            name: "Detailed Login",
+            folderID: "fld-1",
+            organizationID: nil,
+            collectionIDs: [],
+            favorite: true,
+            reprompt: 1,
+            edit: true,
+            viewPassword: true,
+            usesPerItemKey: true,
+            hasNotes: true,
+            login: LoginDetailView(
+                username: "alice@example.com",
+                hasPassword: true,
+                passwordLength: 24,
+                hasTOTP: true,
+                uris: [PlaintextUri(uri: "https://example.com", match: .domain)],
+                passkeys: [],
+                passwordRevisionDate: fixedDate
+            ),
+            fields: [
+                FieldDetailView(index: 0, type: .hidden, name: "API Key", plainValue: nil, hasHiddenValue: true),
+                FieldDetailView(index: 1, type: .text, name: "Env", plainValue: "prod", hasHiddenValue: false),
+            ],
+            attachments: [],
+            passwordHistoryDates: [fixedDate],
+            revisionDate: fixedDate,
+            creationDate: fixedDate,
+            deletedDate: nil,
+            archivedDate: nil
+        )
+        let binaryDetail = try XPCWireCodec.encode(sampleDetail)
+        #expect(try XPCWireCodec.decode(CipherDetailView.self, from: binaryDetail) == sampleDetail)
+
+        // Data-heavy payload avoids JSON Base64 +33% expansion.
+        let binaryExport = TransferExportPayload(
+            data: Data(repeating: 0xAB, count: 4096),
+            suggestedFileExtension: "json",
+            isEncrypted: true,
+            excludedAttachmentsCount: 0,
+            excludedTrashCount: 1
+        )
+        let binaryExportBytes = try XPCWireCodec.encode(binaryExport)
+        let jsonExportBytes = try jsonEncoder.encode(binaryExport)
+        #expect(binaryExportBytes.count < jsonExportBytes.count)
+        #expect(try XPCWireCodec.decode(TransferExportPayload.self, from: binaryExportBytes) == binaryExport)
+
+        // 4. Hostile / malformed binary frames throw cleanly without crashing or OOMing.
+        #expect(throws: XPCBinaryCodecError.invalidMagic) {
+            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x00, 0x01, 0x02]))
+        }
+        #expect(throws: XPCBinaryCodecError.invalidMagic) {
+            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4A, 0x53, 0x4F, 0x4E, 0x01, 0x00]))
+        }
+        #expect(throws: XPCBinaryCodecError.unsupportedVersion(2)) {
+            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4F, 0x56, 0x58, 0x42, 0x02, 0x00]))
+        }
+        #expect(throws: XPCBinaryCodecError.unknownTag(0xFE)) {
+            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0xFE]))
+        }
+        // Truncated string length claiming 100 bytes when only 2 follow.
+        #expect(throws: XPCBinaryCodecError.unexpectedEndOfData) {
+            _ = try XPCBinaryCodec.decode(
+                String.self,
+                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x07, 100, 0x41, 0x42])
+            )
+        }
+        // Hostile array claiming 500,000 elements in a 10-byte frame (remaining-byte check rejects before alloc).
+        #expect(throws: XPCBinaryCodecError.unexpectedEndOfData) {
+            _ = try XPCBinaryCodec.decode(
+                [Int].self,
+                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x0C, 0xA0, 0xC2, 0x1E])
+            )
+        }
+        // Hostile array claiming > maximumContainerElements (e.g. 2,097,152).
+        #expect(throws: XPCBinaryCodecError.containerTooLarge(2_097_152)) {
+            _ = try XPCBinaryCodec.decode(
+                [Int].self,
+                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x0C, 0x80, 0x80, 0x80, 0x01])
+            )
+        }
+        // Excessive nesting depth (> 64 nested arrays).
+        var deeplyNested = Data([0x4F, 0x56, 0x58, 0x42, 0x01])
+        for _ in 0..<(XPCBinaryCodec.maximumDepth + 2) {
+            deeplyNested.append(contentsOf: [0x0C, 0x01]) // array of length 1
+        }
+        deeplyNested.append(0x00) // null leaf
+        #expect(throws: XPCBinaryCodecError.maxDepthExceeded(XPCBinaryCodec.maximumDepth)) {
+            _ = try XPCBinaryCodec.decode(Int?.self, from: deeplyNested)
+        }
+        // Trailing garbage byte after a valid root value.
+        var withTrailing = try XPCBinaryCodec.encode(42)
+        withTrailing.append(0xFF)
+        #expect(throws: XPCBinaryCodecError.trailingBytes(1)) {
+            _ = try XPCBinaryCodec.decode(Int.self, from: withTrailing)
+        }
+        // Malformed varint (10th byte > 0x01 overflows UInt64).
+        #expect(throws: XPCBinaryCodecError.malformedVarint) {
+            _ = try XPCBinaryCodec.decode(
+                UInt64.self,
+                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x04, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+            )
+        }
+        // Invalid UTF-8 sequence in string.
+        #expect(throws: XPCBinaryCodecError.invalidUTF8) {
+            _ = try XPCBinaryCodec.decode(
+                String.self,
+                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x07, 0x02, 0xFF, 0xFE])
+            )
+        }
+    }
+
+    @Test("VaultCoreDistributedActor local-to-remote dispatch preserves structured errors and core policy persistence")
+    func xpcDistributedActorDispatchAndPolicyPersistence() async throws {
+        final class LoopbackTransport: XPCDistributedTransport, @unchecked Sendable {
+            let serverSystem: XPCDistributedActorSystem
+            let serverActor: VaultCoreDistributedActor
+
+            init(service: any VaultCoreServicing) {
+                let sys = XPCDistributedActorSystem()
+                self.serverSystem = sys
+                self.serverActor = VaultCoreDistributedActor(service: service, actorSystem: sys)
+            }
+
+            func sendInvocation(
+                _ data: Data,
+                targetIdentifier: String,
+                fileHandle: XPCSendableFileHandle?
+            ) async throws -> Data {
+                _ = targetIdentifier
+                _ = fileHandle
+                return await serverSystem.handleIncomingInvocationData(data, targetActor: serverActor)
+            }
         }
 
-        // End-to-end dispatch against a real VaultContainer preserves structured errors.
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let lockedResp = await XPCRequestDispatcher.dispatch(
-            .vaultSnapshot(accountID: "missing-account", scope: .active),
-            using: harness.container
-        )
-        #expect(lockedResp == .error(.locked))
+        let transport = LoopbackTransport(service: harness.container)
+        let clientSystem = XPCDistributedActorSystem(transport: transport)
+        let remoteCore = try VaultCoreDistributedActor.resolve(id: .coreService, using: clientSystem)
 
-        let emptyAccountsResp = await XPCRequestDispatcher.dispatch(.accounts, using: harness.container)
-        #expect(emptyAccountsResp == .accounts([]))
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await remoteCore.vaultSnapshot(accountID: "missing-account", scope: .active)
+        }
+
+        #expect(try await remoteCore.accounts() == [])
 
         // Core policy preference mutations require at least one unlocked account.
-        let lockedPolicyResp = await XPCRequestDispatcher.dispatch(
-            .updateCorePolicyPreferences(patch: CorePolicyPatch(
-                conditionalPasskeyUpgradeEnabled: false,
-                copyCodeAfterFill: false,
-                sshApprovalPolicy: .cache15Minutes
-            )),
-            using: harness.container
-        )
-        #expect(lockedPolicyResp == .error(.locked))
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await remoteCore.updateCorePolicyPreferences(
+                CorePolicyPatch(
+                    conditionalPasskeyUpgradeEnabled: false,
+                    copyCodeAfterFill: false,
+                    sshApprovalPolicy: .cache15Minutes
+                )
+            )
+        }
 
         let policyFixture = try harness.server.addAccount(
             email: "policy@example.com",
             password: "CorrectHorseBatteryStaple!2026",
             kdfParameters: .pbkdf2(iterations: 5_000)
         )
-        _ = try await harness.container.signIn(
+        _ = try await remoteCore.signIn(
             LoginRequest(
                 serverURL: harness.server.baseURLString,
                 email: policyFixture.email,
@@ -1053,34 +1209,28 @@ struct VaultCoreTests {
         )
 
         // Direct autoFillIndependentBiometric mutation through updateCorePolicyPreferences is rejected.
-        let bypassedBioResp = await XPCRequestDispatcher.dispatch(
-            .updateCorePolicyPreferences(patch: CorePolicyPatch(autoFillIndependentBiometric: true)),
-            using: harness.container
-        )
-        if case .error(.invalidInput) = bypassedBioResp {
+        do {
+            _ = try await remoteCore.updateCorePolicyPreferences(
+                CorePolicyPatch(autoFillIndependentBiometric: true)
+            )
+            Issue.record("Expected VaultCoreError.invalidInput for direct autoFillIndependentBiometric patch")
+        } catch VaultCoreError.invalidInput {
             // Expected rejection.
-        } else {
-            Issue.record("Expected .error(.invalidInput) for direct autoFillIndependentBiometric patch, got \(bypassedBioResp)")
         }
 
-        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via XPC dispatcher.
-        let updatedPolicyResp = await XPCRequestDispatcher.dispatch(
-            .updateCorePolicyPreferences(patch: CorePolicyPatch(
+        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via distributed actor.
+        let updatedPolicy = try await remoteCore.updateCorePolicyPreferences(
+            CorePolicyPatch(
                 conditionalPasskeyUpgradeEnabled: false,
                 copyCodeAfterFill: false,
                 sshApprovalPolicy: .cache15Minutes
-            )),
-            using: harness.container
+            )
         )
-        guard case .corePolicy(let updatedPolicy) = updatedPolicyResp else {
-            Issue.record("Expected .corePolicy response, got \(updatedPolicyResp)")
-            return
-        }
         #expect(updatedPolicy.conditionalPasskeyUpgradeEnabled == false)
         #expect(updatedPolicy.copyCodeAfterFill == false)
         #expect(updatedPolicy.sshApprovalPolicy == .cache15Minutes)
 
-        let reloadedPolicy = try await harness.container.corePolicyPreferences()
+        let reloadedPolicy = try await remoteCore.corePolicyPreferences()
         #expect(reloadedPolicy == updatedPolicy)
     }
 
@@ -1388,7 +1538,7 @@ struct VaultCoreTests {
 
         // Redacted cipherDetail & cipherEditDraft wire payloads must contain zero restricted secrets.
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: created.id)
-        let detailWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherDetail(detail)), as: UTF8.self)
+        let detailWire = String(decoding: try XPCWireCodec.encode(detail), as: UTF8.self)
         #expect(!detailWire.contains("OrgPassword123!"))
         #expect(!detailWire.contains("JBSWY3DPEHPK3PXP"))
         #expect(!detailWire.contains("top-secret"))
@@ -1397,7 +1547,7 @@ struct VaultCoreTests {
         #expect(editDraft.login?.password == .redacted)
         #expect(editDraft.login?.totp == .redacted)
         #expect(editDraft.fields[0].value == .redacted)
-        let draftWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherEditDraft(editDraft)), as: UTF8.self)
+        let draftWire = String(decoding: try XPCWireCodec.encode(editDraft), as: UTF8.self)
         #expect(!draftWire.contains("OrgPassword123!"))
         #expect(!draftWire.contains("JBSWY3DPEHPK3PXP"))
         #expect(!draftWire.contains("top-secret"))
@@ -1687,7 +1837,7 @@ struct VaultCoreTests {
         // cipherEditDraft must redact sshKey.privateKey and never carry private key plaintext on the wire.
         let editDraft = try await harness.container.cipherEditDraft(accountID: info.id, cipherID: created.id)
         #expect(editDraft.sshKey?.privateKey == .redacted)
-        let draftWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherEditDraft(editDraft)), as: UTF8.self)
+        let draftWire = String(decoding: try XPCWireCodec.encode(editDraft), as: UTF8.self)
         #expect(!draftWire.contains("TOPSECRETKEYDATA"))
 
         // patchCipher must reject replacing or clearing sshKey.privateKey when viewPassword == false.

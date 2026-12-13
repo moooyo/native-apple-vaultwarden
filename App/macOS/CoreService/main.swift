@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import os
 import VaultCore
+import VaultCoreAPI
 import VaultCrypto
 import VaultProtocol
 
@@ -27,8 +28,8 @@ private enum FileStagingError: Error, Sendable {
     case ioFailure(String)
 }
 
-/// Exported per-connection `OpenVaultCoreXPCProtocol` handler dispatching RPC envelopes
-/// to the shared `CoreServiceCompositionRoot`.
+/// Exported per-connection `OpenVaultCoreXPCProtocol` handler dispatching binary distributed-actor
+/// invocation frames to the shared `CoreServiceCompositionRoot`.
 final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchecked Sendable {
     private static let maximumRequestBytes = XPCTransportLimits.maximumRequestBytes
     private static let maximumImportFileBytes = 32 * 1_024 * 1_024
@@ -58,36 +59,29 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
             if let transferredHandle {
                 try? transferredHandle.handle.close()
             }
-            Self.replyEncoded(
-                .error(.invalidInput("XPC request exceeds the \(Self.maximumRequestBytes)-byte limit.")),
+            Self.replyCoreError(
+                .invalidInput("XPC request exceeds the \(Self.maximumRequestBytes)-byte limit."),
                 to: reply
             )
             return
         }
 
-        let decodedRequest: XPCRequestEnvelope
+        let metadata: XPCInvocationMetadata
         do {
-            decodedRequest = try XPCWireCodec.decode(
-                XPCRequestEnvelope.self,
-                from: requestData
-            )
+            metadata = try XPCDistributedActorSystem.inspectInvocationHeader(requestData)
         } catch {
             if let transferredHandle {
                 try? transferredHandle.handle.close()
             }
             reply(
                 nil,
-                "Invalid XPC request envelope: \(LogRedaction.redact(error.localizedDescription))"
+                "Invalid XPC invocation frame: \(LogRedaction.redact(error.localizedDescription))"
             )
             return
         }
 
-        let biometricRequestID: UUID?
-        if case .unlockWithBiometrics(_, _, _, let reqID) = decodedRequest {
-            biometricRequestID = reqID
-        } else {
-            biometricRequestID = nil
-        }
+        let biometricRequestID = metadata.biometricRequestID
+        let methodName = metadata.methodName
 
         let task = Task { [compositionRoot, activeBiometricTasks] in
             defer {
@@ -103,75 +97,59 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
                 }
             }
 
-            let effectiveRequest: XPCRequestEnvelope
             if let transferredHandle {
                 do {
-                    let tempURL = try Self.stageFileHandle(
+                    stagedFileURL = try Self.stageFileHandle(
                         transferredHandle.handle,
-                        maximumBytes: Self.maximumStagedBytes(for: decodedRequest)
-                    )
-                    stagedFileURL = tempURL
-                    effectiveRequest = try Self.attachStagedFile(
-                        tempURL,
-                        to: decodedRequest
+                        maximumBytes: Self.maximumStagedBytes(forMethodName: methodName)
                     )
                 } catch FileStagingError.nonRegularFile {
-                    Self.replyEncoded(
-                        .error(.invalidInput("Transferred FileHandle must reference a regular file.")),
+                    Self.replyCoreError(
+                        .invalidInput("Transferred FileHandle must reference a regular file."),
                         to: reply
                     )
                     return
                 } catch FileStagingError.exceedsLimit(let limit) {
-                    Self.replyEncoded(
-                        .error(.invalidInput("Transferred file exceeds the \(limit)-byte limit.")),
+                    Self.replyCoreError(
+                        .invalidInput("Transferred file exceeds the \(limit)-byte limit."),
                         to: reply
                     )
                     return
                 } catch FileStagingError.ioFailure(let message) {
-                    Self.replyEncoded(
-                        .error(.storage(LogRedaction.redact(message))),
+                    Self.replyCoreError(
+                        .storage(LogRedaction.redact(message)),
                         to: reply
                     )
                     return
                 } catch {
-                    Self.replyEncoded(
-                        .error(.storage(LogRedaction.redact(error.localizedDescription))),
+                    Self.replyCoreError(
+                        .storage(LogRedaction.redact(error.localizedDescription)),
                         to: reply
                     )
                     return
                 }
-            } else {
-                // C-2: Never trust a client-supplied fileURL over XPC without a transferred FileHandle.
-                if case .createSend(_, let draft, let fileURL) = decodedRequest,
-                   draft.type == .file || fileURL != nil {
-                    Self.replyEncoded(
-                        .error(.invalidInput("File Send over XPC requires a transferred FileHandle.")),
-                        to: reply
-                    )
-                    return
-                }
-                effectiveRequest = decodedRequest
             }
 
-            let container: VaultContainer
+            let distributedActor: VaultCoreDistributedActor
             do {
-                container = try await compositionRoot.container()
+                distributedActor = try await compositionRoot.distributedActor()
             } catch let coreError as VaultCoreError {
-                Self.replyEncoded(.error(coreError), to: reply)
+                Self.replyCoreError(coreError, to: reply)
                 return
             } catch {
-                Self.replyEncoded(
-                    .error(.storage(LogRedaction.redact(error.localizedDescription))),
+                Self.replyCoreError(
+                    .storage(LogRedaction.redact(error.localizedDescription)),
                     to: reply
                 )
                 return
             }
 
-            let response = await XPCRequestDispatcher.dispatch(
-                effectiveRequest,
-                using: container
+            let responseData = await compositionRoot.distributedActorSystem.handleIncomingInvocationData(
+                requestData,
+                targetActor: distributedActor,
+                stagedFileURL: stagedFileURL
             )
-            Self.replyEncoded(response, to: reply)
+            reply(responseData, nil)
         }
         if let biometricRequestID {
             activeBiometricTasks.withLock { $0[biometricRequestID] = task }
@@ -200,44 +178,14 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     // MARK: - File Staging & Reply Helpers
 
-    private static func maximumStagedBytes(for request: XPCRequestEnvelope) -> Int {
-        switch request {
-        case .importVault:
+    private static func maximumStagedBytes(forMethodName methodName: String) -> Int {
+        switch methodName {
+        case "importVault":
             return maximumImportFileBytes
-        case .createSend:
+        case "createSend":
             return maximumSendFileBytes
         default:
             return maximumImportFileBytes
-        }
-    }
-
-    private static func attachStagedFile(
-        _ stagedURL: URL,
-        to request: XPCRequestEnvelope
-    ) throws -> XPCRequestEnvelope {
-        switch request {
-        case .createSend(let accountID, var draft, let originalFileURL):
-            let trimmedName = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (trimmedName?.isEmpty ?? true),
-               let originalName = originalFileURL?.lastPathComponent,
-               !originalName.isEmpty {
-                draft.fileName = originalName
-            }
-            return .createSend(accountID: accountID, draft: draft, fileURL: stagedURL)
-
-        case .importVault(let accountID, let data, let format, let password, let destinationFolderID)
-            where data.isEmpty:
-            let fileData = try Data(contentsOf: stagedURL)
-            return .importVault(
-                accountID: accountID,
-                data: fileData,
-                format: format,
-                password: password,
-                destinationFolderID: destinationFolderID
-            )
-
-        default:
-            return request
         }
     }
 
@@ -356,19 +304,11 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         return tempURL
     }
 
-    private static func replyEncoded(
-        _ response: XPCResponseEnvelope,
+    private static func replyCoreError(
+        _ error: VaultCoreError,
         to reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
-        do {
-            let encoded = try XPCWireCodec.encode(response)
-            reply(encoded, nil)
-        } catch {
-            reply(
-                nil,
-                "Failed to encode XPC response envelope: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
+        reply(XPCDistributedActorSystem.encodeReply(.coreError(error)), nil)
     }
 
     private static let exitedFlag = OSAllocatedUnfairLock(initialState: false)

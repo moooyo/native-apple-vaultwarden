@@ -1,6 +1,7 @@
 #if os(macOS)
 import CryptoKit
 import Darwin
+import Distributed
 import Foundation
 import LocalAuthentication
 import os
@@ -15,7 +16,7 @@ import VaultProtocol
 import VaultSecurityBridge
 import VaultStorage
 
-// MARK: - In-Process Anonymous NSXPCListener Test Harness
+// MARK: - In-Process Anonymous NSXPCListener Distributed Actor Test Harness
 
 private enum TestFileStagingError: Error, Sendable {
     case nonRegularFile
@@ -28,7 +29,8 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
     private static let maximumSendFileBytes = 100 * 1_024 * 1_024
 
     let listener: NSXPCListener
-    private let service: any VaultCoreServicing
+    private let serverActorSystem: XPCDistributedActorSystem
+    private let distributedActor: VaultCoreDistributedActor
     private let activeBiometricTasks = OSAllocatedUnfairLock<[UUID: Task<Void, Never>]>(initialState: [:])
     private let biometricUnlockHook: (@Sendable (UUID) async -> Void)?
 
@@ -36,8 +38,10 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
         service: any VaultCoreServicing,
         biometricUnlockHook: (@Sendable (UUID) async -> Void)? = nil
     ) {
+        let system = XPCDistributedActorSystem()
         self.listener = NSXPCListener.anonymous()
-        self.service = service
+        self.serverActorSystem = system
+        self.distributedActor = VaultCoreDistributedActor(service: service, actorSystem: system)
         self.biometricUnlockHook = biometricUnlockHook
         super.init()
         self.listener.delegate = self
@@ -129,11 +133,11 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
         return tempURL
     }
 
-    private static func maximumStagedBytes(for request: XPCRequestEnvelope) -> Int {
-        switch request {
-        case .importVault:
+    private static func maximumStagedBytes(forMethodName methodName: String) -> Int {
+        switch methodName {
+        case "importVault":
             return maximumImportFileBytes
-        case .createSend:
+        case "createSend":
             return maximumSendFileBytes
         default:
             return maximumImportFileBytes
@@ -145,111 +149,94 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
         fileHandle: FileHandle?,
         reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
+        let sendableHandle = fileHandle.map(XPCSendableFileHandle.init)
+
         guard requestData.count <= XPCTransportLimits.maximumRequestBytes else {
-            try? fileHandle?.close()
-            let err = try? XPCWireCodec.encode(
-                XPCResponseEnvelope.error(.invalidInput("XPC request exceeds the \(XPCTransportLimits.maximumRequestBytes)-byte limit."))
+            try? sendableHandle?.handle.close()
+            let err = XPCDistributedActorSystem.encodeReply(
+                .coreError(
+                    .invalidInput("XPC request exceeds the \(XPCTransportLimits.maximumRequestBytes)-byte limit.")
+                )
             )
             reply(err, nil)
             return
         }
 
-        let decoded: XPCRequestEnvelope
+        let metadata: XPCInvocationMetadata
         do {
-            decoded = try XPCWireCodec.decode(XPCRequestEnvelope.self, from: requestData)
+            metadata = try XPCDistributedActorSystem.inspectInvocationHeader(requestData)
         } catch {
-            try? fileHandle?.close()
+            try? sendableHandle?.handle.close()
             reply(nil, error.localizedDescription)
             return
         }
 
-        var stagedURL: URL?
-        var effectiveRequest = decoded
-        if let fileHandle {
-            do {
-                let tempURL = try Self.stageFileHandle(
-                    fileHandle,
-                    maximumBytes: Self.maximumStagedBytes(for: decoded)
-                )
-                stagedURL = tempURL
-                switch decoded {
-                case .createSend(let accountID, var draft, let originalFileURL):
-                    let trimmed = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if (trimmed?.isEmpty ?? true),
-                       let originalName = originalFileURL?.lastPathComponent,
-                       !originalName.isEmpty {
-                        draft.fileName = originalName
-                    }
-                    effectiveRequest = .createSend(accountID: accountID, draft: draft, fileURL: tempURL)
-                case .importVault(let accountID, let inlineData, let format, let password, let folderID)
-                    where inlineData.isEmpty:
-                    let streamed = try Data(contentsOf: tempURL)
-                    effectiveRequest = .importVault(
-                        accountID: accountID,
-                        data: streamed,
-                        format: format,
-                        password: password,
-                        destinationFolderID: folderID
-                    )
-                default:
-                    effectiveRequest = decoded
-                }
-            } catch TestFileStagingError.nonRegularFile {
-                let err = try? XPCWireCodec.encode(
-                    XPCResponseEnvelope.error(.invalidInput("Transferred FileHandle must reference a regular file."))
-                )
-                reply(err, nil)
-                return
-            } catch TestFileStagingError.exceedsLimit(let limit) {
-                let err = try? XPCWireCodec.encode(
-                    XPCResponseEnvelope.error(.invalidInput("Transferred file exceeds the \(limit)-byte limit."))
-                )
-                reply(err, nil)
-                return
-            } catch {
-                let err = try? XPCWireCodec.encode(
-                    XPCResponseEnvelope.error(.storage(error.localizedDescription))
-                )
-                reply(err, nil)
-                return
-            }
-        } else if case .createSend(_, let draft, let fileURL) = decoded,
-                  draft.type == .file || fileURL != nil {
-            let err = try? XPCWireCodec.encode(
-                XPCResponseEnvelope.error(.invalidInput("File Send over XPC requires a transferred FileHandle."))
-            )
-            reply(err, nil)
-            return
-        }
+        let bioID = metadata.biometricRequestID
+        let methodName = metadata.methodName
+        let system = serverActorSystem
+        let actor = distributedActor
 
-        let bioID: UUID?
-        if case .unlockWithBiometrics(_, _, _, let reqID) = effectiveRequest {
-            bioID = reqID
-        } else {
-            bioID = nil
-        }
-
-        let capturedStagedURL = stagedURL
-        let task = Task { [service, activeBiometricTasks, biometricUnlockHook, effectiveRequest] in
+        let task = Task { [activeBiometricTasks, biometricUnlockHook] in
+            var stagedURL: URL?
             defer {
-                if let capturedStagedURL {
-                    try? FileManager.default.removeItem(at: capturedStagedURL)
+                if let stagedURL {
+                    try? FileManager.default.removeItem(at: stagedURL)
                 }
                 if let bioID {
                     activeBiometricTasks.withLock { _ = $0.removeValue(forKey: bioID) }
                 }
             }
-            if let bioID, let biometricUnlockHook {
-                await biometricUnlockHook(bioID)
-                if Task.isCancelled {
-                    let canceled = try? XPCWireCodec.encode(XPCResponseEnvelope.error(.biometricCanceled))
-                    reply(canceled, nil)
+
+            if let sendableHandle {
+                do {
+                    stagedURL = try Self.stageFileHandle(
+                        sendableHandle.handle,
+                        maximumBytes: Self.maximumStagedBytes(forMethodName: methodName)
+                    )
+                } catch TestFileStagingError.nonRegularFile {
+                    reply(
+                        XPCDistributedActorSystem.encodeReply(
+                            .coreError(.invalidInput("Transferred FileHandle must reference a regular file."))
+                        ),
+                        nil
+                    )
+                    return
+                } catch TestFileStagingError.exceedsLimit(let limit) {
+                    reply(
+                        XPCDistributedActorSystem.encodeReply(
+                            .coreError(.invalidInput("Transferred file exceeds the \(limit)-byte limit."))
+                        ),
+                        nil
+                    )
+                    return
+                } catch {
+                    reply(
+                        XPCDistributedActorSystem.encodeReply(
+                            .coreError(.storage(error.localizedDescription))
+                        ),
+                        nil
+                    )
                     return
                 }
             }
-            let response = await XPCRequestDispatcher.dispatch(effectiveRequest, using: service)
-            let encoded = try? XPCWireCodec.encode(response)
-            reply(encoded, nil)
+
+            if let bioID, let biometricUnlockHook {
+                await biometricUnlockHook(bioID)
+                if Task.isCancelled {
+                    reply(
+                        XPCDistributedActorSystem.encodeReply(.coreError(.biometricCanceled)),
+                        nil
+                    )
+                    return
+                }
+            }
+
+            let responseData = await system.handleIncomingInvocationData(
+                requestData,
+                targetActor: actor,
+                stagedFileURL: stagedURL
+            )
+            reply(responseData, nil)
         }
 
         if let bioID {
@@ -298,9 +285,57 @@ private func sendRawXPC(
     }
 }
 
+/// Client `XPCDistributedTransport` backed by an anonymous `NSXPCConnection` that also records
+/// the exact raw wire bytes sent/received so trust-boundary tests can assert redaction on the wire.
+private final class RecordingAnonymousXPCTransport: XPCDistributedTransport, @unchecked Sendable {
+    let connectionBox: SendableConnBox
+    private let wireCapture = OSAllocatedUnfairLock<(lastTarget: String, lastRequest: Data, lastReply: Data)>(
+        initialState: ("", Data(), Data())
+    )
+
+    init(connection: NSXPCConnection) {
+        self.connectionBox = SendableConnBox(connection)
+    }
+
+    var lastTargetIdentifier: String {
+        wireCapture.withLock { $0.lastTarget }
+    }
+
+    var lastRequestBytes: Data {
+        wireCapture.withLock { $0.lastRequest }
+    }
+
+    var lastReplyBytes: Data {
+        wireCapture.withLock { $0.lastReply }
+    }
+
+    func sendInvocation(
+        _ data: Data,
+        targetIdentifier: String,
+        fileHandle: XPCSendableFileHandle?
+    ) async throws -> Data {
+        let reply = try await sendRawXPC(
+            on: connectionBox,
+            requestData: data,
+            fileHandle: fileHandle?.handle
+        )
+        wireCapture.withLock { $0 = (targetIdentifier, data, reply) }
+        return reply
+    }
+}
+
+private func makeRemoteDistributedActor(
+    for host: AnonymousXPCHost
+) throws -> (actor: VaultCoreDistributedActor, transport: RecordingAnonymousXPCTransport, system: XPCDistributedActorSystem) {
+    let transport = RecordingAnonymousXPCTransport(connection: host.makeConnection())
+    let system = XPCDistributedActorSystem(transport: transport)
+    let actor = try VaultCoreDistributedActor.resolve(id: .coreService, using: system)
+    return (actor, transport, system)
+}
+
 // MARK: - L4 XPC Trust Boundary Contract Suites
 
-@Suite("L4 XPC Trust Boundary Contracts (NSXPCListener.anonymous)")
+@Suite("L4 XPC Trust Boundary Contracts (NSXPCListener.anonymous + DistributedActor)")
 struct XPCTrustBoundaryContractTests {
     @Test("XPCDataPlaneRedaction: cipherDetail, cipherEditDraft, and importVault never transmit secrets over XPC")
     func dataPlaneRedactionOverRealXPC() async throws {
@@ -370,8 +405,8 @@ struct XPCTrustBoundaryContractTests {
         try await harness.database.upsertCiphers([restrictedRow])
 
         let host = AnonymousXPCHost(service: harness.container)
-        let conn = SendableConnBox(host.makeConnection())
-        defer { conn.connection.invalidate() }
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
 
         let forbiddenSecrets = [
             "TOP-SECRET-RECOVERY-NOTE-991",
@@ -381,39 +416,35 @@ struct XPCTrustBoundaryContractTests {
             "HIDDEN-FIELD-SECRET-664",
         ]
 
-        // 1. cipherDetail over real XPC must not contain any secret substring.
-        let detailBytes = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(XPCRequestEnvelope.cipherDetail(accountID: info.id, cipherID: created.id))
-        )
-        let detailWire = String(decoding: detailBytes, as: UTF8.self)
+        // 1. cipherDetail over real XPC distributed actor must not contain any secret substring on the wire.
+        let detail = try await remoteCore.cipherDetail(accountID: info.id, cipherID: created.id)
+        #expect(detail.id == created.id)
+        let detailWire = String(decoding: transport.lastReplyBytes, as: UTF8.self)
         for secret in forbiddenSecrets {
             #expect(!detailWire.contains(secret))
         }
 
         // 2. cipherEditDraft rejects missing reprompt password, and with valid password still redacts restricted secrets.
-        let missingRepromptBytes = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.cipherEditDraft(accountID: info.id, cipherID: created.id, repromptPassword: nil)
+        do {
+            _ = try await remoteCore.cipherEditDraft(
+                accountID: info.id,
+                cipherID: created.id,
+                repromptPassword: nil
             )
-        )
-        let missingRepromptResp = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: missingRepromptBytes)
-        if case .error(.invalidInput) = missingRepromptResp {} else {
-            Issue.record("Expected reprompt rejection, got \(missingRepromptResp)")
+            Issue.record("Expected reprompt rejection")
+        } catch VaultCoreError.invalidInput {
+            // Expected structured error propagated across XPC boundary.
+        } catch {
+            Issue.record("Expected VaultCoreError.invalidInput, got \(error)")
         }
 
-        let editBytes = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.cipherEditDraft(
-                    accountID: info.id,
-                    cipherID: created.id,
-                    repromptPassword: account.password
-                )
-            )
+        let editDraft = try await remoteCore.cipherEditDraft(
+            accountID: info.id,
+            cipherID: created.id,
+            repromptPassword: account.password
         )
-        let editWire = String(decoding: editBytes, as: UTF8.self)
+        #expect(editDraft.login?.password == .redacted)
+        let editWire = String(decoding: transport.lastReplyBytes, as: UTF8.self)
         #expect(!editWire.contains("ULTRA-SECRET-PASSWORD-882"))
         #expect(!editWire.contains("JBSWY3DPEHPK3PXP"))
         #expect(!editWire.contains("PKCS8-PRIVATE-KEY-MATERIAL-773"))
@@ -440,31 +471,24 @@ struct XPCTrustBoundaryContractTests {
         try Data(importJSON.utf8).write(to: tempURL)
         defer { try? FileManager.default.removeItem(at: tempURL) }
         let importHandle = try FileHandle(forReadingFrom: tempURL)
+        defer { try? importHandle.close() }
 
-        let importBytes = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.importVault(
-                    accountID: info.id,
-                    data: Data(),
-                    format: .bitwardenJSON,
-                    password: nil,
-                    destinationFolderID: nil
-                )
-            ),
-            fileHandle: importHandle
-        )
-        let importWire = String(decoding: importBytes, as: UTF8.self)
-        #expect(!importWire.contains("IMPORTED-SECRET-NEVER-ECHOED-555"))
-        let importResp = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: importBytes)
-        guard case .importSummary(let summary) = importResp else {
-            Issue.record("Expected .importSummary, got \(importResp)")
-            return
+        let summary = try await XPCInvocationContext.$fileHandle.withValue(XPCSendableFileHandle(importHandle)) {
+            try await remoteCore.importVault(
+                accountID: info.id,
+                data: Data(),
+                format: .bitwardenJSON,
+                password: nil,
+                destinationFolderID: nil
+            )
         }
+        #expect(XPCDistributedActorSystem.methodName(for: transport.lastTargetIdentifier) == "importVault")
+        let importWire = String(decoding: transport.lastReplyBytes, as: UTF8.self)
+        #expect(!importWire.contains("IMPORTED-SECRET-NEVER-ECHOED-555"))
         #expect(summary.importedCipherCount == 1)
     }
 
-    @Test("XPCEnvelopeAndLimits: rejects >4 MiB JSON requests before decoding")
+    @Test("XPCEnvelopeAndLimits: rejects >4 MiB binary invocation requests before decoding")
     func rejectsOversizedXPCRequest() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
@@ -475,8 +499,8 @@ struct XPCTrustBoundaryContractTests {
 
         let oversized = Data(repeating: 0x41, count: XPCTransportLimits.maximumRequestBytes + 1)
         let replyData = try await sendRawXPC(on: conn, requestData: oversized)
-        let response = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
-        if case .error(.invalidInput(let message)) = response {
+        let response = try XPCBinaryCodec.decode(XPCInvocationReply.self, from: replyData)
+        if case .coreError(.invalidInput(let message)) = response {
             #expect(message.contains("limit"))
         } else {
             Issue.record("Expected oversized request rejection, got \(response)")
@@ -493,22 +517,18 @@ struct XPCTrustBoundaryContractTests {
             startedFlag.withLock { $0 = true }
             try? await Task.sleep(for: .seconds(10))
         }
-        let conn = SendableConnBox(host.makeConnection())
-        defer { conn.connection.invalidate() }
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
 
         let requestID = UUID()
-        let reqData = try XPCWireCodec.encode(
-            XPCRequestEnvelope.unlockWithBiometrics(
-                accountID: "acct-1",
-                reason: "Unlock",
-                externalizedContext: nil,
-                authRequestID: requestID
-            )
-        )
-
-        let unlockTask = Task<XPCResponseEnvelope, Error> {
-            let reply = try await sendRawXPC(on: conn, requestData: reqData)
-            return try XPCWireCodec.decode(XPCResponseEnvelope.self, from: reply)
+        let unlockTask = Task<AccountInfo, Error> {
+            try await XPCInvocationContext.$biometricRequestID.withValue(requestID) {
+                try await remoteCore.unlockWithBiometrics(
+                    accountID: "acct-1",
+                    reason: "Unlock",
+                    externalizedContext: nil
+                )
+            }
         }
 
         // Wait until the XPC server registers and enters the biometric unlock task.
@@ -518,11 +538,12 @@ struct XPCTrustBoundaryContractTests {
         }
         #expect(startedFlag.withLock { $0 } == true)
 
-        let proxy = conn.connection.remoteObjectProxy as! OpenVaultCoreXPCProtocol
+        let proxy = transport.connectionBox.connection.remoteObjectProxy as! OpenVaultCoreXPCProtocol
         proxy.cancelBiometricAuth(requestID.uuidString)
 
-        let response = try await unlockTask.value
-        #expect(response == .error(.biometricCanceled))
+        await #expect(throws: VaultCoreError.biometricCanceled) {
+            _ = try await unlockTask.value
+        }
     }
 
     @Test("XPCLockLifecycle: lockAll returns LockResult and preserves SSH preference across clean cold-start")
@@ -570,8 +591,8 @@ struct XPCTrustBoundaryContractTests {
         await harness.container.stopSSHAgentForTeardown()
     }
 
-    @Test("XPCFileSendTrustBoundary: rejects file Send or client-supplied fileURL without transferred FileHandle")
-    func rejectsFileSendWithoutTransferredFileHandle() async throws {
+    @Test("XPCFileSendTrustBoundary: rejects file Send without FileHandle and succeeds when FileHandle is transferred")
+    func fileSendTrustBoundaryOverDistributedActorXPC() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -587,67 +608,76 @@ struct XPCTrustBoundaryContractTests {
             return
         }
 
-        // Create a real file on disk to ensure the server refuses to open client-supplied paths directly.
+        // Create a real file on disk to ensure the server refuses to open client paths without a FileHandle.
         let secretFileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("xpc-sandbox-secret-\(UUID().uuidString).txt")
-        try Data("DO-NOT-READ-WITHOUT-FILEHANDLE".utf8).write(to: secretFileURL)
+        try Data("TRANSFER-VIA-FILEHANDLE-ONLY".utf8).write(to: secretFileURL)
         defer { try? FileManager.default.removeItem(at: secretFileURL) }
 
         let host = AnonymousXPCHost(service: harness.container)
-        let conn = SendableConnBox(host.makeConnection())
-        defer { conn.connection.invalidate() }
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
 
-        let deletionDate = Date().addingTimeInterval(3600)
+        let deletionDate = Date(timeIntervalSince1970: 1_900_000_000)
 
-        // 1. File Send with real fileURL but fileHandle == nil MUST be rejected with .invalidInput.
+        // 1. File Send without a transferred FileHandle MUST be rejected with .invalidInput.
         let fileDraft = SendDraftInput(
             type: .file,
             name: "Untrusted File Send",
             fileName: "secret.txt",
             deletionDate: deletionDate
         )
-        let fileSendReply = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.createSend(
-                    accountID: info.id,
-                    draft: fileDraft,
-                    fileURL: secretFileURL
-                )
-            ),
-            fileHandle: nil
-        )
-        let fileSendResponse = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: fileSendReply)
-        if case .error(.invalidInput(let message)) = fileSendResponse {
+        do {
+            _ = try await remoteCore.createSend(
+                accountID: info.id,
+                draft: fileDraft,
+                originalFileName: secretFileURL.lastPathComponent
+            )
+            Issue.record("Expected .invalidInput rejection for file Send without FileHandle")
+        } catch VaultCoreError.invalidInput(let message) {
             #expect(message.contains("FileHandle"))
-        } else {
-            Issue.record("Expected .invalidInput rejection for file Send without FileHandle, got \(fileSendResponse)")
+        } catch {
+            Issue.record("Expected VaultCoreError.invalidInput, got \(error)")
         }
 
-        // 2. Even a .text Send carrying a non-nil fileURL without a FileHandle MUST be rejected.
-        let textWithURLDraft = SendDraftInput(
+        // 2. Even a .text Send carrying a non-nil originalFileName without a FileHandle MUST be rejected.
+        let textWithNameDraft = SendDraftInput(
             type: .text,
-            name: "Sneaky Text Send With Path",
+            name: "Sneaky Text Send With FileName",
             text: "hello",
             deletionDate: deletionDate
         )
-        let sneakyReply = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.createSend(
-                    accountID: info.id,
-                    draft: textWithURLDraft,
-                    fileURL: secretFileURL
-                )
-            ),
-            fileHandle: nil
-        )
-        let sneakyResponse = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: sneakyReply)
-        if case .error(.invalidInput(let message)) = sneakyResponse {
+        do {
+            _ = try await remoteCore.createSend(
+                accountID: info.id,
+                draft: textWithNameDraft,
+                originalFileName: secretFileURL.lastPathComponent
+            )
+            Issue.record("Expected .invalidInput rejection for text Send with originalFileName and no FileHandle")
+        } catch VaultCoreError.invalidInput(let message) {
             #expect(message.contains("FileHandle"))
-        } else {
-            Issue.record("Expected .invalidInput rejection for text Send with fileURL and no FileHandle, got \(sneakyResponse)")
+        } catch {
+            Issue.record("Expected VaultCoreError.invalidInput, got \(error)")
         }
+
+        // 3. A File Send WITH a transferred regular FileHandle succeeds cleanly over distributed actor XPC.
+        let fileHandle = try FileHandle(forReadingFrom: secretFileURL)
+        defer { try? fileHandle.close() }
+        let createdSend = try await XPCInvocationContext.$fileHandle.withValue(XPCSendableFileHandle(fileHandle)) {
+            try await remoteCore.createSend(
+                accountID: info.id,
+                draft: SendDraftInput(
+                    type: .file,
+                    name: "Authorized File Send",
+                    fileName: nil,
+                    deletionDate: deletionDate
+                ),
+                originalFileName: secretFileURL.lastPathComponent
+            )
+        }
+        #expect(XPCDistributedActorSystem.methodName(for: transport.lastTargetIdentifier) == "createSend")
+        #expect(createdSend.name == "Authorized File Send")
+        #expect(createdSend.fileName == secretFileURL.lastPathComponent)
     }
 
     @Test("XPCFileStagingHardening: stageFileHandle rejects a Pipe() FileHandle without blocking")
@@ -656,8 +686,8 @@ struct XPCTrustBoundaryContractTests {
         defer { harness.cleanup() }
 
         let host = AnonymousXPCHost(service: harness.container)
-        let conn = SendableConnBox(host.makeConnection())
-        defer { conn.connection.invalidate() }
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
 
         // Keep write end open with zero bytes written: a naive blocking read would hang indefinitely.
         let pipe = Pipe()
@@ -674,31 +704,131 @@ struct XPCTrustBoundaryContractTests {
             )
         }
 
-        // Over real NSXPCListener.anonymous() using a fresh Pipe().
+        // Over real NSXPCListener.anonymous() using a fresh Pipe() through VaultCoreDistributedActor.
         let xpcPipe = Pipe()
         defer {
             try? xpcPipe.fileHandleForReading.close()
             try? xpcPipe.fileHandleForWriting.close()
         }
 
-        let replyData = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(
-                XPCRequestEnvelope.importVault(
+        do {
+            _ = try await XPCInvocationContext.$fileHandle.withValue(
+                XPCSendableFileHandle(xpcPipe.fileHandleForReading)
+            ) {
+                try await remoteCore.importVault(
                     accountID: "acct-pipe",
                     data: Data(),
                     format: .bitwardenJSON,
                     password: nil,
                     destinationFolderID: nil
                 )
-            ),
-            fileHandle: xpcPipe.fileHandleForReading
-        )
-        let response = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
-        if case .error(.invalidInput(let message)) = response {
+            }
+            Issue.record("Expected .invalidInput rejection for Pipe FileHandle")
+        } catch VaultCoreError.invalidInput(let message) {
             #expect(message.contains("regular file"))
-        } else {
-            Issue.record("Expected .invalidInput rejection for Pipe FileHandle, got \(response)")
+        } catch {
+            Issue.record("Expected VaultCoreError.invalidInput, got \(error)")
+        }
+    }
+
+    @Test("DistributedActorRoundTrip: VaultCoreDistributedActor over anonymous XPC propagates values and structured VaultCoreError")
+    func distributedActorRoundTripOverAnonymousXPC() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let host = AnonymousXPCHost(service: harness.container)
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
+
+        // 1. Initial empty state & structured error propagation.
+        #expect(try await remoteCore.accounts().isEmpty)
+        #expect(XPCDistributedActorSystem.methodName(for: transport.lastTargetIdentifier) == "accounts")
+        #expect(try await remoteCore.activeAccount() == nil)
+
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await remoteCore.vaultSnapshot(accountID: "missing-account", scope: .active)
+        }
+
+        // 2. Sign in, create folder & cipher, fetch snapshot, update policy, and lock via remote distributed actor.
+        let fixture = try harness.server.addAccount(
+            email: "dist-actor@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        let outcome = try await remoteCore.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        )
+        guard case .authenticated(let account) = outcome else {
+            Issue.record("Expected .authenticated outcome")
+            return
+        }
+
+        let folder = try await remoteCore.createFolder(accountID: account.id, name: "Engineering")
+        #expect(folder.name == "Engineering")
+
+        let created = try await remoteCore.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Distributed GitHub",
+                folderID: folder.id,
+                login: PlaintextLogin(
+                    username: "dev@example.com",
+                    password: "SuperSecretPassword!99",
+                    totp: "JBSWY3DPEHPK3PXP"
+                )
+            )
+        )
+        #expect(created.name == "Distributed GitHub")
+        #expect(created.folderID == folder.id)
+
+        let snapshot = try await remoteCore.vaultSnapshot(accountID: account.id, scope: .active)
+        #expect(snapshot.summaries.contains(where: { $0.id == created.id }))
+        #expect(snapshot.folders.contains(where: { $0.id == folder.id }))
+
+        let totp = try await remoteCore.totpCode(
+            accountID: account.id,
+            cipherID: created.id,
+            at: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        #expect(totp.code.count == 6)
+
+        let updatedPolicy = try await remoteCore.updateCorePolicyPreferences(
+            CorePolicyPatch(
+                conditionalPasskeyUpgradeEnabled: false,
+                copyCodeAfterFill: false,
+                sshApprovalPolicy: .cache15Minutes
+            )
+        )
+        #expect(XPCDistributedActorSystem.methodName(for: transport.lastTargetIdentifier) == "updateCorePolicyPreferences")
+        #expect(updatedPolicy.conditionalPasskeyUpgradeEnabled == false)
+        #expect(updatedPolicy.copyCodeAfterFill == false)
+        #expect(updatedPolicy.sshApprovalPolicy == .cache15Minutes)
+
+        let fetchedPolicy = try await remoteCore.corePolicyPreferences()
+        #expect(XPCDistributedActorSystem.methodName(for: transport.lastTargetIdentifier) == "corePolicyPreferences")
+        #expect(fetchedPolicy == updatedPolicy)
+
+        // Direct autoFillIndependentBiometric mutation through updateCorePolicyPreferences is rejected.
+        do {
+            _ = try await remoteCore.updateCorePolicyPreferences(
+                CorePolicyPatch(autoFillIndependentBiometric: true)
+            )
+            Issue.record("Expected VaultCoreError.invalidInput")
+        } catch VaultCoreError.invalidInput {
+            // Expected structured error.
+        } catch {
+            Issue.record("Expected VaultCoreError.invalidInput, got \(error)")
+        }
+
+        let lockResult = try await remoteCore.lockAll()
+        #expect(lockResult.anyAccountRemainsUnlocked == false)
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await remoteCore.vaultSnapshot(accountID: account.id, scope: .active)
         }
     }
 
@@ -804,10 +934,10 @@ struct XPCTrustBoundaryContractTests {
         let diskBytes = try Data(contentsOf: await sshStore.fileURL)
         #expect(diskBytes.range(of: Data("BEGIN PRIVATE KEY".utf8)) == nil)
 
-        // Relay a sign request over real anonymous XPC -> JIT signing succeeds!
+        // Relay a sign request over real anonymous XPC distributed actor -> JIT signing succeeds!
         let host = AnonymousXPCHost(service: container)
-        let conn = SendableConnBox(host.makeConnection())
-        defer { conn.connection.invalidate() }
+        let (remoteCore, transport, _) = try makeRemoteDistributedActor(for: host)
+        defer { transport.connectionBox.connection.invalidate() }
 
         let signReq = SSHBridgeSignRequest(
             accountID: info.id,
@@ -827,15 +957,7 @@ struct XPCTrustBoundaryContractTests {
             verifiedHostKeyFingerprint: "SHA256:hostfp",
             verifiedHostName: "github.com"
         )
-        let replyData = try await sendRawXPC(
-            on: conn,
-            requestData: try XPCWireCodec.encode(XPCRequestEnvelope.signSSHBridgeRequest(request: signReq))
-        )
-        let decoded = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
-        guard case .sshBridgeSignResponse(let signResp) = decoded else {
-            Issue.record("Expected .sshBridgeSignResponse, got \(decoded)")
-            return
-        }
+        let signResp = try await remoteCore.signSSHBridgeRequest(signReq)
         #expect(signResp.signatureBlob != nil)
         #expect(signResp.signatureBlob?.isEmpty == false)
 

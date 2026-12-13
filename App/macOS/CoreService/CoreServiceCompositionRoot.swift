@@ -3,6 +3,7 @@ import Foundation
 import os
 import SSHAgentCore
 import VaultCore
+import VaultCoreAPI
 import VaultCrypto
 import VaultKeyring
 import VaultProtocol
@@ -341,12 +342,14 @@ actor CoreServiceCompositionRoot {
     }
 
     nonisolated let clientRegistry: XPCClientRegistry
+    nonisolated let distributedActorSystem = XPCDistributedActorSystem()
 
     private let logger = Logger(
         subsystem: OpenVaultConstants.xpcServiceName,
         category: "CompositionRoot"
     )
     private var activeContainer: VaultContainer?
+    private var activeDistributedActor: VaultCoreDistributedActor?
     private var bootstrapTask: Task<VaultContainer, Error>?
     private var eventForwardingTask: Task<Void, Never>?
     private var isShuttingDown = false
@@ -444,11 +447,26 @@ actor CoreServiceCompositionRoot {
         }
     }
 
+    /// Returns the lazily initialized `VaultCoreDistributedActor` hosting `container()`.
+    func distributedActor() async throws -> VaultCoreDistributedActor {
+        let container = try await self.container()
+        if let activeDistributedActor {
+            return activeDistributedActor
+        }
+        let actor = VaultCoreDistributedActor(
+            service: container,
+            actorSystem: distributedActorSystem
+        )
+        activeDistributedActor = actor
+        return actor
+    }
+
     /// Locks every account, wipes key material, stops the SSH agent, checkpoints and closes
     /// SQLCipher cleanly, and cancels event forwarding in preparation for `exit(0)`.
     func shutdownForLock() async {
         markShuttingDown()
         isShuttingDown = true
+        activeDistributedActor = nil
 
         if let task = bootstrapTask {
             if let bootstrapped = try? await task.value, activeContainer == nil {
