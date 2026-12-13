@@ -2,105 +2,150 @@ import Foundation
 
 /// Canonical unpadded Base64URL encoding and strict decoding (RFC 4648 Section 5).
 public enum Base64URL {
-    private static let alphabet: [UInt8] = Array(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8
-    )
+    private static let invalidSextet: UInt8 = 0xFF
+
+    private static let encodeTable: InlineArray<64, UInt8> = {
+        var table = InlineArray<64, UInt8>(repeating: 0)
+        var index = 0
+        for byte in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8 {
+            table[index] = byte
+            index += 1
+        }
+        return table
+    }()
+
+    private static let decodeTable: InlineArray<128, UInt8> = {
+        var table = InlineArray<128, UInt8>(repeating: invalidSextet)
+        for i in 0..<26 {
+            table[0x41 + i] = UInt8(i)        // 'A'...'Z'
+            table[0x61 + i] = UInt8(26 + i)   // 'a'...'z'
+        }
+        for i in 0..<10 {
+            table[0x30 + i] = UInt8(52 + i)   // '0'...'9'
+        }
+        table[0x2D] = 62                      // '-'
+        table[0x5F] = 63                      // '_'
+        return table
+    }()
 
     /// Encodes `data` into canonical unpadded Base64URL.
     public static func encode(_ data: Data) -> String {
         guard !data.isEmpty else { return "" }
-        let count = data.count
-        var out = [UInt8]()
-        out.reserveCapacity((count * 4 + 2) / 3)
+        return data.withUnsafeBytes { raw in
+            encode(raw.bindMemory(to: UInt8.self).span)
+        }
+    }
 
-        data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
+    /// Encodes `bytes` into canonical unpadded Base64URL.
+    public static func encode(_ bytes: Span<UInt8>) -> String {
+        let count = bytes.count
+        guard count > 0 else { return "" }
+        let encodedLength = (count * 4 + 2) / 3
+
+        return String(unsafeUninitializedCapacity: encodedLength) { out in
             var i = 0
+            var o = 0
             while i + 2 < count {
-                let b0 = bytes[i]
-                let b1 = bytes[i + 1]
-                let b2 = bytes[i + 2]
-                out.append(alphabet[Int(b0 >> 2)])
-                out.append(alphabet[Int(((b0 & 0x03) << 4) | (b1 >> 4))])
-                out.append(alphabet[Int(((b1 & 0x0F) << 2) | (b2 >> 6))])
-                out.append(alphabet[Int(b2 & 0x3F)])
+                let b0 = bytes[unchecked: i]
+                let b1 = bytes[unchecked: i + 1]
+                let b2 = bytes[unchecked: i + 2]
+                out[o] = encodeTable[Int(b0 >> 2)]
+                out[o + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                out[o + 2] = encodeTable[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
+                out[o + 3] = encodeTable[Int(b2 & 0x3F)]
                 i += 3
+                o += 4
             }
 
             let remaining = count - i
             if remaining == 1 {
-                let b0 = bytes[i]
-                out.append(alphabet[Int(b0 >> 2)])
-                out.append(alphabet[Int((b0 & 0x03) << 4)])
+                let b0 = bytes[unchecked: i]
+                out[o] = encodeTable[Int(b0 >> 2)]
+                out[o + 1] = encodeTable[Int((b0 & 0x03) << 4)]
+                o += 2
             } else if remaining == 2 {
-                let b0 = bytes[i]
-                let b1 = bytes[i + 1]
-                out.append(alphabet[Int(b0 >> 2)])
-                out.append(alphabet[Int(((b0 & 0x03) << 4) | (b1 >> 4))])
-                out.append(alphabet[Int((b1 & 0x0F) << 2)])
+                let b0 = bytes[unchecked: i]
+                let b1 = bytes[unchecked: i + 1]
+                out[o] = encodeTable[Int(b0 >> 2)]
+                out[o + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                out[o + 2] = encodeTable[Int((b1 & 0x0F) << 2)]
+                o += 3
             }
+            return o
         }
-
-        return String(decoding: out, as: UTF8.self)
     }
 
     /// Strictly decodes canonical unpadded Base64URL.
     /// Rejects whitespace, padding (`=`), standard Base64 characters (`+`, `/`),
     /// invalid lengths (`len % 4 == 1`), and non-zero trailing unused bits.
     public static func decode(_ string: String) -> Data? {
-        let utf8 = Array(string.utf8)
-        let count = utf8.count
+        if let result: Data? = string.utf8.withContiguousStorageIfAvailable({ buf in
+            decode(utf8: buf.span)
+        }) {
+            return result
+        }
+        var copy = string
+        return copy.withUTF8 { buf in
+            decode(utf8: buf.span)
+        }
+    }
+
+    /// Strictly decodes canonical unpadded Base64URL directly from a UTF-8 byte `Span`.
+    public static func decode(utf8 span: Span<UInt8>) -> Data? {
+        let count = span.count
         if count == 0 { return Data() }
-        let rem = count % 4
+        let rem = count & 3
         if rem == 1 { return nil }
 
-        let decodedLength = (count / 4) * 3 + (rem == 0 ? 0 : rem - 1)
-        var out = Data(capacity: decodedLength)
+        let decodedLength = (count >> 2) * 3 + (rem == 0 ? 0 : rem - 1)
+        var out = Data(count: decodedLength)
 
-        var i = 0
-        while i + 3 < count {
-            guard let v0 = decodeSextet(utf8[i]),
-                  let v1 = decodeSextet(utf8[i + 1]),
-                  let v2 = decodeSextet(utf8[i + 2]),
-                  let v3 = decodeSextet(utf8[i + 3]) else {
-                return nil
+        let ok: Bool = out.withUnsafeMutableBytes { rawOut in
+            let dst = rawOut.bindMemory(to: UInt8.self)
+            var i = 0
+            var o = 0
+            while i + 3 < count {
+                let v0 = decodeSextet(span[unchecked: i])
+                let v1 = decodeSextet(span[unchecked: i + 1])
+                let v2 = decodeSextet(span[unchecked: i + 2])
+                let v3 = decodeSextet(span[unchecked: i + 3])
+                guard ((v0 | v1 | v2 | v3) & 0xC0) == 0 else {
+                    return false
+                }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+                dst[o + 2] = ((v2 & 0x03) << 6) | v3
+                i += 4
+                o += 3
             }
-            out.append((v0 << 2) | (v1 >> 4))
-            out.append(((v1 & 0x0F) << 4) | (v2 >> 2))
-            out.append(((v2 & 0x03) << 6) | v3)
-            i += 4
+
+            if rem == 2 {
+                let v0 = decodeSextet(span[unchecked: i])
+                let v1 = decodeSextet(span[unchecked: i + 1])
+                guard ((v0 | v1) & 0xC0) == 0, (v1 & 0x0F) == 0 else {
+                    return false
+                }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+            } else if rem == 3 {
+                let v0 = decodeSextet(span[unchecked: i])
+                let v1 = decodeSextet(span[unchecked: i + 1])
+                let v2 = decodeSextet(span[unchecked: i + 2])
+                guard ((v0 | v1 | v2) & 0xC0) == 0, (v2 & 0x03) == 0 else {
+                    return false
+                }
+                dst[o] = (v0 << 2) | (v1 >> 4)
+                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+            }
+
+            return true
         }
 
-        if rem == 2 {
-            guard let v0 = decodeSextet(utf8[i]),
-                  let v1 = decodeSextet(utf8[i + 1]),
-                  (v1 & 0x0F) == 0 else {
-                return nil
-            }
-            out.append((v0 << 2) | (v1 >> 4))
-        } else if rem == 3 {
-            guard let v0 = decodeSextet(utf8[i]),
-                  let v1 = decodeSextet(utf8[i + 1]),
-                  let v2 = decodeSextet(utf8[i + 2]),
-                  (v2 & 0x03) == 0 else {
-                return nil
-            }
-            out.append((v0 << 2) | (v1 >> 4))
-            out.append(((v1 & 0x0F) << 4) | (v2 >> 2))
-        }
-
-        return out
+        return ok ? out : nil
     }
 
     @inline(__always)
-    private static func decodeSextet(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 0x41...0x5A: return byte - 0x41          // 'A'...'Z'
-        case 0x61...0x7A: return byte - 0x61 + 26     // 'a'...'z'
-        case 0x30...0x39: return byte - 0x30 + 52     // '0'...'9'
-        case 0x2D:        return 62                   // '-'
-        case 0x5F:        return 63                   // '_'
-        default:          return nil
-        }
+    private static func decodeSextet(_ byte: UInt8) -> UInt8 {
+        guard byte < 128 else { return invalidSextet }
+        return decodeTable[Int(byte)]
     }
 }

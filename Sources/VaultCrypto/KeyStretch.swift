@@ -31,6 +31,13 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         storage = ErasableBuffer(copying: combined)
     }
 
+    public init(combined: Span<UInt8>) throws {
+        guard combined.count == 64 else {
+            throw CryptoError.invalidKeyLength
+        }
+        storage = ErasableBuffer(copying: combined)
+    }
+
     fileprivate init(encryptionKey: SymmetricKey, authenticationKey: SymmetricKey) {
         precondition(encryptionKey.bitCount == 256 && authenticationKey.bitCount == 256)
         storage = ErasableBuffer(count: 64)
@@ -81,6 +88,28 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         try storage.withLiveBytes(body)
     }
 
+    public func withLiveCombinedSpan<R: ~Copyable>(
+        _ body: (Span<UInt8>) throws -> R
+    ) throws -> R {
+        try storage.withLiveSpan(body)
+    }
+
+    public func withLiveEncryptionSpan<R: ~Copyable>(
+        _ body: (Span<UInt8>) throws -> R
+    ) throws -> R {
+        try storage.withLiveSpan { bytes in
+            try body(bytes.extracting(0..<32))
+        }
+    }
+
+    public func withLiveAuthenticationSpan<R: ~Copyable>(
+        _ body: (Span<UInt8>) throws -> R
+    ) throws -> R {
+        try storage.withLiveSpan { bytes in
+            try body(bytes.extracting(32..<64))
+        }
+    }
+
     public func isolatedCopy() -> SymmetricCryptoKey {
         SymmetricCryptoKey(storage: storage.isolatedCopy())
     }
@@ -112,9 +141,24 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
 
     public static func == (lhs: SymmetricCryptoKey, rhs: SymmetricCryptoKey) -> Bool {
         if lhs.storage === rhs.storage { return true }
-        // Copy lhs into a CryptoKit SymmetricKey before locking rhs to avoid lock-ordering cycles.
-        let lhsKey = lhs.withCombinedBytes { SymmetricKey(data: $0) }
-        return rhs.withCombinedBytes { lhsKey == SymmetricKey(data: $0) }
+        // Copy lhs into a stack-allocated InlineArray before locking rhs to avoid
+        // heap allocation and lock-ordering cycles, erasing the stack copy on exit.
+        var lhsCopy = InlineArray<64, UInt8>(repeating: 0)
+        defer {
+            var mutableSpan = lhsCopy.mutableSpan
+            SecureBytes.erase(&mutableSpan)
+        }
+        let lhsCount = lhs.storage.withSpan { lhsSpan -> Int in
+            let copyCount = min(64, lhsSpan.count)
+            for i in 0..<copyCount {
+                lhsCopy[i] = lhsSpan[unchecked: i]
+            }
+            return copyCount
+        }
+        return rhs.storage.withSpan { rhsSpan in
+            guard lhsCount == 64 else { return false }
+            return SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+        }
     }
 }
 

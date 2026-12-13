@@ -6,30 +6,53 @@ public enum SymmetricCrypto {
     /// Encrypts `plaintext` with AES-256-CBC (PKCS#7) and authenticates `(iv || ciphertext)`
     /// with HMAC-SHA256 (`EncryptionType.aesCbc256_HmacSha256_B64`, type `2`).
     public static func encrypt(_ plaintext: Data, using key: SymmetricCryptoKey) throws -> EncString {
-        let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
+        try plaintext.withUnsafeBytes { rawPlaintext in
+            try encryptBytes(rawPlaintext, using: key)
+        }
+    }
+
+    /// Encrypts a UTF-8 string using AES-256-CBC + HMAC-SHA256 (type `2`).
+    public static func encrypt(_ plaintext: String, using key: SymmetricCryptoKey) throws -> EncString {
+        if let encrypted = try plaintext.utf8.withContiguousStorageIfAvailable({ buf in
+            try encryptBytes(UnsafeRawBufferPointer(buf), using: key)
+        }) {
+            return encrypted
+        }
+        var copy = plaintext
+        return try copy.withUTF8 { buf in
+            try encryptBytes(UnsafeRawBufferPointer(buf), using: key)
+        }
+    }
+
+    private static func encryptBytes(
+        _ plaintext: UnsafeRawBufferPointer,
+        using key: SymmetricCryptoKey
+    ) throws -> EncString {
+        var ivInline = InlineArray<16, UInt8>(repeating: 0)
+        var ivMutableSpan = ivInline.mutableSpan
+        try SecureRandom.fill(&ivMutableSpan)
+
         let (ciphertext, mac) = try key.withLiveCombinedBytes { bytes -> (Data, Data) in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
-            let ciphertext = try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: iv)
-            let mac = Data(
-                HMAC<SHA256>.authenticationCode(
-                    for: iv + ciphertext,
-                    using: SymmetricKey(data: macBytes)
-                )
-            )
+            let ciphertext = try ivInline.span.withUnsafeBytes { ivBuf in
+                try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: ivBuf)
+            }
+            var hmac = HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+            ivInline.span.withUnsafeBytes { hmac.update(data: $0) }
+            hmac.update(data: ciphertext)
+            let digest = hmac.finalize()
+            let mac = digest.withUnsafeBytes { Data($0) }
             return (ciphertext, mac)
         }
+
+        let iv = ivInline.span.withUnsafeBytes { Data($0) }
         return EncString(
             type: .aesCbc256_HmacSha256_B64,
             iv: iv,
             ciphertext: ciphertext,
             mac: mac
         )
-    }
-
-    /// Encrypts a UTF-8 string using AES-256-CBC + HMAC-SHA256 (type `2`).
-    public static func encrypt(_ plaintext: String, using key: SymmetricCryptoKey) throws -> EncString {
-        try encrypt(Data(plaintext.utf8), using: key)
     }
 
     /// Verifies the HMAC-SHA256 tag in constant time before decrypting AES-256-CBC (type `2`).
@@ -42,19 +65,36 @@ public enum SymmetricCrypto {
             throw CryptoError.invalidEncString
         }
 
-        let authenticated = iv + encString.ciphertext
         return try key.withLiveCombinedBytes { bytes in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
-            let isValid = HMAC<SHA256>.isValidAuthenticationCode(
-                mac,
-                authenticating: authenticated,
-                using: SymmetricKey(data: macBytes)
-            )
+
+            var hmac = HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+            hmac.update(data: iv)
+            hmac.update(data: encString.ciphertext)
+            let digest = hmac.finalize()
+
+            var computedMac = InlineArray<32, UInt8>(repeating: 0)
+            digest.withUnsafeBytes { rawDigest in
+                let src = rawDigest.bindMemory(to: UInt8.self)
+                for i in 0..<32 {
+                    computedMac[i] = src[i]
+                }
+            }
+
+            let isValid = mac.withUnsafeBytes { providedRaw in
+                let providedSpan = providedRaw.bindMemory(to: UInt8.self).span
+                return SecureBytes.constantTimeEqual(providedSpan, computedMac.span)
+            }
             guard isValid else {
                 throw CryptoError.macMismatch
             }
-            return try aesCBC(.decrypt, data: encString.ciphertext, key: encBytes, iv: iv)
+
+            return try encString.ciphertext.withUnsafeBytes { ctBuf in
+                try iv.withUnsafeBytes { ivBuf in
+                    try aesCBC(.decrypt, data: ctBuf, key: encBytes, iv: ivBuf)
+                }
+            }
         }
     }
 
@@ -75,9 +115,9 @@ public enum SymmetricCrypto {
 
     private static func aesCBC(
         _ op: Operation,
-        data: Data,
+        data: UnsafeRawBufferPointer,
         key: UnsafeRawBufferPointer,
-        iv: Data
+        iv: UnsafeRawBufferPointer
     ) throws -> Data {
         guard key.count == kCCKeySizeAES256, iv.count == kCCBlockSizeAES128 else {
             throw CryptoError.invalidKeyLength
@@ -94,19 +134,17 @@ public enum SymmetricCrypto {
         var moved = 0
 
         let status: CCCryptorStatus = out.withUnsafeMutableBytes { outPtr in
-            withNonNilDataBytes(data) { dataPtr, dataLen in
-                iv.withUnsafeBytes { ivPtr in
-                    CCCrypt(
-                        ccOp,
-                        CCAlgorithm(kCCAlgorithmAES),
-                        CCOptions(kCCOptionPKCS7Padding),
-                        key.baseAddress, key.count,
-                        ivPtr.baseAddress,
-                        dataPtr, dataLen,
-                        outPtr.baseAddress, outCapacity,
-                        &moved
-                    )
-                }
+            withNonNilBytes(data) { dataPtr, dataLen in
+                CCCrypt(
+                    ccOp,
+                    CCAlgorithm(kCCAlgorithmAES),
+                    CCOptions(kCCOptionPKCS7Padding),
+                    key.baseAddress, key.count,
+                    iv.baseAddress,
+                    dataPtr, dataLen,
+                    outPtr.baseAddress, outCapacity,
+                    &moved
+                )
             }
         }
 
@@ -121,14 +159,14 @@ public enum SymmetricCrypto {
         return out
     }
 
-    private static func withNonNilDataBytes<R>(
-        _ data: Data,
+    private static func withNonNilBytes<R>(
+        _ data: UnsafeRawBufferPointer,
         _ body: (UnsafeRawPointer, Int) -> R
     ) -> R {
-        if data.isEmpty {
-            var scratch: UInt8 = 0
-            return withUnsafePointer(to: &scratch) { body(UnsafeRawPointer($0), 0) }
+        if let base = data.baseAddress, !data.isEmpty {
+            return body(base, data.count)
         }
-        return data.withUnsafeBytes { body($0.baseAddress!, data.count) }
+        var scratch: UInt8 = 0
+        return withUnsafePointer(to: &scratch) { body(UnsafeRawPointer($0), 0) }
     }
 }

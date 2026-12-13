@@ -110,7 +110,7 @@ public enum KDF {
             return output
 
         case .argon2id(let iterations, let memoryMiB, let parallelism):
-            let saltDigest = Data(SHA256.hash(data: rawSalt))
+            let saltDigest = SHA256.hash(data: rawSalt)
             let memoryKiB = UInt32(memoryMiB) * 1024
             var output = SecretBox(count: 32)
             let status: Int32 = passwordBytes.withUnsafeBytes { pwBuf in

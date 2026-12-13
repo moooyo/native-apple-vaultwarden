@@ -56,19 +56,38 @@ public struct BlindIndexKey: Sendable, Equatable {
         do {
             return try storage.withLiveBytes { keyBytes in
                 var hmac = HMAC<SHA256>(key: SymmetricKey(data: keyBytes))
-                let scopeData = Data(scope.utf8)
-                let valueData = Data(value.utf8)
-                var scopeLen = UInt32(scopeData.count).littleEndian
-                var valueLen = UInt32(valueData.count).littleEndian
-                withUnsafeBytes(of: &scopeLen) { hmac.update(data: $0) }
-                hmac.update(data: scopeData)
-                withUnsafeBytes(of: &valueLen) { hmac.update(data: $0) }
-                hmac.update(data: valueData)
+                Self.updateLengthPrefixedUTF8(scope, into: &hmac)
+                Self.updateLengthPrefixedUTF8(value, into: &hmac)
                 let digest = hmac.finalize()
                 return digest.withUnsafeBytes { Data($0.prefix(16)) }
             }
         } catch {
             return Data()
+        }
+    }
+
+    @inline(__always)
+    private static func updateLengthPrefixedUTF8(
+        _ string: String,
+        into hmac: inout HMAC<SHA256>
+    ) {
+        let streamed: Bool = string.utf8.withContiguousStorageIfAvailable { buf in
+            var len = UInt32(buf.count).littleEndian
+            withUnsafeBytes(of: &len) { hmac.update(data: $0) }
+            if !buf.isEmpty {
+                hmac.update(data: UnsafeRawBufferPointer(buf))
+            }
+            return true
+        } ?? false
+        if !streamed {
+            var copy = string
+            copy.withUTF8 { buf in
+                var len = UInt32(buf.count).littleEndian
+                withUnsafeBytes(of: &len) { hmac.update(data: $0) }
+                if !buf.isEmpty {
+                    hmac.update(data: UnsafeRawBufferPointer(buf))
+                }
+            }
         }
     }
 
@@ -82,8 +101,22 @@ public struct BlindIndexKey: Sendable, Equatable {
 
     public static func == (lhs: BlindIndexKey, rhs: BlindIndexKey) -> Bool {
         if lhs.storage === rhs.storage { return true }
-        let lhsKey = lhs.storage.withUnsafeBytes { SymmetricKey(data: $0) }
-        return rhs.storage.withUnsafeBytes { lhsKey == SymmetricKey(data: $0) }
+        var lhsCopy = InlineArray<32, UInt8>(repeating: 0)
+        defer {
+            var mutableSpan = lhsCopy.mutableSpan
+            SecureBytes.erase(&mutableSpan)
+        }
+        let lhsCount = lhs.storage.withSpan { lhsSpan -> Int in
+            let copyCount = min(32, lhsSpan.count)
+            for i in 0..<copyCount {
+                lhsCopy[i] = lhsSpan[unchecked: i]
+            }
+            return copyCount
+        }
+        return rhs.storage.withSpan { rhsSpan in
+            guard lhsCount == 32 else { return false }
+            return SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+        }
     }
 
     /// Normalizes a URL or host string into its canonical lowercase host and registrable domain (eTLD+1).

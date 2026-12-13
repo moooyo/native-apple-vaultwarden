@@ -2,6 +2,24 @@ import Foundation
 import Security
 
 public enum SecureRandom {
+    /// Fills `span` in place with cryptographically secure random bytes.
+    public static func fill(_ span: inout MutableSpan<UInt8>) throws {
+        guard !span.isEmpty else { return }
+        let status: OSStatus = span.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, ptr.count, base)
+        }
+        guard status == errSecSuccess else { throw CryptoError.randomGenerationFailed }
+    }
+
+    /// Generates `count` cryptographically secure random bytes into a stack-allocated `InlineArray`.
+    public static func inlineBytes<let count: Int>() throws -> InlineArray<count, UInt8> {
+        var out = InlineArray<count, UInt8>(repeating: 0)
+        var span = out.mutableSpan
+        try fill(&span)
+        return out
+    }
+
     /// Generates `count` cryptographically secure random bytes as `Data`.
     public static func bytes(_ count: Int) throws -> Data {
         guard count >= 0 else { throw CryptoError.randomGenerationFailed }
@@ -20,11 +38,9 @@ public enum SecureRandom {
         guard count >= 0 else { throw CryptoError.randomGenerationFailed }
         var box = SecretBox(count: count)
         guard count > 0 else { return box }
-        let status: OSStatus = box.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress else { return errSecParam }
-            return SecRandomCopyBytes(kSecRandomDefault, count, base)
+        try box.withMutableSpan { span in
+            try fill(&span)
         }
-        guard status == errSecSuccess else { throw CryptoError.randomGenerationFailed }
         return box
     }
 }

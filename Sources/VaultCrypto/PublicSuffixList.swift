@@ -48,56 +48,22 @@ public enum PublicSuffixList {
         /// - Otherwise the longest matching rule wins; implicit default rule is `*` (1 label).
         func publicSuffixLabelCount(for labels: [String]) -> Int {
             guard !labels.isEmpty else { return 0 }
-            let reversedBytes: [[UInt8]] = labels.reversed().map { Array($0.utf8) }
 
             var bestRuleDepth = 0
             var bestExceptionDepth = 0
+            let wildcard: InlineArray<1, UInt8> = [0x2A] // '*'
 
             storage.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-
-                func explore(nodeIndex: Int, depth: Int) {
-                    guard depth < reversedBytes.count else { return }
-                    let target = reversedBytes[depth]
-                    let (firstChild, childCount) = readChildren(base: base, nodeIndex: nodeIndex)
-                    guard childCount > 0 else { return }
-
-                    // 1. Exact label match via binary search.
-                    if let exactIndex = findChild(
-                        base: base,
-                        firstChild: firstChild,
-                        childCount: childCount,
-                        target: target
-                    ) {
-                        let flags = readFlags(base: base, nodeIndex: exactIndex)
-                        let matchedDepth = depth + 1
-                        if (flags & PublicSuffixList.flagIsException) != 0 {
-                            bestExceptionDepth = max(bestExceptionDepth, matchedDepth)
-                        } else if (flags & PublicSuffixList.flagIsRule) != 0 {
-                            bestRuleDepth = max(bestRuleDepth, matchedDepth)
-                        }
-                        explore(nodeIndex: exactIndex, depth: matchedDepth)
-                    }
-
-                    // 2. Wildcard "*" child match (e.g., `*.ck`, `*.kawasaki.jp`, `*.s3.amazonaws.com`).
-                    if let wildcardIndex = findChild(
-                        base: base,
-                        firstChild: firstChild,
-                        childCount: childCount,
-                        target: [0x2A] // '*'
-                    ) {
-                        let flags = readFlags(base: base, nodeIndex: wildcardIndex)
-                        let matchedDepth = depth + 1
-                        if (flags & PublicSuffixList.flagIsException) != 0 {
-                            bestExceptionDepth = max(bestExceptionDepth, matchedDepth)
-                        } else if (flags & PublicSuffixList.flagIsRule) != 0 {
-                            bestRuleDepth = max(bestRuleDepth, matchedDepth)
-                        }
-                        explore(nodeIndex: wildcardIndex, depth: matchedDepth)
-                    }
-                }
-
-                explore(nodeIndex: 0, depth: 0)
+                let bytes = raw.bindMemory(to: UInt8.self).span
+                explore(
+                    bytes: bytes,
+                    wildcard: wildcard.span,
+                    labels: labels,
+                    nodeIndex: 0,
+                    depth: 0,
+                    bestRuleDepth: &bestRuleDepth,
+                    bestExceptionDepth: &bestExceptionDepth
+                )
             }
 
             if bestExceptionDepth > 0 {
@@ -110,32 +76,111 @@ public enum PublicSuffixList {
             return 1
         }
 
-        private func readFlags(base: UnsafeRawPointer, nodeIndex: Int) -> UInt32 {
+        private func explore(
+            bytes: Span<UInt8>,
+            wildcard: Span<UInt8>,
+            labels: [String],
+            nodeIndex: Int,
+            depth: Int,
+            bestRuleDepth: inout Int,
+            bestExceptionDepth: inout Int
+        ) {
+            let labelCount = labels.count
+            guard depth < labelCount else { return }
+            let (firstChild, childCount) = readChildren(bytes: bytes, nodeIndex: nodeIndex)
+            guard childCount > 0 else { return }
+
+            // 1. Exact label match via binary search directly over UTF-8 Span<UInt8>.
+            let exactIndex: Int? = Self.withUTF8Span(labels[labelCount - 1 - depth]) { target in
+                findChild(
+                    bytes: bytes,
+                    firstChild: firstChild,
+                    childCount: childCount,
+                    target: target
+                )
+            }
+            if let exactIndex {
+                let flags = readFlags(bytes: bytes, nodeIndex: exactIndex)
+                let matchedDepth = depth + 1
+                if (flags & PublicSuffixList.flagIsException) != 0 {
+                    bestExceptionDepth = max(bestExceptionDepth, matchedDepth)
+                } else if (flags & PublicSuffixList.flagIsRule) != 0 {
+                    bestRuleDepth = max(bestRuleDepth, matchedDepth)
+                }
+                explore(
+                    bytes: bytes,
+                    wildcard: wildcard,
+                    labels: labels,
+                    nodeIndex: exactIndex,
+                    depth: matchedDepth,
+                    bestRuleDepth: &bestRuleDepth,
+                    bestExceptionDepth: &bestExceptionDepth
+                )
+            }
+
+            // 2. Wildcard "*" child match (e.g., `*.ck`, `*.kawasaki.jp`, `*.s3.amazonaws.com`).
+            if let wildcardIndex = findChild(
+                bytes: bytes,
+                firstChild: firstChild,
+                childCount: childCount,
+                target: wildcard
+            ) {
+                let flags = readFlags(bytes: bytes, nodeIndex: wildcardIndex)
+                let matchedDepth = depth + 1
+                if (flags & PublicSuffixList.flagIsException) != 0 {
+                    bestExceptionDepth = max(bestExceptionDepth, matchedDepth)
+                } else if (flags & PublicSuffixList.flagIsRule) != 0 {
+                    bestRuleDepth = max(bestRuleDepth, matchedDepth)
+                }
+                explore(
+                    bytes: bytes,
+                    wildcard: wildcard,
+                    labels: labels,
+                    nodeIndex: wildcardIndex,
+                    depth: matchedDepth,
+                    bestRuleDepth: &bestRuleDepth,
+                    bestExceptionDepth: &bestExceptionDepth
+                )
+            }
+        }
+
+        @inline(__always)
+        private static func withUTF8Span<R>(_ string: String, _ body: (Span<UInt8>) -> R) -> R {
+            if let result = string.utf8.withContiguousStorageIfAvailable({ body($0.span) }) {
+                return result
+            }
+            var copy = string
+            return copy.withUTF8 { body($0.span) }
+        }
+
+        @inline(__always)
+        private func readFlags(bytes: Span<UInt8>, nodeIndex: Int) -> UInt32 {
             let off = PublicSuffixList.headerBytes + (nodeIndex * PublicSuffixList.nodeBytes)
-            let word0 = Self.readUInt32(base, at: off)
+            let word0 = Self.readUInt32(bytes, at: off)
             return (word0 >> 26) & 0x3
         }
 
-        private func readChildren(base: UnsafeRawPointer, nodeIndex: Int) -> (Int, Int) {
+        @inline(__always)
+        private func readChildren(bytes: Span<UInt8>, nodeIndex: Int) -> (Int, Int) {
             let off = PublicSuffixList.headerBytes + (nodeIndex * PublicSuffixList.nodeBytes) + 4
-            let word1 = Self.readUInt32(base, at: off)
+            let word1 = Self.readUInt32(bytes, at: off)
             let first = Int(word1 & 0x3FFFF)
             let count = Int((word1 >> 18) & 0x3FFF)
             return (first, count)
         }
 
         private func findChild(
-            base: UnsafeRawPointer,
+            bytes: Span<UInt8>,
             firstChild: Int,
             childCount: Int,
-            target: [UInt8]
+            target: Span<UInt8>
         ) -> Int? {
             var low = 0
             var high = childCount - 1
             while low <= high {
                 let mid = low + ((high - low) >> 1)
                 let candidateIdx = firstChild + mid
-                let cmp = compareLabel(base: base, nodeIndex: candidateIdx, target: target)
+                let cmp = compareLabel(bytes: bytes, nodeIndex: candidateIdx, target: target)
                 if cmp == 0 {
                     return candidateIdx
                 } else if cmp < 0 {
@@ -148,19 +193,20 @@ public enum PublicSuffixList {
         }
 
         private func compareLabel(
-            base: UnsafeRawPointer,
+            bytes: Span<UInt8>,
             nodeIndex: Int,
-            target: [UInt8]
+            target: Span<UInt8>
         ) -> Int {
             let off = PublicSuffixList.headerBytes + (nodeIndex * PublicSuffixList.nodeBytes)
-            let word0 = Self.readUInt32(base, at: off)
+            let word0 = Self.readUInt32(bytes, at: off)
             let lblOff = Int(word0 & 0xFFFFF)
             let lblLen = Int((word0 >> 20) & 0x3F)
-            let poolPtr = base.advanced(by: poolOffset + lblOff).assumingMemoryBound(to: UInt8.self)
+            let poolStart = poolOffset + lblOff
+            let labelSpan = bytes.extracting(poolStart..<(poolStart + lblLen))
             let common = min(lblLen, target.count)
             for i in 0..<common {
-                let a = poolPtr[i]
-                let b = target[i]
+                let a = labelSpan[unchecked: i]
+                let b = target[unchecked: i]
                 if a != b {
                     return a < b ? -1 : 1
                 }
@@ -171,23 +217,23 @@ public enum PublicSuffixList {
 
         private static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
             data.withUnsafeBytes { raw in
-                let ptr = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                return UInt16(ptr[0]) | (UInt16(ptr[1]) << 8)
+                let bytes = raw.bindMemory(to: UInt8.self).span
+                return UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
             }
         }
 
         private static func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
             data.withUnsafeBytes { raw in
-                readUInt32(raw.baseAddress!, at: offset)
+                readUInt32(raw.bindMemory(to: UInt8.self).span, at: offset)
             }
         }
 
-        private static func readUInt32(_ base: UnsafeRawPointer, at offset: Int) -> UInt32 {
-            let ptr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-            return UInt32(ptr[0])
-                | (UInt32(ptr[1]) << 8)
-                | (UInt32(ptr[2]) << 16)
-                | (UInt32(ptr[3]) << 24)
+        @inline(__always)
+        private static func readUInt32(_ bytes: Span<UInt8>, at offset: Int) -> UInt32 {
+            UInt32(bytes[unchecked: offset])
+                | (UInt32(bytes[unchecked: offset + 1]) << 8)
+                | (UInt32(bytes[unchecked: offset + 2]) << 16)
+                | (UInt32(bytes[unchecked: offset + 3]) << 24)
         }
     }
 

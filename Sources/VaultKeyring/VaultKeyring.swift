@@ -55,6 +55,15 @@ public actor VaultKeyring {
         }
     }
 
+    private struct SummaryKeySnapshot: Sendable {
+        let userKey: SymmetricCryptoKey
+        let organizationKeys: [String: SymmetricCryptoKey]
+        let generation: UInt64
+    }
+
+    private static let concurrentSummaryBatchThreshold = 64
+    private static let maxSummaryConcurrency = 8
+
     private struct BlindIndexEntryKey: Hashable {
         let scope: BlindIndexScope
         let tokenHash: Data
@@ -526,20 +535,109 @@ public actor VaultKeyring {
 
     /// Decrypts ONLY UI-safe display metadata for a batch of cipher records in a single actor hop.
     ///
+    /// Small batches (`< 64` records) execute inline without `TaskGroup` overhead; larger batches
+    /// fan out across bounded worker chunks off the actor executor while preserving exact input
+    /// ordering and checking lock generation on completion.
+    ///
     /// Strictly NEVER decrypts passwords, notes, TOTP seeds, card CVVs, identity SSNs/IDs,
     /// custom field values, password history, or SSH/FIDO2 private keys.
     public func decryptSummaries(
         accountID: String,
         records: [CipherRecordInput],
         onMissingKey: MissingKeyStrategy = .placeholder()
-    ) throws -> [CipherSummary] {
+    ) async throws -> [CipherSummary] {
         let context = try requireContext(for: accountID)
+        let snapshot = SummaryKeySnapshot(
+            userKey: context.userKey,
+            organizationKeys: context.organizationKeys,
+            generation: context.generation
+        )
+
+        if records.count < Self.concurrentSummaryBatchThreshold {
+            return try Self.decryptSummaryRange(
+                records,
+                range: 0..<records.count,
+                snapshot: snapshot,
+                onMissingKey: onMissingKey
+            )
+        }
+
+        let summaries = try await Self.decryptSummariesConcurrently(
+            records: records,
+            snapshot: snapshot,
+            onMissingKey: onMissingKey
+        )
+
+        guard contexts[accountID]?.generation == snapshot.generation else {
+            throw VaultKeyringError.locked
+        }
+
+        return summaries
+    }
+
+    nonisolated private static func decryptSummariesConcurrently(
+        records: [CipherRecordInput],
+        snapshot: SummaryKeySnapshot,
+        onMissingKey: MissingKeyStrategy
+    ) async throws -> [CipherSummary] {
+        let total = records.count
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, maxSummaryConcurrency))
+        let chunkCount = min(workerCount, total)
+        let baseChunkSize = total / chunkCount
+        let remainder = total % chunkCount
+
+        return try await withThrowingTaskGroup(of: (Int, [CipherSummary]).self) { group in
+            var start = 0
+            for chunkIndex in 0..<chunkCount {
+                let length = baseChunkSize + (chunkIndex < remainder ? 1 : 0)
+                let end = start + length
+                let range = start..<end
+                start = end
+
+                group.addTask {
+                    let chunk = try Self.decryptSummaryRange(
+                        records,
+                        range: range,
+                        snapshot: snapshot,
+                        onMissingKey: onMissingKey
+                    )
+                    return (chunkIndex, chunk)
+                }
+            }
+
+            var orderedChunks = Array(repeating: [CipherSummary](), count: chunkCount)
+            var totalSummaries = 0
+            for try await (chunkIndex, chunk) in group {
+                orderedChunks[chunkIndex] = chunk
+                totalSummaries += chunk.count
+            }
+
+            var combined: [CipherSummary] = []
+            combined.reserveCapacity(totalSummaries)
+            for chunk in orderedChunks {
+                combined.append(contentsOf: chunk)
+            }
+            return combined
+        }
+    }
+
+    nonisolated private static func decryptSummaryRange(
+        _ records: [CipherRecordInput],
+        range: Range<Int>,
+        snapshot: SummaryKeySnapshot,
+        onMissingKey: MissingKeyStrategy
+    ) throws -> [CipherSummary] {
         let decoder = BitwardenJSON.decoder()
 
         var summaries: [CipherSummary] = []
-        summaries.reserveCapacity(records.count)
+        summaries.reserveCapacity(range.count)
 
-        for record in records {
+        for index in range {
+            if snapshot.userKey.isErased {
+                throw VaultKeyringError.locked
+            }
+
+            let record = records[index]
             let payload: CipherPayload?
             if let blob = record.encBlob, !blob.isEmpty {
                 payload = try? decoder.decode(CipherPayload.self, from: Data(blob.utf8))
@@ -552,7 +650,7 @@ public actor VaultKeyring {
 
             let baseKey: SymmetricCryptoKey
             if let orgID = record.organizationID {
-                guard let orgKey = context.organizationKeys[orgID] else {
+                guard let orgKey = snapshot.organizationKeys[orgID] else {
                     switch onMissingKey {
                     case .placeholder(let placeholderName):
                         summaries.append(
@@ -572,13 +670,19 @@ public actor VaultKeyring {
                 }
                 baseKey = orgKey
             } else {
-                baseKey = context.userKey
+                baseKey = snapshot.userKey
+            }
+
+            if baseKey.isErased {
+                throw VaultKeyringError.locked
             }
 
             let itemKey: SymmetricCryptoKey?
             if let encCipherKey = record.encCipherKey {
                 do {
                     itemKey = try Self.unwrapSymmetricKey(encCipherKey, using: baseKey)
+                } catch VaultKeyringError.locked {
+                    throw VaultKeyringError.locked
                 } catch {
                     switch onMissingKey {
                     case .placeholder(let placeholderName):
@@ -607,6 +711,8 @@ public actor VaultKeyring {
             let name: String
             do {
                 name = try Self.decryptText(record.encName, using: effectiveKey)
+            } catch VaultKeyringError.locked {
+                throw VaultKeyringError.locked
             } catch {
                 switch onMissingKey {
                 case .placeholder(let placeholderName):
@@ -636,7 +742,7 @@ public actor VaultKeyring {
             case .login:
                 if let login = payload?.login {
                     if let encUsername = login.username,
-                       let username = try? Self.decryptText(encUsername, using: effectiveKey),
+                       let username = try Self.decryptOptionalSummaryText(encUsername, using: effectiveKey),
                        !username.isEmpty {
                         subtitle = username
                     }
@@ -649,7 +755,7 @@ public actor VaultKeyring {
                         domains.reserveCapacity(uris.count)
                         for uriEntry in uris {
                             guard let encURI = uriEntry.uri,
-                                  let rawURI = try? Self.decryptText(encURI, using: effectiveKey),
+                                  let rawURI = try Self.decryptOptionalSummaryText(encURI, using: effectiveKey),
                                   let normalized = BlindIndex.normalizeDomain(rawURI) else {
                                 continue
                             }
@@ -663,12 +769,12 @@ public actor VaultKeyring {
 
             case .card:
                 if let card = payload?.card {
-                    subtitle = Self.cardSummarySubtitle(card: card, using: effectiveKey)
+                    subtitle = try Self.cardSummarySubtitle(card: card, using: effectiveKey)
                 }
 
             case .identity:
                 if let identity = payload?.identity {
-                    subtitle = Self.identitySummarySubtitle(identity: identity, using: effectiveKey)
+                    subtitle = try Self.identitySummarySubtitle(identity: identity, using: effectiveKey)
                 }
 
             case .secureNote:
@@ -678,7 +784,7 @@ public actor VaultKeyring {
             case .sshKey:
                 // Decrypt only the public fingerprint; never decrypt SSH private keys.
                 if let encFingerprint = payload?.sshKey?.keyFingerprint,
-                   let fingerprint = try? Self.decryptText(encFingerprint, using: effectiveKey),
+                   let fingerprint = try Self.decryptOptionalSummaryText(encFingerprint, using: effectiveKey),
                    !fingerprint.isEmpty {
                     subtitle = fingerprint
                 }
@@ -1431,6 +1537,8 @@ public actor VaultKeyring {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
                 throw VaultKeyringError.unsupportedEncryptionType(raw)
+            case .keyErased:
+                throw VaultKeyringError.locked
             default:
                 throw VaultKeyringError.decryptionFailed
             }
@@ -1446,11 +1554,26 @@ public actor VaultKeyring {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
                 throw VaultKeyringError.unsupportedEncryptionType(raw)
+            case .keyErased:
+                throw VaultKeyringError.locked
             default:
                 throw VaultKeyringError.decryptionFailed
             }
         } catch {
             throw VaultKeyringError.decryptionFailed
+        }
+    }
+
+    private static func decryptOptionalSummaryText(
+        _ encString: EncString,
+        using key: SymmetricCryptoKey
+    ) throws -> String? {
+        do {
+            return try decryptText(encString, using: key)
+        } catch VaultKeyringError.locked {
+            throw VaultKeyringError.locked
+        } catch {
+            return nil
         }
     }
 
@@ -1578,15 +1701,19 @@ public actor VaultKeyring {
     private static func cardSummarySubtitle(
         card: CardModel,
         using key: SymmetricCryptoKey
-    ) -> String? {
+    ) throws -> String? {
         // Never decrypt card.code (CVV) in summary mode.
-        let brand = card.brand
-            .flatMap { try? decryptText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let brand: String?
+        if let encBrand = card.brand {
+            brand = try decryptOptionalSummaryText(encBrand, using: key)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            brand = nil
+        }
         let nonEmptyBrand = (brand?.isEmpty == false) ? brand : nil
 
         if let encNumber = card.number,
-           let number = try? decryptText(encNumber, using: key) {
+           let number = try decryptOptionalSummaryText(encNumber, using: key) {
             let digits = number.filter(\.isNumber)
             if digits.count >= 4 {
                 let masked = "•••• \(digits.suffix(4))"
@@ -1602,7 +1729,7 @@ public actor VaultKeyring {
         }
 
         if let encHolder = card.cardholderName,
-           let holder = try? decryptText(encHolder, using: key) {
+           let holder = try decryptOptionalSummaryText(encHolder, using: key) {
             let trimmed = holder.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed
@@ -1615,22 +1742,30 @@ public actor VaultKeyring {
     private static func identitySummarySubtitle(
         identity: IdentityModel,
         using key: SymmetricCryptoKey
-    ) -> String? {
+    ) throws -> String? {
         // Never decrypt SSN, passportNumber, or licenseNumber in summary mode.
         if let encEmail = identity.email,
-           let email = try? decryptText(encEmail, using: key) {
+           let email = try decryptOptionalSummaryText(encEmail, using: key) {
             let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed
             }
         }
 
-        let firstName = identity.firstName
-            .flatMap { try? decryptText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lastName = identity.lastName
-            .flatMap { try? decryptText($0, using: key) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstName: String?
+        if let encFirst = identity.firstName {
+            firstName = try decryptOptionalSummaryText(encFirst, using: key)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            firstName = nil
+        }
+        let lastName: String?
+        if let encLast = identity.lastName {
+            lastName = try decryptOptionalSummaryText(encLast, using: key)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            lastName = nil
+        }
         let fullName = [firstName, lastName]
             .compactMap { ($0?.isEmpty == false) ? $0 : nil }
             .joined(separator: " ")
@@ -1639,7 +1774,7 @@ public actor VaultKeyring {
         }
 
         if let encUsername = identity.username,
-           let username = try? decryptText(encUsername, using: key) {
+           let username = try decryptOptionalSummaryText(encUsername, using: key) {
             let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed

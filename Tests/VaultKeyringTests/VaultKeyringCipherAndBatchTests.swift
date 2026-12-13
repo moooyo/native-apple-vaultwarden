@@ -1034,4 +1034,261 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(entries.contains { $0.scope == .regexURI && $0.tokenHash == expectedSentinel[0] })
         #expect(!entries.contains { $0.scope == .domain })
     }
+
+    // MARK: - Concurrent Batch Summary Decryption & Lock Race Safety
+
+    @Test("Concurrent decryptSummaries preserves exact order across >= 1,000 mixed org, per-item key, and missing-key records")
+    func concurrentDecryptSummariesOrderMultiOrgAndMissingKeyStrategies() async throws {
+        let (keyring, userKey) = try await Self.makeUnlockedKeyring(accountID: "acct-concurrent")
+        let orgKeyA = try SymmetricCryptoKey.random()
+        let orgKeyB = try SymmetricCryptoKey.random()
+        let missingOrgKey = try SymmetricCryptoKey.random()
+        let wrongKey = try SymmetricCryptoKey.random()
+        defer {
+            userKey.erase()
+            orgKeyA.erase()
+            orgKeyB.erase()
+            missingOrgKey.erase()
+            wrongKey.erase()
+        }
+
+        // Install RSA private key + 2 organization keys ("org-a" and "org-b"), leaving "org-missing" uninstalled.
+        let keyPair = try RSACrypto.generateKeyPair()
+        var pkcs8 = keyPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
+        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
+        let protectedPrivKey = try SymmetricCrypto.encrypt(pkcs8, using: userKey)
+        let encOrgA = try RSACrypto.encrypt(
+            orgKeyA.withCombinedBytes { Data($0) },
+            publicKeySPKI: keyPair.publicKeySPKI,
+            type: .rsa2048_OaepSha256_B64
+        )
+        let encOrgB = try RSACrypto.encrypt(
+            orgKeyB.withCombinedBytes { Data($0) },
+            publicKeySPKI: keyPair.publicKeySPKI,
+            type: .rsa2048_OaepSha1_B64
+        )
+        try await keyring.installOrganizationKeys(
+            accountID: "acct-concurrent",
+            protectedPrivateKey: protectedPrivKey,
+            protectedOrgKeys: ["org-a": encOrgA, "org-b": encOrgB]
+        )
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let poisonedSecret = try SymmetricCrypto.encrypt("NEVER-DECRYPT-SECRET", using: wrongKey)
+
+        let totalRecords = 1_050
+        var records: [CipherRecordInput] = []
+        records.reserveCapacity(totalRecords)
+
+        for i in 0..<totalRecords {
+            let orgID: String?
+            let baseKey: SymmetricCryptoKey
+            switch i % 10 {
+            case 0, 1, 2:
+                orgID = nil
+                baseKey = userKey
+            case 3, 4, 5:
+                orgID = "org-a"
+                baseKey = orgKeyA
+            case 6, 7, 8:
+                orgID = "org-b"
+                baseKey = orgKeyB
+            default:
+                orgID = "org-missing"
+                baseKey = missingOrgKey
+            }
+
+            let usePerItemKey = (i % 2 == 0)
+            let itemKey: SymmetricCryptoKey? = usePerItemKey ? try SymmetricCryptoKey.random() : nil
+            defer { itemKey?.erase() }
+            let encCipherKey: EncString? = try itemKey.map { key in
+                try SymmetricCrypto.encrypt(key.withCombinedBytes { Data($0) }, using: baseKey)
+            }
+            let effectiveKey = itemKey ?? baseKey
+
+            let payload = CipherPayload(
+                login: LoginModel(
+                    username: try SymmetricCrypto.encrypt("u\(i)@example.com", using: effectiveKey),
+                    password: poisonedSecret,
+                    totp: (i % 5 == 0) ? poisonedSecret : nil,
+                    uris: [
+                        LoginUriModel(
+                            uri: try SymmetricCrypto.encrypt("https://s\(i).example.org/login", using: effectiveKey)
+                        ),
+                    ]
+                ),
+                collectionIds: orgID.map { ["col-\($0)"] } ?? []
+            )
+
+            records.append(
+                CipherRecordInput(
+                    id: "rec-\(i)",
+                    accountID: "acct-concurrent",
+                    type: .login,
+                    organizationID: orgID,
+                    favorite: i % 7 == 0,
+                    revisionDate: now,
+                    encName: try SymmetricCrypto.encrypt("Item-\(i)", using: effectiveKey),
+                    encNotes: poisonedSecret,
+                    encBlob: try payload.encodedJSON(),
+                    encCipherKey: encCipherKey
+                )
+            )
+        }
+
+        // 1. Placeholder strategy: exact count and exact input order preserved.
+        let withPlaceholders = try await keyring.decryptSummaries(
+            accountID: "acct-concurrent",
+            records: records,
+            onMissingKey: .placeholder(name: "[Missing Org]")
+        )
+        #expect(withPlaceholders.count == totalRecords)
+        for i in 0..<totalRecords {
+            let summary = withPlaceholders[i]
+            #expect(summary.id == "rec-\(i)")
+            if i % 10 == 9 {
+                #expect(summary.name == "[Missing Org]")
+                #expect(summary.organizationID == "org-missing")
+                #expect(summary.collectionIDs == ["col-org-missing"])
+            } else {
+                #expect(summary.name == "Item-\(i)")
+                #expect(summary.subtitle == "u\(i)@example.com")
+                #expect(summary.iconDomain == "s\(i).example.org")
+                #expect(summary.hasTOTP == (i % 5 == 0))
+            }
+        }
+
+        // 2. Skip strategy: omits only missing-org records while preserving exact relative order.
+        let skipped = try await keyring.decryptSummaries(
+            accountID: "acct-concurrent",
+            records: records,
+            onMissingKey: .skip
+        )
+        let expectedIndices = (0..<totalRecords).filter { $0 % 10 != 9 }
+        #expect(skipped.count == expectedIndices.count)
+        for (pos, expectedIndex) in expectedIndices.enumerated() {
+            #expect(skipped[pos].id == "rec-\(expectedIndex)")
+            #expect(skipped[pos].name == "Item-\(expectedIndex)")
+        }
+
+        // 3. Fail strategy: throws organizationKeyUnavailable("org-missing").
+        await #expect(throws: VaultKeyringError.organizationKeyUnavailable("org-missing")) {
+            _ = try await keyring.decryptSummaries(
+                accountID: "acct-concurrent",
+                records: records,
+                onMissingKey: .fail
+            )
+        }
+    }
+
+    @Test("Concurrent lock() racing with large decryptSummaries throws VaultKeyringError.locked cleanly without placeholder garbage")
+    func concurrentLockRacingWithDecryptSummaries() async throws {
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        let replacementKey = try SymmetricCryptoKey.random()
+        defer {
+            userKey.erase()
+            replacementKey.erase()
+        }
+
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var mutableRecords: [CipherRecordInput] = []
+        mutableRecords.reserveCapacity(2_500)
+        for i in 0..<2_500 {
+            let payload = CipherPayload(
+                login: LoginModel(
+                    username: try SymmetricCrypto.encrypt("race\(i)@example.com", using: userKey),
+                    uris: [
+                        LoginUriModel(
+                            uri: try SymmetricCrypto.encrypt("https://race\(i).example.com", using: userKey)
+                        ),
+                    ]
+                )
+            )
+            mutableRecords.append(
+                CipherRecordInput(
+                    id: "race-\(i)",
+                    accountID: "acct-race",
+                    type: .login,
+                    revisionDate: now,
+                    encName: try SymmetricCrypto.encrypt("RaceItem-\(i)", using: userKey),
+                    encBlob: try payload.encodedJSON()
+                )
+            )
+        }
+        let records = mutableRecords
+
+        // Phase A: Race decryptSummaries against lock().
+        var observedLockedError = false
+        for attempt in 0..<12 {
+            try await keyring.unlock(accountID: "acct-race", userKey: userKey)
+            let batchTask = Task {
+                try await keyring.decryptSummaries(
+                    accountID: "acct-race",
+                    records: records,
+                    onMissingKey: .placeholder(name: "[POISON-PLACEHOLDER]")
+                )
+            }
+            let lockTask = Task {
+                if attempt % 2 == 1 {
+                    try? await Task.sleep(for: .milliseconds(1))
+                } else {
+                    await Task.yield()
+                }
+                await keyring.lock(accountID: "acct-race")
+            }
+
+            do {
+                let summaries = try await batchTask.value
+                // If decryptSummaries finished strictly before lock() executed, every single
+                // summary must be intact and NEVER a placeholder from an erased-key race.
+                #expect(summaries.count == records.count)
+                #expect(summaries.allSatisfy { $0.name != "[POISON-PLACEHOLDER]" })
+            } catch let error as VaultKeyringError {
+                #expect(error == .locked)
+                observedLockedError = true
+            }
+            _ = await lockTask.value
+            if observedLockedError && attempt >= 3 {
+                break
+            }
+        }
+        #expect(observedLockedError)
+
+        // Phase B: Race decryptSummaries against lock() + immediate re-unlock (generation change).
+        var observedGenerationMismatchLock = false
+        for attempt in 0..<12 {
+            try await keyring.unlock(accountID: "acct-race", userKey: userKey)
+            let batchTask = Task {
+                try await keyring.decryptSummaries(
+                    accountID: "acct-race",
+                    records: records,
+                    onMissingKey: .placeholder(name: "[POISON-PLACEHOLDER]")
+                )
+            }
+            let bounceTask = Task {
+                if attempt % 2 == 1 {
+                    try? await Task.sleep(for: .milliseconds(1))
+                } else {
+                    await Task.yield()
+                }
+                await keyring.lock(accountID: "acct-race")
+                _ = try? await keyring.unlock(accountID: "acct-race", userKey: replacementKey)
+            }
+
+            do {
+                let summaries = try await batchTask.value
+                #expect(summaries.count == records.count)
+                #expect(summaries.allSatisfy { $0.name != "[POISON-PLACEHOLDER]" })
+            } catch let error as VaultKeyringError {
+                #expect(error == .locked)
+                observedGenerationMismatchLock = true
+            }
+            _ = await bounceTask.value
+            if observedGenerationMismatchLock && attempt >= 3 {
+                break
+            }
+        }
+        #expect(observedGenerationMismatchLock)
+    }
 }
