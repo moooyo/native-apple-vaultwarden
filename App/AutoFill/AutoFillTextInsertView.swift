@@ -98,16 +98,14 @@ struct AutoFillTextInsertView: View {
 
     private var categoryBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainer(spacing: VaultTokens.Spacing.xs) {
-                HStack(spacing: VaultTokens.Spacing.xs) {
-                    categoryChip(title: "All", category: nil)
-                    categoryChip(title: "Cards", category: .card)
-                    categoryChip(title: "Identities", category: .identity)
-                    categoryChip(title: "Logins", category: .login)
-                    categoryChip(title: "Notes", category: .secureNote)
-                }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                categoryChip(title: "All", category: nil)
+                categoryChip(title: "Cards", category: .card)
+                categoryChip(title: "Identities", category: .identity)
+                categoryChip(title: "Logins", category: .login)
+                categoryChip(title: "Notes", category: .secureNote)
             }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }

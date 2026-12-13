@@ -274,6 +274,7 @@ struct SendDetailContent: View {
                             Text(notes)
                                 .font(VaultTokens.Typography.body)
                                 .textSelection(.enabled)
+                                .privacySensitive()
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }

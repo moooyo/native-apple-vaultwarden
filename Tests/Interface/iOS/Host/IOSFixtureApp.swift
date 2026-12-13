@@ -617,7 +617,7 @@ private struct IOSFixtureVaultTab: View {
     var body: some View {
         Group {
             if usesPadSplitLayout {
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: .constant(.all)) {
                     vaultListContent(isSplitView: true)
                         .navigationSplitViewColumnWidth(
                             min: dynamicTypeSize.isAccessibilitySize ? 340 : 300,
@@ -660,6 +660,7 @@ private struct IOSFixtureVaultTab: View {
                         )
                     }
                 }
+                .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack(path: $navigationPath) {
                     vaultListContent(isSplitView: false)
@@ -1369,33 +1370,31 @@ private struct IOSFixtureTypeFilterStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    chip(title: "All", systemImage: "square.grid.2x2.fill", isSelected: selectedType == nil && !favoritesOnly) {
-                        selectedType = nil
-                        favoritesOnly = false
-                    }
-                    chip(title: "Pinned", systemImage: "star.fill", isSelected: favoritesOnly) {
-                        favoritesOnly.toggle()
-                    }
-                    chip(title: "Logins", systemImage: "key.fill", isSelected: selectedType == .login) {
-                        toggle(.login)
-                    }
-                    chip(title: "Cards", systemImage: "creditcard.fill", isSelected: selectedType == .card) {
-                        toggle(.card)
-                    }
-                    chip(title: "Identities", systemImage: "person.text.rectangle.fill", isSelected: selectedType == .identity) {
-                        toggle(.identity)
-                    }
-                    chip(title: "Notes", systemImage: "note.text", isSelected: selectedType == .secureNote) {
-                        toggle(.secureNote)
-                    }
-                    chip(title: "SSH", systemImage: "terminal.fill", isSelected: selectedType == .sshKey) {
-                        toggle(.sshKey)
-                    }
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                chip(title: "All", systemImage: "square.grid.2x2.fill", isSelected: selectedType == nil && !favoritesOnly) {
+                    selectedType = nil
+                    favoritesOnly = false
                 }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
+                chip(title: "Pinned", systemImage: "star.fill", isSelected: favoritesOnly) {
+                    favoritesOnly.toggle()
+                }
+                chip(title: "Logins", systemImage: "key.fill", isSelected: selectedType == .login) {
+                    toggle(.login)
+                }
+                chip(title: "Cards", systemImage: "creditcard.fill", isSelected: selectedType == .card) {
+                    toggle(.card)
+                }
+                chip(title: "Identities", systemImage: "person.text.rectangle.fill", isSelected: selectedType == .identity) {
+                    toggle(.identity)
+                }
+                chip(title: "Notes", systemImage: "note.text", isSelected: selectedType == .secureNote) {
+                    toggle(.secureNote)
+                }
+                chip(title: "SSH", systemImage: "terminal.fill", isSelected: selectedType == .sshKey) {
+                    toggle(.sshKey)
+                }
             }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }

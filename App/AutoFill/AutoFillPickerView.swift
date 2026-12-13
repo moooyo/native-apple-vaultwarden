@@ -15,8 +15,6 @@ enum AutoFillStatusKind: Equatable {
 
 struct AutoFillPickerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let requestingDomain: String
@@ -51,7 +49,6 @@ struct AutoFillPickerView: View {
         self.onCancel = onCancel
     }
 
-    @Namespace private var searchGlassNamespace
     @State private var isSearchingOther = false
     @State private var searchText = ""
     @State private var selectHapticTrigger = 0
@@ -319,7 +316,6 @@ struct AutoFillPickerView: View {
                     .padding(.trailing, searchText.isEmpty ? 14 : 4)
                     .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                 }
-                .glassEffectID("autofill-search-field", in: searchGlassNamespace)
 
                 Button {
                     exitInlineSearch()
@@ -333,7 +329,6 @@ struct AutoFillPickerView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .glassEffectID("autofill-search-cancel", in: searchGlassNamespace)
             }
         }
     }

@@ -382,6 +382,8 @@ final class MacAppState {
         renamingFolder = nil
         deletingFolder = nil
         isSearchPresented = false
+        pendingRepromptCopy = nil
+        toastCoordinator.dismiss()
         resultToastTask?.cancel()
         resultToastMessage = nil
         recentActiveSummaries = []
@@ -585,7 +587,7 @@ final class MacAppState {
 
     func focusSearch() {
         guard case .unlocked = sessionModel.phase else { return }
-        if sidebarSelection == .generator || sidebarSelection == .audit || sidebarSelection == .sync {
+        if sidebarSelection?.isWorkspaceOnly == true {
             sidebarSelection = .allItems
         }
         isSearchPresented = true

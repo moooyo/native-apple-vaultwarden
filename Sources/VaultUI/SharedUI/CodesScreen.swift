@@ -295,10 +295,6 @@ public struct CodesScreen: View {
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        selectedEntryID = entry.id
-                        copyCode(entry)
-                    }
                     .accessibilityElement(children: .combine)
                     .accessibilityAction(named: Text("Copy Verification Code", bundle: .module)) {
                         copyCode(entry)

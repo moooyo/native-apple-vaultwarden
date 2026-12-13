@@ -101,15 +101,16 @@ public final class ItemDetailViewModel {
     /// Toggles the revealed state for `field`. Hiding discards any cached revealed value.
     public func toggleReveal(_ field: SecretFieldKind) {
         if revealedFields.contains(field) {
-            revealedFields.remove(field)
-            revealedValues.removeValue(forKey: field)
+            hideSecret(field)
         } else {
             revealedFields.insert(field)
         }
     }
 
-    /// Explicitly hides a single secret field and purges its cached revealed plaintext.
+    /// Explicitly hides a single secret field and purges its cached revealed plaintext,
+    /// invalidating any in-flight asynchronous reveal for the same field.
     public func hideSecret(_ field: SecretFieldKind) {
+        fieldHideGenerations[field, default: 0] &+= 1
         revealedFields.remove(field)
         revealedValues.removeValue(forKey: field)
     }
@@ -117,13 +118,18 @@ public final class ItemDetailViewModel {
     /// Hides all currently revealed fields and purges cached revealed values.
     /// Call on app backgrounding, lock, and item switches.
     public func hideAllSecrets() {
+        hideAllGeneration &+= 1
+        fieldHideGenerations.removeAll()
         revealedFields.removeAll()
         revealedValues.removeAll()
         pendingEditRepromptPassword = nil
     }
 
+    private var hideAllGeneration: UInt64 = 0
+    private var fieldHideGenerations: [SecretFieldKind: UInt64] = [:]
+
     /// Fetches a single secret field JIT via `core.revealSecret(...)`, marking it revealed.
-    /// Throws `VaultCoreError.locked` if the view model was cleared or switched while in flight.
+    /// Throws `VaultCoreError.locked` if the view model was cleared, hidden, or switched while in flight.
     @discardableResult
     public func revealSecret(
         _ field: SecretFieldKind,
@@ -136,6 +142,8 @@ public final class ItemDetailViewModel {
         }
 
         let currentRequestID = loadRequestID
+        let capturedHideAll = hideAllGeneration
+        let capturedFieldHide = fieldHideGenerations[field, default: 0]
         errorMessage = nil
 
         do {
@@ -145,14 +153,18 @@ public final class ItemDetailViewModel {
                 field: field,
                 repromptPassword: repromptPassword
             )
-            guard currentRequestID == loadRequestID else {
+            guard currentRequestID == loadRequestID,
+                  capturedHideAll == hideAllGeneration,
+                  capturedFieldHide == fieldHideGenerations[field, default: 0] else {
                 throw VaultCoreError.locked
             }
             revealedFields.insert(field)
             revealedValues[field] = secret
             return secret
         } catch {
-            if currentRequestID == loadRequestID {
+            if currentRequestID == loadRequestID,
+               capturedHideAll == hideAllGeneration,
+               capturedFieldHide == fieldHideGenerations[field, default: 0] {
                 errorMessage = error.localizedDescription
             }
             throw error

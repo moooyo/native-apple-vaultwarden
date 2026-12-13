@@ -190,6 +190,7 @@ struct IOSHiddenItemsView: View {
     let folders: [FolderSummary]
     let showUsername: Bool
     let showWebsiteIcons: Bool
+    let onSelectCipher: ((String) -> Void)?
     let onMutated: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -214,6 +215,7 @@ struct IOSHiddenItemsView: View {
         folders: [FolderSummary],
         showUsername: Bool,
         showWebsiteIcons: Bool = true,
+        onSelectCipher: ((String) -> Void)? = nil,
         onMutated: @escaping () -> Void
     ) {
         self.core = core
@@ -224,6 +226,7 @@ struct IOSHiddenItemsView: View {
         self.folders = folders
         self.showUsername = showUsername
         self.showWebsiteIcons = showWebsiteIcons
+        self.onSelectCipher = onSelectCipher
         self.onMutated = onMutated
         let model = VaultListViewModel(core: core)
         model.scope = scope
@@ -454,13 +457,29 @@ struct IOSHiddenItemsView: View {
         isTrashed: Bool,
         model: VaultListViewModel
     ) -> some View {
-        NavigationLink(value: summary.id) {
-            VaultItemRow(
-                summary: summary,
-                showUsername: showUsername,
-                showWebsiteIcons: showWebsiteIcons,
-                subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
-            )
+        Group {
+            if let onSelectCipher {
+                Button {
+                    onSelectCipher(summary.id)
+                } label: {
+                    VaultItemRow(
+                        summary: summary,
+                        showUsername: showUsername,
+                        showWebsiteIcons: showWebsiteIcons,
+                        subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
+                    )
+                }
+                .tint(.primary)
+            } else {
+                NavigationLink(value: summary.id) {
+                    VaultItemRow(
+                        summary: summary,
+                        showUsername: showUsername,
+                        showWebsiteIcons: showWebsiteIcons,
+                        subtitleOverride: isTrashed ? trashedSubtitle(for: summary) : nil
+                    )
+                }
+            }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {

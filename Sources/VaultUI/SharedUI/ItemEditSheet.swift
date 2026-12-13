@@ -108,22 +108,25 @@ public struct ItemEditSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let isSaveEnabled = viewModel.isValid && !viewModel.isSaving
                     #if os(macOS)
-                    let onAccent = VaultTokens.Colors.onAccentForeground(
-                        colorScheme: colorScheme,
-                        contrast: contrast
-                    )
+                    let useDarkHCBlack = isSaveEnabled && colorScheme == .dark && contrast == .increased
                     Button {
                         hasAttemptedSave = true
                         saveItem()
                     } label: {
-                        if viewModel.isSaving {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(onAccent)
+                        let saveLabel = Group {
+                            if viewModel.isSaving {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(useDarkHCBlack ? Color.black : nil)
+                            } else {
+                                Text("Save", bundle: .module)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        if useDarkHCBlack {
+                            saveLabel.foregroundStyle(Color.black)
                         } else {
-                            Text("Save", bundle: .module)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(isSaveEnabled ? onAccent : Color.secondary)
+                            saveLabel
                         }
                     }
                     .buttonStyle(.borderedProminent)

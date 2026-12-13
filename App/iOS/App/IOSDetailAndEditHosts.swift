@@ -159,93 +159,91 @@ struct IOSTypeFilterStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    chip(
-                        title: "All",
-                        count: vaultListModel.totalActiveCount,
-                        systemImage: "square.grid.2x2.fill",
-                        isSelected: vaultListModel.typeFilter == nil && !vaultListModel.favoritesOnly && !vaultListModel.codesOnly
-                    ) {
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.favoritesOnly = false
-                        vaultListModel.codesOnly = false
-                        onChipChanged()
-                    }
-
-                    chip(
-                        title: "Pinned",
-                        count: vaultListModel.pinnedCount,
-                        systemImage: "star.fill",
-                        isSelected: vaultListModel.favoritesOnly
-                    ) {
-                        let next = !vaultListModel.favoritesOnly
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.codesOnly = false
-                        vaultListModel.favoritesOnly = next
-                        onChipChanged()
-                    }
-
-                    chip(
-                        title: "Logins",
-                        count: vaultListModel.count(for: .login),
-                        systemImage: "key.fill",
-                        isSelected: vaultListModel.typeFilter == .login
-                    ) {
-                        toggle(.login)
-                    }
-
-                    chip(
-                        title: "Codes",
-                        count: vaultListModel.codesCount,
-                        systemImage: "timer",
-                        isSelected: vaultListModel.codesOnly
-                    ) {
-                        let next = !vaultListModel.codesOnly
-                        vaultListModel.typeFilter = nil
-                        vaultListModel.favoritesOnly = false
-                        vaultListModel.codesOnly = next
-                        onChipChanged()
-                    }
-
-                    chip(
-                        title: "Cards",
-                        count: vaultListModel.count(for: .card),
-                        systemImage: "creditcard.fill",
-                        isSelected: vaultListModel.typeFilter == .card
-                    ) {
-                        toggle(.card)
-                    }
-
-                    chip(
-                        title: "Identities",
-                        count: vaultListModel.count(for: .identity),
-                        systemImage: "person.text.rectangle.fill",
-                        isSelected: vaultListModel.typeFilter == .identity
-                    ) {
-                        toggle(.identity)
-                    }
-
-                    chip(
-                        title: "Notes",
-                        count: vaultListModel.count(for: .secureNote),
-                        systemImage: "note.text",
-                        isSelected: vaultListModel.typeFilter == .secureNote
-                    ) {
-                        toggle(.secureNote)
-                    }
-
-                    chip(
-                        title: "SSH",
-                        count: vaultListModel.count(for: .sshKey),
-                        systemImage: "terminal.fill",
-                        isSelected: vaultListModel.typeFilter == .sshKey
-                    ) {
-                        toggle(.sshKey)
-                    }
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                chip(
+                    title: "All",
+                    count: vaultListModel.totalActiveCount,
+                    systemImage: "square.grid.2x2.fill",
+                    isSelected: vaultListModel.typeFilter == nil && !vaultListModel.favoritesOnly && !vaultListModel.codesOnly
+                ) {
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.favoritesOnly = false
+                    vaultListModel.codesOnly = false
+                    onChipChanged()
                 }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
+
+                chip(
+                    title: "Pinned",
+                    count: vaultListModel.pinnedCount,
+                    systemImage: "star.fill",
+                    isSelected: vaultListModel.favoritesOnly
+                ) {
+                    let next = !vaultListModel.favoritesOnly
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.codesOnly = false
+                    vaultListModel.favoritesOnly = next
+                    onChipChanged()
+                }
+
+                chip(
+                    title: "Logins",
+                    count: vaultListModel.count(for: .login),
+                    systemImage: "key.fill",
+                    isSelected: vaultListModel.typeFilter == .login
+                ) {
+                    toggle(.login)
+                }
+
+                chip(
+                    title: "Codes",
+                    count: vaultListModel.codesCount,
+                    systemImage: "timer",
+                    isSelected: vaultListModel.codesOnly
+                ) {
+                    let next = !vaultListModel.codesOnly
+                    vaultListModel.typeFilter = nil
+                    vaultListModel.favoritesOnly = false
+                    vaultListModel.codesOnly = next
+                    onChipChanged()
+                }
+
+                chip(
+                    title: "Cards",
+                    count: vaultListModel.count(for: .card),
+                    systemImage: "creditcard.fill",
+                    isSelected: vaultListModel.typeFilter == .card
+                ) {
+                    toggle(.card)
+                }
+
+                chip(
+                    title: "Identities",
+                    count: vaultListModel.count(for: .identity),
+                    systemImage: "person.text.rectangle.fill",
+                    isSelected: vaultListModel.typeFilter == .identity
+                ) {
+                    toggle(.identity)
+                }
+
+                chip(
+                    title: "Notes",
+                    count: vaultListModel.count(for: .secureNote),
+                    systemImage: "note.text",
+                    isSelected: vaultListModel.typeFilter == .secureNote
+                ) {
+                    toggle(.secureNote)
+                }
+
+                chip(
+                    title: "SSH",
+                    count: vaultListModel.count(for: .sshKey),
+                    systemImage: "terminal.fill",
+                    isSelected: vaultListModel.typeFilter == .sshKey
+                ) {
+                    toggle(.sshKey)
+                }
             }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }

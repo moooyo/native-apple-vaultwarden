@@ -91,7 +91,7 @@ struct IOSVaultTab: View {
     var body: some View {
         Group {
             if usesPadSplitLayout {
-                NavigationSplitView {
+                NavigationSplitView(columnVisibility: .constant(.all)) {
                     vaultListContent(isSplitView: true)
                         .navigationSplitViewColumnWidth(
                             min: dynamicTypeSize.isAccessibilitySize ? 340 : 300,
@@ -143,6 +143,7 @@ struct IOSVaultTab: View {
                         )
                     }
                 }
+                .navigationSplitViewStyle(.balanced)
             } else {
                 NavigationStack(path: $navigationPath) {
                     vaultListContent(isSplitView: false)
@@ -379,6 +380,13 @@ struct IOSVaultTab: View {
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
                 showWebsiteIcons: settingsModel.showWebsiteIcons,
+                onSelectCipher: { cipherID in
+                    vaultListModel.selectedCipherID = cipherID
+                    hasExplicitSelection = true
+                    if !usesPadSplitLayout {
+                        navigationPath.append(.item(cipherID))
+                    }
+                },
                 onMutated: {
                     Task {
                         await reloadVaultAndCounts()
@@ -396,6 +404,13 @@ struct IOSVaultTab: View {
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
                 showWebsiteIcons: settingsModel.showWebsiteIcons,
+                onSelectCipher: { cipherID in
+                    vaultListModel.selectedCipherID = cipherID
+                    hasExplicitSelection = true
+                    if !usesPadSplitLayout {
+                        navigationPath.append(.item(cipherID))
+                    }
+                },
                 onMutated: {
                     Task {
                         await reloadVaultAndCounts()

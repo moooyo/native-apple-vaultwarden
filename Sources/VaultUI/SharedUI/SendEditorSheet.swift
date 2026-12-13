@@ -119,6 +119,7 @@ struct SendEditorSheet: View {
                     Section {
                         TextEditor(text: $textContent)
                             .frame(minHeight: 110)
+                            .privacySensitive()
                             .accessibilityLabel(Text("Text Content", bundle: .module))
                             .onChange(of: textContent) { _, newText in
                                 guard !hasManuallyEditedName else { return }
@@ -251,6 +252,7 @@ struct SendEditorSheet: View {
                     ) {
                         Text("Access Password", bundle: .module)
                     }
+                    .privacySensitive()
 
                     Toggle(isOn: $hideEmail) {
                         Text("Hide my email address", bundle: .module)
@@ -266,6 +268,7 @@ struct SendEditorSheet: View {
                 Section {
                     TextEditor(text: $notes)
                         .frame(minHeight: 72)
+                        .privacySensitive()
                         .accessibilityLabel(Text("Private Notes", bundle: .module))
                 } header: {
                     Text("Private Notes", bundle: .module)
@@ -292,25 +295,27 @@ struct SendEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     #if os(macOS)
-                    let onAccent = VaultTokens.Colors.onAccentForeground(
-                        colorScheme: colorScheme,
-                        contrast: contrast
-                    )
+                    let useDarkHCBlack = canSave && colorScheme == .dark && contrast == .increased
                     Button {
                         submit()
                     } label: {
-                        if viewModel.isSubmitting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(onAccent)
-                        } else if existing == nil {
-                            Text("Create & Copy Link", bundle: .module)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(canSave ? onAccent : Color.secondary)
+                        let actionLabel = Group {
+                            if viewModel.isSubmitting {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(useDarkHCBlack ? Color.black : nil)
+                            } else if existing == nil {
+                                Text("Create & Copy Link", bundle: .module)
+                                    .fontWeight(.semibold)
+                            } else {
+                                Text("Save", bundle: .module)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        if useDarkHCBlack {
+                            actionLabel.foregroundStyle(Color.black)
                         } else {
-                            Text("Save", bundle: .module)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(canSave ? onAccent : Color.secondary)
+                            actionLabel
                         }
                     }
                     .accessibilityLabel(

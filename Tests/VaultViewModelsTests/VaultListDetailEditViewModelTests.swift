@@ -530,4 +530,39 @@ struct ItemEditViewModelTests {
         #expect(saved.type == .sshKey)
         #expect(saved.name == "Prod Deploy Key")
     }
+
+    @Test("hideSecret and hideAllSecrets invalidate in-flight async revealSecret calls")
+    func revealSecretInvalidatedByHideBeforeCompletion() async throws {
+        let mock = MockVaultCoreService()
+        let cipher = PlaintextCipher(
+            type: .login,
+            name: "Hover Race Login",
+            login: PlaintextLogin(username: "alice", password: "top-secret-password")
+        )
+        await mock.setCipherDetail(cipher, id: "race-1")
+        await mock.setRevealSecretDelay(.milliseconds(120))
+
+        let vm = ItemDetailViewModel(core: mock)
+        await vm.load(accountID: "acct-1", cipherID: "race-1")
+
+        // Case 1: hideSecret(.password) called while revealSecret(.password) is in flight.
+        let inFlight1 = Task { @MainActor in
+            try? await vm.revealSecret(.password)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        vm.hideSecret(.password)
+        _ = await inFlight1.value
+        #expect(!vm.isRevealed(.password))
+        #expect(vm.revealedValues[.password] == nil)
+
+        // Case 2: hideAllSecrets() called while revealSecret(.password) is in flight.
+        let inFlight2 = Task { @MainActor in
+            try? await vm.revealSecret(.password)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        vm.hideAllSecrets()
+        _ = await inFlight2.value
+        #expect(!vm.isRevealed(.password))
+        #expect(vm.revealedValues[.password] == nil)
+    }
 }
