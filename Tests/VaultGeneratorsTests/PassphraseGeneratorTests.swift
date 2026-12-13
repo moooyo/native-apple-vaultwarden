@@ -10,7 +10,7 @@ struct PassphraseGeneratorTests {
         #expect(words.count == 7_776)
         #expect(words.first == "abacus")
         #expect(words.last == "zoom")
-        #expect(words.allSatisfy { !$0.isEmpty && !$0.contains("\t") && !$0.contains(" ") })
+        #expect(words.allSatisfy { !$0.isEmpty && !$0.contains("\t") && !$0.contains(" ") && !$0.contains(".") })
         #expect(Set(words).count == 7_776)
 
         // Cached instance returns identical list
@@ -58,11 +58,13 @@ struct PassphraseGeneratorTests {
             _ = try PassphraseGenerator.generate(options: PassphraseOptions(wordCount: 21))
         }
 
-        let minPhrase = try PassphraseGenerator.generate(options: PassphraseOptions(wordCount: 3))
-        #expect(minPhrase.split(separator: "-").count == 3)
+        // Use "." as separator when counting words because 4 official EFF large-wordlist entries
+        // (`drop-down`, `felt-tip`, `t-shirt`, `yo-yo`) contain an internal hyphen.
+        let minPhrase = try PassphraseGenerator.generate(options: PassphraseOptions(wordCount: 3, separator: "."))
+        #expect(minPhrase.split(separator: ".").count == 3)
 
-        let maxPhrase = try PassphraseGenerator.generate(options: PassphraseOptions(wordCount: 20))
-        #expect(maxPhrase.split(separator: "-").count == 20)
+        let maxPhrase = try PassphraseGenerator.generate(options: PassphraseOptions(wordCount: 20, separator: "."))
+        #expect(maxPhrase.split(separator: ".").count == 20)
     }
 
     @Test("Passphrase entropy calculation")

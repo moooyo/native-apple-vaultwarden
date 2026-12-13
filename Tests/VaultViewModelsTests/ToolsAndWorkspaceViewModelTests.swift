@@ -156,14 +156,14 @@ struct GeneratorViewModelTests {
 
         // Passphrase mode determinism
         vmA.mode = .passphrase
-        vmA.passphraseOptions = PassphraseOptions(wordCount: 5, separator: "-", capitalize: true, includeNumber: true)
+        vmA.passphraseOptions = PassphraseOptions(wordCount: 5, separator: ".", capitalize: true, includeNumber: true)
         vmB.mode = .passphrase
         vmB.passphraseOptions = vmA.passphraseOptions
 
         let phraseA = vmA.generate()
         let phraseB = vmB.generate()
         #expect(phraseA == phraseB)
-        #expect(phraseA.split(separator: "-").count == 5)
+        #expect(phraseA.split(separator: ".").count == 5)
         #expect(vmA.entropyBits > 60)
         #expect(vmA.strengthLevel >= .strong)
 
