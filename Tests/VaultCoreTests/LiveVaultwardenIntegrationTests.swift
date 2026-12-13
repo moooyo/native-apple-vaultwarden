@@ -709,6 +709,160 @@ struct LiveVaultwardenIntegrationTests {
         #expect(detailAfterDelete.attachments.isEmpty)
     }
 
+    @Test("Login with Device: live Vaultwarden requester/approver approve, decrypt without master password, TOCTOU rejection, and deny")
+    func loginWithDeviceApproveAndDenyLiveFlow() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+        let email = "ov-device-login-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let masterPassword = "OpenVault-DeviceLogin-\(UUID().uuidString.prefix(8))!"
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: masterPassword,
+            kdf: .pbkdf2(iterations: 100_000)
+        )
+
+        let approver = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let requester = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer {
+            approver.cleanup()
+            requester.cleanup()
+        }
+
+        // 1. Device A (approver) signs in with master password and creates a secret Login item.
+        guard case .authenticated(let approverAccount) = try await approver.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Approver sign-in failed")
+            return
+        }
+
+        let secretPassword = "LiveDeviceApprovalSecret!\(UUID().uuidString.prefix(8))"
+        let createdItem = try await approver.container.createCipher(
+            accountID: approverAccount.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Live Device Login Test Item",
+                login: PlaintextLogin(
+                    username: "device-user@example.test",
+                    password: secretPassword,
+                    uris: [PlaintextUri(uri: "https://vault.example.test", match: .domain)]
+                )
+            )
+        )
+
+        // 1b. Register Device B once as a known device on Vaultwarden, then sign out completely
+        // (matching Bitwarden/Vaultwarden's security policy that Login with Device is only allowed
+        // from a previously authenticated device identifier).
+        guard case .authenticated(let initialB) = try await requester.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Requester initial known-device sign-in failed")
+            return
+        }
+        try await requester.container.signOut(accountID: initialB.id)
+        #expect(try await requester.container.accounts().isEmpty)
+
+        // 2. Device B (now completely signed out) initiates Login with Device (no master password).
+        let pendingReq = try await requester.container.requestDeviceLogin(
+            serverURL: baseURL.absoluteString,
+            identityURL: nil,
+            apiURL: nil,
+            email: email
+        )
+        #expect(pendingReq.fingerprintPhrase.split(separator: "-").count == 5)
+
+        // Polling before approval returns `.pending`.
+        let beforePoll = try await requester.container.pollDeviceLogin(
+            requestID: pendingReq.requestID,
+            twoFactorProvider: nil,
+            twoFactorToken: nil,
+            rememberTwoFactor: false
+        )
+        #expect(beforePoll == .pending)
+
+        // 3. Device A fetches pending requests from Vaultwarden and matches the 5-word fingerprint phrase.
+        let pendingOnA = try await approver.container.pendingDeviceApprovals(accountID: approverAccount.id)
+        let matchingApproval = try #require(pendingOnA.first { $0.id == pendingReq.requestID })
+        #expect(matchingApproval.fingerprintPhrase == pendingReq.fingerprintPhrase)
+
+        // 4. TOCTOU protection: approving with a mismatched phrase MUST fail locally before approving on server.
+        await #expect(throws: VaultCoreError.self) {
+            try await approver.container.respondToDeviceApproval(
+                accountID: approverAccount.id,
+                requestID: pendingReq.requestID,
+                approve: true,
+                expectedFingerprintPhrase: "wrong-phrase-must-never-approve-request"
+            )
+        }
+
+        // 5. Device A approves with the verified 5-word fingerprint phrase.
+        try await approver.container.respondToDeviceApproval(
+            accountID: approverAccount.id,
+            requestID: pendingReq.requestID,
+            approve: true,
+            expectedFingerprintPhrase: matchingApproval.fingerprintPhrase
+        )
+
+        // 6. Device B polls Vaultwarden, unwraps UserKey with its ephemeral RSA-2048 private key, and signs in.
+        let approvedPoll = try await requester.container.pollDeviceLogin(
+            requestID: pendingReq.requestID,
+            twoFactorProvider: nil,
+            twoFactorToken: nil,
+            rememberTwoFactor: false
+        )
+        guard case .authenticated(let requesterAccount) = approvedPoll else {
+            Issue.record("Expected .authenticated after live Vaultwarden approval, got \(approvedPoll)")
+            return
+        }
+        #expect(requesterAccount.id == approverAccount.id)
+        #expect(requesterAccount.isUnlocked)
+
+        // 7. Device B syncs from Vaultwarden and decrypts Device A's secret password without ever seeing the master password.
+        _ = try await requester.container.sync(accountID: requesterAccount.id, forceFullSync: true)
+        let decryptedPassword = try await requester.container.revealSecret(
+            accountID: requesterAccount.id,
+            cipherID: createdItem.id,
+            field: .password,
+            repromptPassword: nil
+        )
+        #expect(decryptedPassword == secretPassword)
+
+        // 8. Deny flow against live Vaultwarden (sign out Device B and request again with its known device ID).
+        try await requester.container.signOut(accountID: requesterAccount.id)
+
+        let denyReq = try await requester.container.requestDeviceLogin(
+            serverURL: baseURL.absoluteString,
+            identityURL: nil,
+            apiURL: nil,
+            email: email
+        )
+        try await approver.container.respondToDeviceApproval(
+            accountID: approverAccount.id,
+            requestID: denyReq.requestID,
+            approve: false,
+            expectedFingerprintPhrase: nil
+        )
+        let deniedPoll = try await requester.container.pollDeviceLogin(
+            requestID: denyReq.requestID,
+            twoFactorProvider: nil,
+            twoFactorToken: nil,
+            rememberTwoFactor: false
+        )
+        #expect(deniedPoll == .denied)
+        let afterDenyPoll = try await requester.container.pollDeviceLogin(
+            requestID: denyReq.requestID,
+            twoFactorProvider: nil,
+            twoFactorToken: nil,
+            rememberTwoFactor: false
+        )
+        #expect(afterDenyPoll == .expired)
+    }
+
     // MARK: - Helpers
 
     private struct LiveHarness {

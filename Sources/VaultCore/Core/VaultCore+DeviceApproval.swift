@@ -60,7 +60,10 @@ extension VaultContainer {
 
         let response: DeviceApprovalResponse
         do {
-            response = try await client.createDeviceApprovalRequest(createReq)
+            response = try await client.createDeviceApprovalRequest(
+                createReq,
+                deviceType: configuration.deviceMetadata.type
+            )
         } catch {
             privateKeyBuffer.erase()
             throw VaultCoreError.map(error)
@@ -120,14 +123,27 @@ extension VaultContainer {
         do {
             approval = try await client.deviceApprovalResponse(
                 id: requestID,
-                accessCode: session.accessCode
+                accessCode: session.accessCode,
+                device: configuration.deviceMetadata
             )
         } catch let error as NetworkingError {
-            if case .httpStatus(404, _, _) = error {
-                if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
-                    removed.erase()
+            if case .httpStatus(let statusCode, let message, _) = error {
+                let lower = (message ?? "").lowercased()
+                if statusCode == 404 || lower.contains("expired") {
+                    if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
+                        removed.erase()
+                    }
+                    return .expired
                 }
-                return .expired
+                // Vaultwarden deletes the AuthRequest row immediately upon denial (`requestApproved: false`)
+                // and returns HTTP 400 "AuthRequest doesn't exist" on subsequent response polls.
+                if statusCode == 400,
+                   lower.contains("authrequest") || lower.contains("doesn't exist") || lower.contains("not found") {
+                    if let removed = pendingDeviceLogins.removeValue(forKey: requestID) {
+                        removed.erase()
+                    }
+                    return .denied
+                }
             }
             throw VaultCoreError.mapNetworkingError(error)
         } catch {
