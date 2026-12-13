@@ -147,6 +147,7 @@ if [[ "$RUN_MAC" -eq 1 ]]; then
   MAC_DERIVED="$WORK_DIR/mac-derived"
   echo "==> [macOS] Building OpenVault-MacReview (Release)..."
   xcodebuild \
+    -skipMacroValidation \
     -project "$MAC_PROJ" \
     -scheme OpenVault-MacReview \
     -configuration Release \
@@ -181,6 +182,7 @@ if [[ "$RUN_IOS" -eq 1 ]]; then
 
   echo "==> [iOS] Running iPhone UI regression tests on simulator $IPHONE_ID..."
   xcodebuild \
+    -skipMacroValidation \
     -project "$IOS_PROJ" \
     -scheme InterfaceChecks \
     -configuration Debug \
@@ -195,6 +197,7 @@ if [[ "$RUN_IOS" -eq 1 ]]; then
 
   echo "==> [iPadOS] Running iPad UI regression tests on simulator $IPAD_ID..."
   xcodebuild \
+    -skipMacroValidation \
     -project "$IOS_PROJ" \
     -scheme InterfaceChecks \
     -configuration Debug \

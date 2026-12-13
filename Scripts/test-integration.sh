@@ -99,6 +99,7 @@ else
     -p "127.0.0.1:${PORT}:80" \
     -e SIGNUPS_ALLOWED=true \
     -e SIGNUPS_VERIFY=false \
+    -e I_REALLY_WANT_VOLATILE_STORAGE=true \
     -e WEBSOCKET_ENABLED=true \
     -e DOMAIN="http://127.0.0.1:${PORT}" \
     "$IMAGE" >/dev/null
