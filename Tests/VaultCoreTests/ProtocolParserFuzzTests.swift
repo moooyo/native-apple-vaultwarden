@@ -114,6 +114,21 @@ struct ProtocolParserFuzzTests {
                 #expect(reparsed == parsed)
             }
         }
+
+        // Also fuzz COSE_Encrypt0 (type 7) CBOR decryption across 1,000 mutated envelopes.
+        if let fuzzKey = try? SymmetricCryptoKey.random() {
+            defer { fuzzKey.erase() }
+            let validCose = (try? COSEEncrypt0.encrypt("fuzz-cose", using: fuzzKey, algorithm: .a256GCM))?.ciphertext ?? Data()
+            let coseCorpus = [validCose, Data([0xD0, 0x83, 0x40, 0xA0, 0x40]), Data([0xD0, 0xFF]), Data()]
+            for _ in 0..<1_000 {
+                let bytes = mutator.mutateBytes(coseCorpus, maxLength: 512)
+                if !bytes.isEmpty {
+                    let env = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: bytes, mac: nil)
+                    _ = try? COSEEncrypt0.inspectHeader(env)
+                    _ = try? COSEEncrypt0.decrypt(env, using: fuzzKey)
+                }
+            }
+        }
     }
 
     @Test("Fuzz LinearRegex compiler & matcher: zero crashes and strictly bounded linear time on ReDoS patterns")

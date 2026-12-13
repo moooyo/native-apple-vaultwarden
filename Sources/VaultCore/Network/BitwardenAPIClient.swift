@@ -1456,6 +1456,12 @@ public actor BitwardenAPIClient {
         var details: [String: String] = [:]
         if let providers2 = folded["twofactorproviders2"] as? [String: Any] {
             for (providerKey, rawValue) in providers2 {
+                // Preserve the full WebAuthn (`"7"`) challenge payload intact so nested
+                // `allowCredentials` arrays and provider-scoped keys are never lost or clobbered.
+                if providerKey == String(TwoFactorProvider.webAuthn.rawValue),
+                   let jsonPayload = stringifyJSONValue(rawValue) {
+                    details[WebAuthnTwoFactorChallenge.rawPayloadDetailKey] = jsonPayload
+                }
                 if let dict = rawValue as? [String: Any] {
                     for (k, v) in dict {
                         if let str = stringifyJSONValue(v) {
@@ -1475,6 +1481,11 @@ public actor BitwardenAPIClient {
         if value is NSNull { return nil }
         if let str = value as? String { return str }
         if let num = value as? NSNumber { return num.stringValue }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+           let encoded = String(data: data, encoding: .utf8) {
+            return encoded
+        }
         return nil
     }
 

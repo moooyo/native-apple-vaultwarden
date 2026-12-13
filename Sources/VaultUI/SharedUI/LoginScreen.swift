@@ -8,6 +8,7 @@ import VaultPrimitives
 /// - Auto-focused 6-digit 2FA input, Return submits on both steps, centered "Remember"
 ///   checkbox / reserved Resend slot so switching Authenticator <-> Email causes zero jump.
 public struct LoginScreen: View {
+    @Environment(\.platformBridge) private var platformBridge
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -28,6 +29,7 @@ public struct LoginScreen: View {
     @State private var emailResentBanner = false
     @State private var authFailureCount = 0
     @State private var authSuccessCount = 0
+    @State private var isPerformingWebAuthn = false
     @FocusState private var focusedField: LoginField?
 
     private enum LoginField: Hashable {
@@ -409,18 +411,30 @@ public struct LoginScreen: View {
                     .disabled(viewModel.isSubmitting)
                 }
 
-                let isActive = viewModel.canSubmit || viewModel.isSubmitting
+                let isWebAuthn = viewModel.isWebAuthnTwoFactorActive
+                let canPrimaryAct = isWebAuthn
+                    ? (viewModel.activeWebAuthnChallenge != nil && !viewModel.isSubmitting && !isPerformingWebAuthn)
+                    : viewModel.canSubmit
+                let isActive = canPrimaryAct || viewModel.isSubmitting || isPerformingWebAuthn
                 let useDarkHCBlack = isActive && controlActiveState == .key && colorScheme == .dark && colorSchemeContrast == .increased
                 Button {
-                    submitLogin()
+                    if isWebAuthn {
+                        submitWebAuthnLogin()
+                    } else {
+                        submitLogin()
+                    }
                 } label: {
                     let buttonLabel = HStack(spacing: 6) {
-                        if viewModel.isSubmitting {
+                        if viewModel.isSubmitting || isPerformingWebAuthn {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(useDarkHCBlack ? Color.black : nil)
                         }
-                        Text(isTwoFactor ? "Verify" : "Sign In", bundle: .module)
+                        if isWebAuthn {
+                            Text("Verify with Security Key", bundle: .module)
+                        } else {
+                            Text(isTwoFactor ? "Verify" : "Sign In", bundle: .module)
+                        }
                     }
                     .frame(minWidth: 72)
 
@@ -433,7 +447,7 @@ public struct LoginScreen: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
-                .disabled(!viewModel.canSubmit)
+                .disabled(!canPrimaryAct)
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 16)
@@ -657,25 +671,47 @@ public struct LoginScreen: View {
                 .frame(width: 220)
             }
 
-            TextField(
-                text: $viewModel.twoFactorCode,
-                prompt: Text("6-digit code", bundle: .module)
-            ) {
-                Text("Verification Code", bundle: .module)
-            }
-            .textFieldStyle(.roundedBorder)
-            .controlSize(.large)
-            .font(VaultTokens.Typography.monospacedCode)
-            .multilineTextAlignment(.center)
-            .textContentType(.oneTimeCode)
-            .autocorrectionDisabled()
-            .privacySensitive()
-            .environment(\.layoutDirection, .leftToRight)
-            .focused($focusedField, equals: .twoFactorCode)
-            .frame(width: 220)
-            .vaultShake(trigger: authFailureCount)
-            .onSubmit {
-                submitLogin()
+            if viewModel.twoFactorProvider == .webAuthn {
+                VStack(spacing: 8) {
+                    Image(systemName: "key.radiowaves.forward")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+
+                    Text("Connect or tap your FIDO2 security key or passkey to continue.", bundle: .module)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 260)
+
+                    if let webAuthn = viewModel.activeWebAuthnChallenge {
+                        Text(webAuthn.relyingPartyID)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.vertical, 6)
+            } else {
+                TextField(
+                    text: $viewModel.twoFactorCode,
+                    prompt: Text("6-digit code", bundle: .module)
+                ) {
+                    Text("Verification Code", bundle: .module)
+                }
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .font(VaultTokens.Typography.monospacedCode)
+                .multilineTextAlignment(.center)
+                .textContentType(.oneTimeCode)
+                .autocorrectionDisabled()
+                .privacySensitive()
+                .environment(\.layoutDirection, .leftToRight)
+                .focused($focusedField, equals: .twoFactorCode)
+                .frame(width: 220)
+                .vaultShake(trigger: authFailureCount)
+                .onSubmit {
+                    submitLogin()
+                }
             }
 
             // Strict 3-column symmetric row (1fr auto 1fr) keeps "Remember this Mac" centered
@@ -916,50 +952,72 @@ public struct LoginScreen: View {
                     .accessibilityElement(children: .combine)
                 }
 
-                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                    Text("Verification Code", bundle: .module)
-                        .font(VaultTokens.Typography.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                if viewModel.twoFactorProvider == .webAuthn {
+                    VStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                        Image(systemName: "key.radiowaves.forward")
+                            .font(.system(size: 32))
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
 
-                    TextField(
-                        text: $viewModel.twoFactorCode,
-                        prompt: Text("6-digit code", bundle: .module)
-                    ) {
-                        Text("Verification Code", bundle: .module)
-                    }
-                    .textFieldStyle(.roundedBorder)
-                    .font(VaultTokens.Typography.monospacedCode)
-                    .textContentType(.oneTimeCode)
-                    .privacySensitive()
-                    .environment(\.layoutDirection, .leftToRight)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(
-                        (viewModel.twoFactorProvider == .authenticator || viewModel.twoFactorProvider == .email)
-                            ? .numberPad
-                            : .default
-                    )
-                    .submitLabel(.done)
-                    .toolbar {
-                        ToolbarItemGroup(placement: .keyboard) {
-                            if focusedField == .twoFactorCode {
-                                Spacer()
-                                Button {
-                                    submitLogin()
-                                } label: {
-                                    Text("Done", bundle: .module)
-                                        .fontWeight(.semibold)
-                                }
-                                .disabled(!viewModel.canSubmit)
-                            }
+                        Text("Tap or connect your FIDO2 security key or passkey to verify your identity.", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+
+                        if let webAuthn = viewModel.activeWebAuthnChallenge {
+                            Text(webAuthn.relyingPartyID)
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.tertiary)
                         }
                     }
-                    #endif
-                    .focused($focusedField, equals: .twoFactorCode)
-                    .onSubmit {
-                        submitLogin()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, VaultTokens.Spacing.sm)
+                } else {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        Text("Verification Code", bundle: .module)
+                            .font(VaultTokens.Typography.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+
+                        TextField(
+                            text: $viewModel.twoFactorCode,
+                            prompt: Text("6-digit code", bundle: .module)
+                        ) {
+                            Text("Verification Code", bundle: .module)
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .font(VaultTokens.Typography.monospacedCode)
+                        .textContentType(.oneTimeCode)
+                        .privacySensitive()
+                        .environment(\.layoutDirection, .leftToRight)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(
+                            (viewModel.twoFactorProvider == .authenticator || viewModel.twoFactorProvider == .email)
+                                ? .numberPad
+                                : .default
+                        )
+                        .submitLabel(.done)
+                        .toolbar {
+                            ToolbarItemGroup(placement: .keyboard) {
+                                if focusedField == .twoFactorCode {
+                                    Spacer()
+                                    Button {
+                                        submitLogin()
+                                    } label: {
+                                        Text("Done", bundle: .module)
+                                            .fontWeight(.semibold)
+                                    }
+                                    .disabled(!viewModel.canSubmit)
+                                }
+                            }
+                        }
+                        #endif
+                        .focused($focusedField, equals: .twoFactorCode)
+                        .onSubmit {
+                            submitLogin()
+                        }
                     }
                 }
 
@@ -969,15 +1027,27 @@ public struct LoginScreen: View {
                 }
 
                 VStack(spacing: VaultTokens.Spacing.sm) {
-                    ProminentActionButton(
-                        "Verify & Sign In",
-                        bundle: .module,
-                        systemImage: "checkmark.shield.fill",
-                        isLoading: viewModel.isSubmitting
-                    ) {
-                        submitLogin()
+                    if viewModel.isWebAuthnTwoFactorActive {
+                        ProminentActionButton(
+                            "Verify with Security Key",
+                            bundle: .module,
+                            systemImage: "key.radiowaves.forward",
+                            isLoading: viewModel.isSubmitting || isPerformingWebAuthn
+                        ) {
+                            submitWebAuthnLogin()
+                        }
+                        .disabled(viewModel.activeWebAuthnChallenge == nil || viewModel.isSubmitting || isPerformingWebAuthn)
+                    } else {
+                        ProminentActionButton(
+                            "Verify & Sign In",
+                            bundle: .module,
+                            systemImage: "checkmark.shield.fill",
+                            isLoading: viewModel.isSubmitting
+                        ) {
+                            submitLogin()
+                        }
+                        .disabled(!viewModel.canSubmit)
                     }
-                    .disabled(!viewModel.canSubmit)
 
                     Button(role: .cancel) {
                         viewModel.cancelTwoFactor()
@@ -1068,6 +1138,38 @@ public struct LoginScreen: View {
                 authSuccessCount &+= 1
                 onAuthenticated()
             } else if viewModel.errorMessage != nil {
+                authFailureCount &+= 1
+            }
+        }
+    }
+
+    private func submitWebAuthnLogin() {
+        guard !isPerformingWebAuthn, !viewModel.isSubmitting else { return }
+        guard let challenge = viewModel.activeWebAuthnChallenge else {
+            viewModel.errorMessage = VaultCoreError.invalidInput(
+                "WebAuthn challenge metadata is missing from the server response."
+            ).localizedDescription
+            authFailureCount &+= 1
+            return
+        }
+
+        isPerformingWebAuthn = true
+        viewModel.errorMessage = nil
+        Task {
+            defer { isPerformingWebAuthn = false }
+            do {
+                guard let tokenJSON = try await platformBridge.performWebAuthnTwoFactorAssertion(challenge) else {
+                    return
+                }
+                let outcome = await viewModel.submitWebAuthnAssertion(tokenJSON)
+                if case .authenticated = outcome {
+                    authSuccessCount &+= 1
+                    onAuthenticated()
+                } else if viewModel.errorMessage != nil {
+                    authFailureCount &+= 1
+                }
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
                 authFailureCount &+= 1
             }
         }

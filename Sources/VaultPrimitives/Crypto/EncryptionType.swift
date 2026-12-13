@@ -21,11 +21,10 @@ public enum EncryptionType: Int, Sendable, CaseIterable, Codable {
 
     public var isSymmetric: Bool {
         switch self {
-        case .aesCbc256_B64, .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
+        case .aesCbc256_B64, .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64, .coseEncrypt0_B64:
             return true
         case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64,
-             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64,
-             .coseEncrypt0_B64:
+             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
             return false
         }
     }
