@@ -145,6 +145,22 @@ public struct LoginScreen: View {
         } message: {
             Text("Enter your account email to receive your master password hint from the server.", bundle: .module)
         }
+        .sheet(
+            isPresented: Binding(
+                get: { viewModel.pendingDeviceLogin != nil && viewModel.twoFactorChallenge == nil },
+                set: { isPresented in
+                    if !isPresented, viewModel.pendingDeviceLogin != nil, viewModel.twoFactorChallenge == nil {
+                        Task {
+                            await viewModel.cancelDeviceLogin()
+                        }
+                    }
+                }
+            )
+        ) {
+            if let pending = viewModel.pendingDeviceLogin {
+                deviceLoginPendingSheet(pending: pending)
+            }
+        }
     }
 
     // MARK: - iOS / iPadOS Layout (§5.1, §6.1)
@@ -629,6 +645,25 @@ public struct LoginScreen: View {
             .vaultShake(trigger: authFailureCount)
 
             HStack {
+                Button {
+                    Task {
+                        _ = await viewModel.startDeviceLogin()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if viewModel.isRequestingDeviceLogin {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text("Log in with device", bundle: .module)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isRequestingDeviceLogin || viewModel.isSubmitting)
+                .accessibilityIdentifier("login-with-device-button")
+
                 Spacer()
                 Button {
                     openPasswordHintAlert()
@@ -879,6 +914,32 @@ public struct LoginScreen: View {
                 submitLogin()
             }
             .disabled(!viewModel.canSubmit)
+
+            Button {
+                Task {
+                    _ = await viewModel.startDeviceLogin()
+                }
+            } label: {
+                HStack(spacing: VaultTokens.Spacing.xs) {
+                    if viewModel.isRequestingDeviceLogin {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "laptopcomputer.and.iphone")
+                    }
+                    Text("Log in with device", bundle: .module)
+                }
+                .frame(maxWidth: .infinity)
+                #if !os(macOS)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                #endif
+            }
+            .buttonStyle(.bordered)
+            #if !os(macOS)
+            .controlSize(.large)
+            #endif
+            .disabled(viewModel.isRequestingDeviceLogin || viewModel.isSubmitting)
+            .accessibilityIdentifier("login-with-device-button")
 
             // Secondary text button below Sign In satisfies §5.1 / §1.3 contrast on grouped background.
             Button {
@@ -1171,6 +1232,87 @@ public struct LoginScreen: View {
             } catch {
                 viewModel.errorMessage = error.localizedDescription
                 authFailureCount &+= 1
+            }
+        }
+    }
+
+    private func deviceLoginPendingSheet(pending: PendingDeviceLoginRequest) -> some View {
+        VStack(spacing: VaultTokens.Spacing.lg) {
+            Image(systemName: "laptopcomputer.and.iphone")
+                .font(.system(size: 36))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+
+            VStack(spacing: VaultTokens.Spacing.xs) {
+                Text("Log in with device", bundle: .module)
+                    .font(VaultTokens.Typography.headline)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text("Approve the sign-in notification on another OpenVault or Bitwarden device for \(pending.email).", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            VStack(spacing: VaultTokens.Spacing.xs) {
+                Text("Fingerprint Phrase", bundle: .module)
+                    .font(VaultTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Text(pending.fingerprintPhrase)
+                    .font(VaultTokens.Typography.monospacedCode)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, VaultTokens.Spacing.md)
+                    .padding(.vertical, VaultTokens.Spacing.sm)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        VaultTokens.Colors.subtleFill,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+            }
+
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Waiting for approval…", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button(role: .cancel) {
+                Task {
+                    await viewModel.cancelDeviceLogin()
+                }
+            } label: {
+                Text("Cancel", bundle: .module)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+        .padding(VaultTokens.Spacing.xl)
+        .frame(minWidth: 340, maxWidth: 420)
+        .task(id: pending.requestID) {
+            while !Task.isCancelled && viewModel.pendingDeviceLogin?.requestID == pending.requestID {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, viewModel.pendingDeviceLogin?.requestID == pending.requestID else {
+                    break
+                }
+                let outcome = await viewModel.pollPendingDeviceLogin()
+                if case .authenticated = outcome {
+                    authSuccessCount &+= 1
+                    onAuthenticated()
+                    break
+                } else if case .twoFactorRequired = outcome {
+                    break
+                } else if case .denied = outcome {
+                    authFailureCount &+= 1
+                    break
+                } else if case .expired = outcome {
+                    authFailureCount &+= 1
+                    break
+                }
             }
         }
     }

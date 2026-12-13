@@ -355,9 +355,170 @@ extension SettingsScreen {
             Toggle(isOn: $settingsModel.copyCodeAfterFill) {
                 Text("Copy Verification Code After AutoFill", bundle: .module)
             }
+
+            Button {
+                showDeviceApprovalsSheet = true
+                Task {
+                    await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+                }
+            } label: {
+                HStack {
+                    Text("Pending Login Requests", bundle: .module)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if settingsModel.isLoadingDeviceApprovals {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if !settingsModel.pendingDeviceApprovals.isEmpty {
+                        StatusPillBadge(
+                            text: Text("\(settingsModel.pendingDeviceApprovals.count)"),
+                            tint: .orange
+                        )
+                    } else {
+                        Text("None", bundle: .module)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain)
         } header: {
             Text("Security", bundle: .module)
         }
+    }
+
+    var deviceApprovalsSheet: some View {
+        NavigationStack {
+            Group {
+                if settingsModel.isLoadingDeviceApprovals && settingsModel.pendingDeviceApprovals.isEmpty {
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        ProgressView()
+                        Text("Checking pending login requests…", bundle: .module)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if settingsModel.pendingDeviceApprovals.isEmpty {
+                    ContentUnavailableView {
+                        Label {
+                            Text("No Pending Requests", bundle: .module)
+                        } icon: {
+                            Image(systemName: "checkmark.shield")
+                        }
+                    } description: {
+                        Text("When another device requests to sign in to \(account.email), you can verify its fingerprint phrase and approve or deny it here.", bundle: .module)
+                    }
+                } else {
+                    List {
+                        ForEach(settingsModel.pendingDeviceApprovals) { request in
+                            VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+                                HStack {
+                                    Text(request.requestDeviceType ?? "Unknown Device")
+                                        .font(VaultTokens.Typography.headline)
+                                    Spacer()
+                                    if let date = request.creationDate {
+                                        Text(date, style: .relative)
+                                            .font(VaultTokens.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+
+                                if let ip = request.requestIPAddress, !ip.isEmpty {
+                                    Text("IP: \(ip)", bundle: .module)
+                                        .font(VaultTokens.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let origin = request.origin, !origin.isEmpty {
+                                    Text(origin)
+                                        .font(VaultTokens.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Fingerprint Phrase", bundle: .module)
+                                        .font(VaultTokens.Typography.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(request.fingerprintPhrase)
+                                        .font(VaultTokens.Typography.monospacedCode)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(VaultTokens.Spacing.sm)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    VaultTokens.Colors.subtleFill,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+
+                                HStack(spacing: VaultTokens.Spacing.sm) {
+                                    Button(role: .destructive) {
+                                        Task {
+                                            try? await settingsModel.respondToDeviceApproval(
+                                                accountID: account.id,
+                                                requestID: request.id,
+                                                approve: false
+                                            )
+                                        }
+                                    } label: {
+                                        Text("Deny", bundle: .module)
+                                            .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(settingsModel.respondingDeviceApprovalID != nil)
+
+                                    Button {
+                                        Task {
+                                            try? await settingsModel.respondToDeviceApproval(
+                                                accountID: account.id,
+                                                requestID: request.id,
+                                                approve: true
+                                            )
+                                        }
+                                    } label: {
+                                        if settingsModel.respondingDeviceApprovalID == request.id {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .frame(maxWidth: .infinity)
+                                        } else {
+                                            Text("Approve", bundle: .module)
+                                                .frame(maxWidth: .infinity)
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(settingsModel.respondingDeviceApprovalID != nil)
+                                }
+                            }
+                            .padding(.vertical, VaultTokens.Spacing.xs)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(Text("Pending Login Requests", bundle: .module))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        showDeviceApprovalsSheet = false
+                    } label: {
+                        Text("Done", bundle: .module)
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task {
+                            await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(settingsModel.isLoadingDeviceApprovals)
+                    .accessibilityLabel(Text("Refresh", bundle: .module))
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 440, minHeight: 380)
+        #endif
     }
 
     // MARK: - AutoFill & Build Profile Section

@@ -83,6 +83,62 @@ public enum LoginOutcome: Codable, Sendable, Equatable {
     case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
 }
 
+/// Redacted handle returned when initiating Login with Device (`POST /api/auth-requests`).
+/// The ephemeral RSA-2048 private key and access code remain strictly inside `VaultContainer`.
+public struct PendingDeviceLoginRequest: Codable, Sendable, Equatable {
+    public let requestID: String
+    public let email: String
+    public let fingerprintPhrase: String
+    public let createdAt: Date
+
+    public init(
+        requestID: String,
+        email: String,
+        fingerprintPhrase: String,
+        createdAt: Date = Date()
+    ) {
+        self.requestID = requestID
+        self.email = email
+        self.fingerprintPhrase = fingerprintPhrase
+        self.createdAt = createdAt
+    }
+}
+
+/// Result of polling an active Login with Device request.
+public enum DeviceLoginPollOutcome: Codable, Sendable, Equatable {
+    case pending
+    case denied
+    case expired
+    case authenticated(AccountInfo)
+    case twoFactorRequired(providers: [TwoFactorProvider], details: [String: String])
+}
+
+/// UI-safe summary of a pending Login with Device approval request for an unlocked account.
+public struct PendingDeviceApproval: Identifiable, Codable, Sendable, Equatable {
+    public let id: String
+    public let fingerprintPhrase: String
+    public let requestDeviceType: String?
+    public let requestIPAddress: String?
+    public let origin: String?
+    public let creationDate: Date?
+
+    public init(
+        id: String,
+        fingerprintPhrase: String,
+        requestDeviceType: String? = nil,
+        requestIPAddress: String? = nil,
+        origin: String? = nil,
+        creationDate: Date? = nil
+    ) {
+        self.id = id
+        self.fingerprintPhrase = fingerprintPhrase
+        self.requestDeviceType = requestDeviceType
+        self.requestIPAddress = requestIPAddress
+        self.origin = origin
+        self.creationDate = creationDate
+    }
+}
+
 /// Multicast session and vault lifecycle events broadcast by `VaultCoreServicing.events()`.
 public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case signedIn(AccountInfo)
@@ -93,6 +149,7 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case activeAccountChanged(accountID: String?)
     case syncCompleted(accountID: String, outcome: SyncOutcome)
     case vaultChanged(accountID: String)
+    case deviceApprovalRequested(accountID: String, requestID: String)
 }
 
 /// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`

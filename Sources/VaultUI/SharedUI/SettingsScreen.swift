@@ -32,6 +32,7 @@ public struct SettingsScreen: View {
     let onLockVault: (() -> Void)?
 
     @State var showSignOutConfirmation = false
+    @State var showDeviceApprovalsSheet = false
     @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
     @State var copiedSocketTrigger = 0
@@ -127,6 +128,15 @@ public struct SettingsScreen: View {
         .task(id: account.id) {
             await settingsModel.loadStatus(for: account)
             await syncModel.loadOutbox(accountID: account.id)
+            await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+        }
+        .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
+            Task {
+                await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+            }
+        }
+        .sheet(isPresented: $showDeviceApprovalsSheet) {
+            deviceApprovalsSheet
         }
         .alert(
             Text("Sign Out of OpenVault?", bundle: .module),

@@ -173,7 +173,8 @@ extension VaultContainer {
                     try? await database.clearSendCache(accountID: accountID)
                     emit(.vaultChanged(accountID: accountID))
 
-                case .authRequest:
+                case .authRequest(let requestID):
+                    emit(.deviceApprovalRequested(accountID: accountID, requestID: requestID))
                     emit(.vaultChanged(accountID: accountID))
 
                 case .syncCipherCreate,

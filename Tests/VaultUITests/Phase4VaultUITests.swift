@@ -97,6 +97,23 @@ private actor UIStubCoreService: VaultCoreServicing {
     func activeAccount() async throws -> AccountInfo? { nil }
     func switchActiveAccount(accountID: String) async throws -> AccountInfo { throw VaultCoreError.accountNotFound }
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome { throw VaultCoreError.invalidCredentials }
+    func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest {
+        throw VaultCoreError.invalidCredentials
+    }
+    func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome { .expired }
+    func cancelDeviceLogin(requestID: String) async {}
+    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] { [] }
+    func respondToDeviceApproval(accountID: String, requestID: String, approve: Bool) async throws {}
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,

@@ -103,7 +103,21 @@ actor MockVaultCoreService: VaultCoreServicing {
         expectedRepromptPassword = password
     }
 
+    func setPendingDeviceLogin(_ pending: PendingDeviceLoginRequest?, pollOutcomes: [DeviceLoginPollOutcome]) {
+        pendingDeviceLoginToReturn = pending
+        deviceLoginPollOutcomes = pollOutcomes
+    }
+
+    func setPendingDeviceApprovals(_ approvals: [PendingDeviceApproval]) {
+        storedPendingDeviceApprovals = approvals
+    }
+
     var signInRequests: [LoginRequest] = []
+    var pendingDeviceLoginToReturn: PendingDeviceLoginRequest?
+    var deviceLoginPollOutcomes: [DeviceLoginPollOutcome] = [.pending]
+    var cancelledDeviceLoginIDs: [String] = []
+    var storedPendingDeviceApprovals: [PendingDeviceApproval] = []
+    var respondedDeviceApprovals: [(requestID: String, approve: Bool)] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
     var searchCalls: [(accountID: String, query: String, scope: VaultScope, typeFilter: CipherType?, folderID: String?)] = []
@@ -330,6 +344,57 @@ actor MockVaultCoreService: VaultCoreServicing {
         activeAccountID = account.id
         emit(.signedIn(account))
         return .authenticated(account)
+    }
+
+    func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest {
+        if let configured = pendingDeviceLoginToReturn {
+            return configured
+        }
+        return PendingDeviceLoginRequest(
+            requestID: "req-\(UUID().uuidString.prefix(8))",
+            email: email,
+            fingerprintPhrase: "apple-banana-cedar-delta-eagle"
+        )
+    }
+
+    func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome {
+        _ = (requestID, twoFactorProvider, twoFactorToken, rememberTwoFactor)
+        guard !deviceLoginPollOutcomes.isEmpty else {
+            return .pending
+        }
+        if deviceLoginPollOutcomes.count == 1 {
+            return deviceLoginPollOutcomes[0]
+        }
+        return deviceLoginPollOutcomes.removeFirst()
+    }
+
+    func cancelDeviceLogin(requestID: String) async {
+        cancelledDeviceLoginIDs.append(requestID)
+    }
+
+    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
+        _ = accountID
+        return storedPendingDeviceApprovals
+    }
+
+    func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws {
+        _ = accountID
+        respondedDeviceApprovals.append((requestID: requestID, approve: approve))
+        storedPendingDeviceApprovals.removeAll { $0.id == requestID }
     }
 
     func sendTwoFactorEmailCode(
