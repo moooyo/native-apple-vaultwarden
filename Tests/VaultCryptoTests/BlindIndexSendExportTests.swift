@@ -185,6 +185,56 @@ struct BlindIndexSendExportTests {
         #expect(BlindIndex.isIPAddress("example.com") == false)
     }
 
+    @Test("Full Mozilla PSL loads compiled rules with wildcard, exception, self-hosted DDNS, and IDNA Punycode support")
+    func fullMozillaPSLAndIDNANormalization() {
+        #expect(PublicSuffixList.loadedRuleCount > 9_000)
+
+        // PSL wildcard (*) and exception (!) rules.
+        #expect(
+            BlindIndex.normalizeDomain("https://sub.tenant.anything.ck")?.registrableDomain
+                == "tenant.anything.ck"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://sub.www.ck")?.registrableDomain
+                == "www.ck"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://portal.city.kawasaki.jp")?.registrableDomain
+                == "city.kawasaki.jp"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://portal.ward.kawasaki.jp")?.registrableDomain
+                == "portal.ward.kawasaki.jp"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://mail.primary.essex.sch.uk")?.registrableDomain
+                == "primary.essex.sch.uk"
+        )
+
+        // Self-hosted NAS / DDNS / developer tunnels must isolate distinct tenants.
+        let nasA = BlindIndex.normalizeDomain("https://alice.synology.me:5001")
+        let nasB = BlindIndex.normalizeDomain("https://bob.synology.me:5001")
+        #expect(nasA?.registrableDomain == "alice.synology.me")
+        #expect(nasB?.registrableDomain == "bob.synology.me")
+        #expect(nasA?.registrableDomain != nasB?.registrableDomain)
+
+        #expect(BlindIndex.normalizeDomain("https://nas.myqnapcloud.com")?.registrableDomain == "nas.myqnapcloud.com")
+        #expect(BlindIndex.normalizeDomain("https://router.asuscomm.com")?.registrableDomain == "router.asuscomm.com")
+        #expect(BlindIndex.normalizeDomain("https://vault.tail1234.ts.net")?.registrableDomain == "tail1234.ts.net")
+        #expect(BlindIndex.normalizeDomain("https://demo.devtunnels.ms")?.registrableDomain == "demo.devtunnels.ms")
+        #expect(BlindIndex.normalizeDomain("https://app.1-2-3-4.nip.io")?.registrableDomain == "1-2-3-4.nip.io")
+
+        // IDNA / RFC 3492 Punycode equivalence (Unicode and ASCII produce identical normalized host & eTLD+1).
+        let idnURL = BlindIndex.normalizeDomain("https://login.münchen.de/signin")
+        let asciiURL = BlindIndex.normalizeDomain("https://login.xn--mnchen-3ya.de/signin")
+        #expect(idnURL == NormalizedDomain(host: "login.xn--mnchen-3ya.de", registrableDomain: "xn--mnchen-3ya.de"))
+        #expect(idnURL == asciiURL)
+
+        // Ideographic full-stop separator and Unicode RP IDs normalize to Punycode.
+        #expect(BlindIndex.normalizeDomain("例え。jp") == NormalizedDomain(host: "xn--r8jz45g.jp", registrableDomain: "xn--r8jz45g.jp"))
+        #expect(BlindIndex.normalizeRPID("MÜnchen.de") == "xn--mnchen-3ya.de")
+    }
+
     // MARK: - SendCryptography
 
     @Test("SendCryptography contentKey and passwordVerifier")

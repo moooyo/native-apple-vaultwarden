@@ -36,7 +36,8 @@ let package = Package(
         ),
         .target(
             name: "VaultCrypto",
-            dependencies: ["CArgon2"]
+            dependencies: ["CArgon2"],
+            resources: [.process("Resources")]
         ),
         .testTarget(
             name: "VaultCryptoTests",

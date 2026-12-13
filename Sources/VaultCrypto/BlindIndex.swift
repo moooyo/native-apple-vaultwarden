@@ -103,108 +103,13 @@ public enum BlindIndex {
     /// containing `.regex` URI rules for bounded O(1) discovery in read-only extensions.
     public static let regexSentinelValue = "__regex__"
 
-    private static let maxStaticSuffixLabels = 4
-
     private static let awsRegionDirections: Set<String> = [
         "east", "west", "north", "south", "central",
         "northeast", "northwest", "southeast", "southwest",
     ]
 
-    private static let multiLabelPublicSuffixes: Set<String> = [
-        // UK & Europe
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
-        "uk.com", "eu.org",
-        "com.pt", "org.pt", "edu.pt", "gov.pt",
-        "com.pl", "net.pl", "org.pl", "gov.pl",
-        "com.es", "nom.es", "org.es", "gob.es", "edu.es",
-        "com.ua", "org.ua", "net.ua", "gov.ua",
-        "com.cy", "net.cy", "org.cy", "gov.cy", "ac.cy",
-        "com.mt", "net.mt", "org.mt", "gov.mt", "edu.mt",
-        "com.tr", "org.tr", "net.tr", "gov.tr", "edu.tr",
-        // Australia & New Zealand
-        "com.au", "net.au", "org.au", "edu.au", "gov.au", "id.au", "asn.au",
-        "co.nz", "net.nz", "org.nz", "govt.nz", "ac.nz", "gen.nz", "geek.nz",
-        // East Asia
-        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp", "lg.jp",
-        "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr", "re.kr",
-        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
-        "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw", "idv.tw",
-        "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk", "idv.hk",
-        "com.sg", "org.sg", "net.sg", "edu.sg", "gov.sg",
-        // South & Southeast Asia
-        "co.in", "net.in", "org.in", "gov.in", "ac.in", "nic.in", "firm.in",
-        "com.pk", "net.pk", "org.pk", "gov.pk", "edu.pk",
-        "com.bd", "net.bd", "org.bd", "gov.bd", "edu.bd",
-        "co.id", "or.id", "ac.id", "go.id", "web.id", "my.id",
-        "com.my", "net.my", "org.my", "gov.my", "edu.my",
-        "com.ph", "net.ph", "org.ph", "gov.ph", "edu.ph",
-        "com.vn", "net.vn", "org.vn", "gov.vn", "edu.vn",
-        "co.th", "or.th", "ac.th", "go.th", "in.th",
-        // Americas
-        "com.br", "net.br", "org.br", "gov.br", "edu.br",
-        "com.mx", "org.mx", "gob.mx", "edu.mx",
-        "com.ar", "org.ar", "gov.ar", "edu.ar",
-        "com.co", "net.co", "org.co", "gov.co", "edu.co",
-        "com.pe", "net.pe", "org.pe", "gob.pe", "edu.pe",
-        "com.ec", "net.ec", "org.ec", "gob.ec", "edu.ec",
-        "com.uy", "net.uy", "org.uy", "gub.uy", "edu.uy",
-        "com.ve", "net.ve", "org.ve", "gob.ve", "edu.ve",
-        "com.do", "net.do", "org.do", "gob.do", "edu.do",
-        "com.gt", "net.gt", "org.gt", "gob.gt", "edu.gt",
-        "com.py", "net.py", "org.py", "gov.py", "edu.py",
-        "com.bo", "net.bo", "org.bo", "gob.bo", "edu.bo",
-        "com.sv", "org.sv", "gob.sv", "edu.sv",
-        "com.hn", "net.hn", "org.hn", "gob.hn", "edu.hn",
-        "com.ni", "net.ni", "org.ni", "gob.ni", "edu.ni",
-        "com.pa", "net.pa", "org.pa", "gob.pa", "edu.pa",
-        "com.pr", "net.pr", "org.pr", "gov.pr", "edu.pr",
-        "com.cu", "net.cu", "org.cu", "gob.cu", "edu.cu",
-        "co.cr", "or.cr", "go.cr", "ac.cr",
-        // Middle East & Africa
-        "co.za", "org.za", "net.za", "gov.za", "ac.za",
-        "co.il", "org.il", "net.il", "gov.il", "ac.il",
-        "com.sa", "net.sa", "org.sa", "gov.sa", "edu.sa",
-        "com.eg", "net.eg", "org.eg", "gov.eg", "edu.eg",
-        "com.ng", "net.ng", "org.ng", "gov.ng", "edu.ng",
-        "co.ke", "or.ke", "ne.ke", "go.ke", "ac.ke",
-        "com.gh", "org.gh", "gov.gh", "edu.gh",
-        "com.jo", "net.jo", "org.jo", "gov.jo", "edu.jo",
-        "com.kw", "net.kw", "org.kw", "gov.kw", "edu.kw",
-        "com.lb", "net.lb", "org.lb", "gov.lb", "edu.lb",
-        "com.na", "org.na", "gov.na", "edu.na",
-        "com.om", "net.om", "org.om", "gov.om", "edu.om",
-        "com.qa", "net.qa", "org.qa", "gov.qa", "edu.qa",
-        "com.tn", "net.tn", "org.tn", "gov.tn", "ens.tn",
-        "co.tz", "or.tz", "go.tz", "ac.tz",
-        "co.ug", "or.ug", "go.ug", "ac.ug",
-        "co.zw", "org.zw", "gov.zw", "ac.zw",
-        // Blogspot regional suffixes
-        "blogspot.com", "blogspot.co.uk", "blogspot.jp", "blogspot.de", "blogspot.fr",
-        "blogspot.ca", "blogspot.com.au", "blogspot.com.br", "blogspot.in",
-        "blogspot.it", "blogspot.nl", "blogspot.es", "blogspot.kr",
-        "blogspot.tw", "blogspot.hk", "blogspot.sg",
-        // Multi-tenant Cloud, PaaS, SaaS, CDN, Dynamic DNS & Tunneling suffixes
-        "run.app", "googleusercontent.com", "storage.googleapis.com",
-        "cloudfunctions.net", "appspot.com", "web.app", "firebaseapp.com", "firebaseio.com",
-        "up.railway.app", "railway.app", "ondigitalocean.app",
-        "azurecontainerapps.io", "cloudapp.azure.com", "azurewebsites.net",
-        "azureedge.net", "azurestaticapps.net", "blob.core.windows.net",
-        "trycloudflare.com", "pages.dev", "workers.dev", "r2.dev",
-        "ngrok-free.app", "ngrok.io", "ngrok.app",
-        "duckdns.org", "ddns.net", "no-ip.org", "hopto.org", "zapto.org",
-        "replit.app", "repl.co", "hf.space", "deno.dev", "amplifyapp.com",
-        "sharepoint.com", "my.salesforce.com", "force.com", "zendesk.com",
-        "herokuapp.com", "vercel.app", "netlify.app", "fly.dev", "onrender.com",
-        "github.io", "gitlab.io", "bitbucket.io",
-        "s3.amazonaws.com", "cloudfront.net", "elasticbeanstalk.com",
-        "execute-api.amazonaws.com", "elb.amazonaws.com", "compute.amazonaws.com",
-        "pythonanywhere.com", "glitch.me", "surge.sh", "supabase.co",
-        "myshopify.com", "wordpress.com", "tumblr.com", "wixsite.com",
-        "webflow.io", "squarespace.com", "notion.site", "substack.com", "ghost.io",
-        "fastly.net", "akamaized.net", "edgekey.net",
-    ]
-
-    /// Extracts a normalized lowercase host and registrable domain (eTLD+1) from a URL or hostname.
+    /// Extracts a normalized lowercase ASCII/Punycode host and registrable domain (eTLD+1)
+    /// from a URL or hostname using the compiled Mozilla Public Suffix List.
     public static func normalizeDomain(_ raw: String) -> NormalizedDomain? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -223,32 +128,14 @@ public enum BlindIndex {
     }
 
     private static func registrableDomain(for labels: [String], host: String) -> String {
-        if labels.count <= 2 {
-            return host
-        }
-
-        var matchedSuffixLength = 1
+        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
 
         if let awsSuffixLength = regionalAWSPublicSuffixLength(for: labels) {
             matchedSuffixLength = max(matchedSuffixLength, awsSuffixLength)
         }
 
-        let maxCheck = min(labels.count, maxStaticSuffixLabels)
-        if maxCheck >= 2 {
-            for suffixLength in stride(from: maxCheck, through: 2, by: -1) {
-                if suffixLength <= matchedSuffixLength {
-                    break
-                }
-                let candidate = labels.suffix(suffixLength).joined(separator: ".")
-                if multiLabelPublicSuffixes.contains(candidate) {
-                    matchedSuffixLength = suffixLength
-                    break
-                }
-            }
-        }
-
         if labels.count <= matchedSuffixLength {
-            // Exact public suffix (e.g. `s3.amazonaws.com` or `blob.core.windows.net`):
+            // Exact public suffix (e.g. `s3.amazonaws.com` or `github.io`):
             // never collapse a public suffix down to its parent domain.
             return host
         }
@@ -357,10 +244,8 @@ public enum BlindIndex {
                 || candidate.contains("@") || candidate.contains(":") {
                 return nil
             }
-            candidate = candidate.lowercased()
-            while candidate.hasSuffix(".") {
-                candidate.removeLast()
-            }
+            guard let ascii = PublicSuffixList.toASCIIHostname(candidate) else { return nil }
+            candidate = ascii
         }
 
         guard !candidate.isEmpty, candidate.utf8.count <= 253 else { return nil }
@@ -417,12 +302,12 @@ public enum BlindIndex {
         host = host.lowercased()
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
+            return host.isEmpty ? nil : host
         }
-        while host.hasSuffix(".") {
-            host.removeLast()
+        if isIPAddress(host) {
+            return host
         }
-        guard !host.isEmpty else { return nil }
-        return host
+        return PublicSuffixList.toASCIIHostname(host)
     }
 
     static func isIPAddress(_ host: String) -> Bool {
