@@ -147,6 +147,11 @@ public protocol CoreUIService: Sendable {
 
     func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary
     func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
     func archiveCipher(accountID: String, cipherID: String) async throws
@@ -532,6 +537,18 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 
     public func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
         try await service.patchCipher(accountID: accountID, patch: patch)
+    }
+
+    public func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary {
+        try await service.updateCipherCollections(
+            accountID: accountID,
+            cipherID: cipherID,
+            collectionIDs: collectionIDs
+        )
     }
 
     public func trashCipher(accountID: String, cipherID: String) async throws {

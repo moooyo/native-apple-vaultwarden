@@ -284,6 +284,7 @@ public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
     public let unfiledOnly: Bool
     public let favoritesOnly: Bool
     public let codesOnly: Bool
+    public let organizationID: String?
     public let collectionID: String?
     public let searchQuery: String?
     public let sortOrder: SummarySortOrder
@@ -298,6 +299,7 @@ public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
         unfiledOnly: Bool = false,
         favoritesOnly: Bool = false,
         codesOnly: Bool = false,
+        organizationID: String? = nil,
         collectionID: String? = nil,
         searchQuery: String? = nil,
         sortOrder: SummarySortOrder = .name,
@@ -311,6 +313,7 @@ public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
         self.unfiledOnly = unfiledOnly
         self.favoritesOnly = favoritesOnly
         self.codesOnly = codesOnly
+        self.organizationID = organizationID
         self.collectionID = collectionID
         self.searchQuery = searchQuery
         self.sortOrder = sortOrder

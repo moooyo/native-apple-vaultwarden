@@ -432,6 +432,92 @@ struct ItemDetailViewModelTests {
 @Suite("ItemEditViewModel Tests")
 @MainActor
 struct ItemEditViewModelTests {
+    @Test("Organization and collection creation validation, filtering, and collection reassignment")
+    func organizationAndCollectionWorkflow() async throws {
+        let mock = MockVaultCoreService()
+
+        // 1. New organization item requires at least one collection.
+        let createVM = ItemEditViewModel(core: mock, type: .login)
+        createVM.name = "Shared AWS Prod"
+        createVM.organizationID = "org-1"
+        #expect(createVM.validationError == .missingOrganizationCollection)
+        #expect(!createVM.isValid)
+
+        createVM.selectedCollectionIDs = ["col-b", "col-a"]
+        #expect(createVM.isValid)
+        let createInput = try createVM.buildCreateInput()
+        #expect(createInput.organizationID == "org-1")
+        #expect(createInput.collectionIDs == ["col-a", "col-b"])
+
+        // Switching organization clears previous collection selections.
+        createVM.organizationID = "org-2"
+        #expect(createVM.selectedCollectionIDs.isEmpty)
+
+        // 2. Editing an organization item and changing collections invokes `updateCipherCollections`.
+        let orgDraft = CipherEditDraft(
+            cipherID: "c-org-1",
+            type: .login,
+            name: "Shared DB",
+            organizationID: "org-1",
+            collectionIDs: ["col-a"]
+        )
+        let editVM = ItemEditViewModel(core: mock, existing: orgDraft)
+        #expect(editVM.organizationID == "org-1")
+        #expect(editVM.selectedCollectionIDs == ["col-a"])
+        editVM.selectedCollectionIDs = ["col-a", "col-c"]
+        _ = try await editVM.save(accountID: "acct-1")
+        let recorded = await mock.updatedCipherCollections
+        #expect(recorded.count == 1)
+        #expect(recorded[0].cipherID == "c-org-1")
+        #expect(recorded[0].collectionIDs == ["col-a", "col-c"])
+
+        // 3. VaultListViewModel filters summaries by organizationFilter and collectionFilter.
+        let sPersonal = CipherSummary(
+            id: "s-1", accountID: "acct-1", type: .login, name: "Personal",
+            subtitle: nil, folderID: nil, organizationID: nil, collectionIDs: [],
+            favorite: false, hasTOTP: false, revisionDate: Date()
+        )
+        let sOrgA = CipherSummary(
+            id: "s-2", accountID: "acct-1", type: .login, name: "Org A Col 1",
+            subtitle: nil, folderID: nil, organizationID: "org-1", collectionIDs: ["col-1"],
+            favorite: false, hasTOTP: false, revisionDate: Date()
+        )
+        let sOrgB = CipherSummary(
+            id: "s-3", accountID: "acct-1", type: .login, name: "Org A Col 2",
+            subtitle: nil, folderID: nil, organizationID: "org-1", collectionIDs: ["col-2"],
+            favorite: false, hasTOTP: false, revisionDate: Date()
+        )
+        let orgs = [OrganizationSummary(id: "org-1", accountID: "acct-1", name: "Acme", enabled: true)]
+        let cols = [
+            CollectionSummary(id: "col-1", accountID: "acct-1", organizationID: "org-1", name: "Eng", readOnly: false),
+            CollectionSummary(id: "col-2", accountID: "acct-1", organizationID: "org-1", name: "Readonly", readOnly: true),
+        ]
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: [sPersonal, sOrgA, sOrgB],
+                folders: [],
+                organizations: orgs,
+                collections: cols,
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
+        )
+        let listVM = VaultListViewModel(core: mock)
+        await listVM.load(accountID: "acct-1")
+        #expect(listVM.writableCollections(for: "org-1").map(\.id) == ["col-1"])
+
+        listVM.applyFilters(typeFilter: nil, folderFilter: nil, organizationFilter: "org-1")
+        #expect(Set(listVM.summaries.map(\.id)) == ["s-2", "s-3"])
+
+        listVM.applyFilters(typeFilter: nil, folderFilter: nil, collectionFilter: "col-2")
+        #expect(listVM.summaries.map(\.id) == ["s-3"])
+
+        listVM.clear()
+        #expect(listVM.organizationFilter == nil)
+        #expect(listVM.collectionFilter == nil)
+    }
+
     @Test("applyScannedTOTP populates loginTOTP, auto-fills empty name/username, preserves existing values, and enforces policy")
     func applyScannedTOTPBehavior() throws {
         let mock = MockVaultCoreService()

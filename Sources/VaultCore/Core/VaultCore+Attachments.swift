@@ -480,7 +480,7 @@ extension VaultContainer {
         }
     }
 
-    private static func copyingCipherRow(
+    static func copyingCipherRow(
         _ existing: CipherRow,
         encBlob: String?,
         revisionDate: String

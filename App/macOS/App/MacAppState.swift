@@ -14,6 +14,8 @@ enum MacSidebarDestination: Hashable {
     case type(CipherType)
     case folder(String)
     case unfiled
+    case organization(String)
+    case collection(String)
     case send
     case generator
     case audit
@@ -25,7 +27,7 @@ enum MacSidebarDestination: Hashable {
         switch self {
         case .codes, .send, .generator, .audit, .sync:
             return true
-        case .allItems, .favorites, .type, .folder, .unfiled, .archive, .trash:
+        case .allItems, .favorites, .type, .folder, .unfiled, .organization, .collection, .archive, .trash:
             return false
         }
     }
@@ -44,6 +46,10 @@ enum MacSidebarDestination: Hashable {
             return "Folder"
         case .unfiled:
             return "Unfiled"
+        case .organization:
+            return "Organization"
+        case .collection:
+            return "Collection"
         case .send:
             return "Send"
         case .generator:
@@ -553,14 +559,18 @@ final class MacAppState {
             typeFilter: CipherType? = nil,
             folderFilter: String? = nil,
             unfiledOnly: Bool = false,
-            favoritesOnly: Bool = false
+            favoritesOnly: Bool = false,
+            organizationFilter: String? = nil,
+            collectionFilter: String? = nil
         ) async {
             vaultListModel.applyFilters(
                 scope: scope,
                 typeFilter: typeFilter,
                 folderFilter: folderFilter,
                 unfiledOnly: unfiledOnly,
-                favoritesOnly: favoritesOnly
+                favoritesOnly: favoritesOnly,
+                organizationFilter: organizationFilter,
+                collectionFilter: collectionFilter
             )
             let hasSearchQuery = !vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if forceReload || !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: scope) {
@@ -587,6 +597,12 @@ final class MacAppState {
 
         case .unfiled:
             await syncList(scope: .active, unfiledOnly: true)
+
+        case .organization(let organizationID):
+            await syncList(scope: .active, organizationFilter: organizationID)
+
+        case .collection(let collectionID):
+            await syncList(scope: .active, collectionFilter: collectionID)
 
         case .archive:
             await syncList(scope: .archived)
@@ -624,24 +640,49 @@ final class MacAppState {
         guard case .unlocked = sessionModel.phase else { return }
         let defaultType: CipherType
         let defaultFolderID: String?
+        let defaultOrgID: String?
+        let defaultCollectionIDs: [String]
 
         switch sidebarSelection {
         case .type(let type):
             defaultType = type
             defaultFolderID = nil
+            defaultOrgID = nil
+            defaultCollectionIDs = []
         case .folder(let folderID):
             defaultType = .login
             defaultFolderID = folderID
+            defaultOrgID = nil
+            defaultCollectionIDs = []
+        case .organization(let orgID):
+            defaultType = .login
+            defaultFolderID = nil
+            defaultOrgID = orgID
+            defaultCollectionIDs = vaultListModel.writableCollections(for: orgID).first.map { [$0.id] } ?? []
+        case .collection(let collectionID):
+            defaultType = .login
+            defaultFolderID = nil
+            if let col = vaultListModel.collections.first(where: { $0.id == collectionID }), !col.readOnly {
+                defaultOrgID = col.organizationID
+                defaultCollectionIDs = [col.id]
+            } else {
+                defaultOrgID = nil
+                defaultCollectionIDs = []
+            }
         default:
             defaultType = .login
             defaultFolderID = nil
+            defaultOrgID = nil
+            defaultCollectionIDs = []
         }
 
         activeEditModel?.clear()
         activeEditModel = ItemEditViewModel(
             core: core,
             type: defaultType,
-            folderID: defaultFolderID
+            folderID: defaultFolderID,
+            organizationID: defaultOrgID,
+            collectionIDs: defaultCollectionIDs
         )
     }
 

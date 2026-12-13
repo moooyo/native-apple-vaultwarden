@@ -467,6 +467,72 @@ extension VaultContainer {
         )
     }
 
+    /// Updates collection assignments for an organization-owned cipher
+    /// (`PUT /api/ciphers/{id}/collections`) and commits the updated local row and summary index.
+    public func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary {
+        try await requireUnlocked(accountID: accountID)
+        let normalizedIDs = Array(
+            Set(collectionIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        guard !normalizedIDs.isEmpty else {
+            throw VaultCoreError.invalidInput("Select at least one collection for an organization item.")
+        }
+
+        let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
+        guard let orgID = existing.organizationID, !orgID.isEmpty else {
+            throw VaultCoreError.invalidInput("Collections can only be updated on organization items.")
+        }
+        try await requireNoPendingCreateOutbox(
+            accountID: accountID,
+            cipherID: existing.id,
+            action: "updating its collections"
+        )
+
+        let lease = try await activeLease(for: accountID)
+        let client = try await apiClient(for: accountID)
+
+        do {
+            try await client.updateCipherCollections(
+                id: existing.id,
+                collectionIDs: normalizedIDs,
+                accountID: accountID,
+                lease: lease
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        let updatedRow = try await mutationCoordinator.run { [database, now] () async throws -> CipherRow in
+            let latest = try await database.cipher(id: existing.id, accountID: accountID) ?? existing
+            var payload = latest.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
+                ?? CipherPayload()
+            payload.collectionIds = normalizedIDs
+            let updatedBlob = try Self.encodeCipherPayload(payload)
+            let row = Self.copyingCipherRow(
+                latest,
+                encBlob: updatedBlob,
+                revisionDate: BitwardenJSON.formatISO8601Date(now())
+            )
+            try await database.upsertCiphers([row])
+            return row
+        }
+
+        return try await finishCipherMutation(
+            accountID: accountID,
+            cipherRow: updatedRow,
+            hasPendingChanges: false,
+            pendingIssue: nil,
+            changedCipherIDs: [updatedRow.id]
+        )
+    }
+
     public func trashCipher(accountID: String, cipherID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)

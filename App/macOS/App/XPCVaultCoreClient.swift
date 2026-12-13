@@ -598,6 +598,18 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         try await rpcClient.patchCipher(accountID: accountID, patch: patch)
     }
 
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary {
+        try await rpcClient.updateCipherCollections(
+            accountID: accountID,
+            cipherID: cipherID,
+            collectionIDs: collectionIDs
+        )
+    }
+
     func trashCipher(accountID: String, cipherID: String) async throws {
         try await rpcClient.trashCipher(accountID: accountID, cipherID: cipherID)
     }

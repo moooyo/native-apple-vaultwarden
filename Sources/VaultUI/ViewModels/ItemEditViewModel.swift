@@ -54,6 +54,7 @@ public final class ItemEditViewModel {
         case emptyName
         case invalidTOTPSeed(String)
         case incompleteSSHKey
+        case missingOrganizationCollection
 
         public var errorDescription: String? {
             switch self {
@@ -63,6 +64,8 @@ public final class ItemEditViewModel {
                 return "Invalid authenticator key: \(detail)"
             case .incompleteSSHKey:
                 return "SSH key requires a private key, public key, and key fingerprint."
+            case .missingOrganizationCollection:
+                return "Select at least one collection for an organization item."
             }
         }
     }
@@ -74,6 +77,14 @@ public final class ItemEditViewModel {
     public var name: String = ""
     public var notes: String = ""
     public var folderID: String?
+    public var organizationID: String? {
+        didSet {
+            if !isEditing && oldValue != organizationID {
+                selectedCollectionIDs = []
+            }
+        }
+    }
+    public var selectedCollectionIDs: Set<String> = []
     public var favorite: Bool = false
     public var reprompt: Bool = false
     public var fields: [EditableCustomField] = []
@@ -131,6 +142,7 @@ public final class ItemEditViewModel {
 
     private let core: any VaultCoreServicing
     private let originalLoginTOTP: String?
+    private let originalCollectionIDs: Set<String>
     private let preservedViewPassword: Bool
     private let existingReprompt: Int
     private var repromptPassword: String?
@@ -170,13 +182,18 @@ public final class ItemEditViewModel {
     public init(
         core: any VaultCoreServicing,
         type: CipherType = .login,
-        folderID: String? = nil
+        folderID: String? = nil,
+        organizationID: String? = nil,
+        collectionIDs: [String] = []
     ) {
         self.core = core
         self.isEditing = false
         self.existingCipherID = nil
         self.type = type
         self.folderID = folderID
+        self.organizationID = organizationID
+        self.selectedCollectionIDs = Set(collectionIDs)
+        self.originalCollectionIDs = []
         if type == .login {
             self.loginURIs = [EditableLoginURI()]
         }
@@ -199,6 +216,10 @@ public final class ItemEditViewModel {
         self.name = existing.name
         self.notes = existing.notes.stringValue
         self.folderID = existing.folderID
+        self.organizationID = existing.organizationID
+        let initialCollections = Set(existing.collectionIDs)
+        self.selectedCollectionIDs = initialCollections
+        self.originalCollectionIDs = initialCollections
         self.favorite = existing.favorite
         self.reprompt = existing.reprompt != 0
         self.fields = existing.fields.map {
@@ -305,6 +326,10 @@ public final class ItemEditViewModel {
             throw ValidationError.emptyName
         }
 
+        if let orgID = nonEmptyTrimmed(organizationID), !orgID.isEmpty, selectedCollectionIDs.isEmpty {
+            throw ValidationError.missingOrganizationCollection
+        }
+
         switch type {
         case .login:
             if !isTOTPRedacted {
@@ -407,11 +432,14 @@ public final class ItemEditViewModel {
             )
         }
 
+        let effectiveOrgID = nonEmptyTrimmed(organizationID)
         return CipherCreateInput(
             type: type,
             name: trimmedName,
             notes: nonEmpty(notes),
             folderID: nonEmptyTrimmed(folderID),
+            organizationID: effectiveOrgID,
+            collectionIDs: effectiveOrgID != nil ? Array(selectedCollectionIDs).sorted() : [],
             favorite: favorite,
             reprompt: reprompt ? 1 : 0,
             login: loginPayload,
@@ -538,10 +566,20 @@ public final class ItemEditViewModel {
         }
 
         do {
-            let summary: CipherSummary
-            if isEditing, existingCipherID != nil {
+            var summary: CipherSummary
+            if isEditing, let cipherID = existingCipherID {
                 let patch = try buildPatch()
                 summary = try await core.patchCipher(accountID: accountID, patch: patch)
+                if let orgID = nonEmptyTrimmed(organizationID),
+                   !orgID.isEmpty,
+                   selectedCollectionIDs != originalCollectionIDs,
+                   !selectedCollectionIDs.isEmpty {
+                    summary = try await core.updateCipherCollections(
+                        accountID: accountID,
+                        cipherID: cipherID,
+                        collectionIDs: Array(selectedCollectionIDs).sorted()
+                    )
+                }
             } else {
                 let draft = try buildCreateInput()
                 summary = try await core.createCipher(accountID: accountID, draft: draft)
@@ -566,6 +604,8 @@ public final class ItemEditViewModel {
         name = ""
         notes = ""
         folderID = nil
+        organizationID = nil
+        selectedCollectionIDs = []
         favorite = false
         reprompt = false
         fields = []

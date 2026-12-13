@@ -128,6 +128,34 @@ public final class VaultListViewModel {
             }
         }
     }
+    public var organizationFilter: String? {
+        didSet {
+            if !isBatchUpdatingFilters && oldValue != organizationFilter {
+                recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
+            }
+        }
+    }
+    public var collectionFilter: String? {
+        didSet {
+            if !isBatchUpdatingFilters && oldValue != collectionFilter {
+                recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
+            }
+        }
+    }
+
+    /// Returns collections belonging to `organizationID`, sorted alphabetically.
+    public func collections(for organizationID: String) -> [CollectionSummary] {
+        collections
+            .filter { $0.organizationID == organizationID }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Returns writable (`!readOnly`) collections belonging to `organizationID`.
+    public func writableCollections(for organizationID: String) -> [CollectionSummary] {
+        collections(for: organizationID).filter { !$0.readOnly }
+    }
     public var sortOrder: VaultSortOrder = .name {
         didSet {
             if !isBatchUpdatingFilters && oldValue != sortOrder {
@@ -184,6 +212,8 @@ public final class VaultListViewModel {
             unfiledOnly: unfiledOnly,
             favoritesOnly: favoritesOnly,
             codesOnly: codesOnly,
+            organizationID: organizationFilter,
+            collectionID: collectionFilter,
             searchQuery: trimmed.isEmpty ? nil : trimmed,
             sortOrder: summarySortOrder(for: sortOrder),
             sortPinnedFirst: sortPinnedFirst,
@@ -199,7 +229,9 @@ public final class VaultListViewModel {
         folderFilter: String?,
         unfiledOnly: Bool = false,
         favoritesOnly: Bool = false,
-        codesOnly: Bool = false
+        codesOnly: Bool = false,
+        organizationFilter: String? = nil,
+        collectionFilter: String? = nil
     ) {
         isBatchUpdatingFilters = true
         if let scope {
@@ -210,6 +242,8 @@ public final class VaultListViewModel {
         self.unfiledOnly = folderFilter != nil ? false : unfiledOnly
         self.favoritesOnly = favoritesOnly
         self.codesOnly = codesOnly
+        self.organizationFilter = organizationFilter
+        self.collectionFilter = collectionFilter
         isBatchUpdatingFilters = false
         recomputeDisplayedSummaries()
         scheduleReloadQueryIfPaginated()
@@ -414,6 +448,8 @@ public final class VaultListViewModel {
         isSearchResult = false
         searchAppliedTypeFilter = nil
         searchAppliedFolderFilter = nil
+        organizationFilter = nil
+        collectionFilter = nil
     }
 
     /// Toggles the pinned (`favorite`) flag on `cipherID` via a minimal `CipherPatch` and reloads.
@@ -704,6 +740,12 @@ public final class VaultListViewModel {
                 continue
             }
             if codesOnly && !summary.hasTOTP {
+                continue
+            }
+            if let organizationFilter, summary.organizationID != organizationFilter {
+                continue
+            }
+            if let collectionFilter, !summary.collectionIDs.contains(collectionFilter) {
                 continue
             }
             filtered.append(summary)

@@ -14,13 +14,18 @@ enum IOSVaultRoute: Hashable {
 }
 
 enum IOSEditPresentation: Identifiable {
-    case create(type: CipherType, folderID: String?)
+    case create(
+        type: CipherType,
+        folderID: String?,
+        organizationID: String? = nil,
+        collectionIDs: [String] = []
+    )
     case edit(CipherEditDraft, repromptPassword: String? = nil)
 
     var id: String {
         switch self {
-        case .create(let type, let folderID):
-            return "create-\(type.rawValue)-\(folderID ?? "none")"
+        case .create(let type, let folderID, let organizationID, let collectionIDs):
+            return "create-\(type.rawValue)-\(folderID ?? "none")-\(organizationID ?? "personal")-\(collectionIDs.joined(separator: ","))"
         case .edit(let draft, _):
             return "edit-\(draft.cipherID)"
         }
@@ -193,6 +198,8 @@ struct IOSVaultTab: View {
                 core: core,
                 accountID: account.id,
                 folders: vaultListModel.folders,
+                organizations: vaultListModel.organizations,
+                collections: vaultListModel.collections,
                 presentation: presentation,
                 onSaved: { saved in
                     editPresentation = nil
@@ -768,6 +775,82 @@ struct IOSVaultTab: View {
                                 .contentShape(Rectangle().inset(by: -8))
                         }
                         .accessibilityLabel("New Folder")
+                    }
+                }
+            }
+
+            let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
+            if !isScopedSidebarView && (!enabledOrgs.isEmpty || !vaultListModel.collections.isEmpty) {
+                Section("Collections") {
+                    if vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil {
+                        Button {
+                            vaultListModel.organizationFilter = nil
+                            vaultListModel.collectionFilter = nil
+                            onActivity()
+                        } label: {
+                            Label("All Collections", systemImage: "rectangle.stack")
+                        }
+                    }
+
+                    ForEach(enabledOrgs) { org in
+                        Button {
+                            if vaultListModel.organizationFilter == org.id && vaultListModel.collectionFilter == nil {
+                                vaultListModel.organizationFilter = nil
+                            } else {
+                                vaultListModel.collectionFilter = nil
+                                vaultListModel.organizationFilter = org.id
+                            }
+                            onActivity()
+                        } label: {
+                            HStack {
+                                Label(org.name, systemImage: "building.2")
+                                Spacer()
+                                if vaultListModel.organizationFilter == org.id && vaultListModel.collectionFilter == nil {
+                                    Image(systemName: "checkmark")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                        .tint(.primary)
+
+                        ForEach(vaultListModel.collections(for: org.id)) { collection in
+                            Button {
+                                if vaultListModel.collectionFilter == collection.id {
+                                    vaultListModel.collectionFilter = nil
+                                } else {
+                                    vaultListModel.organizationFilter = nil
+                                    vaultListModel.collectionFilter = collection.id
+                                }
+                                onActivity()
+                            } label: {
+                                HStack {
+                                    Label(collection.name, systemImage: "rectangle.stack")
+                                        .padding(.leading, 12)
+                                    Spacer()
+                                    if vaultListModel.collectionFilter == collection.id {
+                                        Image(systemName: "checkmark")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .tint(.primary)
+                            .contextMenu {
+                                if !collection.readOnly {
+                                    Button {
+                                        editPresentation = .create(
+                                            type: .login,
+                                            folderID: nil,
+                                            organizationID: collection.organizationID,
+                                            collectionIDs: [collection.id]
+                                        )
+                                    } label: {
+                                        Label("New Item in Collection", systemImage: "plus")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

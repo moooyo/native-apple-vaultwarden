@@ -77,6 +77,11 @@ public protocol VaultItemServicing: Sendable {
     func activeTOTPCodes(accountID: String, at: Date) async throws -> [TOTPCodeSnapshot]
     func createCipher(accountID: String, draft: CipherCreateInput) async throws -> CipherSummary
     func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
     func archiveCipher(accountID: String, cipherID: String) async throws
@@ -172,6 +177,17 @@ public protocol VaultToolsServicing: Sendable {
         accountID: String,
         masterPassword: String
     ) async throws -> TwoFactorRecoveryCode
+}
+
+public extension VaultItemServicing {
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary {
+        _ = (accountID, cipherID, collectionIDs)
+        throw VaultCoreError.invalidInput("Updating organization collections is unavailable.")
+    }
 }
 
 public extension VaultToolsServicing {
