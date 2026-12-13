@@ -2,11 +2,8 @@ import Foundation
 import Testing
 import VaultCore
 import VaultCoreAPI
-import VaultCrypto
-import VaultFido2
-import VaultKeyring
-import VaultProtocol
-import VaultSecurityBridge
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("VaultCore AutoFill Capabilities (Independent Biometric, Conditional Passkey & Credential Updates)")
 struct AutoFillCapabilitiesCoreTests {

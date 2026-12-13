@@ -1,8 +1,8 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import VaultProtocol
-import VaultViewModels
+import VaultPrimitives
+import VaultUI
 
 /// Monitors local app activity, system-wide idle time, display sleep/wake, fast user switching,
 /// and macOS screen lock events using monotonic `ContinuousClock.Instant` deadlines to enforce

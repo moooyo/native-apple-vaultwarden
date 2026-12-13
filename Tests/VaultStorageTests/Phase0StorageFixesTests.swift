@@ -1,8 +1,8 @@
 import Foundation
 import SQLCipher
 import Testing
-import VaultProtocol
-@testable import VaultStorage
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Phase 0 Storage Fixes Regression Tests")
 struct Phase0StorageFixesTests {

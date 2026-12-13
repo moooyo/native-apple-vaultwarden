@@ -1,9 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("AutoFill Batch 2: Write-Only Box, Conditional Upgrade Tickets & Credential Update Queue")
 struct AutoFillBatch2BridgeTests {

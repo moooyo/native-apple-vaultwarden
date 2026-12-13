@@ -1,10 +1,8 @@
 import CryptoKit
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("Phase 3 Anti-Rollback .ovsnap, recents.ovrec, Coalesced signCount & Multi-Gen WriteOnlyBox")
 struct Phase3SnapshotAndInboxTests {

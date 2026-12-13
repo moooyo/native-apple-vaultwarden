@@ -1,5 +1,5 @@
 import Foundation
-import VaultProtocol
+import VaultPrimitives
 
 // MARK: - Separated @CoreRPC Service Contracts
 

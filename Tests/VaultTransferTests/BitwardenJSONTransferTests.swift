@@ -1,8 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultProtocol
-@testable import VaultTransfer
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Bitwarden JSON Transfer")
 struct BitwardenJSONTransferTests {

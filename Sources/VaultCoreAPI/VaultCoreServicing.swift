@@ -1,5 +1,5 @@
 import Foundation
-import VaultProtocol
+import VaultPrimitives
 
 /// Session, account, and authentication operations.
 public protocol VaultSessionServicing: Sendable {

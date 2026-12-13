@@ -1,11 +1,7 @@
 @preconcurrency import AuthenticationServices
 import SwiftUI
-import VaultCrypto
-import VaultFido2
-import VaultGenerators
-import VaultProtocol
-import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+import VaultAutoFillEngine
 
 #if canImport(UIKit)
 import UIKit
@@ -912,6 +908,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         presentAuxiliarySwiftUIView(view)
     }
 
+    @available(iOS 26.2, *)
     override func performWithoutUserInteraction(
         generatePasswordsRequest: ASGeneratePasswordsRequest
     ) {
@@ -929,6 +926,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         extensionContext.completeGeneratePasswordRequest(results: generated, completionHandler: nil)
     }
 
+    @available(iOS 26.2, *)
     override func prepareInterface(
         for generatePasswordsRequest: ASGeneratePasswordsRequest
     ) {
@@ -955,6 +953,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         presentAuxiliarySwiftUIView(generatorView)
     }
 
+    @available(iOS 26.2, *)
     override func performWithoutUserInteractionIfPossible(
         savePasswordRequest: ASSavePasswordRequest
     ) {
@@ -999,6 +998,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
     }
 
+    @available(iOS 26.2, *)
     override func prepareInterface(
         for savePasswordRequest: ASSavePasswordRequest
     ) {
@@ -1106,6 +1106,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         self.auxiliaryHostingController = nil
     }
 
+    @available(iOS 26.2, *)
     private static func mergedPasswordRules(
         from request: ASGeneratePasswordsRequest
     ) -> ApplePasswordRules {
@@ -1116,6 +1117,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         ])
     }
 
+    @available(iOS 26.2, *)
     private static func asGeneratedKind(
         _ kind: ApplePasswordRules.CandidateKind
     ) -> ASGeneratedPassword.Kind {

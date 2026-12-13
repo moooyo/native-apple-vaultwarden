@@ -1,13 +1,8 @@
 import CryptoKit
 import Foundation
 import Testing
-import VaultCrypto
-import VaultFido2
-import VaultGenerators
-import VaultKeyring
-import VaultProtocol
-import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("VaultReader L1 AutoFill Facade Tests")
 struct VaultReaderTests {

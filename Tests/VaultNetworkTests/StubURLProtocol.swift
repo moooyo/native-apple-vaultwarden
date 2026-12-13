@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import os
 import UniformTypeIdentifiers
-@testable import VaultNetwork
+@testable import VaultCore
 
 /// Thread-safe, host-routed `URLProtocol` stub enabling parallel, headless unit tests
 /// across `HTTPTransport`, `BitwardenAPIClient`, and `WebsiteIconFetcher`.

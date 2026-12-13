@@ -3,7 +3,7 @@ import Dispatch
 import Foundation
 import os
 import VaultCoreAPI
-import VaultProtocol
+import VaultPrimitives
 
 // MARK: - Direct Mach XPC Client to OpenVaultCore (`core-ssh`)
 

@@ -1,8 +1,7 @@
 import Foundation
 import Testing
-import VaultProtocol
-import VaultStorage
-@testable import VaultSync
+import VaultPrimitives
+@testable import VaultCore
 
 private actor OrderRecorder {
     private(set) var events: [String] = []

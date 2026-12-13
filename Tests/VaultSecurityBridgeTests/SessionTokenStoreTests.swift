@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 import Testing
-import VaultProtocol
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("Core-Private SessionTokenStoring (Keychain & EncryptedFile)")
 struct SessionTokenStoreTests {

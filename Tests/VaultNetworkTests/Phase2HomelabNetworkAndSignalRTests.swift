@@ -3,8 +3,8 @@ import Foundation
 import os
 import Security
 import Testing
-import VaultProtocol
-@testable import VaultNetwork
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Phase 2 Track 2C: Homelab Networking, AuthMiddleware, SignalR & WebsiteIconFetcher")
 struct Phase2HomelabNetworkAndSignalRTests {

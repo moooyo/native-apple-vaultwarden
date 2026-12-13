@@ -3,14 +3,11 @@ import CryptoKit
 import Darwin
 import Foundation
 import os
-import SSHAgentCore
-import Testing
 import VaultCore
+import Testing
 import VaultCoreAPI
-import VaultNetwork
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - Isolated Anonymous CoreSSH XPC Test Host With In-Flight Task Cancellation
 

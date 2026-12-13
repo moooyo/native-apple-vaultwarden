@@ -1,10 +1,8 @@
 import Foundation
 import Testing
-import VaultAudit
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-import VaultStorage
+import VaultCore
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("VaultAudit")
 struct VaultAuditTests {

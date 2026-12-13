@@ -2,11 +2,9 @@ import Foundation
 import Observation
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultProtocol
-import VaultReader
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - Launch Configuration
 

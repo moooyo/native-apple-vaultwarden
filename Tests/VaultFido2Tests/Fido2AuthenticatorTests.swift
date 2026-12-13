@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultFido2
+@testable import VaultPrimitives
 
 @Suite("Fido2Authenticator Registration and Assertion")
 struct Fido2AuthenticatorTests {

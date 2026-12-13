@@ -1,11 +1,8 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultStorage
-@testable import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
+@testable import VaultCore
 
 @Suite("Outbox & Incremental AutoFill Publishing")
 struct OutboxAndIdentityTests {

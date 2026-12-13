@@ -1,11 +1,8 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultStorage
-import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
+import VaultCore
 
 @Suite("Field-Level 3-Way Cipher Sync Merge")
 struct CipherThreeWayMergerTests {

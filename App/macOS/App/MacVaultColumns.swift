@@ -1,8 +1,7 @@
 import SwiftUI
 import VaultCoreAPI
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultPrimitives
+import VaultUI
 
 // MARK: List Column (§7.4 — no Sync button in toolbar)
 

@@ -121,7 +121,7 @@ for rel in [
     if re.search(r"\bPlaintextCipher\b", code_only):
         fail(f"{rel}: PlaintextCipher must not appear in XPC/Core API signatures")
 
-# 6. macOS UI target (`OpenVault`) in Config/project.yml must not link privileged L0/L1/L2 modules directly.
+# 6. macOS UI target (`OpenVault`) in Config/project.yml must not link privileged engine modules directly.
 project_spec = (repo / "Config/project.yml").read_text(encoding="utf-8")
 mac_app_match = re.search(r"  OpenVault:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
 if not mac_app_match:
@@ -130,52 +130,45 @@ else:
     mac_app_block = mac_app_match.group(1)
     forbidden_products = [
         "VaultCore",
-        "VaultCrypto",
-        "VaultKeyring",
-        "VaultStorage",
-        "VaultSecurityBridge",
-        "VaultNetwork",
-        "VaultSync",
-        "VaultFido2",
-        "VaultReader",
-        "SSHAgentCore",
+        "VaultAutoFillEngine",
+        "SQLCipher",
     ]
     for product in forbidden_products:
         if re.search(rf"product:\s*{re.escape(product)}\b", mac_app_block):
             fail(f"Config/project.yml: OpenVault target must not link privileged module '{product}'")
 
 # 7. Fresh SQLCipher V1 DDL must not store refresh_token, remembered_device, or biometric_envelope.
-schema_text = (repo / "Sources/VaultStorage/SchemaMigrations.swift").read_text(encoding="utf-8")
+schema_text = (repo / "Sources/VaultCore/Storage/SchemaMigrations.swift").read_text(encoding="utf-8")
 v1_match = re.search(r"private static func applyV1Schema\(.*?\n    \}", schema_text, re.S)
 if not v1_match:
-    fail("Sources/VaultStorage/SchemaMigrations.swift: unable to locate applyV1Schema")
+    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: unable to locate applyV1Schema")
 else:
     v1_body = v1_match.group(0)
     if "refresh_token" in v1_body:
-        fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not define refresh_token")
+        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not define refresh_token")
     if "remembered_device" in v1_body:
-        fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not create remembered_device")
+        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not create remembered_device")
     if "biometric_envelope" in v1_body:
-        fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not define biometric_envelope")
+        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not define biometric_envelope")
 
-# 7b. Zero-SQLCipher AutoFill invariant: VaultReader and AutoFill targets must never link VaultStorage or SQLCipher.
+# 7b. Zero-SQLCipher AutoFill invariant: VaultAutoFillEngine and AutoFill targets must never link VaultCore or SQLCipher.
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
-vr_match = re.search(r'\.target\(\s*name:\s*"VaultReader".*?\n        \),', package_swift, re.S)
+vr_match = re.search(r'\.target\(\s*name:\s*"VaultAutoFillEngine".*?\n        \),', package_swift, re.S)
 if not vr_match:
-    fail("Package.swift: unable to locate VaultReader target")
+    fail("Package.swift: unable to locate VaultAutoFillEngine target")
 else:
     vr_block = vr_match.group(0)
-    for forbidden in ("VaultStorage", "SQLCipher"):
+    for forbidden in ("VaultCore", "SQLCipher"):
         if forbidden in vr_block:
-            fail(f"Package.swift: VaultReader must not depend on '{forbidden}'")
+            fail(f"Package.swift: VaultAutoFillEngine must not depend on '{forbidden}'")
 
 af_match = re.search(r"  AutoFillExtensionBase:\n(.*?)(?=\ntargets:|\n  [A-Za-z0-9_-]+:|\Z)", project_spec, re.S)
 if not af_match:
     fail("Config/project.yml: unable to locate AutoFillExtensionBase template")
 else:
     af_block = af_match.group(1)
-    for forbidden in ("VaultStorage", "SQLCipher"):
-        if forbidden in af_block:
+    for forbidden in ("VaultCore", "SQLCipher"):
+        if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"Config/project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
 mac_af_match = re.search(r"  OpenVaultAutoFill-macOS:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
@@ -183,9 +176,9 @@ if mac_af_match and "SQLCipher" in mac_af_match.group(1):
     fail("Config/project.yml: OpenVaultAutoFill-macOS must not embed SQLCipher.framework")
 
 # 7c. Independent OpenVaultSSHBridge invariants:
-#   - OpenVaultCore.xpc no longer holds home-directory socket temporary exceptions.
+#   - OpenVaultCore.app no longer holds home-directory socket temporary exceptions.
 #   - OpenVaultSSHBridge holds zero network and zero Keychain entitlements, and never links
-#     VaultStorage, SQLCipher, VaultKeyring, VaultNetwork, or VaultCore.
+#     VaultCore, VaultAutoFillEngine, VaultUI, or SQLCipher.
 core_ent = load_plist(repo / "Config/Entitlements/OpenVaultCore-xpc.entitlements")
 if "com.apple.security.temporary-exception.files.home-relative-path.read-write" in core_ent:
     fail("Config/Entitlements/OpenVaultCore-xpc.entitlements: home-dir SSH socket exception belongs on OpenVaultSSHBridge, not Core")
@@ -204,7 +197,7 @@ if not ssh_bridge_match:
     fail("Config/project.yml: unable to locate OpenVaultSSHBridge target")
 else:
     ssh_bridge_block = ssh_bridge_match.group(1)
-    for forbidden in ("VaultStorage", "SQLCipher", "VaultKeyring", "VaultNetwork", "VaultCore", "VaultSync"):
+    for forbidden in ("VaultCore", "VaultAutoFillEngine", "VaultUI", "SQLCipher"):
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", ssh_bridge_block):
             fail(f"Config/project.yml: OpenVaultSSHBridge must not link '{forbidden}'")
 

@@ -1,8 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultProtocol
-@testable import VaultKeyring
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("VaultKeyring Ciphers, Summaries, Blind Indexes & Sends")
 struct VaultKeyringCipherAndBatchTests {

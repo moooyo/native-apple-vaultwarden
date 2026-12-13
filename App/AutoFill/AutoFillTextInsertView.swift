@@ -1,7 +1,7 @@
 #if os(iOS)
 import SwiftUI
-import VaultDesignSystem
-import VaultReader
+import VaultUI
+import VaultAutoFillEngine
 
 /// Two-stage iOS `ProvidesTextToInsert` picker:
 /// Stage 1 browses display-only summaries across Logins, Cards, Identities, and Secure Notes.

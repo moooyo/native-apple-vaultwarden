@@ -2,12 +2,9 @@ import AppKit
 import Foundation
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultGenerators
-import VaultProtocol
-import VaultSharedUI
-import VaultTransfer
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
+import VaultCore
 
 /// Specification for a single macOS review board snapshot.
 struct MacBoardSpec: Sendable {

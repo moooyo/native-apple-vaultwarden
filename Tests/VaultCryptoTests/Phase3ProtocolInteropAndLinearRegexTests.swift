@@ -2,7 +2,7 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultCrypto
+@testable import VaultPrimitives
 
 @Suite("Phase 3 Track 3C: CipherEnvelope, UTS #46 PSL, BlindIndex, and LinearRegex")
 struct Phase3ProtocolInteropAndLinearRegexTests {

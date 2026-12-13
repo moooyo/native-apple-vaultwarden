@@ -1,9 +1,7 @@
 import SwiftUI
 import VaultCore
-import VaultDesignSystem
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - Unlocked Workspace (4 Primary Tabs + Native Bottom Search + iPad Adaptable Sidebar §6, §8)
 

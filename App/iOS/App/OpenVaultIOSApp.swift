@@ -1,9 +1,7 @@
 import SwiftUI
 import VaultCore
-import VaultDesignSystem
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - App Entry Point
 

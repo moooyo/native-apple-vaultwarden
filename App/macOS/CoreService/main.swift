@@ -4,8 +4,7 @@ import Foundation
 import os
 import VaultCore
 import VaultCoreAPI
-import VaultCrypto
-import VaultProtocol
+import VaultPrimitives
 
 // MARK: - XPC Concurrency Transfer Wrappers
 

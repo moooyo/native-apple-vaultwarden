@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultCrypto
+@testable import VaultPrimitives
 
 private func hexString(_ box: borrowing SecretBox) -> String {
     box.withUnsafeBytes { bytes in

@@ -1,11 +1,8 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultStorage
-@testable import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
+@testable import VaultCore
 
 @Suite("Phase 0 Sync & Identity Fixes Regression Tests")
 struct Phase0SyncFixesTests {

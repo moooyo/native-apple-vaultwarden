@@ -1,12 +1,9 @@
 import Foundation
 import os
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultStorage
-@testable import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
+@testable import VaultCore
 
 @Suite("Phase 2 Track 2C: Incremental Sync, Dependency-Aware Outbox, Merge Guards & Push Coalescing")
 struct Phase2IncrementalSyncAndOutboxTests {

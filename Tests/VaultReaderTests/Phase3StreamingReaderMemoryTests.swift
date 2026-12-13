@@ -1,10 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("Phase 3 Strictly Streaming VaultReader 2,500-Item Snapshot Tests")
 struct Phase3StreamingReaderMemoryTests {

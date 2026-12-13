@@ -4,7 +4,7 @@ import LocalAuthentication
 #endif
 import SwiftUI
 import Testing
-@testable import VaultDesignSystem
+@testable import VaultUI
 
 @Suite("VaultDesignSystem")
 struct VaultDesignSystemTests {

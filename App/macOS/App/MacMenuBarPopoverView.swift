@@ -1,11 +1,8 @@
 import AppKit
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultGenerators
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - Menu Bar Extra Popover (380x560 — §7.12, §9.6 #7)
 

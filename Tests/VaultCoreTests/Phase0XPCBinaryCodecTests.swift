@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import VaultCoreAPI
-import VaultProtocol
+import VaultPrimitives
 
 @Suite("CoreRPCWireCodec Binary Plist Large Container & OVRP Header Tests")
 struct Phase0XPCBinaryCodecTests {

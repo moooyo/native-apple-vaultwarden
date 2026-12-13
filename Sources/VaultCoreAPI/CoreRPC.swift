@@ -1,6 +1,6 @@
 import Foundation
 import os
-import VaultProtocol
+import VaultPrimitives
 
 // MARK: - @CoreRPC & @RPCMethod Macro Declarations
 

@@ -1,17 +1,9 @@
 import CryptoKit
 import Foundation
 import os
-import SSHAgentCore
-import VaultAudit
 import VaultCore
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
-import VaultSync
-import VaultTransfer
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - In-Memory Keychain & Biometric Test Doubles
 

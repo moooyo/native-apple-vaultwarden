@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultCrypto
+@testable import VaultPrimitives
 
 @Suite("BlindIndex, SendCryptography, and PasswordProtectedExport")
 struct BlindIndexSendExportTests {

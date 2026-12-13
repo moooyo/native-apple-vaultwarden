@@ -1,7 +1,7 @@
 import Foundation
 import Testing
-import VaultProtocol
-@testable import VaultStorage
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Outbox Coalescing, Passkey Receipts, Send CAS & Utility Triggers")
 struct OutboxPasskeyAndUtilityTests {

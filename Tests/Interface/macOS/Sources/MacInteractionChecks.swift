@@ -1,12 +1,9 @@
 import AppKit
 import Foundation
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultGenerators
-import VaultProtocol
-import VaultSharedUI
-import VaultTransfer
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
+import VaultCore
 
 /// Outcome of a single behavioral or security regression check.
 struct InteractionCheckResult: Sendable {
@@ -321,47 +318,31 @@ final class MacInteractionChecks {
     // MARK: - Check 3: Localization Bundles
 
     private func verifyLocalizationBundles() throws -> String {
-        let designBundle = try locateResourceBundle(named: "OpenVault_VaultDesignSystem")
-        let sharedBundle = try locateResourceBundle(named: "OpenVault_VaultSharedUI")
+        let uiBundle = try locateResourceBundle(named: "OpenVault_VaultUI")
 
-        let designCases: [(key: String, expectedEN: String, expectedZH: String)] = [
+        let uiCases: [(key: String, expectedEN: String, expectedZH: String)] = [
             ("Copied", "Copied", "已拷贝"),
             ("Copy", "Copy", "拷贝"),
             ("Undo", "Undo", "撤销"),
-        ]
-        for testCase in designCases {
-            let enValue = localizedString(key: testCase.key, bundle: designBundle, localeID: "en")
-            let zhValue = localizedString(key: testCase.key, bundle: designBundle, localeID: "zh-Hans")
-            try require(
-                enValue == testCase.expectedEN,
-                "VaultDesignSystem en '\(testCase.key)' resolved to '\(enValue)', expected '\(testCase.expectedEN)'."
-            )
-            try require(
-                zhValue == testCase.expectedZH,
-                "VaultDesignSystem zh-Hans '\(testCase.key)' resolved to '\(zhValue)', expected '\(testCase.expectedZH)'."
-            )
-        }
-
-        let sharedCases: [(key: String, expectedEN: String, expectedZH: String)] = [
             ("Settings", "Settings", "设置"),
             ("Import & Export", "Import & Export", "导入与导出"),
             ("Sync Status", "Sync Status", "同步状态"),
             ("Sign In", "Sign In", "登录"),
         ]
-        for testCase in sharedCases {
-            let enValue = localizedString(key: testCase.key, bundle: sharedBundle, localeID: "en")
-            let zhValue = localizedString(key: testCase.key, bundle: sharedBundle, localeID: "zh-Hans")
+        for testCase in uiCases {
+            let enValue = localizedString(key: testCase.key, bundle: uiBundle, localeID: "en")
+            let zhValue = localizedString(key: testCase.key, bundle: uiBundle, localeID: "zh-Hans")
             try require(
                 enValue == testCase.expectedEN,
-                "VaultSharedUI en '\(testCase.key)' resolved to '\(enValue)', expected '\(testCase.expectedEN)'."
+                "VaultUI en '\(testCase.key)' resolved to '\(enValue)', expected '\(testCase.expectedEN)'."
             )
             try require(
                 zhValue == testCase.expectedZH,
-                "VaultSharedUI zh-Hans '\(testCase.key)' resolved to '\(zhValue)', expected '\(testCase.expectedZH)'."
+                "VaultUI zh-Hans '\(testCase.key)' resolved to '\(zhValue)', expected '\(testCase.expectedZH)'."
             )
         }
 
-        return "Verified en and zh-Hans localization resolution in VaultDesignSystem and VaultSharedUI bundles."
+        return "Verified en and zh-Hans localization resolution in OpenVault_VaultUI bundle."
     }
 
     private func locateResourceBundle(named bundleName: String) throws -> Bundle {

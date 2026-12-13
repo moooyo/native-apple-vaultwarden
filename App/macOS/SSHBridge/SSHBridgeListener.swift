@@ -3,7 +3,7 @@ import Dispatch
 import Foundation
 import os
 import VaultCoreAPI
-import VaultProtocol
+import VaultPrimitives
 
 /// Zero-privilege OpenSSH Unix-domain socket listener running inside the `OpenVaultSSHBridge`
 /// `SMAppService` LaunchAgent.

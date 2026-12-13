@@ -2,10 +2,8 @@ import CommonCrypto
 import CryptoKit
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultReader
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("Phase 3 Track 3C: Keyring Legacy/Re-Keying, Protocol Models, and VaultReader URI Parity")
 struct Phase3ProtocolAndKeyringInteropTests {

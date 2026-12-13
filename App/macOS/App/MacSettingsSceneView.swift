@@ -2,10 +2,8 @@ import AppKit
 import AuthenticationServices
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - Tabbed macOS Settings Window (⌘, — 6 Panes §7.11)
 

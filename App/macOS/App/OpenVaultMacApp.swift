@@ -1,11 +1,8 @@
 import AppKit
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultGenerators
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - App Delegate
 

@@ -2,8 +2,8 @@ import AppKit
 import Observation
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultProtocol
+import VaultUI
+import VaultPrimitives
 
 // MARK: - Non-Activating Glass NSPanel
 

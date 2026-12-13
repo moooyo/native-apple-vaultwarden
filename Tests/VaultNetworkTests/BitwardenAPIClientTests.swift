@@ -1,9 +1,8 @@
 import Foundation
 import os
 import Testing
-import VaultCrypto
-import VaultProtocol
-@testable import VaultNetwork
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("BitwardenAPIClient")
 struct BitwardenAPIClientTests {

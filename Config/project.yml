@@ -6,7 +6,7 @@ options:
   bundleIdPrefix: dev.moooyo.openvault
   developmentLanguage: en
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "26.0"
     macOS: "26.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
@@ -39,14 +39,9 @@ targetTemplates:
         excludes: [Info-AutoFill-iOS.plist, Info-AutoFill-macOS.plist]
       - path: ../App/Resources/PrivacyInfo.xcprivacy
     dependencies:
-      - {package: OpenVault, product: VaultReader}
-      - {package: OpenVault, product: VaultSecurityBridge}
-      - {package: OpenVault, product: VaultKeyring}
-      - {package: OpenVault, product: VaultFido2}
-      - {package: OpenVault, product: VaultGenerators}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultCrypto}
-      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultPrimitives}
 
 targets:
   OpenVaultCore:
@@ -62,18 +57,8 @@ targets:
     dependencies:
       - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultCrypto}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultKeyring}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultSecurityBridge}
-      - {package: OpenVault, product: VaultNetwork}
-      - {package: OpenVault, product: VaultSync}
-      - {package: OpenVault, product: VaultTransfer}
-      - {package: OpenVault, product: VaultAudit}
-      - {package: OpenVault, product: SSHAgentCore}
-      - {package: OpenVault, product: VaultFido2}
-      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultPrimitives}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).core
@@ -110,8 +95,7 @@ targets:
         excludes: [Info-SSHBridge.plist, dev.moooyo.openvault.ssh-bridge.plist.in]
     dependencies:
       - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultCrypto}
+      - {package: OpenVault, product: VaultPrimitives}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).ssh-bridge
@@ -133,12 +117,9 @@ targets:
         excludes: [Info-macOS.plist]
       - path: ../App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultSharedUI}
-      - {package: OpenVault, product: VaultViewModels}
-      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultGenerators}
+      - {package: OpenVault, product: VaultPrimitives}
       - target: OpenVaultCore
         embed: true
         codeSign: true
@@ -180,7 +161,7 @@ targets:
   OpenVaultAutoFill-iOS:
     templates: [AutoFillExtensionBase]
     platform: iOS
-    deploymentTarget: "27.0"
+    deploymentTarget: "26.0"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill
@@ -194,27 +175,17 @@ targets:
   OpenVault-iOS:
     type: application
     platform: iOS
-    deploymentTarget: "27.0"
+    deploymentTarget: "26.0"
     sources:
       - path: ../App/iOS/App
         excludes: [Info-iOS.plist]
       - path: ../App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultSharedUI}
-      - {package: OpenVault, product: VaultViewModels}
-      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultUI}
       - {package: OpenVault, product: VaultCore}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultGenerators}
-      - {package: OpenVault, product: VaultTransfer}
-      - {package: OpenVault, product: VaultAudit}
-      - {package: OpenVault, product: VaultSecurityBridge}
-      - {package: OpenVault, product: VaultStorage}
-      - {package: OpenVault, product: VaultKeyring}
-      - {package: OpenVault, product: VaultSync}
-      - {package: OpenVault, product: VaultNetwork}
-      - {package: OpenVault, product: VaultFido2}
-      - {package: OpenVault, product: VaultCrypto}
+      - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultPrimitives}
       - target: OpenVaultAutoFill-iOS
         embed: true
     settings:

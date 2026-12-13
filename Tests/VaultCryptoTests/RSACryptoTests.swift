@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultCrypto
+@testable import VaultPrimitives
 
 @Suite("RSACrypto")
 struct RSACryptoTests {

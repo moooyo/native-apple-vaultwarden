@@ -1,7 +1,6 @@
 import Foundation
 import Testing
-import VaultCrypto
-@testable import VaultProtocol
+@testable import VaultPrimitives
 
 // MARK: - Test Helpers
 

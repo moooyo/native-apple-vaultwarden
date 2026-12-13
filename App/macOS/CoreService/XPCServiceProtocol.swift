@@ -1,8 +1,7 @@
 import Foundation
-import SSHAgentCore
+import VaultCore
 import VaultCoreAPI
-import VaultProtocol
-import VaultSync
+import VaultPrimitives
 
 // MARK: - CoreService Domain Mappers for VaultCoreAPI Single-Source XPC DTOs
 

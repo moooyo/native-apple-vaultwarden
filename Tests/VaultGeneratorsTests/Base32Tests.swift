@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultGenerators
+@testable import VaultPrimitives
 
 @Suite("Base32")
 struct Base32Tests {

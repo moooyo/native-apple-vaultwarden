@@ -1,11 +1,7 @@
 import Foundation
-import VaultCrypto
-import VaultFido2
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultStorage
-import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
+import VaultCore
 
 /// Configurable fake `VaultSyncAPI` actor for deterministic `SyncEngine` tests.
 actor FakeVaultSyncAPI: VaultSyncAPI {

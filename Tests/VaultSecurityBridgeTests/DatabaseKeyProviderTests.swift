@@ -1,8 +1,8 @@
 import Foundation
 import Security
 import Testing
-import VaultCrypto
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("DatabaseKeyProvider Safety Guards")
 struct DatabaseKeyProviderTests {

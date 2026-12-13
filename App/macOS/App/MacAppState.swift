@@ -2,9 +2,8 @@ import AppKit
 import Observation
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultProtocol
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - Sidebar Navigation Model
 

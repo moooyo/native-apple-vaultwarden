@@ -1,6 +1,6 @@
 #if os(macOS)
 import Foundation
-import VaultProtocol
+import VaultPrimitives
 
 // MARK: - Single-Source NSXPCInterface Protocols
 

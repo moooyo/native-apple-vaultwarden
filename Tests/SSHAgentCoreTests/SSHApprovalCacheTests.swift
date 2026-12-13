@@ -1,8 +1,8 @@
 import Foundation
 import Testing
-@testable import SSHAgentCore
-import VaultCrypto
-import VaultKeyring
+@testable import VaultCore
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("SSHApprovalCache Isolation & Lock Lifecycle")
 struct SSHApprovalCacheTests {

@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 import Security
-import SSHAgentCore
-import VaultCrypto
+import VaultCore
+import VaultPrimitives
 
 /// Pure in-memory SSH private key generators (OpenSSH and PKCS#8 PEM formats)
 /// for deterministic, headless testing without relying on external tools.

@@ -1,10 +1,6 @@
 import Foundation
-import VaultCrypto
-import VaultFido2
-import VaultKeyring
-import VaultProtocol
-import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+import VaultAutoFillEngine
 
 /// Composes the least-privilege, zero-SQLCipher AutoFill runtime inside the credential provider
 /// extension process. Reads immutable `.ovsnap` paged binary snapshots encrypted under a

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultFido2
+@testable import VaultPrimitives
 
 @Suite("AuthenticatorData WebAuthn Level 3")
 struct AuthenticatorDataTests {

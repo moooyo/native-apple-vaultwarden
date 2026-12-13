@@ -1,7 +1,7 @@
 import Foundation
 import Testing
-import VaultProtocol
-@testable import VaultStorage
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Multi-Account Isolation, Sessions & Cipher/Folder Store")
 struct AccountAndCipherStoreTests {

@@ -1,10 +1,8 @@
 import AppKit
 import SwiftUI
 import VaultCoreAPI
-import VaultDesignSystem
-import VaultProtocol
-import VaultSharedUI
-import VaultViewModels
+import VaultUI
+import VaultPrimitives
 
 // MARK: - 3-Column Native macOS Workspace (§7.4)
 

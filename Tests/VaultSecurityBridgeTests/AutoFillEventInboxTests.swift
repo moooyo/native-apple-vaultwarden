@@ -2,10 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("AutoFillEventInbox & AutoFillControlPlane")
 struct AutoFillEventInboxTests {

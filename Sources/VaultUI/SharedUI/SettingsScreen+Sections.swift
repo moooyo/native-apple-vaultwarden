@@ -1,0 +1,565 @@
+import SwiftUI
+import VaultCoreAPI
+import VaultPrimitives
+
+extension SettingsScreen {
+    // MARK: - Account Section
+
+    var accountSection: some View {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        return Section {
+            if isAccessibility {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+                    AccountInitialsAvatar(email: account.email, size: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.email)
+                            .font(VaultTokens.Typography.headline)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(displayHost(account.serverURL))
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+            } else {
+                HStack(spacing: VaultTokens.Spacing.md) {
+                    AccountInitialsAvatar(email: account.email, size: 42)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(account.email)
+                            .font(VaultTokens.Typography.headline)
+                            .lineLimit(1)
+                        Text(displayHost(account.serverURL))
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+                .accessibilityElement(children: .combine)
+            }
+
+            let syncLayout = isAccessibility
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.sm))
+                : AnyLayout(HStackLayout())
+
+            syncLayout {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(VaultTokens.Colors.strong)
+                        .frame(width: 7, height: 7)
+                    if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
+                        Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Synced", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if !isAccessibility {
+                    Spacer()
+                }
+                Button {
+                    Task {
+                        _ = try? await syncModel.sync(accountID: account.id)
+                    }
+                } label: {
+                    if syncModel.isSyncing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Sync Now", bundle: .module)
+                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(syncModel.isSyncing)
+                .accessibilityLabel(Text("Sync Now", bundle: .module))
+            }
+
+            if account.isKdfBelowRecommendation {
+                HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VaultTokens.Colors.fair)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                        Text("KDF Below Recommendation", bundle: .module)
+                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        Text(
+                            "Your account uses fewer than 600,000 PBKDF2 iterations. Consider upgrading to at least 600,000 iterations or Argon2id in your web vault.",
+                            bundle: .module
+                        )
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, VaultTokens.Spacing.xxs)
+                .accessibilityElement(children: .combine)
+            }
+        } header: {
+            Text("Account", bundle: .module)
+        }
+    }
+
+    private func displayHost(_ rawURL: String) -> String {
+        if let host = URL(string: rawURL)?.host, !host.isEmpty {
+            return host
+        }
+        return rawURL
+    }
+
+    // MARK: - Custom Server Endpoints Section
+
+    @ViewBuilder
+    func customEndpointsSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+
+        Section {
+            TextField(
+                text: $settingsModel.customIdentityURL,
+                prompt: Text("Identity URL (Optional)", bundle: .module)
+            ) {
+                Text("Identity URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+
+            TextField(
+                text: $settingsModel.customAPIURL,
+                prompt: Text("API URL (Optional)", bundle: .module)
+            ) {
+                Text("API URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+        } header: {
+            Text("Custom Server Endpoints", bundle: .module)
+        } footer: {
+            Text(
+                "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
+                bundle: .module
+            )
+        }
+    }
+
+    // MARK: - Security Section
+
+    @ViewBuilder
+    func securitySection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+
+        let policyChoices: [AutoLockPolicy] = {
+            if AutoLockPolicy.standardPresets.contains(settingsModel.autoLockPolicy) {
+                return AutoLockPolicy.standardPresets
+            }
+            return [settingsModel.autoLockPolicy] + AutoLockPolicy.standardPresets
+        }()
+
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { settingsModel.biometricEnabled },
+                    set: { enabled in
+                        Task {
+                            if (try? await settingsModel.setBiometricEnabled(
+                                enabled,
+                                accountID: account.id
+                            )) != nil {
+                                await sessionModel.refreshAccounts()
+                            }
+                        }
+                    }
+                )
+            ) {
+                #if os(macOS)
+                Text("Unlock with Touch ID", bundle: .module)
+                #else
+                Text("Unlock with Face ID", bundle: .module)
+                #endif
+            }
+            .disabled(settingsModel.isUpdatingBiometrics)
+
+            Picker(selection: $settingsModel.autoLockPolicy) {
+                ForEach(policyChoices, id: \.self) { policy in
+                    policy.labelText.tag(policy)
+                }
+            } label: {
+                Text("Auto-Lock", bundle: .module)
+            }
+
+            Picker(selection: $settingsModel.timeoutAction) {
+                ForEach(TimeoutAction.allCases, id: \.self) { action in
+                    action.labelText.tag(action)
+                }
+            } label: {
+                Text("Timeout Action", bundle: .module)
+            }
+
+            Picker(selection: $settingsModel.clipboardLifetime) {
+                ForEach(ClipboardLifetime.allCases, id: \.self) { lifetime in
+                    lifetime.labelText.tag(lifetime)
+                }
+            } label: {
+                Text("Clear Clipboard", bundle: .module)
+            }
+
+            Toggle(isOn: $settingsModel.copyCodeAfterFill) {
+                Text("Copy Verification Code After AutoFill", bundle: .module)
+            }
+        } header: {
+            Text("Security", bundle: .module)
+        }
+    }
+
+    // MARK: - AutoFill & Build Profile Section
+
+    var autoFillSection: some View {
+        @Bindable var bindableSettings = settingsModel
+
+        return Section {
+            LabeledContent {
+                if platformBridge.supportsSystemAutoFill {
+                    StatusPillBadge(
+                        text: Text("Enabled", bundle: .module),
+                        systemImage: "checkmark.circle.fill",
+                        tint: VaultTokens.Colors.strong
+                    )
+                } else {
+                    StatusPillBadge(
+                        text: Text("Unavailable", bundle: .module),
+                        systemImage: "info.circle",
+                        tint: .secondary
+                    )
+                }
+            } label: {
+                Text("System AutoFill & Passkeys", bundle: .module)
+            }
+
+            if platformBridge.supportsSystemAutoFill {
+                Toggle(
+                    isOn: Binding(
+                        get: { settingsModel.autoFillIndependentBiometric },
+                        set: { enabled in
+                            Task {
+                                _ = try? await settingsModel.setAutoFillIndependentBiometric(
+                                    enabled,
+                                    accountID: account.id
+                                )
+                            }
+                        }
+                    )
+                ) {
+                    Text("Independent Biometric AutoFill", bundle: .module)
+                }
+                .disabled(
+                    settingsModel.isUpdatingAutoFillAccessMode
+                        || (!settingsModel.biometricEnabled && !settingsModel.autoFillIndependentBiometric)
+                )
+
+                Toggle(isOn: $bindableSettings.autoFillConditionalPasskeyUpgrade) {
+                    Text("Automatic Passkey Upgrade", bundle: .module)
+                }
+            }
+
+            #if os(iOS)
+            Button {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(url)
+                }
+            } label: {
+                LabeledContent {
+                    Text("System Settings", bundle: .module)
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Text("Passwords & Passkeys AutoFill", bundle: .module)
+                }
+            }
+            #endif
+        } header: {
+            Text("AutoFill", bundle: .module)
+        } footer: {
+            if platformBridge.supportsSystemAutoFill {
+                Text(
+                    "Independent Biometric AutoFill lets Safari and apps unlock credentials with biometrics even when OpenVault is locked. Automatic Passkey Upgrade lets supported websites silently add a passkey right after you fill a password.",
+                    bundle: .module
+                )
+            }
+        }
+    }
+
+    // MARK: - SSH Agent Section (macOS only via platformBridge.supportsSSHAgent)
+
+    @ViewBuilder
+    func sshAgentSection(settingsModel: SettingsViewModel) -> some View {
+        let status = settingsModel.sshAgentStatus
+
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { status?.isEnabled ?? false },
+                    set: { enabled in
+                        Task {
+                            _ = try? await settingsModel.setSSHAgentEnabled(enabled)
+                        }
+                    }
+                )
+            ) {
+                Text("Enable SSH Agent", bundle: .module)
+            }
+            .disabled(settingsModel.isUpdatingSSHAgent)
+
+            if let status {
+                Toggle(
+                    isOn: Binding(
+                        get: { status.useBitwardenCompatPath },
+                        set: { compat in
+                            Task {
+                                _ = try? await settingsModel.setSSHAgentEnabled(
+                                    status.isEnabled,
+                                    useBitwardenCompatPath: compat
+                                )
+                            }
+                        }
+                    )
+                ) {
+                    Text("Use Bitwarden Compatible Socket Path", bundle: .module)
+                }
+                .disabled(settingsModel.isUpdatingSSHAgent)
+
+                LabeledContent {
+                    StatusPillBadge(
+                        text: status.isRunning
+                            ? Text("Running", bundle: .module)
+                            : Text("Stopped", bundle: .module),
+                        tint: status.isRunning ? VaultTokens.Colors.strong : .secondary
+                    )
+                } label: {
+                    Text("Status", bundle: .module)
+                }
+
+                LabeledContent {
+                    Text("\(status.indexedKeyCount)")
+                        .monospacedDigit()
+                } label: {
+                    Text("Available SSH Keys", bundle: .module)
+                }
+
+                if !status.socketPath.isEmpty {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Socket Path", bundle: .module)
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                            Text(status.socketPath)
+                                .font(VaultTokens.Typography.caption)
+                                .monospaced()
+                                .lineLimit(2)
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+                        Spacer()
+                        InlineCopyBadge(isPresented: $copiedSocketPath)
+                        Button {
+                            platformBridge.copyPlaintext(status.socketPath)
+                            copiedSocketPath = true
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Copy socket path", bundle: .module))
+                    }
+                }
+            }
+        } header: {
+            Text("SSH Agent", bundle: .module)
+        }
+    }
+
+    // MARK: - Appearance & Language Section (Appearance follows System per §1.1 #12)
+
+    @ViewBuilder
+    func appearanceAndLanguageSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
+
+        Section {
+            Toggle(isOn: $settingsModel.showWebsiteIcons) {
+                Text("Show Website Icons", bundle: .module)
+            }
+
+            Toggle(isOn: $settingsModel.showUsernamesInList) {
+                Text("Show Usernames in List", bundle: .module)
+            }
+
+            #if os(macOS)
+            Toggle(isOn: $settingsModel.showInMenuBar) {
+                Text("Show OpenVault in Menu Bar", bundle: .module)
+            }
+            #endif
+
+            Picker(selection: $settingsModel.language) {
+                ForEach(AppLanguage.allCases, id: \.self) { lang in
+                    lang.labelText.tag(lang)
+                }
+            } label: {
+                Text("Language", bundle: .module)
+            }
+        } header: {
+            Text("Display", bundle: .module)
+        }
+    }
+
+    // MARK: - Vault Tools Section
+
+    var toolsSection: some View {
+        Section {
+            NavigationLink {
+                SettingsFoldersScreen(
+                    folders: folders,
+                    onCreateFolder: onCreateFolder,
+                    onRenameFolder: onRenameFolder,
+                    onDeleteFolder: onDeleteFolder
+                )
+            } label: {
+                LabeledContent {
+                    Text("\(folders.count)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } label: {
+                    Label {
+                        Text("Folders", bundle: .module)
+                    } icon: {
+                        Image(systemName: "folder")
+                    }
+                }
+            }
+
+            NavigationLink {
+                TransferScreen(
+                    viewModel: transferModel,
+                    accountID: account.id,
+                    folders: folders,
+                    accountEmail: account.email,
+                    itemCount: itemCount
+                )
+            } label: {
+                Label {
+                    Text("Import & Export", bundle: .module)
+                } icon: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+            }
+
+            NavigationLink {
+                SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+            } label: {
+                HStack {
+                    Label {
+                        Text("Sync Status", bundle: .module)
+                    } icon: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                    }
+                    Spacer()
+                    if syncModel.hasOutboxIssues {
+                        StatusPillBadge(
+                            text: Text("\(syncModel.conflictedOutbox.count)"),
+                            tint: VaultTokens.Colors.weak
+                        )
+                        .accessibilityLabel(
+                            Text("Conflicts & Sync Issues (\(syncModel.conflictedOutbox.count))", bundle: .module)
+                        )
+                    } else if !syncModel.pendingOutbox.isEmpty {
+                        StatusPillBadge(
+                            text: Text("\(syncModel.pendingOutbox.count)"),
+                            tint: .secondary
+                        )
+                        .accessibilityLabel(
+                            Text("Pending Changes (\(syncModel.pendingOutbox.count))", bundle: .module)
+                        )
+                    }
+                }
+            }
+
+            NavigationLink {
+                AuditScreen(viewModel: auditModel, accountID: account.id)
+            } label: {
+                Label {
+                    Text("Password Health", bundle: .module)
+                } icon: {
+                    Image(systemName: "shield.lefthalf.filled")
+                }
+            }
+        } header: {
+            Text("Vault", bundle: .module)
+        }
+    }
+
+    // MARK: - Session Section
+
+    var sessionSection: some View {
+        Section {
+            Button {
+                Task {
+                    await sessionModel.lock()
+                }
+            } label: {
+                Label {
+                    Text("Lock Vault Now", bundle: .module)
+                } icon: {
+                    Image(systemName: "lock.fill")
+                }
+            }
+
+            Button(role: .destructive) {
+                showSignOutConfirmation = true
+            } label: {
+                Label {
+                    Text("Sign Out", bundle: .module)
+                } icon: {
+                    Image(systemName: "rectangle.portrait.and.arrow.forward")
+                }
+            }
+        } header: {
+            Text("Session", bundle: .module)
+        }
+    }
+
+    var aboutSection: some View {
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return Section {
+            HStack(spacing: VaultTokens.Spacing.md) {
+                OpenVaultAppIconTile(size: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OpenVault")
+                        .font(VaultTokens.Typography.headline)
+                    Text("Version \(appVersion) (\(buildNumber))", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.vertical, VaultTokens.Spacing.xxs)
+            .accessibilityElement(children: .combine)
+        } header: {
+            Text("About", bundle: .module)
+        }
+    }
+}

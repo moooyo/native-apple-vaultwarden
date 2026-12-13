@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 import VaultCoreAPI
-import VaultProtocol
-import VaultSharedUI
+import VaultPrimitives
+import VaultUI
 
 /// macOS L4 implementation of `PlatformBridge`, injecting privacy-hardened pasteboard,
 /// Option A Core-owned biometric delegation, AppKit file panels, and build-profile flags

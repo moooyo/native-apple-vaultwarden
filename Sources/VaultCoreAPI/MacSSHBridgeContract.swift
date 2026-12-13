@@ -1,5 +1,5 @@
 import Foundation
-import VaultProtocol
+import VaultPrimitives
 
 /// Structured OpenSSH `SSH_AGENTC_SIGN_REQUEST` relayed directly from the zero-privilege
 /// `OpenVaultSSHBridge` LaunchAgent to `OpenVaultCore.app` over the isolated `core-ssh`

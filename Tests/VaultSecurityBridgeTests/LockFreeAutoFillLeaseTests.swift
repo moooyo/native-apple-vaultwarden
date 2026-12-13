@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import VaultSecurityBridge
+@testable import VaultAutoFillEngine
 
 @Suite("LockFreeAutoFillLease")
 struct LockFreeAutoFillLeaseTests {

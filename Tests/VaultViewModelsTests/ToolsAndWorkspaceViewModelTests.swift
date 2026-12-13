@@ -1,9 +1,8 @@
 import Foundation
 import Testing
 import VaultCoreAPI
-import VaultGenerators
-import VaultProtocol
-import VaultViewModels
+import VaultPrimitives
+import VaultUI
 
 @Suite("CodesViewModel Tests")
 @MainActor

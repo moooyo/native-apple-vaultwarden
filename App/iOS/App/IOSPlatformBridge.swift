@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import VaultCore
-import VaultSharedUI
+import VaultUI
 
 /// Thin iOS/iPadOS implementation of `PlatformBridge`, providing local-only expiring clipboard
 /// operations, build-profile capability flags, and a UIKit `UIDocumentPickerViewController`

@@ -2,10 +2,8 @@ import Foundation
 import Testing
 import VaultCore
 import VaultCoreAPI
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-import VaultStorage
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("Phase 2 Track 2B: Encrypted FTS5 Security Oracle, Relevance & Benchmark")
 struct Phase2FTS5SearchAndRelevanceTests {

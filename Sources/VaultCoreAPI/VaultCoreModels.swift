@@ -1,5 +1,5 @@
 import Foundation
-import VaultProtocol
+import VaultPrimitives
 
 /// UI-safe account metadata and runtime lock/biometric status.
 public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable {

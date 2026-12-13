@@ -1,7 +1,6 @@
 import Foundation
-import VaultCrypto
-import VaultProtocol
-import VaultStorage
+import VaultPrimitives
+import VaultCore
 
 enum TestDBFactory {
     static func makePassphrase(_ seed: UInt8 = 0x42) -> Data {

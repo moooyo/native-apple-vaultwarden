@@ -1,14 +1,8 @@
 import Foundation
 import Testing
 import VaultCore
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
-import VaultSync
-import VaultTransfer
+import VaultPrimitives
+import VaultAutoFillEngine
 
 private enum LiveIntegrationEnv {
     static var serverURL: URL? {

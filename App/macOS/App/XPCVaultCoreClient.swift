@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import os
 import VaultCoreAPI
-import VaultProtocol
+import VaultPrimitives
 
 /// Host-app executor for `ASCredentialIdentityStore.shared`, running inside `OpenVault.app`
 /// (the containing app bundle that embeds `OpenVaultAutoFill.appex`).

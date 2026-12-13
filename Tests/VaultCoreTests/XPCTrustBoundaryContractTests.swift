@@ -4,16 +4,11 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import os
-import SSHAgentCore
-import Testing
 import VaultCore
+import Testing
 import VaultCoreAPI
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - In-Process Anonymous NSXPCListener @CoreRPC Test Harnesses (CoreUI & CoreSSH)
 

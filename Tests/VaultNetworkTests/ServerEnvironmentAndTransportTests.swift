@@ -2,7 +2,7 @@ import Foundation
 import os
 import Security
 import Testing
-@testable import VaultNetwork
+@testable import VaultCore
 
 @Suite("ServerEnvironment and HTTPTransport")
 struct ServerEnvironmentAndTransportTests {

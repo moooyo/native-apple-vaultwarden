@@ -1,8 +1,8 @@
 import Foundation
 import os
 import Testing
-import VaultProtocol
-@testable import VaultNetwork
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("AuthMiddleware")
 struct AuthMiddlewareTests {

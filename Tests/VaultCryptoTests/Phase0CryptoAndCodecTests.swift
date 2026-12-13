@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import VaultCrypto
+import VaultPrimitives
 
 @Suite("Phase 0 Crypto Parallelism, Key Erasure Equality, and BlindIndexKey Throwing Tests")
 struct Phase0CryptoAndCodecTests {

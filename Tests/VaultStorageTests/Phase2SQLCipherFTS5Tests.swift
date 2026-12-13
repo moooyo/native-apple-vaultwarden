@@ -2,8 +2,8 @@ import Dispatch
 import Foundation
 import SQLCipher
 import Testing
-import VaultProtocol
-@testable import VaultStorage
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("Phase 2 Track 2B: Production SQLCipher, WAL Read Pool, Statement Cache & FTS5")
 struct Phase2SQLCipherFTS5Tests {

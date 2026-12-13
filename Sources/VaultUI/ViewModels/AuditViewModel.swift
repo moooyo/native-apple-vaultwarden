@@ -1,0 +1,97 @@
+import Foundation
+import Observation
+import VaultCoreAPI
+import VaultPrimitives
+
+// MARK: - Audit
+
+/// Offline vault security health & legacy cipher-key upgrade ViewModel.
+@MainActor
+@Observable
+public final class AuditViewModel {
+    public private(set) var report: VaultHealthReport?
+    public private(set) var auditedAccountID: String?
+    public private(set) var lastUpgradeSummary: CipherKeyUpgradeSummary?
+    public private(set) var isAnalyzing: Bool = false
+    public private(set) var isUpgradingKeys: Bool = false
+    public var errorMessage: String?
+
+    private let core: any VaultCoreServicing
+    private var generation: UInt64 = 0
+
+    public init(core: any VaultCoreServicing) {
+        self.core = core
+    }
+
+    /// Runs offline vault health diagnostics for `accountID`.
+    @discardableResult
+    public func runAudit(accountID: String) async -> VaultHealthReport? {
+        let opGeneration = generation
+        isAnalyzing = true
+        errorMessage = nil
+        defer {
+            if generation == opGeneration {
+                isAnalyzing = false
+            }
+        }
+
+        do {
+            let generated = try await core.healthReport(accountID: accountID)
+            guard generation == opGeneration else {
+                return nil
+            }
+            report = generated
+            auditedAccountID = accountID
+            return generated
+        } catch {
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
+    /// Upgrades legacy user-keyed ciphers to per-item keys and refreshes the health report.
+    @discardableResult
+    public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
+        let opGeneration = generation
+        isUpgradingKeys = true
+        errorMessage = nil
+        defer {
+            if generation == opGeneration {
+                isUpgradingKeys = false
+            }
+        }
+
+        do {
+            let summary = try await core.upgradeLegacyCipherKeys(accountID: accountID)
+            guard generation == opGeneration else {
+                return summary
+            }
+            lastUpgradeSummary = summary
+            if report != nil {
+                let refreshed = try? await core.healthReport(accountID: accountID)
+                if generation == opGeneration {
+                    report = refreshed
+                    auditedAccountID = refreshed == nil ? nil : accountID
+                }
+            }
+            return summary
+        } catch {
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    public func clear() {
+        generation &+= 1
+        report = nil
+        auditedAccountID = nil
+        lastUpgradeSummary = nil
+        isAnalyzing = false
+        isUpgradingKeys = false
+        errorMessage = nil
+    }
+}

@@ -2,11 +2,9 @@ import CryptoKit
 import Darwin
 import Foundation
 import Testing
-@testable import SSHAgentCore
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-import VaultStorage
+@testable import VaultCore
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("SSHAgentServer End-to-End Unix Socket Integration")
 struct SSHAgentServerIntegrationTests {

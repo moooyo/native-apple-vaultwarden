@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
-import VaultCrypto
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 /// Thread-safe in-memory `KeychainItemStore` fake with fault injection for unit tests.
 final class InMemoryKeychainItemStore: KeychainItemStore, @unchecked Sendable {

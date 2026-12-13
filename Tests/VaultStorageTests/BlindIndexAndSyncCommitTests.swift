@@ -1,9 +1,8 @@
 import Foundation
 import SQLCipher
 import Testing
-import VaultCrypto
-import VaultProtocol
-@testable import VaultStorage
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("BlindIndexStore O(1) Lookup & Atomic SyncCommitStore")
 struct BlindIndexAndSyncCommitTests {

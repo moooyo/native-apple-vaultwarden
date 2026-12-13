@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import SSHAgentCore
-import VaultCrypto
+@testable import VaultCore
+import VaultPrimitives
 
 @Suite("SSHSigningKey Parsing, Signing & Verification")
 struct SSHSigningKeyTests {

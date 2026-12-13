@@ -1,6 +1,6 @@
 import SwiftUI
 import UIKit
-import VaultDesignSystem
+import VaultUI
 
 /// Shared visual content rendered by both the fallback in-tree `IOSPrivacyShield`
 /// and the top-level `UIWindow` privacy overlay.

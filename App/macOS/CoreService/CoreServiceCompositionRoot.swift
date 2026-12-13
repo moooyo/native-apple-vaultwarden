@@ -3,15 +3,10 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import os
-import SSHAgentCore
 import VaultCore
 import VaultCoreAPI
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
-import VaultSync
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - Process Lifecycle Exit Helpers
 

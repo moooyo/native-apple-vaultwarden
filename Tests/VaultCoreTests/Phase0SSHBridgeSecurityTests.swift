@@ -3,16 +3,11 @@ import Darwin
 import Foundation
 import os
 import Security
-import SSHAgentCore
-import Testing
 import VaultCore
+import Testing
 import VaultCoreAPI
-import VaultCrypto
-import VaultKeyring
-import VaultNetwork
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
+import VaultPrimitives
+import VaultAutoFillEngine
 
 // MARK: - Test Approval Prompters
 

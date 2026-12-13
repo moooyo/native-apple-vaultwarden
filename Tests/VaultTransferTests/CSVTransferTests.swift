@@ -1,7 +1,7 @@
 import Foundation
 import Testing
-import VaultProtocol
-@testable import VaultTransfer
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("CSV Transfer and RFC-4180 Edge Cases")
 struct CSVTransferTests {

@@ -1,6 +1,6 @@
 import SwiftUI
-import VaultDesignSystem
-import VaultReader
+import VaultUI
+import VaultAutoFillEngine
 
 /// Compact, privacy-preserving AutoFill credential picker aligned with the 2026-12-09 handoff (§5.12):
 /// - Displays only domain/username/passkey metadata — never plaintext secrets.

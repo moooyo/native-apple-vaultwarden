@@ -2,7 +2,7 @@ import Foundation
 import ImageIO
 import os
 import Testing
-@testable import VaultNetwork
+@testable import VaultCore
 
 @Suite("SignalRClient and WebsiteIconFetcher")
 struct SignalRAndIconFetcherTests {

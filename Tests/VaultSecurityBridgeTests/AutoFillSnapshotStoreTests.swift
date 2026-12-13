@@ -1,9 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("AutoFillSnapshotStore (.ovsnap Zero-SQLCipher Paged Binary Snapshots)")
 struct AutoFillSnapshotStoreTests {

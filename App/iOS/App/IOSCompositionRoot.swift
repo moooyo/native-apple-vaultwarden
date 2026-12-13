@@ -4,13 +4,9 @@ import os
 import SwiftUI
 import UIKit
 import VaultCore
-import VaultCrypto
-import VaultKeyring
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
-import VaultSync
-import VaultViewModels
+import VaultPrimitives
+import VaultAutoFillEngine
+import VaultUI
 
 /// Signed-only composition root for the iOS/iPadOS application shell.
 ///

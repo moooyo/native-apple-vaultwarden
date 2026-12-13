@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import SSHAgentCore
+@testable import VaultCore
 
 @Suite("SSHAgentProtocol, Session Binding & SSHKnownHosts")
 struct SSHAgentProtocolAndKnownHostsTests {

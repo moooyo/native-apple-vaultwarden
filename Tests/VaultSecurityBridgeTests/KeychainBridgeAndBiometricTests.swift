@@ -4,8 +4,8 @@ import Foundation
 import LocalAuthentication
 #endif
 import Testing
-import VaultCrypto
-@testable import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("KeychainBridge & Biometric Wrapping")
 struct KeychainBridgeAndBiometricTests {

@@ -1,7 +1,7 @@
 #if os(iOS)
 import SwiftUI
-import VaultDesignSystem
-import VaultReader
+import VaultUI
+import VaultAutoFillEngine
 
 /// Confirmation sheet presented for iOS `SupportsSavePasswordCredentials` (`ASSavePasswordRequest`).
 /// Allows saving a brand-new login or updating an existing matching login's password.

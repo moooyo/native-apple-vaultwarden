@@ -1,18 +1,10 @@
 import Distributed
 import Foundation
 import Testing
-import VaultAudit
 import VaultCore
 import VaultCoreAPI
-import VaultCrypto
-import VaultFido2
-import VaultGenerators
-import VaultKeyring
-import VaultProtocol
-import VaultSecurityBridge
-import VaultStorage
-import VaultSync
-import VaultTransfer
+import VaultPrimitives
+import VaultAutoFillEngine
 
 @Suite("VaultCore Integration Tests")
 struct VaultCoreTests {

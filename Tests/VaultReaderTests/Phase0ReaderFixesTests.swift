@@ -1,10 +1,7 @@
 import Foundation
 import Testing
-import VaultCrypto
-import VaultFido2
-import VaultProtocol
-@testable import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+@testable import VaultAutoFillEngine
 
 @Suite("Phase 0 VaultReader & Snapshot Streaming Fixes Regression Tests")
 struct Phase0ReaderFixesTests {

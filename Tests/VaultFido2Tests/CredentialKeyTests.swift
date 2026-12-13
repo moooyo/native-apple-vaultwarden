@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 import Testing
-@testable import VaultFido2
+@testable import VaultPrimitives
 
 @Suite("CredentialKey Generation, PKCS#8, and Signatures")
 struct CredentialKeyTests {

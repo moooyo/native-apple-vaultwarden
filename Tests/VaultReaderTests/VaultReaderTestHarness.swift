@@ -1,11 +1,7 @@
 import CryptoKit
 import Foundation
-import VaultCrypto
-import VaultFido2
-import VaultKeyring
-import VaultProtocol
-import VaultReader
-import VaultSecurityBridge
+import VaultPrimitives
+import VaultAutoFillEngine
 
 /// Thread-safe in-memory `KeychainItemStore` for isolated `VaultReader` integration tests.
 final class TestKeychainItemStore: KeychainItemStore, @unchecked Sendable {

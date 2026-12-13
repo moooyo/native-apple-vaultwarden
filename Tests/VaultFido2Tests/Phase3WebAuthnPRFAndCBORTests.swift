@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import VaultFido2
+@testable import VaultPrimitives
 
 @Suite("Phase 3 Track 3C: Real WebAuthn PRF and Extended CBOR Decoding")
 struct Phase3WebAuthnPRFAndCBORTests {

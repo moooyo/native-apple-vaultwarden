@@ -1,8 +1,8 @@
 import Compression
 import Foundation
 import Testing
-import VaultProtocol
-@testable import VaultTransfer
+import VaultPrimitives
+@testable import VaultCore
 
 @Suite("1Password 1PUX ZIP Transfer")
 struct OnePasswordTransferTests {

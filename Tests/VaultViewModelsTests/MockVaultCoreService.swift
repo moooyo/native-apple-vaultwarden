@@ -1,7 +1,6 @@
 import Foundation
 import VaultCoreAPI
-import VaultGenerators
-import VaultProtocol
+import VaultPrimitives
 
 /// Deterministic PRNG for repeatable `GeneratorViewModel` tests.
 final class SeededRandomSource: RandomSource, @unchecked Sendable {

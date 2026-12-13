@@ -1,8 +1,8 @@
 import Foundation
 import Testing
 import VaultCoreAPI
-import VaultProtocol
-import VaultViewModels
+import VaultPrimitives
+import VaultUI
 
 @Suite("Phase 2 Track 2B: VaultListViewModel BM25 Relevance & Search Filters")
 @MainActor

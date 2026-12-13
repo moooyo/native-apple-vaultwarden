@@ -1,8 +1,7 @@
 import Foundation
 import VaultCoreAPI
-import VaultGenerators
-import VaultProtocol
-import VaultTransfer
+import VaultPrimitives
+import VaultCore
 
 /// Deterministic, offline `VaultCoreServicing` fixture shared by the iOS/iPadOS XCUITest
 /// host (`OpenVault-iOS-Fixture`) and the macOS offscreen review harness (`OpenVault-MacReview`).
@@ -468,7 +467,8 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         )
     }
 
-    public func lock(accountID: String) async {
+    @discardableResult
+    public func lock(accountID: String) async -> LockResult {
         if let idx = accountList.firstIndex(where: { $0.id == accountID }) {
             let a = accountList[idx]
             accountList[idx] = AccountInfo(

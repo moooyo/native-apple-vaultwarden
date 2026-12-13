@@ -9,7 +9,7 @@ options:
   bundleIdPrefix: dev.moooyo.openvault.interface
   developmentLanguage: en
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "26.0"
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
@@ -32,7 +32,7 @@ targets:
   OpenVault-iOS-Fixture:
     type: application
     platform: iOS
-    deploymentTarget: "27.0"
+    deploymentTarget: "26.0"
     sources:
       - path: Host
         excludes: [Info.plist]
@@ -41,14 +41,11 @@ targets:
       - path: ../../../App/iOS/App/Localizable.xcstrings
       - path: ../../../App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultSharedUI}
-      - {package: OpenVault, product: VaultViewModels}
-      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultGenerators}
-      - {package: OpenVault, product: VaultTransfer}
-      - {package: OpenVault, product: VaultReader}
+      - {package: OpenVault, product: VaultAutoFillEngine}
+      - {package: OpenVault, product: VaultPrimitives}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.fixture
@@ -62,7 +59,7 @@ targets:
   OpenVaultUITests:
     type: bundle.ui-testing
     platform: iOS
-    deploymentTarget: "27.0"
+    deploymentTarget: "26.0"
     sources:
       - path: UITests
     dependencies:

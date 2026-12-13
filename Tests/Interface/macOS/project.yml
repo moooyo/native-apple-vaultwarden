@@ -41,13 +41,10 @@ targets:
       - path: ../../../App/macOS/App/Localizable.xcstrings
       - path: ../../../App/Resources
     dependencies:
-      - {package: OpenVault, product: VaultSharedUI}
-      - {package: OpenVault, product: VaultViewModels}
-      - {package: OpenVault, product: VaultDesignSystem}
+      - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultProtocol}
-      - {package: OpenVault, product: VaultGenerators}
-      - {package: OpenVault, product: VaultTransfer}
+      - {package: OpenVault, product: VaultPrimitives}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.moooyo.openvault.macreview
