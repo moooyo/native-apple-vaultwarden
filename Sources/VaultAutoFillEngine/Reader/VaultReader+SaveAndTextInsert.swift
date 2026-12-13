@@ -110,9 +110,37 @@ extension VaultReader {
         }
 
         let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
+        let normalizedTarget = BlindIndex.normalizeDomain(trimmedService)
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTitle = trimmedTitle.isEmpty ? normalizedHost : trimmedTitle
         let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // When updating an existing cipher, verify it is an active editable login without
+        // master-password reprompt AND that at least one of its URIs belongs to `serviceIdentifier`.
+        if let targetCipherID {
+            let (row, detail) = try await loadActiveLoginDetail(
+                cipherID: targetCipherID,
+                accountID: session.accountID
+            )
+            guard row.edit, row.reprompt == 0 else {
+                throw row.reprompt != 0 ? VaultReaderError.repromptRequired : VaultReaderError.invalidCredentialMaterial
+            }
+            let uris = detail.login?.uris ?? []
+            let matchesDomain = uris.contains { uri in
+                guard uri.match != .never,
+                      let candidate = BlindIndex.normalizeDomain(uri.uri) else {
+                    return false
+                }
+                if let normalizedTarget {
+                    return candidate.host == normalizedTarget.host
+                        || candidate.registrableDomain == normalizedTarget.registrableDomain
+                }
+                return candidate.host == normalizedHost
+            }
+            guard matchesDomain else {
+                throw VaultReaderError.invalidCredentialMaterial
+            }
+        }
 
         let entry = StagedPasswordSave(
             accountID: session.accountID,

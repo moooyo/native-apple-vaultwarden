@@ -117,15 +117,17 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
     // MARK: - SPKI SHA-256 Pinning, Private Root CA & mTLS Helpers
 
     /// Evaluates server TLS trust against optional explicit SPKI SHA-256 pins and/or custom
+    /// Evaluates a `SecTrust` against optional SPKI SHA-256 certificate pins and optional
     /// DER-encoded Root CA certificates.
     ///
-    /// - When `pinnedSPKISHA256` is non-empty, the presented certificate chain is checked first:
-    ///   an explicit SPKI pin match accepts the connection even if the leaf certificate is
-    ///   self-signed (supporting homelab Vaultwarden deployments), while a non-matching chain is
-    ///   always rejected.
-    /// - When `customRootCADER` is non-empty without explicit pins, the parsed certificates are
-    ///   installed as additional trust anchors (`SecTrustSetAnchorCertificatesOnly(trust, false)`)
-    ///   before running `SecTrustEvaluateWithError`.
+    /// - Always runs `SecTrustEvaluateWithError` first (with `customRootCADER` installed as
+    ///   additional trust anchors when provided). When `pinnedSPKISHA256` is non-empty, at least
+    ///   one certificate in the resulting **verified** chain must match a configured pin.
+    /// - If standard/custom-CA evaluation fails while `pinnedSPKISHA256` is non-empty, a
+    ///   self-signed leaf certificate (homelab Vaultwarden) is accepted ONLY if the **leaf**
+    ///   certificate's own SPKI digest matches a pin AND re-evaluating `SecTrustEvaluateWithError`
+    ///   with `[leaf]` as the sole anchor succeeds (enforcing signature, validity, and hostname).
+    ///   Unverified non-leaf certificates in peer-supplied chains are never trusted.
     public static func evaluateServerTrust(
         _ trust: SecTrust,
         pinnedSPKISHA256: Set<Data>,
@@ -135,32 +137,44 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
             let anchors = customRootCADER.compactMap { der in
                 SecCertificateCreateWithData(nil, der as CFData)
             }
-            if anchors.isEmpty && pinnedSPKISHA256.isEmpty {
+            guard !anchors.isEmpty else {
                 return false
             }
-            if !anchors.isEmpty {
-                let setStatus = SecTrustSetAnchorCertificates(trust, anchors as CFArray)
-                let onlyStatus = SecTrustSetAnchorCertificatesOnly(trust, false)
-                if (setStatus != errSecSuccess || onlyStatus != errSecSuccess) && pinnedSPKISHA256.isEmpty {
-                    return false
-                }
-            }
-        }
-
-        if !pinnedSPKISHA256.isEmpty {
-            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
+            guard SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(trust, false) == errSecSuccess else {
                 return false
             }
-            for certificate in chain {
-                if let digest = spkiSHA256(for: certificate), pinnedSPKISHA256.contains(digest) {
-                    return true
-                }
-            }
-            return false
         }
 
         var trustError: CFError?
-        return SecTrustEvaluateWithError(trust, &trustError)
+        if SecTrustEvaluateWithError(trust, &trustError) {
+            guard !pinnedSPKISHA256.isEmpty else {
+                return true
+            }
+            guard let verifiedChain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
+                return false
+            }
+            return verifiedChain.contains { certificate in
+                guard let digest = spkiSHA256(for: certificate) else { return false }
+                return pinnedSPKISHA256.contains(digest)
+            }
+        }
+
+        guard !pinnedSPKISHA256.isEmpty,
+              let rawChain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let leaf = rawChain.first,
+              let leafDigest = spkiSHA256(for: leaf),
+              pinnedSPKISHA256.contains(leafDigest) else {
+            return false
+        }
+
+        guard SecTrustSetAnchorCertificates(trust, [leaf] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess else {
+            return false
+        }
+
+        var pinnedLeafError: CFError?
+        return SecTrustEvaluateWithError(trust, &pinnedLeafError)
     }
 
     /// Verifies that at least one certificate in the presented chain matches one of the pinned

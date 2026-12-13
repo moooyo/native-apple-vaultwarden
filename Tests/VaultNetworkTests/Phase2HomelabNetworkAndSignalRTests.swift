@@ -59,6 +59,54 @@ struct Phase2HomelabNetworkAndSignalRTests {
         #expect(env.pinnedSPKISHA256 == [leafPin])
     }
 
+    @Test("DirectHTTPDelegate rejects MITM chain appending pinned victim cert behind untrusted attacker leaf")
+    func spkiPinningRejectsUnverifiedAppendedPinnedCertAndWrongHostname() throws {
+        let victimKey = P256.Signing.PrivateKey()
+        let attackerKey = P256.Signing.PrivateKey()
+
+        let victimDER = try Self.makeX509CertificateDER(
+            subjectCN: "vault.homelab.local",
+            issuerCN: "vault.homelab.local",
+            subjectPublicKey: victimKey.publicKey,
+            signingKey: victimKey,
+            isCA: false,
+            sanDNS: "vault.homelab.local"
+        )
+        let attackerDER = try Self.makeX509CertificateDER(
+            subjectCN: "vault.homelab.local",
+            issuerCN: "vault.homelab.local",
+            subjectPublicKey: attackerKey.publicKey,
+            signingKey: attackerKey,
+            isCA: false,
+            sanDNS: "vault.homelab.local"
+        )
+        let victimCert = try #require(SecCertificateCreateWithData(nil, victimDER as CFData))
+        let attackerCert = try #require(SecCertificateCreateWithData(nil, attackerDER as CFData))
+        let victimPin = try #require(DirectHTTPDelegate.spkiSHA256(for: victimCert))
+
+        // Attack 1: MITM presents [attackerLeaf, victimPinnedCert] in unverified peer chain.
+        let sslPolicy = SecPolicyCreateSSL(true, "vault.homelab.local" as CFString)
+        var mitmTrustRef: SecTrust?
+        #expect(SecTrustCreateWithCertificates([attackerCert, victimCert] as CFArray, sslPolicy, &mitmTrustRef) == errSecSuccess)
+        let mitmTrust = try #require(mitmTrustRef)
+        #expect(DirectHTTPDelegate.evaluateServerTrust(
+            mitmTrust,
+            pinnedSPKISHA256: [victimPin],
+            customRootCADER: []
+        ) == false)
+
+        // Attack 2: Pinned self-signed leaf presented for a mismatched hostname must also fail.
+        let wrongHostPolicy = SecPolicyCreateSSL(true, "other.example.com" as CFString)
+        var wrongHostTrustRef: SecTrust?
+        #expect(SecTrustCreateWithCertificates([victimCert] as CFArray, wrongHostPolicy, &wrongHostTrustRef) == errSecSuccess)
+        let wrongHostTrust = try #require(wrongHostTrustRef)
+        #expect(DirectHTTPDelegate.evaluateServerTrust(
+            wrongHostTrust,
+            pinnedSPKISHA256: [victimPin],
+            customRootCADER: []
+        ) == false)
+    }
+
     @Test("DirectHTTPDelegate trusts leaf certificate signed by configured customRootCADER")
     func customRootCAAcceptsPrivateCAIssuedLeaf() throws {
         let caKey = P256.Signing.PrivateKey()

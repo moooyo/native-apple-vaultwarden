@@ -769,7 +769,7 @@ struct OutboxAndIdentityTests {
             "https://portal.example.com/admin",
             "https://apps.example.com/v2/billing",
             "https://svc.example.com:8443",
-            "plain.example.com",
+            "https://plain.example.com",
             "normal.example.com",
         ])
 

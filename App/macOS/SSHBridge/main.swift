@@ -260,7 +260,7 @@ final class SSHIdentitiesDirectoryWatcher: @unchecked Sendable {
                 attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
             )
         } catch {
-            logger.error("Unable to ensure SSH identities directory exists: \(error.localizedDescription, privacy: .public)")
+            logger.error("Unable to ensure SSH identities directory exists: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
             return
         }
 
@@ -370,7 +370,7 @@ let directoryWatcher = SSHIdentitiesDirectoryWatcher(directoryURL: sshDirectoryU
 do {
     try bridgeListener.start()
 } catch {
-    logger.fault("OpenVaultSSHBridge failed to start Unix socket listener: \(error.localizedDescription, privacy: .public)")
+    logger.fault("OpenVaultSSHBridge failed to start Unix socket listener: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
     Darwin._exit(1)
 }
 

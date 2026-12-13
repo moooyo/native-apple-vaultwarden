@@ -308,12 +308,25 @@ struct Phase3Argon2AndCryptoHardeningTests {
                 try? outHandle.close()
             }
 
-            // Passing Int.max verifies maximumBytes + kCCBlockSizeAES128 does not overflow.
+            // By default, unauthenticated legacy type-0 files are rejected (prevents downgrade).
+            #expect(throws: CryptoError.unsupportedEncStringType(0)) {
+                _ = try SendCryptography.readDecryptedFile(
+                    from: inHandle,
+                    to: outHandle,
+                    using: key,
+                    maximumBytes: Int.max
+                )
+            }
+            try inHandle.seek(toOffset: 0)
+
+            // Passing Int.max verifies maximumBytes + kCCBlockSizeAES128 does not overflow
+            // when legacy type-0 support is explicitly opted in.
             let decryptedBytes = try SendCryptography.readDecryptedFile(
                 from: inHandle,
                 to: outHandle,
                 using: key,
-                maximumBytes: Int.max
+                maximumBytes: Int.max,
+                allowLegacyUnauthenticatedType0: true
             )
 
             let recovered = try Data(contentsOf: outURL)

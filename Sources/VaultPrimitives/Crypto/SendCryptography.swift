@@ -95,9 +95,10 @@ public enum SendCryptography {
 
         while true {
             try Task.checkCancellation()
-            guard let chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
+            guard var chunk = try input.read(upToCount: chunkSize), !chunk.isEmpty else {
                 break
             }
+            defer { chunk.withUnsafeMutableBytes(SecureBytes.erase) }
             totalRead += chunk.count
             guard totalRead <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
 
@@ -146,15 +147,17 @@ public enum SendCryptography {
     }
 
     /// Streams and decrypts a Bitwarden binary file from `input` to `output`.
-    /// Supports both authenticated type-2 files (`0x02 || IV(16) || MAC(32) || ciphertext`,
-    /// verifying HMAC-SHA256 over the full stream BEFORE writing any plaintext) and legacy
-    /// Bitwarden type-0 binary attachments (`0x00 || IV(16) || ciphertext` without MAC).
+    /// By default enforces authenticated type-2 files (`0x02 || IV(16) || MAC(32) || ciphertext`,
+    /// verifying HMAC-SHA256 over the full stream BEFORE writing any plaintext).
+    /// Legacy unauthenticated type-0 files (`0x00 || IV(16) || ciphertext`) are rejected unless
+    /// `allowLegacyUnauthenticatedType0` is explicitly set to `true`.
     /// Uses key byte closures directly without copying key material to `Data`.
     public static func readDecryptedFile(
         from input: FileHandle,
         to output: FileHandle,
         using key: SymmetricCryptoKey,
-        maximumBytes: Int
+        maximumBytes: Int,
+        allowLegacyUnauthenticatedType0: Bool = false
     ) throws -> Int {
         guard maximumBytes >= 0 else { throw CocoaError(.fileReadTooLarge) }
 
@@ -162,6 +165,7 @@ public enum SendCryptography {
         let maxCiphertextBytes = maxOverflow ? Int.max : sumMaxCiphertext
 
         let startOffset = try input.offset()
+        let outputStartOffset = try output.offset()
         guard let typeData = try input.read(upToCount: 1), typeData.count == 1 else {
             throw CryptoError.invalidEncString
         }
@@ -218,6 +222,9 @@ public enum SendCryptography {
                 throw CryptoError.macMismatch
             }
         } else if typeByte == UInt8(EncryptionType.aesCbc256_B64.rawValue) {
+            guard allowLegacyUnauthenticatedType0 else {
+                throw CryptoError.unsupportedEncStringType(Int(typeByte))
+            }
             // Legacy Bitwarden binary attachment format: 0x00 || IV(16) || ciphertext (no MAC).
             guard let ivData = try input.read(upToCount: kCCBlockSizeAES128),
                   ivData.count == kCCBlockSizeAES128 else {
@@ -270,8 +277,15 @@ public enum SendCryptography {
 
         var remaining = ciphertextLength
         var totalWritten = 0
+        var didCompleteFinalization = false
         var outBuffer = Data(count: chunkSize + kCCBlockSizeAES128)
-        defer { outBuffer.withUnsafeMutableBytes(SecureBytes.erase) }
+        defer {
+            outBuffer.withUnsafeMutableBytes(SecureBytes.erase)
+            if !didCompleteFinalization {
+                try? output.truncate(atOffset: outputStartOffset)
+                try? output.seek(toOffset: outputStartOffset)
+            }
+        }
 
         while remaining > 0 {
             try Task.checkCancellation()
@@ -317,6 +331,7 @@ public enum SendCryptography {
             guard totalWritten <= maximumBytes else { throw CocoaError(.fileReadTooLarge) }
             try output.write(contentsOf: finalBlock.prefix(finalWritten))
         }
+        didCompleteFinalization = true
 
         return totalWritten
     }

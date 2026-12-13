@@ -3513,6 +3513,26 @@
           }
         }
       }
+    },
+    "Host %@": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主机 %@"
+          }
+        }
+      }
+    },
+    "Unbound signing request": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未绑定主机的签名请求"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

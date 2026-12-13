@@ -245,18 +245,16 @@ public enum CipherEnvelope: Sendable, Equatable, Hashable {
                   !encString.ciphertext.isEmpty else {
                 throw CryptoError.invalidEncString
             }
-            if let macKey {
-                guard !macKey.isEmpty else {
-                    throw CryptoError.invalidKeyLength
-                }
-                try macKey.withUnsafeBytes { macKeyBuf in
-                    try Self.verifyHMAC(
-                        key: macKeyBuf,
-                        iv: nil,
-                        ciphertext: encString.ciphertext,
-                        expectedMAC: mac
-                    )
-                }
+            guard let macKey, !macKey.isEmpty else {
+                throw CryptoError.invalidKeyLength
+            }
+            try macKey.withUnsafeBytes { macKeyBuf in
+                try Self.verifyHMAC(
+                    key: macKeyBuf,
+                    iv: nil,
+                    ciphertext: encString.ciphertext,
+                    expectedMAC: mac
+                )
             }
             let innerType: EncryptionType = (self == .rsaOaepSha256HmacSha256)
                 ? .rsa2048_OaepSha256_B64

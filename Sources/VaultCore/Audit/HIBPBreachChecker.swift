@@ -8,11 +8,20 @@ public protocol HIBPHTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
 
-/// Default ephemeral `URLSession` transport that never persists cookies, caches, or credentials.
-public struct EphemeralHIBPHTTPTransport: HIBPHTTPTransport, Sendable {
-    private let session: URLSession
+/// Default hardened ephemeral transport for HIBP k-anonymity range queries:
+/// blocks HTTP redirects, enforces a strict streaming response byte cap, never persists
+/// cookies/caches/credentials, and invalidates its `URLSession` on deallocation.
+public final class EphemeralHIBPHTTPTransport: HIBPHTTPTransport, Sendable {
+    /// Maximum allowed HIBP range response body size (512 KiB; typical padded range response is ~40 KiB).
+    public static let maximumResponseBytes: Int = 512 * 1024
 
-    public init(timeoutInterval: TimeInterval = 15) {
+    private let transport: HTTPTransport
+    private let maximumResponseBytes: Int
+
+    public init(
+        timeoutInterval: TimeInterval = 15,
+        maximumResponseBytes: Int = EphemeralHIBPHTTPTransport.maximumResponseBytes
+    ) {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -20,11 +29,16 @@ public struct EphemeralHIBPHTTPTransport: HIBPHTTPTransport, Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.timeoutIntervalForRequest = timeoutInterval
         config.timeoutIntervalForResource = timeoutInterval
-        self.session = URLSession(configuration: config)
+        self.transport = HTTPTransport(baseConfiguration: config)
+        self.maximumResponseBytes = max(1024, maximumResponseBytes)
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await session.data(for: request)
+        let (data, httpResponse) = try await transport.perform(
+            request,
+            maximumResponseBytes: maximumResponseBytes
+        )
+        return (data, httpResponse)
     }
 }
 
@@ -121,6 +135,10 @@ public struct HIBPBreachChecker: Sendable {
     }
 
     private func queryRange(prefix: String, suffix: String) async throws -> HIBPBreachResult {
+        guard baseURL.scheme?.lowercased() == "https",
+              let host = baseURL.host, !host.isEmpty else {
+            throw HIBPBreachCheckerError.invalidEndpoint
+        }
         guard prefix.count == 5,
               prefix.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "F") }) else {
             throw HIBPBreachCheckerError.invalidEndpoint

@@ -689,6 +689,9 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(endpointsReloaded.customIdentityURL == "https://id.custom.example")
         #expect(endpointsReloaded.customAPIURL == "https://api.custom.example")
         #expect(SettingsViewModel.isValidCustomEndpointURL("https://id.custom.example") == true)
+        #expect(SettingsViewModel.isValidCustomEndpointURL("http://id.custom.example") == false)
+        #expect(SettingsViewModel.isValidCustomEndpointURL("https://user:pass@id.custom.example") == false)
+        #expect(SettingsViewModel.isValidCustomEndpointURL("https://id.custom.example?foo=bar") == false)
         #expect(SettingsViewModel.isValidCustomEndpointURL("not-a-valid-url") == false)
         #expect(SettingsViewModel.isValidCustomEndpointURL("") == true)
 

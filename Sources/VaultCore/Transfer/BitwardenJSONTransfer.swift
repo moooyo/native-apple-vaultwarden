@@ -136,7 +136,7 @@ public enum BitwardenJSONTransfer {
             throw TransferError.passwordRequired
         }
 
-        let decryptedPayload: Data
+        var decryptedPayload: Data
         do {
             decryptedPayload = try PasswordProtectedExport.decrypt(cleaned, password: password)
         } catch let error as PasswordProtectedExportError {
@@ -144,6 +144,7 @@ public enum BitwardenJSONTransfer {
         } catch {
             throw TransferError.decryptionFailed
         }
+        defer { decryptedPayload.withUnsafeMutableBytes(SecureBytes.erase) }
 
         return try importUnencrypted(decryptedPayload, destinationFolderID: destinationFolderID)
     }
@@ -335,7 +336,8 @@ public enum BitwardenJSONTransfer {
 
         let encoder = BitwardenJSON.encoder(sortedKeys: true)
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let plaintextJSON = try encoder.encode(document)
+        var plaintextJSON = try encoder.encode(document)
+        defer { plaintextJSON.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let encryptedData: Data
         do {

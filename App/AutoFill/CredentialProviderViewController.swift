@@ -1025,7 +1025,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 _ = try await reader.unlockWithBiometrics(
                     reason: String(localized: "Authenticate to save this password in OpenVault.")
                 )
-                let matches = (try? await reader.candidates(forDomain: normalizedHost, kind: .password)) ?? []
+                let matches = (try? await reader.editablePasswordCandidates(forDomain: normalizedHost)) ?? []
 
                 let saveView = AutoFillSavePasswordView(
                     serviceIdentifier: normalizedHost,

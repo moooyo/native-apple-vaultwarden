@@ -95,7 +95,7 @@ enum MacCoreAgentPreflight {
     /// Ensures the `OpenVaultCore.app` `SMAppService` Mach Agent is registered and enabled.
     static func ensureRegistered() -> CoreAgentPreflightStatus {
         if let locationIssue = checkBundleLocation() {
-            logger.error("Core agent preflight failed bundle location check: \(locationIssue.message, privacy: .public)")
+            logger.error("Core agent preflight failed bundle location check: \(locationIssue.title, privacy: .public)")
             return .issue(locationIssue)
         }
 
@@ -126,7 +126,7 @@ enum MacCoreAgentPreflight {
                         )
                     )
                 }
-                logger.error("Failed to register OpenVaultCore Mach Agent: \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed to register OpenVaultCore Mach Agent: \(error.localizedDescription, privacy: .private)")
                 return .issue(
                     .registrationFailed(
                         message: "Unable to register OpenVault Core background service: \(error.localizedDescription)"
@@ -183,7 +183,7 @@ enum MacCoreAgentPreflight {
         do {
             try service.unregister()
         } catch {
-            logger.notice("Best-effort unregister before reregister returned: \(error.localizedDescription, privacy: .public)")
+            logger.notice("Best-effort unregister before reregister returned: \(error.localizedDescription, privacy: .private)")
         }
         return ensureRegistered()
     }

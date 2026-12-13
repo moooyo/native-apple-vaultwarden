@@ -60,6 +60,9 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
+        // Clear any cached SSH approvals for the previously active account before switching.
+        await sshBridgeApprovalCache.clearAll()
+
         // Update AutoFill lease and SSH public identity snapshot to reflect the newly active account.
         // Always refresh the SSH snapshot even when the newly active account is locked so the
         // previous active account's SSH keys are never left advertised.
@@ -354,8 +357,19 @@ extension VaultContainer {
                 updatedAt: now()
             )
 
+            let didRotateExistingAccountKey: Bool
             do {
-                try await mutationCoordinator.run { [database, profile] in
+                didRotateExistingAccountKey = try await mutationCoordinator.run { [database, profile] in
+                    var rotated = false
+                    if let existingAccount = try await database.account(id: accountID),
+                       let priorEncKey = existingAccount.encUserKey,
+                       !priorEncKey.isEmpty,
+                       priorEncKey != accountRow.encUserKey {
+                        // Account key rotated on server before re-sign-in: park local outbox
+                        // mutations encrypted under the old key so sync cannot corrupt items.
+                        try await database.parkOutboxForChangedAccountKey(accountID: accountID)
+                        rotated = true
+                    }
                     try await database.upsertAccount(accountRow)
                     try await database.upsertSession(sessionRow)
                     if let organizations = profile?.organizations, !organizations.isEmpty {
@@ -371,11 +385,15 @@ extension VaultContainer {
                         }
                         try await database.upsertOrganizations(orgRows)
                     }
+                    return rotated
                 }
             } catch {
                 await keyring.lock(accountID: accountID)
                 await authMiddleware.revoke(accountID: accountID)
                 throw VaultCoreError.map(error)
+            }
+            if didRotateExistingAccountKey {
+                await snapshotStore?.deleteSnapshot(accountID: accountID)
             }
 
             // Clear any stale Secure Enclave biometric wrap from a prior session/key rotation
@@ -629,6 +647,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
+            masterPasswordUnlockGenerations[accountID, default: 0] &+= 1
             return try await finishUnlock(
                 accountRow: accountRow,
                 session: session,
@@ -1354,6 +1373,26 @@ extension VaultContainer {
         await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }
 
+    private func resolvedActiveAppSessionLeaseLifetime() -> TimeInterval? {
+        let configuredMax = configuration.autoFillLeaseLifetime
+        guard let data = OpenVaultConstants.Preference.defaults.data(
+            forKey: OpenVaultConstants.Preference.autoLockPolicy
+        ),
+        let policy = try? JSONDecoder().decode(AutoLockPolicy.self, from: data) else {
+            return configuredMax
+        }
+        switch policy {
+        case .minutes(let minutes), .onSystemIdle(let minutes):
+            let policySeconds = TimeInterval(max(minutes, 1) * 60)
+            return configuredMax.map { min($0, policySeconds) } ?? policySeconds
+        case .immediately:
+            let shortTTL: TimeInterval = 60
+            return configuredMax.map { min($0, shortTTL) } ?? shortTTL
+        case .onSleep, .onScreenLock, .onRestart, .never:
+            return configuredMax
+        }
+    }
+
     private func publishAutoFillLeaseIfAvailable(
         accountID: String,
         sessionID: UUID
@@ -1366,7 +1405,7 @@ extension VaultContainer {
             effectiveLifetime = nil
         } else {
             effectiveMode = .activeAppSession
-            effectiveLifetime = configuration.autoFillLeaseLifetime
+            effectiveLifetime = resolvedActiveAppSessionLeaseLifetime()
         }
 
         _ = try await autoFillLease.publish(

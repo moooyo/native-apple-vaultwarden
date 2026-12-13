@@ -312,7 +312,13 @@ extension VaultContainer {
 
     private func finalizeRealtimeSyncOutcome(_ outcome: SyncOutcome, accountID: String) async {
         invalidateSummaryCache(accountID: accountID)
-        if !outcome.skippedUnchanged && !outcome.accountKeyChanged {
+        if outcome.accountKeyChanged {
+            await keychain.disableBiometricUnlock(accountID: accountID)
+            _ = await lock(accountID: accountID)
+            emit(.syncCompleted(accountID: accountID, outcome: outcome))
+            return
+        }
+        if !outcome.skippedUnchanged {
             await publishAutoFillSnapshotBestEffort(accountID: accountID)
         }
         if sshAgentEnabled {

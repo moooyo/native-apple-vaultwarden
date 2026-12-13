@@ -602,13 +602,24 @@ extension VaultReader {
         }
 
         // Check un-drained confirmed password saves first so freshly saved/updated credentials
-        // work immediately before host-app drain.
+        // work immediately before host-app drain — unless the target cipher is reprompt-protected
+        // or read-only in the latest snapshot.
         if let staged = await matchingConfirmedPasswordSave(
             accountID: session.accountID,
             cipherOrEntryID: rawCipherID,
             serviceIdentifier: serviceIdentifier,
             user: user
         ) {
+            if let targetID = staged.targetCipherID,
+               let snapshot = try? requireSnapshot(),
+               let existingRow = try? snapshot.cipher(id: snapshot.resolveCipherID(targetID)) {
+                guard existingRow.reprompt == 0 else {
+                    throw VaultReaderError.repromptRequired
+                }
+                guard existingRow.edit else {
+                    throw VaultReaderError.invalidCredentialMaterial
+                }
+            }
             let otp = await computeStagedPasswordTOTP(
                 targetCipherID: staged.targetCipherID,
                 accountID: session.accountID,
@@ -648,6 +659,21 @@ extension VaultReader {
         )
     }
 
+    /// Returns password candidates matching `domain` that are eligible for in-place update
+    /// (`edit == true` and `reprompt == 0`), excluding read-only and master-password-protected items.
+    public func editablePasswordCandidates(
+        forDomain domain: String
+    ) async throws -> [CredentialCandidate] {
+        let allMatches = try await candidates(forDomain: domain, kind: .password)
+        let snapshot = try requireSnapshot()
+        return allMatches.filter { candidate in
+            if candidate.isPendingHandoff { return false }
+            let resolvedID = snapshot.resolveCipherID(candidate.cipherID)
+            guard let row = try? snapshot.cipher(id: resolvedID) else { return false }
+            return row.edit && row.reprompt == 0
+        }
+    }
+
     /// Just-in-time decrypts username, password, and optional TOTP for a login selected in the
     /// manual credential picker.
     public func fillPassword(
@@ -663,6 +689,16 @@ extension VaultReader {
             serviceIdentifier: nil,
             user: nil
         ) {
+            if let targetID = staged.targetCipherID,
+               let snapshot = try? requireSnapshot(),
+               let existingRow = try? snapshot.cipher(id: snapshot.resolveCipherID(targetID)) {
+                guard existingRow.reprompt == 0 else {
+                    throw VaultReaderError.repromptRequired
+                }
+                guard existingRow.edit else {
+                    throw VaultReaderError.invalidCredentialMaterial
+                }
+            }
             let otp = await computeStagedPasswordTOTP(
                 targetCipherID: staged.targetCipherID,
                 accountID: session.accountID,

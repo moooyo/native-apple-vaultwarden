@@ -202,15 +202,19 @@ public final class SettingsViewModel {
         }
     }
 
-    /// Returns `true` when `raw` is empty (no override) or a valid `http(s)` URL with a host.
+    /// Returns `true` when `raw` is empty (no override) or a valid `https://` URL with a host
+    /// and without embedded credentials, query strings, or fragments.
     public static func isValidCustomEndpointURL(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host,
-              !host.isEmpty else {
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil else {
             return false
         }
         return true

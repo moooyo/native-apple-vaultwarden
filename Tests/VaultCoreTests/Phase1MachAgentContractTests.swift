@@ -414,6 +414,7 @@ struct Phase1MachAgentContractTests {
                 )
             )
         )
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
         func makeSignRequest(requestID: UUID = UUID()) -> SSHBridgeSignRequest {
             SSHBridgeSignRequest(

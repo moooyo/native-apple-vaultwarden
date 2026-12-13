@@ -166,11 +166,13 @@ public enum BlindIndex {
     /// SaaS domains (such as `squarespace.com`).
     private static let ddnsAndTunnelSuffixes: Set<String> = [
         "asuscomm.com",
+        "azurecontainerapps.io",
         "blogspot.co.uk", "blogspot.jp", "blogspot.de", "blogspot.fr",
         "blogspot.ca", "blogspot.com.au", "blogspot.com.br", "blogspot.in",
         "blogspot.it", "blogspot.nl", "blogspot.es", "blogspot.kr",
         "blogspot.tw", "blogspot.hk", "blogspot.sg",
         "devtunnels.ms",
+        "koyeb.app",
         "nip.io",
         "sslip.io",
     ]
