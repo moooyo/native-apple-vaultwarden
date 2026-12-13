@@ -141,6 +141,31 @@ public final class ItemEditViewModel {
         isEditing && existingReprompt != 0 && (repromptPassword?.isEmpty ?? true)
     }
 
+    /// Applies a scanned `otpauth://` or `steam://` QR code payload to `loginTOTP`,
+    /// auto-populating `name` and `loginUsername` only when those fields are currently empty.
+    @discardableResult
+    public func applyScannedTOTP(_ rawPayload: String) throws -> TOTPConfiguration {
+        guard !isTOTPRedacted, canViewPassword else {
+            throw VaultCoreError.invalidInput("Authenticator key cannot be modified due to organization policy.")
+        }
+        let (uri, configuration) = try TOTPQRCodeDecoder.validateScannedPayload(rawPayload)
+        loginTOTP = uri
+
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let issuer = configuration.issuer?.trimmingCharacters(in: .whitespacesAndNewlines), !issuer.isEmpty {
+                name = issuer
+            } else if let account = configuration.accountName?.trimmingCharacters(in: .whitespacesAndNewlines), !account.isEmpty {
+                name = account
+            }
+        }
+        if loginUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let account = configuration.accountName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !account.isEmpty {
+            loginUsername = account
+        }
+        return configuration
+    }
+
     /// Creates a draft editor for a new cipher of `type`.
     public init(
         core: any VaultCoreServicing,

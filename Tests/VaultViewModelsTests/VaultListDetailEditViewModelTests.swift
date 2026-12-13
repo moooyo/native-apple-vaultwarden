@@ -432,6 +432,47 @@ struct ItemDetailViewModelTests {
 @Suite("ItemEditViewModel Tests")
 @MainActor
 struct ItemEditViewModelTests {
+    @Test("applyScannedTOTP populates loginTOTP, auto-fills empty name/username, preserves existing values, and enforces policy")
+    func applyScannedTOTPBehavior() throws {
+        let mock = MockVaultCoreService()
+        let fresh = ItemEditViewModel(core: mock, type: .login)
+        let uri = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"
+
+        let config = try fresh.applyScannedTOTP(uri)
+        #expect(fresh.loginTOTP == uri)
+        #expect(fresh.name == "GitHub")
+        #expect(fresh.loginUsername == "alice@example.com")
+        #expect(config.digits == 6)
+
+        // Existing name and username MUST NOT be overwritten when scanning a replacement TOTP QR.
+        let existing = ItemEditViewModel(core: mock, type: .login)
+        existing.name = "My Custom Name"
+        existing.loginUsername = "custom-user"
+        _ = try existing.applyScannedTOTP(uri)
+        #expect(existing.loginTOTP == uri)
+        #expect(existing.name == "My Custom Name")
+        #expect(existing.loginUsername == "custom-user")
+
+        // Non-OTP QR payloads MUST be rejected without mutating state.
+        #expect(throws: TOTPQRCodeError.unsupportedQRPayload) {
+            _ = try existing.applyScannedTOTP("https://phishing.example")
+        }
+        #expect(existing.loginTOTP == uri)
+
+        // Organization-redacted TOTP MUST refuse scanned replacement.
+        let restrictedDraft = CipherEditDraft(
+            cipherID: "c-org",
+            type: .login,
+            name: "Org Item",
+            viewPassword: false,
+            login: LoginEditDraft(totp: .redacted)
+        )
+        let restrictedVM = ItemEditViewModel(core: mock, existing: restrictedDraft)
+        #expect(throws: VaultCoreError.self) {
+            _ = try restrictedVM.applyScannedTOTP(uri)
+        }
+    }
+
     @Test("Validates non-empty name and login TOTP seed uniformly")
     func loginValidation() async throws {
         let mock = MockVaultCoreService()
