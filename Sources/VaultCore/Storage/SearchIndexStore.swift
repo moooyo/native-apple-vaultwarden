@@ -1056,6 +1056,11 @@ public actor VaultSearchIndexDatabase {
             clauses.append("m.has_totp != 0")
         }
 
+        if let organizationID = request.organizationID {
+            clauses.append("m.organization_id = ?")
+            bindings.append(.text(organizationID))
+        }
+
         if let collectionID = request.collectionID {
             clauses.append("""
             m.collection_ids_json IS NOT NULL

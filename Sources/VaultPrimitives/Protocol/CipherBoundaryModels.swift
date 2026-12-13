@@ -739,6 +739,8 @@ public struct CipherCreateInput: Codable, Sendable, Equatable {
     public var name: String
     public var notes: String?
     public var folderID: String?
+    public var organizationID: String?
+    public var collectionIDs: [String]
     public var favorite: Bool
     public var reprompt: Int
     public var login: PlaintextLogin?
@@ -753,6 +755,8 @@ public struct CipherCreateInput: Codable, Sendable, Equatable {
         name: String,
         notes: String? = nil,
         folderID: String? = nil,
+        organizationID: String? = nil,
+        collectionIDs: [String] = [],
         favorite: Bool = false,
         reprompt: Int = 0,
         login: PlaintextLogin? = nil,
@@ -766,6 +770,8 @@ public struct CipherCreateInput: Codable, Sendable, Equatable {
         self.name = name
         self.notes = notes
         self.folderID = folderID
+        self.organizationID = organizationID
+        self.collectionIDs = collectionIDs
         self.favorite = favorite
         self.reprompt = reprompt
         self.login = login
@@ -783,8 +789,8 @@ public struct CipherCreateInput: Codable, Sendable, Equatable {
             name: name,
             notes: notes,
             folderID: folderID,
-            organizationID: nil,
-            collectionIDs: [],
+            organizationID: organizationID,
+            collectionIDs: collectionIDs,
             favorite: favorite,
             reprompt: reprompt,
             edit: true,

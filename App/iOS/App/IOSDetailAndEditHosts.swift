@@ -99,6 +99,8 @@ struct IOSItemEditHost: View {
     @State private var viewModel: ItemEditViewModel
     let accountID: String
     let folders: [FolderSummary]
+    let organizations: [OrganizationSummary]
+    let collections: [CollectionSummary]
     let onSaved: (CipherSummary) -> Void
     let onCancel: () -> Void
 
@@ -106,13 +108,23 @@ struct IOSItemEditHost: View {
         core: any VaultCoreServicing,
         accountID: String,
         folders: [FolderSummary],
+        organizations: [OrganizationSummary] = [],
+        collections: [CollectionSummary] = [],
         presentation: IOSEditPresentation,
         onSaved: @escaping (CipherSummary) -> Void,
         onCancel: @escaping () -> Void
     ) {
         switch presentation {
-        case .create(let type, let folderID):
-            _viewModel = State(initialValue: ItemEditViewModel(core: core, type: type, folderID: folderID))
+        case .create(let type, let folderID, let organizationID, let collectionIDs):
+            _viewModel = State(
+                initialValue: ItemEditViewModel(
+                    core: core,
+                    type: type,
+                    folderID: folderID,
+                    organizationID: organizationID,
+                    collectionIDs: collectionIDs
+                )
+            )
         case .edit(let cipher, let repromptPassword):
             _viewModel = State(
                 initialValue: ItemEditViewModel(
@@ -124,6 +136,8 @@ struct IOSItemEditHost: View {
         }
         self.accountID = accountID
         self.folders = folders
+        self.organizations = organizations
+        self.collections = collections
         self.onSaved = onSaved
         self.onCancel = onCancel
     }
@@ -133,6 +147,8 @@ struct IOSItemEditHost: View {
             viewModel: viewModel,
             accountID: accountID,
             folders: folders,
+            organizations: organizations,
+            collections: collections,
             onSaved: { summary in
                 viewModel.clear()
                 onSaved(summary)

@@ -173,6 +173,8 @@ struct MacMainWorkspaceView: View {
                 viewModel: token.viewModel,
                 accountID: account.id,
                 folders: appState.vaultListModel.folders,
+                organizations: appState.vaultListModel.organizations,
+                collections: appState.vaultListModel.collections,
                 onSaved: { savedSummary in
                     appState.dismissEditSheet()
                     appState.vaultListModel.selectedCipherID = savedSummary.id
@@ -452,6 +454,22 @@ private struct MacSidebarColumnView: View {
                         .buttonStyle(.plain)
                         .help("New Folder")
                         .accessibilityLabel("New Folder")
+                    }
+                }
+
+                let enabledOrganizations = appState.vaultListModel.organizations.filter(\.enabled)
+                if !enabledOrganizations.isEmpty || !appState.vaultListModel.collections.isEmpty {
+                    Section("Collections") {
+                        ForEach(enabledOrganizations) { org in
+                            Label(org.name, systemImage: "building.2")
+                                .tag(MacSidebarDestination.organization(org.id))
+
+                            ForEach(appState.vaultListModel.collections(for: org.id)) { collection in
+                                Label(collection.name, systemImage: "rectangle.stack")
+                                    .padding(.leading, 12)
+                                    .tag(MacSidebarDestination.collection(collection.id))
+                            }
+                        }
                     }
                 }
 

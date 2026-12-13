@@ -829,6 +829,28 @@ actor MockVaultCoreService: VaultCoreServicing {
         )
     }
 
+    var updatedCipherCollections: [(cipherID: String, collectionIDs: [String])] = []
+
+    func updateCipherCollections(
+        accountID: String,
+        cipherID: String,
+        collectionIDs: [String]
+    ) async throws -> CipherSummary {
+        updatedCipherCollections.append((cipherID: cipherID, collectionIDs: collectionIDs))
+        var existing = ciphersByID[cipherID] ?? PlaintextCipher(id: cipherID, name: "Item")
+        existing.collectionIDs = collectionIDs
+        ciphersByID[cipherID] = existing
+        return MockFixtures.summary(
+            id: cipherID,
+            accountID: accountID,
+            type: existing.type,
+            name: existing.name,
+            folderID: existing.folderID,
+            favorite: existing.favorite,
+            hasTOTP: existing.login?.totp != nil
+        )
+    }
+
     func patchCipher(accountID: String, patch: CipherPatch) async throws -> CipherSummary {
         patchedCiphers.append(patch)
         let base = ciphersByID[patch.cipherID] ?? PlaintextCipher(id: patch.cipherID, name: patch.name ?? "Item")

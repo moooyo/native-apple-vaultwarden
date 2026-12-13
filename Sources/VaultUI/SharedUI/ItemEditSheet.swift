@@ -22,6 +22,8 @@ public struct ItemEditSheet: View {
     private let viewModel: ItemEditViewModel
     private let accountID: String
     private let folders: [FolderSummary]
+    private let organizations: [OrganizationSummary]
+    private let collections: [CollectionSummary]
     private let onSaved: (CipherSummary) -> Void
     private let onCancel: () -> Void
 
@@ -77,7 +79,8 @@ public struct ItemEditSheet: View {
             viewModel.sshPublicKey,
             viewModel.sshKeyFingerprint,
         ].joined(separator: "|")
-        return "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(uris)|\(card)|\(identity)|\(ssh)|\(fields)"
+        let orgCollections = viewModel.selectedCollectionIDs.sorted().joined(separator: ",")
+        return "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.organizationID ?? "")|\(orgCollections)|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(uris)|\(card)|\(identity)|\(ssh)|\(fields)"
     }
 
     private var hasUnsavedChanges: Bool {
@@ -94,6 +97,8 @@ public struct ItemEditSheet: View {
             return Text("Save (fix invalid authenticator key first)", bundle: .module)
         case .incompleteSSHKey:
             return Text("Save (complete SSH key fields first)", bundle: .module)
+        case .missingOrganizationCollection:
+            return Text("Save (select a collection first)", bundle: .module)
         }
     }
 
@@ -101,12 +106,16 @@ public struct ItemEditSheet: View {
         viewModel: ItemEditViewModel,
         accountID: String,
         folders: [FolderSummary],
+        organizations: [OrganizationSummary] = [],
+        collections: [CollectionSummary] = [],
         onSaved: @escaping (CipherSummary) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.folders = folders
+        self.organizations = organizations
+        self.collections = collections
         self.onSaved = onSaved
         self.onCancel = onCancel
     }
@@ -430,6 +439,97 @@ public struct ItemEditSheet: View {
         } footer: {
             if (hasEditedName || hasAttemptedSave) && viewModel.validationError == .emptyName {
                 Text("Item name is required.", bundle: .module)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+            }
+        }
+
+        let enabledOrganizations = organizations.filter(\.enabled)
+        let shouldShowOrgSection = (!viewModel.isEditing && !enabledOrganizations.isEmpty)
+            || (viewModel.isEditing && viewModel.organizationID != nil)
+        if shouldShowOrgSection {
+            organizationSection(viewModel: viewModel, enabledOrganizations: enabledOrganizations)
+        }
+    }
+
+    @ViewBuilder
+    private func organizationSection(
+        viewModel: ItemEditViewModel,
+        enabledOrganizations: [OrganizationSummary]
+    ) -> some View {
+        @Bindable var viewModel = viewModel
+        let activeOrgID = viewModel.organizationID
+        let assignableCollections = activeOrgID.map { orgID in
+            collections
+                .filter { $0.organizationID == orgID && (!$0.readOnly || viewModel.selectedCollectionIDs.contains($0.id)) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        } ?? []
+
+        Section {
+            if viewModel.isEditing {
+                if let orgID = activeOrgID {
+                    let orgName = organizations.first(where: { $0.id == orgID })?.name ?? orgID
+                    LabeledContent {
+                        Text(orgName)
+                    } label: {
+                        Text("Organization", bundle: .module)
+                    }
+                }
+            } else {
+                Picker(selection: $viewModel.organizationID) {
+                    Text("Personal Vault", bundle: .module)
+                        .tag(Optional<String>.none)
+                    ForEach(enabledOrganizations) { org in
+                        Text(org.name)
+                            .tag(Optional(org.id))
+                    }
+                } label: {
+                    Text("Owner", bundle: .module)
+                }
+            }
+
+            if activeOrgID != nil {
+                if assignableCollections.isEmpty {
+                    Text("No writable collections available in this organization.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(assignableCollections) { collection in
+                        let isSelected = viewModel.selectedCollectionIDs.contains(collection.id)
+                        Button {
+                            guard !collection.readOnly else { return }
+                            if isSelected {
+                                viewModel.selectedCollectionIDs.remove(collection.id)
+                            } else {
+                                viewModel.selectedCollectionIDs.insert(collection.id)
+                            }
+                        } label: {
+                            HStack {
+                                Label {
+                                    Text(collection.name)
+                                        .foregroundStyle(.primary)
+                                } icon: {
+                                    Image(systemName: "rectangle.stack")
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                        .fontWeight(.semibold)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(collection.readOnly)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+            }
+        } header: {
+            Text("Ownership & Collections", bundle: .module)
+        } footer: {
+            if viewModel.validationError == .missingOrganizationCollection {
+                Text("Select at least one collection for an organization item.", bundle: .module)
                     .foregroundStyle(VaultTokens.Colors.weak)
             }
         }

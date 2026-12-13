@@ -147,6 +147,10 @@ struct MacVaultListColumnView: View {
             return ("No Pinned Items", "star", "Pin frequently used items to access them quickly here.")
         case .folder:
             return ("Folder Is Empty", "folder", "Create a new item in this folder or move existing items here.")
+        case .organization:
+            return ("No Organization Items", "building.2", "Shared items belonging to this organization appear here.")
+        case .collection:
+            return ("Collection Is Empty", "rectangle.stack", "Create a new item in this collection or assign existing organization items here.")
         default:
             return ("No Items", "tray", "Create a new item or sync your vault to see items here.")
         }
@@ -159,6 +163,16 @@ struct MacVaultListColumnView: View {
                 return Text(folderName)
             }
             return Text("Folder")
+        case .organization(let organizationID):
+            if let orgName = appState.vaultListModel.organizations.first(where: { $0.id == organizationID })?.name {
+                return Text(orgName)
+            }
+            return Text("Organization")
+        case .collection(let collectionID):
+            if let colName = appState.vaultListModel.collections.first(where: { $0.id == collectionID })?.name {
+                return Text(colName)
+            }
+            return Text("Collection")
         case .some(let destination):
             return destination.isWorkspaceOnly ? Text("Vault") : Text(destination.title)
         case .none:

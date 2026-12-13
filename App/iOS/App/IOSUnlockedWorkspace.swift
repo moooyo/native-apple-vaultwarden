@@ -13,6 +13,8 @@ enum IOSDestination: Hashable {
     case search
     case type(CipherType)
     case folder(String)
+    case organization(String)
+    case collection(String)
     case archived
     case trashed
 }
@@ -236,6 +238,50 @@ struct IOSUnlockedWorkspace: View {
             }
             .defaultVisibility(.hidden, for: .tabBar)
 
+            let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
+            if !enabledOrgs.isEmpty || !vaultListModel.collections.isEmpty {
+                TabSection("Collections") {
+                    ForEach(enabledOrgs) { org in
+                        Tab(org.name, systemImage: "building.2", value: IOSDestination.organization(org.id)) {
+                            IOSVaultTab(
+                                core: core,
+                                account: account,
+                                sessionModel: sessionModel,
+                                settingsModel: settingsModel,
+                                vaultListModel: vaultListModel,
+                                syncModel: syncModel,
+                                forcedVerbatimTitle: org.name,
+                                editCommandTrigger: selectedTab == .organization(org.id) ? editCommandTrigger : 0,
+                                onOpenSettings: { isShowingSettings = true },
+                                onActivity: { root.recordUserActivity() }
+                            )
+                            .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .organization(org.id))
+                        }
+                        .tabPlacement(.sidebarOnly)
+
+                        ForEach(vaultListModel.collections(for: org.id)) { collection in
+                            Tab(collection.name, systemImage: "rectangle.stack", value: IOSDestination.collection(collection.id)) {
+                                IOSVaultTab(
+                                    core: core,
+                                    account: account,
+                                    sessionModel: sessionModel,
+                                    settingsModel: settingsModel,
+                                    vaultListModel: vaultListModel,
+                                    syncModel: syncModel,
+                                    forcedVerbatimTitle: collection.name,
+                                    editCommandTrigger: selectedTab == .collection(collection.id) ? editCommandTrigger : 0,
+                                    onOpenSettings: { isShowingSettings = true },
+                                    onActivity: { root.recordUserActivity() }
+                                )
+                                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .collection(collection.id))
+                            }
+                            .tabPlacement(.sidebarOnly)
+                        }
+                    }
+                }
+                .defaultVisibility(.hidden, for: .tabBar)
+            }
+
             TabSection("Hidden Items") {
                 Tab("Archived", systemImage: "archivebox.fill", value: IOSDestination.archived) {
                     NavigationStack {
@@ -324,7 +370,7 @@ struct IOSUnlockedWorkspace: View {
             // never stranded on a hidden tab without filter chips or back navigation.
             guard oldSize == .regular, newSize == .compact else { return }
             switch selectedTab {
-            case .type, .folder:
+            case .type, .folder, .organization, .collection:
                 preserveFiltersOnNextVaultSwitch = true
                 selectedTab = .vault
             case .archived:
@@ -342,6 +388,8 @@ struct IOSUnlockedWorkspace: View {
                 core: core,
                 accountID: account.id,
                 folders: vaultListModel.folders,
+                organizations: vaultListModel.organizations,
+                collections: vaultListModel.collections,
                 presentation: presentation,
                 onSaved: { saved in
                     codesEditPresentation = nil
@@ -488,7 +536,7 @@ struct IOSUnlockedWorkspace: View {
 
     private var selectedVaultSummary: CipherSummary? {
         switch selectedTab {
-        case .vault, .type, .folder:
+        case .vault, .type, .folder, .organization, .collection:
             break
         case .codes, .send, .generator, .search, .archived, .trashed:
             return nil
@@ -631,6 +679,28 @@ struct IOSUnlockedWorkspace: View {
                 scope: .active,
                 typeFilter: nil,
                 folderFilter: folderID
+            )
+            if let selected = vaultListModel.selectedCipherID,
+               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
+                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
+            }
+        case .organization(let organizationID):
+            vaultListModel.applyFilters(
+                scope: .active,
+                typeFilter: nil,
+                folderFilter: nil,
+                organizationFilter: organizationID
+            )
+            if let selected = vaultListModel.selectedCipherID,
+               !vaultListModel.summaries.contains(where: { $0.id == selected }) {
+                vaultListModel.selectedCipherID = vaultListModel.summaries.first?.id
+            }
+        case .collection(let collectionID):
+            vaultListModel.applyFilters(
+                scope: .active,
+                typeFilter: nil,
+                folderFilter: nil,
+                collectionFilter: collectionID
             )
             if let selected = vaultListModel.selectedCipherID,
                !vaultListModel.summaries.contains(where: { $0.id == selected }) {
