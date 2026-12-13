@@ -28,7 +28,18 @@ struct Phase2SQLCipherFTS5Tests {
 
         let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
         #expect(await db.hasReadPool == true)
-        #expect(try await db.schemaVersion() == 5)
+        #expect(try await db.schemaVersion() == 6)
+
+        // V6 main database must store ZERO plaintext search index tables (`cipher_fts` / `cipher_search_meta`).
+        let legacyTableCount = try await db.inTransaction { isolatedDB -> Int in
+            let stmt = try isolatedDB.prepare("""
+            SELECT count(*) FROM sqlite_master
+            WHERE name IN ('cipher_fts', 'cipher_search_meta');
+            """)
+            #expect(try stmt.step() == .row)
+            return stmt.int(at: 0) ?? -1
+        }
+        #expect(legacyTableCount == 0)
 
         let pragmaValues = try await db.inTransaction { isolatedDB -> PragmaSnapshot in
             let syncStmt = try isolatedDB.prepare("PRAGMA synchronous;")
@@ -92,36 +103,34 @@ struct Phase2SQLCipherFTS5Tests {
     func walReadPoolNonBlockingDuringWriterTransaction() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let dbURL = dir.appendingPathComponent("wal-concurrent.sqlite")
-        let key = TestDBFactory.makePassphrase(0x7B)
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-1", in: dir)
+        let userDerivedKey = TestDBFactory.makePassphrase(0x7B)
 
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
-        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
-        try await db.upsertCiphers([
-            TestDBFactory.makeCipher(id: "c-gh", accountID: "acct-1"),
+        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: userDerivedKey)
+        #expect(await indexDB.hasReadPool == true)
+        try await indexDB.upsertEntries([
+            CipherSearchIndexEntry(
+                cipherID: "c-gh",
+                contentHash: Data([0x01]),
+                name: "GitHub Enterprise",
+                subtitle: "octocat",
+                uris: "github.com/login",
+                domainsFolded: "github.com"
+            ),
         ])
-        try await db.upsertSearchIndexEntries(
-            accountID: "acct-1",
-            entries: [
-                CipherSearchIndexEntry(
-                    cipherID: "c-gh",
-                    contentHash: Data([0x01]),
-                    name: "GitHub Enterprise",
-                    subtitle: "octocat",
-                    uris: "github.com/login",
-                    domainsFolded: "github.com"
-                ),
-            ]
-        )
 
         let (enteredStream, enteredContinuation) = AsyncStream<Void>.makeStream()
         let releaseWriter = DispatchSemaphore(value: 0)
 
         let writerTask = Task.detached {
-            try await db.inTransaction { isolatedDB in
-                try isolatedDB.upsertCiphersInCurrentTransaction([
-                    TestDBFactory.makeCipher(id: "c-uncommitted", accountID: "acct-1"),
-                ])
+            try await indexDB.inTransaction { isolatedDB in
+                let stmt = try isolatedDB.prepare("""
+                INSERT INTO cipher_search_meta (
+                    cipher_id, content_hash, scope_code, cipher_type, folder_id,
+                    favorite, collection_ids_json, name_folded, subtitle_folded, domains_folded
+                ) VALUES ('c-uncommitted', X'02', 0, 1, NULL, 0, NULL, 'tmp', '', '');
+                """)
+                try stmt.stepDone()
                 enteredContinuation.yield(())
                 enteredContinuation.finish()
                 // Hold the BEGIN IMMEDIATE write transaction open until the concurrent reader finishes.
@@ -135,8 +144,7 @@ struct Phase2SQLCipherFTS5Tests {
 
         // While the writer holds the actor and SQLite's write lock, `searchCipherIDs` MUST complete
         // immediately on the WAL read pool and see the committed snapshot.
-        let ids = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let ids = try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: nil,
@@ -147,7 +155,13 @@ struct Phase2SQLCipherFTS5Tests {
         releaseWriter.signal()
         try await writerTask.value
 
-        try await db.suspendAndClose()
+        try await indexDB.suspendAndClose()
+
+        // Verify wrong (device-level) key strictly fails to open the UserKey-encrypted index DB.
+        let wrongDeviceKey = TestDBFactory.makePassphrase(0xEE)
+        #expect(throws: VaultStorageError.self) {
+            _ = try VaultSearchIndexDatabase(databaseURL: indexURL, key: wrongDeviceKey)
+        }
     }
 
     @Test("SQLiteStatementCache reuses prepared statements, evicts LRU at capacity, and finalizes cleanly")
@@ -187,156 +201,118 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(cache.count == 0)
     }
 
-    @Test("In-memory database safely skips read pool and still supports FTS5 and short-token search")
+    @Test("In-memory search index database safely skips read pool and still supports FTS5 and short-token search")
     func inMemoryDatabaseSearchFallback() async throws {
-        let db = try VaultDatabase(
+        let indexDB = try VaultSearchIndexDatabase(
             databaseURL: URL(fileURLWithPath: ":memory:"),
-            passphrase: TestDBFactory.makePassphrase(0x7C),
-            mode: .readWrite
+            key: TestDBFactory.makePassphrase(0x7C)
         )
-        #expect(await db.hasReadPool == false)
+        #expect(await indexDB.hasReadPool == false)
 
-        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mem"))
-        try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-mem", accountID: "acct-mem")])
-        try await db.upsertSearchIndexEntries(
-            accountID: "acct-mem",
-            entries: [
-                CipherSearchIndexEntry(
-                    cipherID: "c-mem",
-                    contentHash: Data([0xAA]),
-                    name: "GitHub InMemory",
-                    subtitle: "dev",
-                    uris: "github.com",
-                    domainsFolded: "github.com"
-                ),
-            ]
-        )
+        try await indexDB.upsertEntries([
+            CipherSearchIndexEntry(
+                cipherID: "c-mem",
+                contentHash: Data([0xAA]),
+                name: "GitHub InMemory",
+                subtitle: "dev",
+                uris: "github.com",
+                domainsFolded: "github.com"
+            ),
+        ])
 
-        #expect(try await db.searchCipherIDs(
-            accountID: "acct-mem",
+        #expect(try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: nil,
             folderID: nil
         ) == ["c-mem"])
 
-        #expect(try await db.searchCipherIDs(
-            accountID: "acct-mem",
+        #expect(try await indexDB.searchCipherIDs(
             query: "gi",
             scope: .active,
             typeFilter: nil,
             folderID: nil
         ) == ["c-mem"])
 
-        try await db.suspendAndClose()
+        try await indexDB.suspendAndClose()
     }
 
-    @Test("FTS5 trigram handles English substrings, CJK 2-char fallback & 4-char trigram, metacharacters, BM25 ranking, filters, and account-delete cleanup")
+    @Test("FTS5 trigram handles English substrings, CJK 2-char fallback & 4-char trigram, metacharacters, BM25 ranking, filters, and clear cleanup")
     func fts5TrigramCJKMetacharactersBM25AndFilters() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let dbURL = dir.appendingPathComponent("fts5-semantics.sqlite")
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: TestDBFactory.makePassphrase(0x7D))
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-1", in: dir)
+        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: TestDBFactory.makePassphrase(0x7D))
 
-        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
-        try await db.upsertFolders([
-            FolderRow(id: "f-dev", accountID: "acct-1", encName: "2.f|f|f", revisionDate: "2026-01-01T00:00:00Z"),
-        ])
-
-        try await db.upsertCiphers([
-            TestDBFactory.makeCipher(
-                id: "c-github",
-                accountID: "acct-1",
-                type: .login,
+        try await indexDB.upsertEntries([
+            CipherSearchIndexEntry(
+                cipherID: "c-github",
+                contentHash: Data([1]),
+                scope: .active,
+                cipherType: .login,
                 folderID: "f-dev",
-                encBlob: "{\"collectionIds\":[\"col-eng\"]}"
+                favorite: false,
+                collectionIDs: ["col-eng"],
+                name: "Source Control",
+                subtitle: "alice",
+                uris: "github.com/org/repo",
+                folder: "Engineering",
+                domainsFolded: "github.com"
             ),
-            TestDBFactory.makeCipher(
-                id: "c-cmb-short",
-                accountID: "acct-1",
-                type: .card,
-                folderID: nil
-            ),
-            TestDBFactory.makeCipher(
-                id: "c-cmb-full",
-                accountID: "acct-1",
-                type: .login,
-                folderID: nil
-            ),
-            TestDBFactory.makeCipher(
-                id: "c-rank-notes",
-                accountID: "acct-1",
-                type: .secureNote,
+            CipherSearchIndexEntry(
+                cipherID: "c-cmb-short",
+                contentHash: Data([2]),
+                scope: .active,
+                cipherType: .card,
                 folderID: nil,
-                favorite: false
+                name: "招行信用卡",
+                subtitle: "Visa •••• 8888",
+                domainsFolded: "cmbchina.com"
             ),
-            TestDBFactory.makeCipher(
-                id: "c-rank-name",
-                accountID: "acct-1",
-                type: .login,
+            CipherSearchIndexEntry(
+                cipherID: "c-cmb-full",
+                contentHash: Data([3]),
+                scope: .active,
+                cipherType: .login,
                 folderID: nil,
-                favorite: false
+                name: "中国招商银行个人网银",
+                subtitle: "user-cmb",
+                uris: "cmbchina.com/personal",
+                domainsFolded: "cmbchina.com"
             ),
-            TestDBFactory.makeCipher(
-                id: "c-trashed",
-                accountID: "acct-1",
-                type: .login,
-                deletedDate: "2026-01-05T00:00:00Z"
+            CipherSearchIndexEntry(
+                cipherID: "c-rank-notes",
+                contentHash: Data([4]),
+                scope: .active,
+                cipherType: .secureNote,
+                folderID: nil,
+                favorite: false,
+                name: "Alpha General Memo",
+                notes: "Reference keyword hyperion appears only in notes."
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-rank-name",
+                contentHash: Data([5]),
+                scope: .active,
+                cipherType: .login,
+                folderID: nil,
+                favorite: false,
+                name: "Zebra Hyperion Portal",
+                notes: "Unrelated description."
+            ),
+            CipherSearchIndexEntry(
+                cipherID: "c-trashed",
+                contentHash: Data([6]),
+                scope: .trashed,
+                cipherType: .login,
+                name: "Trashed Hyperion",
+                uris: "github.com/trashed",
+                domainsFolded: "github.com"
             ),
         ])
-
-        try await db.upsertSearchIndexEntries(
-            accountID: "acct-1",
-            entries: [
-                CipherSearchIndexEntry(
-                    cipherID: "c-github",
-                    contentHash: Data([1]),
-                    name: "Source Control",
-                    subtitle: "alice",
-                    uris: "github.com/org/repo",
-                    folder: "Engineering",
-                    domainsFolded: "github.com"
-                ),
-                CipherSearchIndexEntry(
-                    cipherID: "c-cmb-short",
-                    contentHash: Data([2]),
-                    name: "招行信用卡",
-                    subtitle: "Visa •••• 8888",
-                    domainsFolded: "cmbchina.com"
-                ),
-                CipherSearchIndexEntry(
-                    cipherID: "c-cmb-full",
-                    contentHash: Data([3]),
-                    name: "中国招商银行个人网银",
-                    subtitle: "user-cmb",
-                    uris: "cmbchina.com/personal",
-                    domainsFolded: "cmbchina.com"
-                ),
-                CipherSearchIndexEntry(
-                    cipherID: "c-rank-notes",
-                    contentHash: Data([4]),
-                    name: "Alpha General Memo",
-                    notes: "Reference keyword hyperion appears only in notes."
-                ),
-                CipherSearchIndexEntry(
-                    cipherID: "c-rank-name",
-                    contentHash: Data([5]),
-                    name: "Zebra Hyperion Portal",
-                    notes: "Unrelated description."
-                ),
-                CipherSearchIndexEntry(
-                    cipherID: "c-trashed",
-                    contentHash: Data([6]),
-                    name: "Trashed Hyperion",
-                    uris: "github.com/trashed",
-                    domainsFolded: "github.com"
-                ),
-            ]
-        )
 
         // 1. English domain substring via FTS5 trigram ("hub" -> github.com).
-        let hubHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let hubHits = try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: nil,
@@ -345,8 +321,7 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(hubHits == ["c-github"])
 
         // 2. CJK 2-character short-token fallback ("招行" -> "招行信用卡").
-        let cjk2Hits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let cjk2Hits = try await indexDB.searchCipherIDs(
             query: "招行",
             scope: .active,
             typeFilter: nil,
@@ -355,8 +330,7 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(cjk2Hits == ["c-cmb-short"])
 
         // 3. CJK 4-character FTS5 trigram ("招商银行" -> "中国招商银行个人网银").
-        let cjk4Hits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let cjk4Hits = try await indexDB.searchCipherIDs(
             query: "招商银行",
             scope: .active,
             typeFilter: nil,
@@ -365,8 +339,7 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(cjk4Hits == ["c-cmb-full"])
 
         // 4. Special FTS5 metacharacters must NEVER throw syntax errors (both Path 2 and Path 1).
-        let metaHits1 = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let metaHits1 = try await indexDB.searchCipherIDs(
             query: "a\"b*c:d OR NOT",
             scope: .active,
             typeFilter: nil,
@@ -374,8 +347,7 @@ struct Phase2SQLCipherFTS5Tests {
         )
         #expect(metaHits1.isEmpty)
 
-        let metaHits2 = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let metaHits2 = try await indexDB.searchCipherIDs(
             query: "a\"b*c:d AND NOT NEAR^()",
             scope: .active,
             typeFilter: nil,
@@ -384,8 +356,7 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(metaHits2.isEmpty)
 
         // 5. BM25 relevance ranking: name match (weight 10.0) MUST outrank notes match (weight 1.0).
-        let rankedHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let rankedHits = try await indexDB.searchCipherIDs(
             query: "hyperion",
             scope: .active,
             typeFilter: nil,
@@ -394,8 +365,7 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(rankedHits == ["c-rank-name", "c-rank-notes"])
 
         // 6. Scope, unfiledOnly, folderID, typeFilter, and collectionID SQL filters.
-        let trashedHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let trashedHits = try await indexDB.searchCipherIDs(
             query: "hyperion",
             scope: .trashed,
             typeFilter: nil,
@@ -403,8 +373,7 @@ struct Phase2SQLCipherFTS5Tests {
         )
         #expect(trashedHits == ["c-trashed"])
 
-        let unfiledHubHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let unfiledHubHits = try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: nil,
@@ -413,8 +382,7 @@ struct Phase2SQLCipherFTS5Tests {
         )
         #expect(unfiledHubHits.isEmpty)
 
-        let collectionHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let collectionHits = try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: .login,
@@ -423,8 +391,7 @@ struct Phase2SQLCipherFTS5Tests {
         )
         #expect(collectionHits == ["c-github"])
 
-        let wrongCollectionHits = try await db.searchCipherIDs(
-            accountID: "acct-1",
+        let wrongCollectionHits = try await indexDB.searchCipherIDs(
             query: "hub",
             scope: .active,
             typeFilter: .login,
@@ -433,37 +400,32 @@ struct Phase2SQLCipherFTS5Tests {
         )
         #expect(wrongCollectionHits.isEmpty)
 
-        // 7. Deleting account wipes `cipher_fts` and `cipher_search_meta` cleanly inside the transaction.
-        try await db.deleteAccount(id: "acct-1")
-        #expect(try await db.searchIndexContentHashes(accountID: "acct-1").isEmpty)
-        let residualFTSCount = try await db.inTransaction { isolatedDB -> Int in
-            let stmt = try isolatedDB.prepare("SELECT count(*) FROM cipher_fts WHERE account_id = 'acct-1';")
+        // 7. Clearing wipes `cipher_fts` and `cipher_search_meta` cleanly inside the transaction.
+        try await indexDB.clear()
+        #expect(try await indexDB.contentHashes().isEmpty)
+        let residualFTSCount = try await indexDB.inTransaction { isolatedDB -> Int in
+            let stmt = try isolatedDB.prepare("SELECT count(*) FROM cipher_fts;")
             #expect(try stmt.step() == .row)
             return stmt.int(at: 0) ?? -1
         }
         #expect(residualFTSCount == 0)
 
-        try await db.suspendAndClose()
+        try await indexDB.suspendAndClose()
     }
 
     @Test("Benchmark: FTS5 trigram search over 2,200 indexed ciphers completes in under 15 ms")
     func fts5SearchLatencyBenchmarkOver2200Ciphers() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let dbURL = dir.appendingPathComponent("fts5-bench.sqlite")
-        let db = try VaultDatabase(databaseURL: dbURL, passphrase: TestDBFactory.makePassphrase(0x7E))
-
-        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-bench"))
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-bench", in: dir)
+        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: TestDBFactory.makePassphrase(0x7E))
 
         let count = 2_200
-        var ciphers: [CipherRow] = []
         var entries: [CipherSearchIndexEntry] = []
-        ciphers.reserveCapacity(count)
         entries.reserveCapacity(count)
 
         for i in 0..<count {
             let id = String(format: "bench-%04d", i)
-            ciphers.append(TestDBFactory.makeCipher(id: id, accountID: "acct-bench"))
             let isTarget = (i == 1_337)
             let name = isTarget ? "Needle GitHub Production" : "Service Account \(i)"
             let uri = isTarget ? "github.com/needle/prod" : "service-\(i).internal.example/app"
@@ -483,12 +445,10 @@ struct Phase2SQLCipherFTS5Tests {
             )
         }
 
-        try await db.upsertCiphers(ciphers)
-        try await db.upsertSearchIndexEntries(accountID: "acct-bench", entries: entries)
+        try await indexDB.upsertEntries(entries)
 
         // Warm statement cache once before timing.
-        _ = try await db.searchCipherIDs(
-            accountID: "acct-bench",
+        _ = try await indexDB.searchCipherIDs(
             query: "service",
             scope: .active,
             typeFilter: nil,
@@ -497,8 +457,7 @@ struct Phase2SQLCipherFTS5Tests {
 
         let clock = ContinuousClock()
         let start = clock.now
-        let hits = try await db.searchCipherIDs(
-            accountID: "acct-bench",
+        let hits = try await indexDB.searchCipherIDs(
             query: "hub needle",
             scope: .active,
             typeFilter: nil,
@@ -509,6 +468,6 @@ struct Phase2SQLCipherFTS5Tests {
         #expect(hits == ["bench-1337"])
         #expect(elapsed < .milliseconds(15))
 
-        try await db.suspendAndClose()
+        try await indexDB.suspendAndClose()
     }
 }

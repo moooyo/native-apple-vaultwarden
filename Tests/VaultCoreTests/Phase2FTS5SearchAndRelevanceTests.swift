@@ -544,4 +544,79 @@ struct Phase2FTS5SearchAndRelevanceTests {
         #expect(hits.map(\.id) == ["bench-target"])
         #expect(elapsed < .milliseconds(15))
     }
+
+    @Test("Dual-tier SQLCipher isolation: search index lives in UserKey-encrypted DB, closes on lock, and deletes on signOut")
+    func dualTierUserKeySearchIndexLifecycleAndIsolation() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "dual-tier@example.com",
+            password: "DualTierSearchPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Expected sign-in to succeed")
+            return
+        }
+
+        _ = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .secureNote,
+                name: "TopSecretArchitectureNote",
+                notes: "UniqueDualTierSearchToken991"
+            )
+        )
+
+        let searchHits = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "UniqueDualTierSearchToken991",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(searchHits.count == 1)
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == true)
+
+        // Verify the derived search index DB file exists on disk under `search-indexes/`
+        // and CANNOT be opened with the main database's device Keychain passphrase.
+        let indexDir = try #require(harness.database.searchIndexDirectoryURL)
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: info.id, in: indexDir)
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+
+        let wrong32ByteKey = Data(harness.databasePassphrase.prefix(32))
+        #expect(throws: VaultStorageError.self) {
+            _ = try VaultSearchIndexDatabase(databaseURL: indexURL, key: wrong32ByteKey)
+        }
+
+        // Locking MUST immediately close the UserKey-encrypted search index DB handle.
+        _ = await harness.container.lock(accountID: info.id)
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
+
+        // Unlocking again reopens the existing persisted index DB seamlessly.
+        _ = try await harness.container.unlockWithMasterPassword(
+            accountID: info.id,
+            password: fixture.password
+        )
+        let postUnlockHits = try await harness.container.searchSummaries(
+            accountID: info.id,
+            query: "UniqueDualTierSearchToken991",
+            scope: .active,
+            typeFilter: nil,
+            folderID: nil
+        )
+        #expect(postUnlockHits.count == 1)
+
+        // Signing out MUST close and delete the per-account search index file from disk.
+        try await harness.container.signOut(accountID: info.id)
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
+        #expect(FileManager.default.fileExists(atPath: indexURL.path) == false)
+    }
 }

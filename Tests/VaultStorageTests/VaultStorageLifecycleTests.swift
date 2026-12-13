@@ -61,7 +61,7 @@ struct VaultStorageLifecycleTests {
         do {
             let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
-            #expect(SchemaMigrations.currentVersion == 5)
+            #expect(SchemaMigrations.currentVersion == 6)
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mig"))
             try await db.suspendAndClose()
         }

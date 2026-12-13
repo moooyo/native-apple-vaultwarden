@@ -879,6 +879,7 @@ extension VaultContainer {
     ) async -> LockResult {
         _ = await sessionActor.setState(.locking)
         stopRealtimePush(accountID: accountID)
+        await closeSearchIndexDatabase(accountID: accountID)
         await keyring.lock(accountID: accountID)
         invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
@@ -937,6 +938,7 @@ extension VaultContainer {
             _ = await actor.setState(.locking)
         }
         stopAllRealtimePush()
+        await closeAllSearchIndexDatabases()
         let unlockedIDs = await keyring.unlockedAccountIDs()
         await keyring.lockAll()
         clearAllSummaryCaches()
@@ -993,6 +995,7 @@ extension VaultContainer {
         stopRealtimePush(accountID: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
+        await deleteSearchIndexDatabase(accountID: accountID)
         await keyring.lock(accountID: accountID)
         invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)

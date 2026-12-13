@@ -150,6 +150,16 @@ else:
         fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not create remembered_device")
     if "biometric_envelope" in v1_body:
         fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not define biometric_envelope")
+    if "cipher_fts" in v1_body or "cipher_search_meta" in v1_body:
+        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV1Schema must not store plaintext search tables in device-keyed main DB")
+
+v6_match = re.search(r"private static func applyV6Schema\(.*?\n    \}", schema_text, re.S)
+if not v6_match:
+    fail("Sources/VaultCore/Storage/SchemaMigrations.swift: missing applyV6Schema purging legacy plaintext search tables")
+else:
+    v6_body = v6_match.group(0)
+    if "DROP TABLE IF EXISTS cipher_fts" not in v6_body or "DROP TABLE IF EXISTS cipher_search_meta" not in v6_body:
+        fail("Sources/VaultCore/Storage/SchemaMigrations.swift: applyV6Schema must drop cipher_fts and cipher_search_meta from main DB")
 
 # 7b. Zero-SQLCipher AutoFill invariant: VaultAutoFillEngine and AutoFill targets must never link VaultCore or SQLCipher.
 package_swift = (repo / "Package.swift").read_text(encoding="utf-8")

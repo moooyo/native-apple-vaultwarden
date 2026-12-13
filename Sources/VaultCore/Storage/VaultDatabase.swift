@@ -33,6 +33,18 @@ public actor VaultDatabase {
         db != nil
     }
 
+    /// Returns `true` when this database uses `:memory:` storage.
+    public nonisolated var isInMemoryDatabase: Bool {
+        isInMemory
+    }
+
+    /// Sibling directory for per-account `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase` files,
+    /// or `nil` when the main database is in-memory.
+    public nonisolated var searchIndexDirectoryURL: URL? {
+        guard !isInMemory else { return nil }
+        return resolvedParentDirectory.appendingPathComponent("search-indexes", isDirectory: true)
+    }
+
     /// Returns `true` when this database instance uses a bounded WAL read-connection pool.
     var hasReadPool: Bool {
         readPool != nil
@@ -340,13 +352,13 @@ public actor VaultDatabase {
         try exec(db, "PRAGMA cipher_compatibility = 4;")
     }
 
-    private static func isInMemoryPath(_ databaseURL: URL) -> Bool {
+    static func isInMemoryPath(_ databaseURL: URL) -> Bool {
         databaseURL.path == ":memory:"
             || databaseURL.absoluteString == ":memory:"
             || databaseURL.lastPathComponent == ":memory:"
     }
 
-    private static func resolveDatabaseLocation(
+    static func resolveDatabaseLocation(
         _ databaseURL: URL,
         isInMemory: Bool
     ) -> (parentDirectory: URL, openPath: String) {
@@ -430,7 +442,7 @@ public actor VaultDatabase {
         }
     }
 
-    private static func applyEncryption(db: OpaquePointer, passphrase: Data) throws {
+    static func applyEncryption(db: OpaquePointer, passphrase: Data) throws {
         try applySQLCipherKey(db: db, passphrase: passphrase)
 
         // Configure busy_timeout strictly after `sqlite3_key` so page-1 validation tolerates concurrent checkpoints.
@@ -454,7 +466,7 @@ public actor VaultDatabase {
     }
 
     @discardableResult
-    private static func applyFileProtectionIfNeeded(
+    static func applyFileProtectionIfNeeded(
         openPath: String,
         parentDirectory: URL
     ) -> Bool {

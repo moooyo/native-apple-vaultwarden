@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 import SQLCipher
 import VaultPrimitives
@@ -12,7 +14,8 @@ public enum SearchTextFolding {
     }
 }
 
-/// Encrypted-at-rest full-field search document persisted into `cipher_fts` and `cipher_search_meta`.
+/// Encrypted-at-rest full-field search document persisted into the per-account
+/// `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase` (`cipher_fts` + `cipher_search_meta`).
 ///
 /// Only strictly allowlisted non-secret fields may populate this struct; passwords, TOTP seeds,
 /// CVVs, full card numbers, SSNs, passport/license numbers, private keys, hidden custom fields,
@@ -20,6 +23,11 @@ public enum SearchTextFolding {
 public struct CipherSearchIndexEntry: Sendable, Equatable {
     public let cipherID: String
     public let contentHash: Data
+    public let scope: VaultScope
+    public let cipherType: CipherType
+    public let folderID: String?
+    public let favorite: Bool
+    public let collectionIDs: [String]
     public let name: String
     public let subtitle: String
     public let uris: String
@@ -33,6 +41,11 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     public init(
         cipherID: String,
         contentHash: Data,
+        scope: VaultScope = .active,
+        cipherType: CipherType = .login,
+        folderID: String? = nil,
+        favorite: Bool = false,
+        collectionIDs: [String] = [],
         name: String,
         subtitle: String = "",
         uris: String = "",
@@ -45,6 +58,11 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     ) {
         self.cipherID = cipherID
         self.contentHash = contentHash
+        self.scope = scope
+        self.cipherType = cipherType
+        self.folderID = folderID
+        self.favorite = favorite
+        self.collectionIDs = collectionIDs
         self.name = name
         self.subtitle = subtitle
         self.uris = uris
@@ -57,17 +75,215 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     }
 }
 
-extension VaultDatabase {
+/// Per-account derived SQLCipher database (`index-<acctTag>.sqlite`) encrypted strictly under
+/// `HKDF(UserKey, "OpenVault.SearchIndexDB.v1")`.
+///
+/// Security boundary:
+/// - Decrypted titles, usernames, normalized URIs, folder names, non-hidden fields, and
+///   `reprompt == 0` notes NEVER reside in the device-Keychain-keyed main `openvault.sqlite`.
+/// - This database can only be opened after Master Password or biometric unlock unwraps `UserKey`,
+///   and is closed immediately on lock or background suspension and deleted on sign-out.
+/// - Because it is a pure derived projection of `openvault.sqlite`, corrupt or schema-mismatched
+///   files can always be safely discarded and rebuilt from `content_hash`.
+public actor VaultSearchIndexDatabase {
+    public static let schemaVersion = 1
+
+    public let databaseURL: URL
+
+    private nonisolated(unsafe) var db: OpaquePointer?
+    private nonisolated(unsafe) var statementCache: SQLiteStatementCache?
+    private let readPool: VaultReadConnectionPool?
+    private let isInMemory: Bool
+    private let resolvedParentDirectory: URL
+    private let resolvedDatabasePath: String
+    private var isInTransaction: Bool = false
+    private var sidecarsProtected: Bool = false
+
+    public var isOpen: Bool {
+        db != nil
+    }
+
+    var hasReadPool: Bool {
+        readPool != nil
+    }
+
+    // MARK: - Path & File Cleanup Helpers
+
+    public static func accountTagHex(for accountID: String) -> String {
+        let digest = SHA256.hash(data: Data("OpenVault.SearchIndexDB.AccountTag.v1:\(accountID)".utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func databaseURL(for accountID: String, in directory: URL) -> URL {
+        directory.appendingPathComponent("index-\(accountTagHex(for: accountID)).sqlite", isDirectory: false)
+    }
+
+    /// Safely unlinks the derived index database and its WAL/SHM sidecars without following symlinks.
+    public static func removeFiles(at databaseURL: URL) {
+        guard !VaultDatabase.isInMemoryPath(databaseURL) else { return }
+        let path = databaseURL.path
+        for candidate in [path, path + "-wal", path + "-shm"] {
+            var st = stat()
+            if Darwin.lstat(candidate, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK {
+                _ = Darwin.unlink(candidate)
+            }
+        }
+    }
+
+    /// Safely unlinks the derived index database for `accountID` inside `directory`.
+    public static func removeFiles(for accountID: String, in directory: URL) {
+        removeFiles(at: databaseURL(for: accountID, in: directory))
+    }
+
+    // MARK: - Initialization & Lifecycle
+
+    /// Opens or creates the per-account `UserKey`-encrypted SQLCipher search index database.
+    /// Fails closed on wrong key (`VaultStorageError.keyValidationFailed`) or symlinked paths.
+    public init(databaseURL: URL, key: Data) throws {
+        guard key.count == 32 else {
+            throw VaultStorageError.invalidPassphrase
+        }
+        self.databaseURL = databaseURL
+        let inMemory = VaultDatabase.isInMemoryPath(databaseURL)
+        self.isInMemory = inMemory
+        if !inMemory {
+            let parent = databaseURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: parent,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+            )
+        }
+        let location = VaultDatabase.resolveDatabaseLocation(databaseURL, isInMemory: inMemory)
+        self.resolvedParentDirectory = location.parentDirectory
+        self.resolvedDatabasePath = location.openPath
+
+        let opened = try Self.openHandle(
+            resolvedParent: location.parentDirectory,
+            openPath: location.openPath,
+            key: key,
+            isInMemory: inMemory
+        )
+        let cache = SQLiteStatementCache(db: opened.handle)
+        let pool: VaultReadConnectionPool?
+        if !inMemory {
+            do {
+                pool = try VaultReadConnectionPool(
+                    openPath: location.openPath,
+                    passphrase: key
+                )
+            } catch {
+                cache.finalizeAll()
+                sqlite3_close_v2(opened.handle)
+                throw error
+            }
+        } else {
+            pool = nil
+        }
+
+        self.db = opened.handle
+        self.statementCache = cache
+        self.readPool = pool
+        if !inMemory && !opened.sidecarsProtected {
+            self.sidecarsProtected = VaultDatabase.applyFileProtectionIfNeeded(
+                openPath: location.openPath,
+                parentDirectory: location.parentDirectory
+            )
+        } else {
+            self.sidecarsProtected = opened.sidecarsProtected
+        }
+    }
+
+    /// Convenience initializer accepting an `ErasableBuffer` 32-byte derived key.
+    public init(databaseURL: URL, key: ErasableBuffer) throws {
+        var keyCopy = try key.withLiveBytes { raw -> Data in
+            guard raw.count == 32 else {
+                throw VaultStorageError.invalidPassphrase
+            }
+            return Data(raw)
+        }
+        defer { keyCopy.withUnsafeMutableBytes(SecureBytes.erase) }
+        try self.init(databaseURL: databaseURL, key: keyCopy)
+    }
+
+    /// Opens the derived index database, automatically deleting and recreating it if an existing
+    /// on-disk cache file is corrupt or has an incompatible schema version.
+    public static func openOrRecreate(
+        databaseURL: URL,
+        key: ErasableBuffer
+    ) throws -> VaultSearchIndexDatabase {
+        do {
+            return try VaultSearchIndexDatabase(databaseURL: databaseURL, key: key)
+        } catch {
+            guard !VaultDatabase.isInMemoryPath(databaseURL) else {
+                throw error
+            }
+            removeFiles(at: databaseURL)
+            return try VaultSearchIndexDatabase(databaseURL: databaseURL, key: key)
+        }
+    }
+
+    deinit {
+        readPool?.suspendAndClose()
+        statementCache?.finalizeAll()
+        if let db {
+            sqlite3_close_v2(db)
+        }
+    }
+
+    /// Closes pooled WAL readers, finalizes statements, checkpoints WAL, and closes the SQLCipher handle.
+    public func suspendAndClose() throws {
+        guard let handle = db else { return }
+        readPool?.suspendAndClose()
+
+        if isInTransaction {
+            try? VaultDatabase.exec(handle, "ROLLBACK;")
+            isInTransaction = false
+        }
+
+        statementCache?.finalizeAll()
+        statementCache = nil
+
+        if !isInMemory {
+            _ = try? VaultDatabase.exec(handle, "PRAGMA wal_checkpoint(TRUNCATE);")
+        }
+
+        sqlite3_close_v2(handle)
+        db = nil
+        sidecarsProtected = false
+    }
+
+    /// Executes `body` inside an atomic `BEGIN IMMEDIATE` transaction.
+    public func inTransaction<T: Sendable>(
+        _ body: @Sendable (isolated VaultSearchIndexDatabase) throws -> T
+    ) throws -> T {
+        let handle = try requireOpenHandle()
+        guard !isInTransaction else {
+            return try body(self)
+        }
+        try VaultDatabase.exec(handle, "BEGIN IMMEDIATE TRANSACTION;")
+        isInTransaction = true
+        do {
+            let result = try body(self)
+            try VaultDatabase.exec(handle, "COMMIT;")
+            isInTransaction = false
+            ensureSidecarProtectionIfNeeded()
+            return result
+        } catch {
+            try? VaultDatabase.exec(handle, "ROLLBACK;")
+            isInTransaction = false
+            throw error
+        }
+    }
+
     // MARK: - Search Index Persistence
 
-    /// Returns all persisted `(cipherID -> contentHash)` pairs from `cipher_search_meta` for `accountID`.
-    public func searchIndexContentHashes(accountID: String) throws -> [String: Data] {
+    /// Returns all persisted `(cipherID -> contentHash)` pairs from `cipher_search_meta`.
+    public func contentHashes() throws -> [String: Data] {
         let stmt = try prepare("""
         SELECT cipher_id, content_hash
-        FROM cipher_search_meta
-        WHERE account_id = ?1;
+        FROM cipher_search_meta;
         """)
-        try stmt.bind(accountID, at: 1)
         var hashes: [String: Data] = [:]
         while try stmt.step() == .row {
             if let cipherID = stmt.text(at: 0), let hash = stmt.data(at: 1) {
@@ -78,77 +294,77 @@ extension VaultDatabase {
     }
 
     /// Atomically upserts `entries` and removes `removingCipherIDs` from both `cipher_fts` and
-    /// `cipher_search_meta` in a single transaction, synchronizing `rowid` across both tables for
-    /// O(1) incremental updates and deletes.
-    public func upsertSearchIndexEntries(
-        accountID: String,
-        entries: [CipherSearchIndexEntry],
+    /// `cipher_search_meta` in a single transaction, synchronizing `rowid` across both tables.
+    public func upsertEntries(
+        _ entries: [CipherSearchIndexEntry],
         removingCipherIDs: [String] = []
     ) throws {
         _ = try requireOpenHandle()
-        try requireReadWrite()
         guard !entries.isEmpty || !removingCipherIDs.isEmpty else { return }
 
-        try transaction {
-            let lookupRowID = try prepare("""
+        try inTransaction { isolatedDB in
+            let lookupRowID = try isolatedDB.prepare("""
             SELECT rowid
             FROM cipher_search_meta
-            WHERE account_id = ?1 AND cipher_id = ?2
+            WHERE cipher_id = ?1
             LIMIT 1;
             """)
-            let deleteFTSByRowID = try prepareWrite("""
+            let deleteFTSByRowID = try isolatedDB.prepare("""
             DELETE FROM cipher_fts WHERE rowid = ?1;
             """)
-            let deleteMetaByRowID = try prepareWrite("""
+            let deleteMetaByRowID = try isolatedDB.prepare("""
             DELETE FROM cipher_search_meta WHERE rowid = ?1;
             """)
 
-            if !removingCipherIDs.isEmpty {
-                for cipherID in removingCipherIDs {
-                    try lookupRowID.bind(accountID, at: 1)
-                    try lookupRowID.bind(cipherID, at: 2)
-                    let existingRowID: Int64?
-                    if try lookupRowID.step() == .row {
-                        existingRowID = lookupRowID.int64(at: 0)
-                    } else {
-                        existingRowID = nil
-                    }
-                    try lookupRowID.reset()
+            for cipherID in removingCipherIDs {
+                try lookupRowID.bind(cipherID, at: 1)
+                let existingRowID: Int64?
+                if try lookupRowID.step() == .row {
+                    existingRowID = lookupRowID.int64(at: 0)
+                } else {
+                    existingRowID = nil
+                }
+                try lookupRowID.reset()
 
-                    if let existingRowID {
-                        try deleteFTSByRowID.bind(existingRowID, at: 1)
-                        try deleteFTSByRowID.stepDone()
-                        try deleteFTSByRowID.reset()
+                if let existingRowID {
+                    try deleteFTSByRowID.bind(existingRowID, at: 1)
+                    try deleteFTSByRowID.stepDone()
+                    try deleteFTSByRowID.reset()
 
-                        try deleteMetaByRowID.bind(existingRowID, at: 1)
-                        try deleteMetaByRowID.stepDone()
-                        try deleteMetaByRowID.reset()
-                    }
+                    try deleteMetaByRowID.bind(existingRowID, at: 1)
+                    try deleteMetaByRowID.stepDone()
+                    try deleteMetaByRowID.reset()
                 }
             }
 
             guard !entries.isEmpty else { return }
 
-            let upsertMeta = try prepareWrite("""
+            let upsertMeta = try isolatedDB.prepare("""
             INSERT INTO cipher_search_meta (
-                account_id, cipher_id, content_hash, name_folded, subtitle_folded, domains_folded
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(account_id, cipher_id) DO UPDATE SET
+                cipher_id, content_hash, scope_code, cipher_type, folder_id,
+                favorite, collection_ids_json, name_folded, subtitle_folded, domains_folded
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(cipher_id) DO UPDATE SET
                 content_hash = excluded.content_hash,
+                scope_code = excluded.scope_code,
+                cipher_type = excluded.cipher_type,
+                folder_id = excluded.folder_id,
+                favorite = excluded.favorite,
+                collection_ids_json = excluded.collection_ids_json,
                 name_folded = excluded.name_folded,
                 subtitle_folded = excluded.subtitle_folded,
                 domains_folded = excluded.domains_folded
             RETURNING rowid;
             """)
-            let insertFTS = try prepareWrite("""
+            let insertFTS = try isolatedDB.prepare("""
             INSERT INTO cipher_fts (
-                rowid, account_id, cipher_id, name, subtitle, uris, folder, fields, notes
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);
+                rowid, cipher_id, name, subtitle, uris, folder, fields, notes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
             """)
 
+            let encoder = JSONEncoder()
             for entry in entries {
-                try lookupRowID.bind(accountID, at: 1)
-                try lookupRowID.bind(entry.cipherID, at: 2)
+                try lookupRowID.bind(entry.cipherID, at: 1)
                 let existingRowID: Int64?
                 if try lookupRowID.step() == .row {
                     existingRowID = lookupRowID.int64(at: 0)
@@ -163,77 +379,70 @@ extension VaultDatabase {
                     try deleteFTSByRowID.reset()
                 }
 
-                try upsertMeta.bind(accountID, at: 1)
-                try upsertMeta.bind(entry.cipherID, at: 2)
-                try upsertMeta.bind(entry.contentHash, at: 3)
-                try upsertMeta.bind(entry.nameFolded, at: 4)
-                try upsertMeta.bind(entry.subtitleFolded, at: 5)
-                try upsertMeta.bind(entry.domainsFolded, at: 6)
+                let collectionJSON: String?
+                if entry.collectionIDs.isEmpty {
+                    collectionJSON = nil
+                } else if let data = try? encoder.encode(entry.collectionIDs),
+                          let str = String(data: data, encoding: .utf8) {
+                    collectionJSON = str
+                } else {
+                    collectionJSON = nil
+                }
 
+                try upsertMeta.bind(entry.cipherID, at: 1)
+                try upsertMeta.bind(entry.contentHash, at: 2)
+                try upsertMeta.bind(Self.scopeCode(for: entry.scope), at: 3)
+                try upsertMeta.bind(entry.cipherType.rawValue, at: 4)
+                try upsertMeta.bind(entry.folderID, at: 5)
+                try upsertMeta.bind(entry.favorite, at: 6)
+                try upsertMeta.bind(collectionJSON, at: 7)
+                try upsertMeta.bind(entry.nameFolded, at: 8)
+                try upsertMeta.bind(entry.subtitleFolded, at: 9)
+                try upsertMeta.bind(entry.domainsFolded, at: 10)
                 guard try upsertMeta.step() == .row, let metaRowID = upsertMeta.int64(at: 0) else {
-                    try upsertMeta.reset()
+                    try? upsertMeta.reset()
                     throw VaultStorageError.stepFailed("Failed to obtain rowid for cipher_search_meta")
                 }
-                _ = try upsertMeta.step()
                 try upsertMeta.reset()
 
                 if existingRowID == nil {
-                    // Defensive guard in case a stale unlinked FTS row occupied the reused rowid.
                     try deleteFTSByRowID.bind(metaRowID, at: 1)
                     try deleteFTSByRowID.stepDone()
                     try deleteFTSByRowID.reset()
                 }
 
                 try insertFTS.bind(metaRowID, at: 1)
-                try insertFTS.bind(accountID, at: 2)
-                try insertFTS.bind(entry.cipherID, at: 3)
-                try insertFTS.bind(entry.name, at: 4)
-                try insertFTS.bind(entry.subtitle, at: 5)
-                try insertFTS.bind(entry.uris, at: 6)
-                try insertFTS.bind(entry.folder, at: 7)
-                try insertFTS.bind(entry.fields, at: 8)
-                try insertFTS.bind(entry.notes, at: 9)
+                try insertFTS.bind(entry.cipherID, at: 2)
+                try insertFTS.bind(entry.name, at: 3)
+                try insertFTS.bind(entry.subtitle, at: 4)
+                try insertFTS.bind(entry.uris, at: 5)
+                try insertFTS.bind(entry.folder, at: 6)
+                try insertFTS.bind(entry.fields, at: 7)
+                try insertFTS.bind(entry.notes, at: 8)
                 try insertFTS.stepDone()
                 try insertFTS.reset()
             }
         }
     }
 
-    /// Wipes all `cipher_fts` and `cipher_search_meta` rows for `accountID` inside a single
-    /// atomic transaction under `PRAGMA secure_delete = ON`.
-    public func clearSearchIndex(accountID: String) throws {
-        try transaction {
-            let deleteFTSByMeta = try prepareWrite("""
-            DELETE FROM cipher_fts
-            WHERE rowid IN (
-                SELECT rowid FROM cipher_search_meta WHERE account_id = ?1
-            );
-            """)
-            try deleteFTSByMeta.bind(accountID, at: 1)
-            try deleteFTSByMeta.stepDone()
-
-            let deleteFTSResidual = try prepareWrite("""
-            DELETE FROM cipher_fts WHERE account_id = ?1;
-            """)
-            try deleteFTSResidual.bind(accountID, at: 1)
-            try deleteFTSResidual.stepDone()
-
-            let deleteMeta = try prepareWrite("""
-            DELETE FROM cipher_search_meta WHERE account_id = ?1;
-            """)
-            try deleteMeta.bind(accountID, at: 1)
+    /// Wipes all `cipher_fts` and `cipher_search_meta` rows inside a single atomic transaction
+    /// under `PRAGMA secure_delete = ON`.
+    public func clear() throws {
+        try inTransaction { isolatedDB in
+            let deleteFTS = try isolatedDB.prepare("DELETE FROM cipher_fts;")
+            try deleteFTS.stepDone()
+            let deleteMeta = try isolatedDB.prepare("DELETE FROM cipher_search_meta;")
             try deleteMeta.stepDone()
         }
     }
 
     // MARK: - Concurrent WAL Full-Field Search
 
-    /// Searches indexed ciphers for `accountID` using FTS5 trigram BM25 ranking (when all query
-    /// tokens have length >= 3) or folded `cipher_search_meta` fallback (when any token has
-    /// length 1–2). Executes on the concurrent WAL read-connection pool when available so searches
-    /// never block behind writer transactions.
+    /// Searches indexed ciphers using FTS5 trigram BM25 ranking (when all query tokens have
+    /// length >= 3) or folded `cipher_search_meta` fallback (when any token has length 1–2).
+    /// Executes on the concurrent WAL read-connection pool when available so searches never
+    /// block behind writer transactions.
     nonisolated public func searchCipherIDs(
-        accountID: String,
         query: String,
         scope: VaultScope,
         typeFilter: CipherType?,
@@ -268,7 +477,6 @@ extension VaultDatabase {
             if canUseFTS5Trigram {
                 return try Self.executeFTS5TrigramSearch(
                     statementCache: stmtCache,
-                    accountID: accountID,
                     rawTokens: rawTokens,
                     scope: scope,
                     typeFilter: typeFilter,
@@ -280,7 +488,6 @@ extension VaultDatabase {
             } else {
                 return try Self.executeShortTokenMetaSearch(
                     statementCache: stmtCache,
-                    accountID: accountID,
                     foldedTokens: foldedTokens,
                     foldedFullQuery: foldedFullQuery,
                     scope: scope,
@@ -294,6 +501,154 @@ extension VaultDatabase {
         }
     }
 
+    // MARK: - Internal Helpers
+
+    func prepare(_ sql: String) throws -> SQLiteStatement {
+        _ = try requireOpenHandle()
+        guard let statementCache else {
+            throw VaultStorageError.suspended
+        }
+        return try statementCache.statement(for: sql)
+    }
+
+    private func requireOpenHandle() throws -> OpaquePointer {
+        guard let db else {
+            throw VaultStorageError.suspended
+        }
+        return db
+    }
+
+    private func ensureSidecarProtectionIfNeeded() {
+        guard !isInMemory, !sidecarsProtected else { return }
+        sidecarsProtected = VaultDatabase.applyFileProtectionIfNeeded(
+            openPath: resolvedDatabasePath,
+            parentDirectory: resolvedParentDirectory
+        )
+    }
+
+    nonisolated func withReadConnection<T: Sendable>(
+        _ body: @escaping @Sendable (OpaquePointer, SQLiteStatementCache) throws -> T
+    ) async throws -> T {
+        if let readPool {
+            return try await readPool.withReadConnection(body)
+        }
+        return try await withWriterConnection(body)
+    }
+
+    private func withWriterConnection<T: Sendable>(
+        _ body: @Sendable (OpaquePointer, SQLiteStatementCache) throws -> T
+    ) throws -> T {
+        let handle = try requireOpenHandle()
+        guard let statementCache else {
+            throw VaultStorageError.suspended
+        }
+        return try body(handle, statementCache)
+    }
+
+    private static func openHandle(
+        resolvedParent: URL,
+        openPath: String,
+        key: Data,
+        isInMemory: Bool
+    ) throws -> (handle: OpaquePointer, sidecarsProtected: Bool) {
+        if !isInMemory {
+            for candidatePath in [openPath, openPath + "-wal", openPath + "-shm"] {
+                var st = stat()
+                if Darwin.lstat(candidatePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                    throw VaultStorageError.openFailed("Refusing to open symlinked search index database path.")
+                }
+            }
+        }
+
+        var handle: OpaquePointer?
+        let flags: Int32 = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        let openRC = sqlite3_open_v2(openPath, &handle, flags, nil)
+        guard openRC == SQLITE_OK, let handle else {
+            let message: String
+            if let handle {
+                message = SQLiteError.message(handle)
+                sqlite3_close_v2(handle)
+            } else if let errStr = sqlite3_errstr(openRC) {
+                message = String(cString: errStr)
+            } else {
+                message = "sqlite3_open_v2 failed with code \(openRC)"
+            }
+            throw VaultStorageError.openFailed(message)
+        }
+
+        do {
+            try VaultDatabase.applyEncryption(db: handle, passphrase: key)
+            try VaultDatabase.exec(handle, "PRAGMA temp_store = MEMORY;")
+            try VaultDatabase.exec(handle, "PRAGMA cache_size = -4000;")
+            try VaultDatabase.exec(handle, "PRAGMA journal_mode = WAL;")
+            try VaultDatabase.exec(handle, "PRAGMA synchronous = FULL;")
+            try VaultDatabase.exec(handle, "PRAGMA wal_autocheckpoint = 1000;")
+            try VaultDatabase.exec(handle, "PRAGMA secure_delete = ON;")
+            try migrateSchema(handle)
+            var sidecarsProtected = false
+            if !isInMemory {
+                sidecarsProtected = VaultDatabase.applyFileProtectionIfNeeded(
+                    openPath: openPath,
+                    parentDirectory: resolvedParent
+                )
+            }
+            return (handle, sidecarsProtected)
+        } catch {
+            sqlite3_close_v2(handle)
+            throw error
+        }
+    }
+
+    private static func migrateSchema(_ db: OpaquePointer) throws {
+        let existing = try SchemaMigrations.userVersion(of: db)
+        if existing == schemaVersion {
+            return
+        }
+        if existing != 0 {
+            throw VaultStorageError.migrationFailed(
+                existing,
+                "Unexpected search index schema version \(existing) (expected \(schemaVersion))"
+            )
+        }
+
+        try VaultDatabase.exec(db, "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            try VaultDatabase.exec(db, """
+            CREATE TABLE IF NOT EXISTS cipher_search_meta (
+                cipher_id TEXT PRIMARY KEY NOT NULL,
+                content_hash BLOB NOT NULL,
+                scope_code INTEGER NOT NULL DEFAULT 0,
+                cipher_type INTEGER NOT NULL DEFAULT 1,
+                folder_id TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                collection_ids_json TEXT,
+                name_folded TEXT NOT NULL,
+                subtitle_folded TEXT NOT NULL,
+                domains_folded TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_search_meta_scope_type_folder
+                ON cipher_search_meta(scope_code, cipher_type, folder_id);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS cipher_fts USING fts5(
+                cipher_id UNINDEXED,
+                name,
+                subtitle,
+                uris,
+                folder,
+                fields,
+                notes,
+                tokenize = 'trigram case_sensitive 0 remove_diacritics 1'
+            );
+            """)
+            try VaultDatabase.exec(db, "PRAGMA user_version = \(schemaVersion);")
+            try VaultDatabase.exec(db, "COMMIT;")
+        } catch {
+            try? VaultDatabase.exec(db, "ROLLBACK;")
+            throw error
+        }
+    }
+
     // MARK: - Private Search Executors
 
     private enum BindValue {
@@ -301,7 +656,16 @@ extension VaultDatabase {
         case int(Int)
     }
 
-    private nonisolated static func appendCipherFilterPredicates(
+    nonisolated static func scopeCode(for scope: VaultScope) -> Int {
+        switch scope {
+        case .active: return 0
+        case .archived: return 1
+        case .trashed: return 2
+        case .all: return 0
+        }
+    }
+
+    private nonisolated static func appendFilterPredicates(
         to clauses: inout [String],
         bindings: inout [BindValue],
         scope: VaultScope,
@@ -310,28 +674,30 @@ extension VaultDatabase {
         unfiledOnly: Bool,
         collectionID: String?
     ) {
-        clauses.append(scopePredicate(for: scope, tableAlias: "c"))
+        if scope != .all {
+            clauses.append("m.scope_code = ?")
+            bindings.append(.int(scopeCode(for: scope)))
+        }
 
         if let typeFilter {
-            clauses.append("c.type = ?")
+            clauses.append("m.cipher_type = ?")
             bindings.append(.int(typeFilter.rawValue))
         }
 
         if let folderID {
-            clauses.append("c.folder_id = ?")
+            clauses.append("m.folder_id = ?")
             bindings.append(.text(folderID))
         } else if unfiledOnly {
-            clauses.append("(c.folder_id IS NULL OR c.folder_id = '')")
+            clauses.append("(m.folder_id IS NULL OR m.folder_id = '')")
         }
 
         if let collectionID {
             clauses.append("""
-            c.enc_blob IS NOT NULL
-            AND json_valid(c.enc_blob)
-            AND json_type(c.enc_blob, '$.collectionIds') = 'array'
+            m.collection_ids_json IS NOT NULL
+            AND json_valid(m.collection_ids_json)
             AND EXISTS (
                 SELECT 1
-                FROM json_each(c.enc_blob, '$.collectionIds')
+                FROM json_each(m.collection_ids_json)
                 WHERE value = ?
             )
             """)
@@ -363,7 +729,6 @@ extension VaultDatabase {
 
     private nonisolated static func executeFTS5TrigramSearch(
         statementCache: SQLiteStatementCache,
-        accountID: String,
         rawTokens: [String],
         scope: VaultScope,
         typeFilter: CipherType?,
@@ -375,15 +740,13 @@ extension VaultDatabase {
         let ftsQuery = buildSafeFTS5Query(tokens: rawTokens)
 
         var clauses: [String] = [
-            "cipher_fts.account_id = ?",
             "cipher_fts MATCH ?",
         ]
         var bindings: [BindValue] = [
-            .text(accountID),
             .text(ftsQuery),
         ]
 
-        appendCipherFilterPredicates(
+        appendFilterPredicates(
             to: &clauses,
             bindings: &bindings,
             scope: scope,
@@ -394,15 +757,16 @@ extension VaultDatabase {
         )
         bindings.append(.int(limit))
 
+        // Column order in cipher_fts: (cipher_id, name, subtitle, uris, folder, fields, notes).
         let sql = """
-        SELECT cipher_fts.cipher_id
+        SELECT m.cipher_id
         FROM cipher_fts
-        JOIN cipher AS c
-          ON c.account_id = cipher_fts.account_id AND c.id = cipher_fts.cipher_id
+        JOIN cipher_search_meta AS m
+          ON m.rowid = cipher_fts.rowid
         WHERE \(clauses.joined(separator: " AND "))
-        ORDER BY (bm25(cipher_fts, 0.0, 0.0, 10.0, 6.0, 5.0, 3.0, 2.0, 1.0)
-                  - (CASE WHEN c.favorite != 0 THEN 2.0 ELSE 0.0 END)) ASC,
-                 c.id ASC
+        ORDER BY (bm25(cipher_fts, 0.0, 10.0, 6.0, 5.0, 3.0, 2.0, 1.0)
+                  - (CASE WHEN m.favorite != 0 THEN 2.0 ELSE 0.0 END)) ASC,
+                 m.cipher_id ASC
         LIMIT ?;
         """
 
@@ -420,7 +784,6 @@ extension VaultDatabase {
 
     private nonisolated static func executeShortTokenMetaSearch(
         statementCache: SQLiteStatementCache,
-        accountID: String,
         foldedTokens: [String],
         foldedFullQuery: String,
         scope: VaultScope,
@@ -430,14 +793,10 @@ extension VaultDatabase {
         collectionID: String?,
         limit: Int
     ) throws -> [String] {
-        var clauses: [String] = [
-            "m.account_id = ?",
-        ]
-        var bindings: [BindValue] = [
-            .text(accountID),
-        ]
+        var clauses: [String] = []
+        var bindings: [BindValue] = []
 
-        appendCipherFilterPredicates(
+        appendFilterPredicates(
             to: &clauses,
             bindings: &bindings,
             scope: scope,
@@ -454,12 +813,11 @@ extension VaultDatabase {
             bindings.append(.text(token))
         }
 
+        let whereClause = clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
         let sql = """
-        SELECT m.cipher_id, m.name_folded, m.subtitle_folded, m.domains_folded, c.favorite
+        SELECT m.cipher_id, m.name_folded, m.subtitle_folded, m.domains_folded, m.favorite
         FROM cipher_search_meta AS m
-        JOIN cipher AS c
-          ON c.account_id = m.account_id AND c.id = m.cipher_id
-        WHERE \(clauses.joined(separator: " AND "));
+        WHERE \(whereClause);
         """
 
         let stmt = try statementCache.statement(for: sql)
