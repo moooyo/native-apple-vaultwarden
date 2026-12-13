@@ -61,8 +61,35 @@ struct VaultStorageLifecycleTests {
         do {
             let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
+            #expect(SchemaMigrations.currentVersion == 3)
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mig"))
             try await db.suspendAndClose()
+        }
+
+        // Verify V3 schema strictly excludes `refresh_token` column and `remembered_device` table.
+        do {
+            var inspectHandle: OpaquePointer?
+            #expect(sqlite3_open_v2(dbURL.path, &inspectHandle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+            if let inspectHandle {
+                defer { sqlite3_close_v2(inspectHandle) }
+                key.withUnsafeBytes { bytes in
+                    _ = sqlite3_key(inspectHandle, bytes.baseAddress, Int32(bytes.count))
+                }
+                let colsStmt = try SQLiteStatement(db: inspectHandle, sql: "PRAGMA table_info(account_session);")
+                var columnNames: [String] = []
+                while try colsStmt.step() == .row {
+                    if let name = colsStmt.text(at: 1) {
+                        columnNames.append(name)
+                    }
+                }
+                #expect(!columnNames.contains("refresh_token"))
+
+                let tableStmt = try SQLiteStatement(
+                    db: inspectHandle,
+                    sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remembered_device';"
+                )
+                #expect(try tableStmt.step() == .done)
+            }
         }
 
         // Reopen multiple times to confirm migration idempotency.

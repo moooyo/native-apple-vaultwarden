@@ -98,6 +98,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let database: VaultDatabase
     let keyring: VaultKeyring
     let keychain: KeychainBridge
+    let sessionTokenStore: any SessionTokenStoring
     let autoFillLease: LockFreeAutoFillLease
     let passkeyHandoff: PasskeyRegistrationHandoff?
     let passwordSaveHandoff: PasswordSaveHandoff?
@@ -161,6 +162,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         database: VaultDatabase,
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
+        sessionTokenStore: (any SessionTokenStoring)? = nil,
         autoFillLease: LockFreeAutoFillLease? = nil,
         passkeyHandoff: PasskeyRegistrationHandoff? = nil,
         passwordSaveHandoff: PasswordSaveHandoff? = nil,
@@ -179,6 +181,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.database = database
         self.keyring = keyring
         self.keychain = keychain
+        self.sessionTokenStore = sessionTokenStore ?? KeychainSessionTokenStore(keychain: keychain)
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
         self.passkeyHandoff = passkeyHandoff
         self.passwordSaveHandoff = passwordSaveHandoff

@@ -381,6 +381,7 @@ actor CoreServiceCompositionRoot {
         let runtimeProfile: CoreRuntimeProfile
         let dataDirectory: URL
         let keychain: KeychainBridge
+        let privateKeychain: KeychainBridge?
         let databaseKeyProvider: DatabaseKeyProvider?
         let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
         let identityPublisher: any CredentialIdentityPublishing
@@ -600,6 +601,24 @@ actor CoreServiceCompositionRoot {
             throw mapBootstrapError(error)
         }
 
+        let sessionTokenStore: any SessionTokenStoring
+        if let privateKeychain = profile.privateKeychain {
+            sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
+        } else {
+            let tokenFileURL = profile.dataDirectory.appendingPathComponent(
+                "session-tokens.sealed",
+                isDirectory: false
+            )
+            do {
+                sessionTokenStore = try EncryptedFileSessionTokenStore(
+                    fileURL: tokenFileURL,
+                    masterSecret: passphrase
+                )
+            } catch {
+                throw mapBootstrapError(error)
+            }
+        }
+
         let keyring = VaultKeyring()
         let autoFillLease = LockFreeAutoFillLease(keychain: profile.keychain)
         let prompter = XPCSSHApprovalPrompter(clientRegistry: clientRegistry)
@@ -619,6 +638,7 @@ actor CoreServiceCompositionRoot {
             database: database,
             keyring: keyring,
             keychain: profile.keychain,
+            sessionTokenStore: sessionTokenStore,
             autoFillLease: autoFillLease,
             passkeyHandoff: profile.passkeyHandoff,
             credentialUpdateQueue: profile.credentialUpdateQueue,
@@ -646,11 +666,20 @@ actor CoreServiceCompositionRoot {
         }
 
         let accessGroup = OpenVaultConstants.keychainAccessGroup
+        let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
         let service = OpenVaultConstants.keychainService
         let keychain = KeychainBridge(
             configuration: .dataProtection(
                 accessGroup: accessGroup,
                 service: service
+            )
+        )
+        // Core-private Keychain bound exclusively to OpenVaultCore.xpc's own application-identifier
+        // access group (never granted to OpenVault.app or OpenVaultAutoFill-macOS).
+        let privateKeychain = KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: privateAccessGroup,
+                service: service + ".core-session"
             )
         )
         let databaseKeyProvider = DatabaseKeyProvider(
@@ -684,6 +713,7 @@ actor CoreServiceCompositionRoot {
             runtimeProfile: .signed,
             dataDirectory: groupURL,
             keychain: keychain,
+            privateKeychain: privateKeychain,
             databaseKeyProvider: databaseKeyProvider,
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
@@ -730,6 +760,7 @@ actor CoreServiceCompositionRoot {
             runtimeProfile: .local,
             dataDirectory: dataDirectory,
             keychain: keychain,
+            privateKeychain: nil,
             databaseKeyProvider: nil,
             localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: NoopCredentialIdentityPublisher(),

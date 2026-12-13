@@ -514,6 +514,7 @@ final class IOSCompositionRoot {
             )
 
             let accessGroup = OpenVaultConstants.keychainAccessGroup
+            let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
             let service = OpenVaultConstants.keychainService
             let keychain = KeychainBridge(
                 configuration: .dataProtection(
@@ -521,6 +522,15 @@ final class IOSCompositionRoot {
                     service: service
                 )
             )
+            // App-private Keychain bound exclusively to OpenVault-iOS's own application-identifier
+            // access group (never granted to OpenVaultAutoFill-iOS).
+            let privateKeychain = KeychainBridge(
+                configuration: .dataProtection(
+                    accessGroup: privateAccessGroup,
+                    service: service + ".app-session"
+                )
+            )
+            let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
             let keyProvider = DatabaseKeyProvider(
                 storage: .shared(accessGroup: accessGroup, service: service)
             )
@@ -565,6 +575,7 @@ final class IOSCompositionRoot {
                 database: database,
                 keyring: keyring,
                 keychain: keychain,
+                sessionTokenStore: sessionTokenStore,
                 autoFillLease: autoFillLease,
                 passkeyHandoff: passkeyHandoff,
                 passwordSaveHandoff: passwordSaveHandoff,

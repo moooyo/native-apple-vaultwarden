@@ -151,21 +151,19 @@ extension VaultDatabase {
 
             let stmt = try prepareWrite("""
             INSERT INTO account_session (
-                account_id, session_id, refresh_token, biometric_envelope, is_active, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                account_id, session_id, biometric_envelope, is_active, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(account_id) DO UPDATE SET
                 session_id = excluded.session_id,
-                refresh_token = excluded.refresh_token,
                 biometric_envelope = excluded.biometric_envelope,
                 is_active = excluded.is_active,
                 updated_at = excluded.updated_at;
             """)
             try stmt.bind(row.accountID, at: 1)
             try stmt.bind(row.sessionID.uuidString, at: 2)
-            try stmt.bind(row.refreshToken, at: 3)
-            try stmt.bind(row.biometricEnvelope, at: 4)
-            try stmt.bind(row.isActive, at: 5)
-            try stmt.bind(row.updatedAt, at: 6)
+            try stmt.bind(row.biometricEnvelope, at: 3)
+            try stmt.bind(row.isActive, at: 4)
+            try stmt.bind(row.updatedAt, at: 5)
             try stmt.stepDone()
         }
     }
@@ -173,7 +171,7 @@ extension VaultDatabase {
     /// Returns the currently active account session, if one is marked active.
     public func activeSession() throws -> AccountSessionRow? {
         let sql = """
-        SELECT account_id, session_id, refresh_token, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
         FROM account_session
         WHERE is_active = 1
         LIMIT 1;
@@ -186,7 +184,7 @@ extension VaultDatabase {
     /// Fetches the session row for a specific account.
     public func session(accountID: String) throws -> AccountSessionRow? {
         let sql = """
-        SELECT account_id, session_id, refresh_token, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
         FROM account_session
         WHERE account_id = ?1
         LIMIT 1;
@@ -200,7 +198,7 @@ extension VaultDatabase {
     /// Lists all persisted account sessions ordered by most recently updated first.
     public func allSessions() throws -> [AccountSessionRow] {
         let sql = """
-        SELECT account_id, session_id, refresh_token, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
         FROM account_session
         ORDER BY updated_at DESC, account_id ASC;
         """
@@ -310,31 +308,6 @@ extension VaultDatabase {
         return stmt.data(at: 0)
     }
 
-    /// Compare-and-swap update of a session's refresh token fenced by `accountID`, `sessionID`,
-    /// and `expectedToken`.
-    @discardableResult
-    public func updateRefreshToken(
-        _ token: String?,
-        accountID: String,
-        sessionID: UUID,
-        expectedToken: String?
-    ) throws -> Bool {
-        try transaction {
-            let stmt = try prepareWrite("""
-            UPDATE account_session
-            SET refresh_token = ?1, updated_at = ?2
-            WHERE account_id = ?3 AND session_id = ?4 AND refresh_token IS ?5;
-            """)
-            try stmt.bind(token, at: 1)
-            try stmt.bind(Date(), at: 2)
-            try stmt.bind(accountID, at: 3)
-            try stmt.bind(sessionID.uuidString, at: 4)
-            try stmt.bind(expectedToken, at: 5)
-            try stmt.stepDone()
-            return try changes() == 1
-        }
-    }
-
     private func readSessionRow(from stmt: SQLiteStatement) throws -> AccountSessionRow {
         guard let accountID = stmt.text(at: 0),
               let rawSessionID = stmt.text(at: 1),
@@ -344,40 +317,9 @@ extension VaultDatabase {
         return AccountSessionRow(
             accountID: accountID,
             sessionID: sessionID,
-            refreshToken: stmt.text(at: 2),
-            biometricEnvelope: stmt.data(at: 3),
-            isActive: stmt.bool(at: 4) ?? false,
-            updatedAt: stmt.date(at: 5) ?? Date(timeIntervalSince1970: 0)
+            biometricEnvelope: stmt.data(at: 2),
+            isActive: stmt.bool(at: 3) ?? false,
+            updatedAt: stmt.date(at: 4) ?? Date(timeIntervalSince1970: 0)
         )
-    }
-
-    // MARK: - Remembered Device
-
-    /// Stores or removes the 2FA remembered-device token for `accountID`.
-    public func setRememberedDevice(_ token: String?, accountID: String) throws {
-        try transaction {
-            if let token {
-                let stmt = try prepareWrite("""
-                INSERT INTO remembered_device (account_id, token)
-                VALUES (?1, ?2)
-                ON CONFLICT(account_id) DO UPDATE SET token = excluded.token;
-                """)
-                try stmt.bind(accountID, at: 1)
-                try stmt.bind(token, at: 2)
-                try stmt.stepDone()
-            } else {
-                let stmt = try prepareWrite("DELETE FROM remembered_device WHERE account_id = ?1;")
-                try stmt.bind(accountID, at: 1)
-                try stmt.stepDone()
-            }
-        }
-    }
-
-    /// Reads the 2FA remembered-device token for `accountID`, if stored.
-    public func rememberedDevice(accountID: String) throws -> String? {
-        let stmt = try prepare("SELECT token FROM remembered_device WHERE account_id = ?1 LIMIT 1;")
-        try stmt.bind(accountID, at: 1)
-        guard try stmt.step() == .row else { return nil }
-        return stmt.text(at: 0)
     }
 }

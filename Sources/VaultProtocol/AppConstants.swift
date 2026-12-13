@@ -40,6 +40,18 @@ public enum OpenVaultConstants {
         return "dev.moooyo.openvault.shared"
     }
 
+    /// Process-private Keychain access group (`$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)`)
+    /// exclusively owned by the host Core/App process and NEVER granted to AutoFill extensions.
+    /// Used for long-lived OAuth refresh tokens and 2FA remembered-device tokens.
+    public static var privateKeychainAccessGroup: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultPrivateKeychainAccessGroup") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault.private"
+    }
+
     /// Shared Keychain service namespace across main app, XPC service, and AutoFill extension.
     public static var keychainService: String {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainService") as? String,

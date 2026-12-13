@@ -49,10 +49,12 @@ public struct AccountRow: Sendable, Equatable {
 }
 
 /// Multi-account session row stored in `account_session`.
+///
+/// OAuth refresh tokens and 2FA remembered-device tokens are strictly excluded from SQLCipher
+/// and live in Core-private `SessionTokenStoring`.
 public struct AccountSessionRow: Sendable, Equatable {
     public let accountID: String
     public let sessionID: UUID
-    public let refreshToken: String?
     public let biometricEnvelope: Data?
     public let isActive: Bool
     public let updatedAt: Date
@@ -60,14 +62,12 @@ public struct AccountSessionRow: Sendable, Equatable {
     public init(
         accountID: String,
         sessionID: UUID,
-        refreshToken: String? = nil,
         biometricEnvelope: Data? = nil,
         isActive: Bool = false,
         updatedAt: Date = Date()
     ) {
         self.accountID = accountID
         self.sessionID = sessionID
-        self.refreshToken = refreshToken
         self.biometricEnvelope = biometricEnvelope
         self.isActive = isActive
         self.updatedAt = updatedAt

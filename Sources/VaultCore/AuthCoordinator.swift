@@ -262,7 +262,6 @@ extension VaultContainer {
         let sessionRow = AccountSessionRow(
             accountID: accountID,
             sessionID: sessionID,
-            refreshToken: tokenResponse.refreshToken,
             biometricEnvelope: nil,
             isActive: true,
             updatedAt: now()
@@ -285,11 +284,6 @@ extension VaultContainer {
                     }
                     try await database.upsertOrganizations(orgRows)
                 }
-                if let rememberedToken = tokenResponse.twoFactorToken,
-                   !rememberedToken.isEmpty,
-                   request.rememberTwoFactor {
-                    try await database.setRememberedDevice(rememberedToken, accountID: accountID)
-                }
             }
         } catch {
             await keyring.lock(accountID: accountID)
@@ -301,18 +295,25 @@ extension VaultContainer {
         // so re-signing in never leaves an outdated biometric key active.
         await keychain.disableBiometricUnlock(accountID: accountID)
 
+        // Store OAuth refresh token and 2FA remembered-device token exclusively in Core-private
+        // SessionTokenStoring (NEVER in SQLCipher or the shared AutoFill Keychain access group).
         if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
             do {
-                try await keychain.setSecret(
-                    Data(refreshToken.utf8),
-                    account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
-                    biometryGated: false
+                try await sessionTokenStore.setRefreshToken(
+                    refreshToken,
+                    accountID: accountID,
+                    sessionID: sessionID
                 )
             } catch {
-                try? await keychain.removeSecret(
-                    account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
-                )
+                try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
             }
+        } else {
+            try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+        }
+        if let rememberedToken = tokenResponse.twoFactorToken,
+           !rememberedToken.isEmpty,
+           request.rememberTwoFactor {
+            try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
         }
 
         let finalLease = AccountSessionLease(
@@ -711,9 +712,7 @@ extension VaultContainer {
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await credentialUpdateQueue?.clearAccount(accountID: accountID)
         await passwordSaveHandoff?.clearAccount(accountID: accountID)
-        try? await keychain.removeSecret(
-            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
-        )
+        await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
 
         do {
@@ -753,22 +752,11 @@ extension VaultContainer {
             throw NetworkingError.accessTokenUnavailable
         }
 
-        // Prefer SQLCipher's atomically CAS-updated `session.refreshToken` so a transient Keychain
-        // mirror write failure during token rotation can never replay a revoked older token.
-        let refreshToken: String?
-        if let dbToken = session.refreshToken, !dbToken.isEmpty {
-            refreshToken = dbToken
-        } else if let storedKeychainData = try? await keychain.getSecret(
-            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
-        ),
-                  let token = String(data: storedKeychainData, encoding: .utf8),
-                  !token.isEmpty {
-            refreshToken = token
-        } else {
-            refreshToken = nil
-        }
-
-        guard let activeRefreshToken = refreshToken else {
+        // Read OAuth refresh token strictly from Core-private SessionTokenStoring (fenced by sessionID).
+        guard let activeRefreshToken = try? await sessionTokenStore.refreshToken(
+            accountID: accountID,
+            sessionID: lease.sessionID
+        ), !activeRefreshToken.isEmpty else {
             throw NetworkingError.accessTokenUnavailable
         }
 
@@ -785,25 +773,12 @@ extension VaultContainer {
         )
 
         if let rotated = tokenResponse.refreshToken, !rotated.isEmpty, rotated != activeRefreshToken {
-            let swapped = try? await database.updateRefreshToken(
+            _ = try? await sessionTokenStore.rotateRefreshToken(
                 rotated,
                 accountID: accountID,
                 sessionID: lease.sessionID,
-                expectedToken: session.refreshToken
+                expectedToken: activeRefreshToken
             )
-            if swapped == true {
-                do {
-                    try await keychain.setSecret(
-                        Data(rotated.utf8),
-                        account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID),
-                        biometryGated: false
-                    )
-                } catch {
-                    try? await keychain.removeSecret(
-                        account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: accountID)
-                    )
-                }
-            }
         }
 
         return AccessGrant(

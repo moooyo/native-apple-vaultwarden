@@ -74,6 +74,14 @@ struct VaultCoreTests {
         #expect(info.isActive == true)
         #expect(info.isUnlocked == true)
 
+        // OAuth refresh token must NEVER be written to the shared AutoFill Keychain group.
+        #expect(try await harness.keychain.getSecret(
+            account: OpenVaultConstants.KeychainAccount.refreshToken(accountID: info.id)
+        ) == nil)
+        #expect(try await harness.keychain.getSecret(
+            account: OpenVaultConstants.KeychainAccount.rememberedDevice(accountID: info.id)
+        ) == nil)
+
         // Sync from stubbed server.
         let syncOutcome = try await harness.container.sync(accountID: info.id, forceFullSync: true)
         #expect(syncOutcome.skippedUnchanged == false)

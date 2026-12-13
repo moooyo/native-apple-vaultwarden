@@ -30,7 +30,6 @@ struct AccountAndCipherStoreTests {
         let sessionA = AccountSessionRow(
             accountID: "acct-a",
             sessionID: UUID(),
-            refreshToken: "rt-a-1",
             biometricEnvelope: Data([1, 2, 3, 4]),
             isActive: true,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
@@ -38,7 +37,6 @@ struct AccountAndCipherStoreTests {
         let sessionB = AccountSessionRow(
             accountID: "acct-b",
             sessionID: UUID(),
-            refreshToken: "rt-b-1",
             biometricEnvelope: Data([5, 6, 7, 8]),
             isActive: false,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_100)
@@ -55,36 +53,12 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.session(accountID: "acct-a")?.isActive == false)
         #expect(try await db.session(accountID: "acct-b")?.isActive == true)
 
-        // Refresh token CAS succeeds only when expectedToken and sessionID match.
-        let casWrongToken = try await db.updateRefreshToken(
-            "rt-b-2",
-            accountID: "acct-b",
-            sessionID: sessionB.sessionID,
-            expectedToken: "wrong-token"
-        )
-        #expect(casWrongToken == false)
-
-        let casRight = try await db.updateRefreshToken(
-            "rt-b-2",
-            accountID: "acct-b",
-            sessionID: sessionB.sessionID,
-            expectedToken: "rt-b-1"
-        )
-        #expect(casRight == true)
-        #expect(try await db.session(accountID: "acct-b")?.refreshToken == "rt-b-2")
-
         // Biometric envelope is bound to (accountID, sessionID).
         #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: sessionA.sessionID) == Data([1, 2, 3, 4]))
         #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: UUID()) == nil)
         let bioUpdated = try await db.setBiometricEnvelope(Data([9, 9]), accountID: "acct-a", sessionID: sessionA.sessionID)
         #expect(bioUpdated == true)
         #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: sessionA.sessionID) == Data([9, 9]))
-
-        // Remembered devices are isolated per account.
-        try await db.setRememberedDevice("dev-a", accountID: "acct-a")
-        try await db.setRememberedDevice("dev-b", accountID: "acct-b")
-        #expect(try await db.rememberedDevice(accountID: "acct-a") == "dev-a")
-        #expect(try await db.rememberedDevice(accountID: "acct-b") == "dev-b")
 
         // Ciphers with identical IDs in different accounts remain completely isolated.
         try await db.upsertCiphers([
@@ -94,11 +68,10 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.cipher(id: "shared-id", accountID: "acct-a")?.encName == "2.a|a|a")
         #expect(try await db.cipher(id: "shared-id", accountID: "acct-b")?.encName == "2.b|b|b")
 
-        // Deleting account A cascades its session, device token, and ciphers without affecting B.
+        // Deleting account A cascades its session and ciphers without affecting B.
         try await db.deleteAccount(id: "acct-a")
         #expect(try await db.account(id: "acct-a") == nil)
         #expect(try await db.session(accountID: "acct-a") == nil)
-        #expect(try await db.rememberedDevice(accountID: "acct-a") == nil)
         #expect(try await db.ciphers(accountID: "acct-a").isEmpty)
 
         #expect(try await db.account(id: "acct-b")?.id == "acct-b")

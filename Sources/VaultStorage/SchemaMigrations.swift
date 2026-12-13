@@ -5,7 +5,7 @@ import VaultProtocol
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 2
+    public static let currentVersion: Int = 3
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -48,6 +48,8 @@ public enum SchemaMigrations {
                 try applyV1Schema(db)
             case 2:
                 try applyV2Schema(db)
+            case 3:
+                try applyV3Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -88,7 +90,6 @@ public enum SchemaMigrations {
         CREATE TABLE IF NOT EXISTS account_session (
             account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL,
-            refresh_token TEXT,
             biometric_envelope BLOB,
             is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
             updated_at REAL NOT NULL
@@ -96,11 +97,6 @@ public enum SchemaMigrations {
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_account_session_single_active
             ON account_session(is_active) WHERE is_active = 1;
-
-        CREATE TABLE IF NOT EXISTS remembered_device (
-            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
-            token TEXT NOT NULL
-        );
 
         CREATE TABLE IF NOT EXISTS cipher (
             id TEXT NOT NULL,
@@ -338,5 +334,41 @@ public enum SchemaMigrations {
         );
         """
         try VaultDatabase.exec(db, ddl)
+    }
+
+    /// V3 least-privilege hardening: removes OAuth `refresh_token` from `account_session`
+    /// and drops `remembered_device` so read-only AutoFill extensions never gain access to
+    /// long-lived session credentials stored in SQLCipher.
+    private static func applyV3Schema(_ db: OpaquePointer) throws {
+        try VaultDatabase.exec(db, "DROP TABLE IF EXISTS remembered_device;")
+
+        // Check whether an older dev database still carries the `refresh_token` column on `account_session`.
+        let pragmaStmt = try SQLiteStatement(db: db, sql: "PRAGMA table_info(account_session);")
+        var hasRefreshTokenColumn = false
+        while try pragmaStmt.step() == .row {
+            if pragmaStmt.text(at: 1) == "refresh_token" {
+                hasRefreshTokenColumn = true
+                break
+            }
+        }
+        guard hasRefreshTokenColumn else { return }
+
+        let rebuild = """
+        CREATE TABLE account_session_v3 (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL,
+            biometric_envelope BLOB,
+            is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO account_session_v3 (account_id, session_id, biometric_envelope, is_active, updated_at)
+        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
+        FROM account_session;
+        DROP TABLE account_session;
+        ALTER TABLE account_session_v3 RENAME TO account_session;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_account_session_single_active
+            ON account_session(is_active) WHERE is_active = 1;
+        """
+        try VaultDatabase.exec(db, rebuild)
     }
 }

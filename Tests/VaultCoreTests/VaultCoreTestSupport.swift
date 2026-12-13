@@ -1165,6 +1165,15 @@ struct VaultCoreTestHarness {
             itemStore: itemStore,
             secureEnclave: seStore
         )
+        let privateKeychainBridge = KeychainBridge(
+            configuration: .dataProtection(
+                accessGroup: "test.private",
+                service: "test.openvault.core-session"
+            ),
+            itemStore: itemStore,
+            secureEnclave: seStore
+        )
+        let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychainBridge)
 
         let lease = LockFreeAutoFillLease(
             keychain: keychainBridge,
@@ -1228,6 +1237,7 @@ struct VaultCoreTestHarness {
             database: db,
             keyring: keyring,
             keychain: keychainBridge,
+            sessionTokenStore: sessionTokenStore,
             autoFillLease: lease,
             passkeyHandoff: handoff,
             passwordSaveHandoff: passwordSaveHandoff,
@@ -1242,6 +1252,7 @@ struct VaultCoreTestHarness {
             database: db,
             keyring: keyring,
             keychain: keychainBridge,
+            sessionTokenStore: sessionTokenStore,
             autoFillLease: lease,
             passkeyHandoff: handoff,
             passwordSaveHandoff: passwordSaveHandoff,

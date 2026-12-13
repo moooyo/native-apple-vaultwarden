@@ -37,6 +37,8 @@
 	<string>group.$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultPrivateKeychainAccessGroup</key>
+	<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>OpenVaultKeychainService</key>
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>UIApplicationSceneManifest</key>
