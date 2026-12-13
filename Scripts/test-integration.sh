@@ -78,6 +78,7 @@ elif [[ -n "$SSH_HOST" ]]; then
       -e SIGNUPS_VERIFY=false \
       -e I_REALLY_WANT_VOLATILE_STORAGE=true \
       -e WEBSOCKET_ENABLED=true \
+      -e LOGIN_RATELIMIT_MAX_BURST=100 \
       -e DOMAIN='http://127.0.0.1:${PORT}' \
       '$IMAGE' >/dev/null"
   STARTED_REMOTE=1
@@ -101,6 +102,7 @@ else
     -e SIGNUPS_VERIFY=false \
     -e I_REALLY_WANT_VOLATILE_STORAGE=true \
     -e WEBSOCKET_ENABLED=true \
+    -e LOGIN_RATELIMIT_MAX_BURST=100 \
     -e DOMAIN="http://127.0.0.1:${PORT}" \
     "$IMAGE" >/dev/null
   STARTED_LOCAL=1

@@ -200,6 +200,9 @@ final class MockBitwardenServer: Sendable {
         var failNextAttachmentUpload: Bool = false
         var deletedAttachmentIDs: [String] = []
         var authRequestsByID: [String: StoredAuthRequest] = [:]
+        var enabledTwoFactorByEmail: [String: Set<TwoFactorProvider>] = [:]
+        var pendingAuthenticatorKeyByEmail: [String: String] = [:]
+        var recoveryCodeByEmail: [String: String] = [:]
         var refreshCount: Int = 0
         var sentTwoFactorEmails: [String] = []
     }
@@ -648,6 +651,21 @@ final class MockBitwardenServer: Sendable {
             if path.hasPrefix("/api/auth-requests/"), method == "PUT" {
                 let id = String(path.dropFirst("/api/auth-requests/".count))
                 return try handleRespondAuthRequest(email: email, id: id, body: body)
+            }
+            if path == "/api/two-factor", method == "GET" {
+                return try handleListTwoFactor(email: email)
+            }
+            if path == "/api/two-factor/get-authenticator", method == "POST" {
+                return try handleGetAuthenticator(email: email, body: body)
+            }
+            if path == "/api/two-factor/authenticator", method == "PUT" {
+                return try handleEnableAuthenticator(email: email, body: body)
+            }
+            if path.hasPrefix("/api/two-factor/"), method == "DELETE" {
+                return try handleDisableTwoFactor(email: email, body: body)
+            }
+            if path == "/api/two-factor/get-recover", method == "POST" {
+                return try handleGetTwoFactorRecoveryCode(email: email, body: body)
             }
             if path == "/api/sends", method == "GET" {
                 return try handleListSends(email: email)
@@ -1182,6 +1200,105 @@ final class MockBitwardenServer: Sendable {
             let data: [DeviceApprovalResponse]
         }
         return .success((200, try BitwardenJSON.encoder().encode(AuthRequestListEnvelope(data: list))))
+    }
+
+    private func handleListTwoFactor(email: String) throws -> Result<(Int, Data), Error> {
+        let enabled = state.withLock { $0.enabledTwoFactorByEmail[email] ?? [] }
+        let providers: [TwoFactorProviderResponse] = [
+            .authenticator, .email, .webAuthn, .yubikey, .duo,
+        ].map { provider in
+            TwoFactorProviderResponse(enabled: enabled.contains(provider), type: provider)
+        }
+        struct TwoFactorListEnvelope: Encodable {
+            let data: [TwoFactorProviderResponse]
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(TwoFactorListEnvelope(data: providers))))
+    }
+
+    private func handleGetAuthenticator(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        guard let body else {
+            return .success((400, jsonData(["message": "Missing body"])))
+        }
+        let req = try BitwardenJSON.decoder().decode(TwoFactorVerifyRequest.self, from: body)
+        let response: TwoFactorProviderSetupResponse? = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  req.masterPasswordHash == account.expectedServerHash else {
+                return nil
+            }
+            let key = s.pendingAuthenticatorKeyByEmail[email] ?? "JBSWY3DPEHPK3PXP"
+            s.pendingAuthenticatorKeyByEmail[email] = key
+            let isEnabled = s.enabledTwoFactorByEmail[email]?.contains(.authenticator) ?? false
+            return TwoFactorProviderSetupResponse(enabled: isEnabled, key: key)
+        }
+        guard let response else {
+            return .success((400, jsonData(["message": "Invalid master password"])))
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(response)))
+    }
+
+    private func handleEnableAuthenticator(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        guard let body else {
+            return .success((400, jsonData(["message": "Missing body"])))
+        }
+        let req = try BitwardenJSON.decoder().decode(TwoFactorAuthenticatorRequest.self, from: body)
+        let config = try TOTP.parse(req.key)
+        let expectedCode = TOTP.code(for: config, at: Date())
+        let outcome: (TwoFactorProviderSetupResponse?, String?) = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  req.masterPasswordHash == account.expectedServerHash else {
+                return (nil, "Invalid master password")
+            }
+            guard req.token == expectedCode else {
+                return (nil, "Invalid TOTP code")
+            }
+            s.enabledTwoFactorByEmail[email, default: []].insert(.authenticator)
+            s.pendingAuthenticatorKeyByEmail[email] = req.key
+            if s.recoveryCodeByEmail[email] == nil {
+                s.recoveryCodeByEmail[email] = "RECOVER-2FA-CODE-9988"
+            }
+            return (TwoFactorProviderSetupResponse(enabled: true, key: req.key), nil)
+        }
+        if let response = outcome.0 {
+            return .success((200, try BitwardenJSON.encoder().encode(response)))
+        }
+        return .success((400, jsonData(["message": outcome.1 ?? "Invalid request"])))
+    }
+
+    private func handleDisableTwoFactor(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        guard let body else {
+            return .success((400, jsonData(["message": "Missing body"])))
+        }
+        let req = try BitwardenJSON.decoder().decode(TwoFactorDisableRequest.self, from: body)
+        let response: TwoFactorProviderResponse? = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  req.masterPasswordHash == account.expectedServerHash else {
+                return nil
+            }
+            s.enabledTwoFactorByEmail[email]?.remove(req.type)
+            return TwoFactorProviderResponse(enabled: false, type: req.type)
+        }
+        guard let response else {
+            return .success((400, jsonData(["message": "Invalid master password"])))
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(response)))
+    }
+
+    private func handleGetTwoFactorRecoveryCode(email: String, body: Data?) throws -> Result<(Int, Data), Error> {
+        guard let body else {
+            return .success((400, jsonData(["message": "Missing body"])))
+        }
+        let req = try BitwardenJSON.decoder().decode(TwoFactorVerifyRequest.self, from: body)
+        let response: TwoFactorRecoveryCodeResponse? = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  req.masterPasswordHash == account.expectedServerHash else {
+                return nil
+            }
+            return TwoFactorRecoveryCodeResponse(code: s.recoveryCodeByEmail[email])
+        }
+        guard let response else {
+            return .success((400, jsonData(["message": "Invalid master password"])))
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(response)))
     }
 
     private func handleRespondAuthRequest(

@@ -33,6 +33,7 @@ public struct SettingsScreen: View {
 
     @State var showSignOutConfirmation = false
     @State var showDeviceApprovalsSheet = false
+    @State var showTwoFactorSheet = false
     @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
     @State var copiedSocketTrigger = 0
@@ -130,13 +131,16 @@ public struct SettingsScreen: View {
             await syncModel.loadOutbox(accountID: account.id)
             if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
                 await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+                await settingsModel.loadTwoFactorProviders(accountID: account.id)
             } else {
                 settingsModel.clearTransientSessionState()
                 showDeviceApprovalsSheet = false
+                showTwoFactorSheet = false
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
             showDeviceApprovalsSheet = false
+            showTwoFactorSheet = false
         }
         .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
             guard case .unlocked(let unlockedAccount) = sessionModel.phase,
@@ -149,6 +153,13 @@ public struct SettingsScreen: View {
         }
         .sheet(isPresented: $showDeviceApprovalsSheet) {
             deviceApprovalsSheet
+        }
+        .sheet(isPresented: $showTwoFactorSheet) {
+            TwoFactorManagementSheet(
+                settingsModel: settingsModel,
+                account: account,
+                onDismiss: { showTwoFactorSheet = false }
+            )
         }
         .alert(
             Text("Sign Out of OpenVault?", bundle: .module),

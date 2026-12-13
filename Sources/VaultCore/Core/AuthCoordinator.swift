@@ -1304,7 +1304,7 @@ extension VaultContainer {
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
     }
 
-    private func loadUnlockMaterials(
+    func loadUnlockMaterials(
         for accountRow: AccountRow
     ) async throws -> (
         parameters: KdfParameters,

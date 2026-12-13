@@ -254,6 +254,12 @@ public final class SettingsViewModel {
     public private(set) var pendingDeviceApprovals: [PendingDeviceApproval] = []
     public private(set) var isLoadingDeviceApprovals: Bool = false
     public private(set) var respondingDeviceApprovalID: String?
+    public private(set) var twoFactorProviders: [TwoFactorProviderStatus] = []
+    public private(set) var isLoadingTwoFactorProviders: Bool = false
+    public private(set) var isMutatingTwoFactor: Bool = false
+    public private(set) var activeAuthenticatorSetup: AuthenticatorTwoFactorSetup?
+    public private(set) var revealedRecoveryCode: String?
+    public var twoFactorErrorMessage: String?
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
@@ -261,6 +267,7 @@ public final class SettingsViewModel {
     private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     private var isHydratingCorePolicy: Bool = false
     private var deviceApprovalGeneration: UInt64 = 0
+    private var twoFactorGeneration: UInt64 = 0
     public var onShowWebsiteIconsChanged: ((Bool) -> Void)?
 
     public init(
@@ -507,15 +514,190 @@ public final class SettingsViewModel {
 
     // MARK: - Login with Device Approvals
 
-    /// Purges transient account-scoped session state (pending device approvals, in-flight status,
-    /// and errors) on lock, sign-out, or account switch so Account A's pending requests never leak
-    /// into Account B's Settings sheet.
+    /// Purges transient account-scoped session state (pending device approvals, 2FA providers &
+    /// ephemeral setup/recovery secrets, in-flight status, and errors) on lock, sign-out, or
+    /// account switch so Account A's secrets never leak into Account B's Settings sheet.
     public func clearTransientSessionState() {
         deviceApprovalGeneration &+= 1
+        twoFactorGeneration &+= 1
         pendingDeviceApprovals = []
         isLoadingDeviceApprovals = false
         respondingDeviceApprovalID = nil
+        twoFactorProviders = []
+        isLoadingTwoFactorProviders = false
+        isMutatingTwoFactor = false
+        activeAuthenticatorSetup = nil
+        revealedRecoveryCode = nil
+        twoFactorErrorMessage = nil
         errorMessage = nil
+    }
+
+    // MARK: - In-App Two-Factor Management
+
+    /// True when at least one two-factor authentication provider is enabled on the active account.
+    public var hasEnabledTwoFactorProvider: Bool {
+        twoFactorProviders.contains { $0.enabled }
+    }
+
+    /// Wipes ephemeral 2FA setup secrets (TOTP Base32 key / otpauth URI) and recovery code from memory.
+    public func clearTwoFactorSecrets() {
+        activeAuthenticatorSetup = nil
+        revealedRecoveryCode = nil
+        twoFactorErrorMessage = nil
+    }
+
+    /// Refreshes configured two-factor provider statuses from Core (`GET /api/two-factor`).
+    public func loadTwoFactorProviders(accountID: String) async {
+        twoFactorGeneration &+= 1
+        let capturedGeneration = twoFactorGeneration
+        isLoadingTwoFactorProviders = true
+        twoFactorErrorMessage = nil
+        defer {
+            if twoFactorGeneration == capturedGeneration {
+                isLoadingTwoFactorProviders = false
+            }
+        }
+        do {
+            let statuses = try await core.twoFactorProviderStatuses(accountID: accountID)
+            guard twoFactorGeneration == capturedGeneration else { return }
+            twoFactorProviders = statuses
+        } catch {
+            guard twoFactorGeneration == capturedGeneration else { return }
+            twoFactorErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Verifies `masterPassword` and loads the ephemeral TOTP setup secret & `otpauth://` URI.
+    @discardableResult
+    public func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        let capturedGeneration = twoFactorGeneration
+        isMutatingTwoFactor = true
+        twoFactorErrorMessage = nil
+        defer {
+            if twoFactorGeneration == capturedGeneration {
+                isMutatingTwoFactor = false
+            }
+        }
+        do {
+            let setup = try await core.beginAuthenticatorTwoFactorSetup(
+                accountID: accountID,
+                masterPassword: masterPassword
+            )
+            guard twoFactorGeneration == capturedGeneration else {
+                throw VaultCoreError.locked
+            }
+            activeAuthenticatorSetup = setup
+            return setup
+        } catch {
+            if twoFactorGeneration == capturedGeneration {
+                twoFactorErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    /// Verifies the 6-digit TOTP `verificationCode` and enables Authenticator 2FA on the server.
+    public func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        verificationCode: String
+    ) async throws {
+        guard let setup = activeAuthenticatorSetup else {
+            throw VaultCoreError.invalidInput("Start authenticator setup before verifying a code.")
+        }
+        let capturedGeneration = twoFactorGeneration
+        isMutatingTwoFactor = true
+        twoFactorErrorMessage = nil
+        defer {
+            if twoFactorGeneration == capturedGeneration {
+                isMutatingTwoFactor = false
+            }
+        }
+        do {
+            try await core.enableAuthenticatorTwoFactor(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                secretKey: setup.secretKey,
+                verificationCode: verificationCode,
+                userVerificationToken: setup.userVerificationToken
+            )
+            guard twoFactorGeneration == capturedGeneration else { return }
+            activeAuthenticatorSetup = nil
+            await loadTwoFactorProviders(accountID: accountID)
+        } catch {
+            if twoFactorGeneration == capturedGeneration {
+                twoFactorErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    /// Disables a configured two-factor provider and refreshes provider statuses.
+    public func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        let capturedGeneration = twoFactorGeneration
+        isMutatingTwoFactor = true
+        twoFactorErrorMessage = nil
+        defer {
+            if twoFactorGeneration == capturedGeneration {
+                isMutatingTwoFactor = false
+            }
+        }
+        do {
+            try await core.disableTwoFactorProvider(
+                accountID: accountID,
+                provider: provider,
+                masterPassword: masterPassword
+            )
+            guard twoFactorGeneration == capturedGeneration else { return }
+            if provider == .authenticator {
+                activeAuthenticatorSetup = nil
+            }
+            await loadTwoFactorProviders(accountID: accountID)
+        } catch {
+            if twoFactorGeneration == capturedGeneration {
+                twoFactorErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    /// Fetches and temporarily displays the account's two-factor recovery code.
+    @discardableResult
+    public func loadTwoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> String {
+        let capturedGeneration = twoFactorGeneration
+        isMutatingTwoFactor = true
+        twoFactorErrorMessage = nil
+        defer {
+            if twoFactorGeneration == capturedGeneration {
+                isMutatingTwoFactor = false
+            }
+        }
+        do {
+            let result = try await core.twoFactorRecoveryCode(
+                accountID: accountID,
+                masterPassword: masterPassword
+            )
+            guard twoFactorGeneration == capturedGeneration else {
+                throw VaultCoreError.locked
+            }
+            revealedRecoveryCode = result.code
+            return result.code
+        } catch {
+            if twoFactorGeneration == capturedGeneration {
+                twoFactorErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
     }
 
     /// Refreshes pending Login with Device requests awaiting approval on `accountID`.

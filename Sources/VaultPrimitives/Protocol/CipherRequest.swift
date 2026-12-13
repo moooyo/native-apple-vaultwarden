@@ -432,20 +432,26 @@ public struct TwoFactorVerifyRequest: Codable, Sendable, Equatable {
     }
 }
 
-/// Request body for disabling a two-factor provider (`POST /api/two-factor/disable`).
+/// Request body for disabling a two-factor provider (`DELETE /api/two-factor/<provider>`).
 public struct TwoFactorDisableRequest: Codable, Sendable, Equatable {
     public var type: TwoFactorProvider
     public var masterPasswordHash: String?
     public var otp: String?
+    public var key: String?
+    public var userVerificationToken: String?
 
     public init(
         type: TwoFactorProvider,
         masterPasswordHash: String? = nil,
-        otp: String? = nil
+        otp: String? = nil,
+        key: String? = nil,
+        userVerificationToken: String? = nil
     ) {
         self.type = type
         self.masterPasswordHash = masterPasswordHash
         self.otp = otp
+        self.key = key
+        self.userVerificationToken = userVerificationToken
     }
 }
 
@@ -455,17 +461,20 @@ public struct TwoFactorAuthenticatorRequest: Codable, Sendable, Equatable {
     public var key: String
     public var masterPasswordHash: String?
     public var otp: String?
+    public var userVerificationToken: String?
 
     public init(
         token: String,
         key: String,
         masterPasswordHash: String? = nil,
-        otp: String? = nil
+        otp: String? = nil,
+        userVerificationToken: String? = nil
     ) {
         self.token = token
         self.key = key
         self.masterPasswordHash = masterPasswordHash
         self.otp = otp
+        self.userVerificationToken = userVerificationToken
     }
 }
 

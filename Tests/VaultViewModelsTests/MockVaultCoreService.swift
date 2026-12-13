@@ -405,6 +405,62 @@ actor MockVaultCoreService: VaultCoreServicing {
         storedPendingDeviceApprovals.removeAll { $0.id == requestID }
     }
 
+    var storedTwoFactorStatuses: [TwoFactorProviderStatus] = [
+        TwoFactorProviderStatus(provider: .authenticator, enabled: false),
+        TwoFactorProviderStatus(provider: .webAuthn, enabled: false),
+    ]
+    var storedAuthenticatorSetup = AuthenticatorTwoFactorSetup(
+        enabled: false,
+        secretKey: "JBSWY3DPEHPK3PXP",
+        otpauthURI: "otpauth://totp/vault.example.com:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=vault.example.com"
+    )
+    var storedRecoveryCode: String = "MOCK-RECOVER-1234"
+
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
+        _ = accountID
+        return storedTwoFactorStatuses
+    }
+
+    func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        _ = (accountID, masterPassword)
+        return storedAuthenticatorSetup
+    }
+
+    func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String?
+    ) async throws {
+        _ = (accountID, masterPassword, secretKey, verificationCode, userVerificationToken)
+        storedTwoFactorStatuses = storedTwoFactorStatuses.map {
+            $0.provider == .authenticator ? TwoFactorProviderStatus(provider: .authenticator, enabled: true) : $0
+        }
+    }
+
+    func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        _ = (accountID, masterPassword)
+        storedTwoFactorStatuses = storedTwoFactorStatuses.map {
+            $0.provider == provider ? TwoFactorProviderStatus(provider: provider, enabled: false) : $0
+        }
+    }
+
+    func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode {
+        _ = (accountID, masterPassword)
+        return TwoFactorRecoveryCode(code: storedRecoveryCode)
+    }
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
