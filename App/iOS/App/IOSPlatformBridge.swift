@@ -1,4 +1,5 @@
 import AuthenticationServices
+import AVFoundation
 import Foundation
 import Observation
 import SwiftUI
@@ -31,7 +32,12 @@ final class IOSPlatformBridge: PlatformBridge {
     private let clipboard: IOSClipboard
     private var activePickerSession: DocumentPickerSession?
     private var activeWebAuthnSession: IOSWebAuthnAssertionSession?
+    private weak var activeQRScanner: IOSQRCodeScannerViewController?
     private var trackedStagedSendFileURLs: Set<URL> = []
+
+    var supportsCameraQRScanning: Bool {
+        AVCaptureDevice.default(for: .video) != nil
+    }
 
     init(
         clipboard: IOSClipboard = IOSClipboard()
@@ -193,13 +199,127 @@ final class IOSPlatformBridge: PlatformBridge {
         current?.cancelAndDismiss()
     }
 
-    /// Cancels any active document picker/exporter or WebAuthn session and purges all staged
+    /// Cancels any active document picker/exporter, QR scanner, or WebAuthn session and purges all staged
     /// Send/attachment files (e.g. on lock, sign-out, or scene teardown).
     func cancelPendingDocumentOperations() {
         dismissActivePicker()
+        activeQRScanner?.cancelAndDismiss()
+        activeQRScanner = nil
         activeWebAuthnSession?.cancel()
         activeWebAuthnSession = nil
         cleanupStagedSendFile(at: nil)
+    }
+
+    // MARK: - TOTP QR Code Scanning (Camera, Image Picker, Clipboard)
+
+    func scanTOTPQRCodeWithCamera() async throws -> String? {
+        dismissActivePicker()
+        activeQRScanner?.cancelAndDismiss()
+        activeQRScanner = nil
+
+        guard AVCaptureDevice.default(for: .video) != nil else {
+            throw VaultCoreError.invalidInput("Camera is not available on this device.")
+        }
+
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        switch status {
+        case .authorized:
+            break
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard granted else {
+                throw VaultCoreError.invalidInput(
+                    "Camera access is required to scan authenticator QR codes. Enable Camera access in Settings."
+                )
+            }
+        case .denied, .restricted:
+            throw VaultCoreError.invalidInput(
+                "Camera access is disabled. Enable Camera access for OpenVault in Settings to scan QR codes."
+            )
+        @unknown default:
+            throw VaultCoreError.invalidInput("Camera access is unavailable.")
+        }
+
+        guard let presenter = Self.topmostViewController() else {
+            return nil
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let scanner = IOSQRCodeScannerViewController { [weak self] result in
+                    self?.activeQRScanner = nil
+                    continuation.resume(with: result)
+                }
+                let nav = UINavigationController(rootViewController: scanner)
+                nav.modalPresentationStyle = .pageSheet
+                nav.presentationController?.delegate = scanner
+                self.activeQRScanner = scanner
+                presenter.present(nav, animated: true)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activeQRScanner?.cancelAndDismiss()
+                self?.activeQRScanner = nil
+            }
+        }
+    }
+
+    func pickTOTPQRCodeImageData() async throws -> Data? {
+        dismissActivePicker()
+
+        guard let presenter = Self.topmostViewController() else {
+            return nil
+        }
+
+        let pickedURLs: [URL]? = await withCheckedContinuation { continuation in
+            let picker = UIDocumentPickerViewController(
+                forOpeningContentTypes: [.image],
+                asCopy: false
+            )
+            picker.allowsMultipleSelection = false
+            let session = DocumentPickerSession(picker: picker) { [weak self] urls in
+                self?.activePickerSession = nil
+                continuation.resume(returning: urls)
+            }
+            self.activePickerSession = session
+            presenter.present(picker, animated: true)
+        }
+
+        guard let url = pickedURLs?.first else {
+            return nil
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
+        if let fileSize = resourceValues.fileSize, fileSize > TOTPQRCodeDecoder.maximumImageBytes {
+            throw TOTPQRCodeError.imageTooLarge
+        }
+
+        return try Data(contentsOf: url)
+    }
+
+    func readClipboardImageData() -> Data? {
+        let pasteboard = UIPasteboard.general
+        for typeIdentifier in [UTType.png.identifier, UTType.jpeg.identifier, UTType.heic.identifier, UTType.tiff.identifier] {
+            if let data = pasteboard.data(forPasteboardType: typeIdentifier),
+               !data.isEmpty,
+               data.count <= TOTPQRCodeDecoder.maximumImageBytes {
+                return data
+            }
+        }
+        if let image = pasteboard.image,
+           let pngData = image.pngData(),
+           !pngData.isEmpty,
+           pngData.count <= TOTPQRCodeDecoder.maximumImageBytes {
+            return pngData
+        }
+        return nil
     }
 
     // MARK: - WebAuthn 2FA

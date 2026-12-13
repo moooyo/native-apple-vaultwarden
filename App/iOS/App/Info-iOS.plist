@@ -31,6 +31,8 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan QR codes to add two-factor authentication (TOTP) keys to your vault.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock your encrypted vault and authorize credential filling with Face ID.</string>
 	<key>OpenVaultAppGroupID</key>

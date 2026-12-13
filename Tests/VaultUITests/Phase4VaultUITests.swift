@@ -1,6 +1,10 @@
+import CoreGraphics
+import CoreImage
 import Foundation
+import ImageIO
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultUI
@@ -512,6 +516,85 @@ struct Phase4VaultUITests {
         #expect(cache.activeAccountID == "acct-1")
         cache.clear()
         #expect(cache.activeAccountID == nil)
+    }
+
+    // MARK: - TOTP QR Code Decoding
+
+    private static func makeQRPNGData(for payload: String) throws -> Data {
+        let filter = try #require(CIFilter(name: "CIQRCodeGenerator"))
+        filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        let ciImage = try #require(filter.outputImage)
+        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let context = CIContext()
+        let cgImage = try #require(context.createCGImage(scaled, from: scaled.extent))
+
+        // Composite onto a white quiet zone so CIDetector reliably detects the QR code.
+        let pad = 24
+        let width = cgImage.width + pad * 2
+        let height = cgImage.height + pad * 2
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmap = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        bitmap.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        bitmap.interpolationQuality = .none
+        bitmap.draw(cgImage, in: CGRect(x: pad, y: pad, width: cgImage.width, height: cgImage.height))
+        let paddedCG = try #require(bitmap.makeImage())
+
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, paddedCG, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return data as Data
+    }
+
+    @Test("TOTPQRCodeDecoder decodes valid otpauth:// and steam:// QR PNGs and rejects phishing/non-QR images")
+    func totpQRCodeDecoderEndToEnd() throws {
+        let otpURI = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30"
+        let otpPNG = try Self.makeQRPNGData(for: otpURI)
+        #expect(try TOTPQRCodeDecoder.decodeOTPURI(from: otpPNG) == otpURI)
+
+        let steamURI = "steam://JBSWY3DPEHPK3PXP"
+        let steamPNG = try Self.makeQRPNGData(for: steamURI)
+        #expect(try TOTPQRCodeDecoder.decodeOTPURI(from: steamPNG) == steamURI)
+
+        // Non-OTP QR code (e.g., phishing URL) MUST be rejected.
+        let phishingPNG = try Self.makeQRPNGData(for: "https://evil.example/login")
+        #expect(throws: TOTPQRCodeError.unsupportedQRPayload) {
+            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: phishingPNG)
+        }
+
+        // Invalid Base32 secret inside otpauth:// MUST fail validation.
+        let badSecretPNG = try Self.makeQRPNGData(for: "otpauth://totp/Bad:user?secret=NOT!BASE32!!")
+        #expect(throws: TOTPQRCodeError.self) {
+            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: badSecretPNG)
+        }
+
+        // Corrupt image bytes MUST fail with invalidImage.
+        #expect(throws: TOTPQRCodeError.invalidImage) {
+            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: Data("not-an-image".utf8))
+        }
+
+        // Solid white PNG with no QR code MUST fail with noQRCodeFound.
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let blankCG = try #require(ctx.makeImage())
+        #expect(throws: TOTPQRCodeError.noQRCodeFound) {
+            _ = try TOTPQRCodeDecoder.decodeOTPURI(from: blankCG)
+        }
     }
 
     // MARK: - GeneratorViewModel

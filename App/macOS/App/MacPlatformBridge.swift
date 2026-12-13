@@ -175,6 +175,61 @@ final class MacPlatformBridge: PlatformBridge {
         return panel.url
     }
 
+    // MARK: - TOTP QR Code Image Import (Zero-Camera-Entitlement macOS Option A)
+
+    func pickTOTPQRCodeImageData() async throws -> Data? {
+        let startGeneration = contentGenerationProvider?()
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.image]
+        panel.prompt = localized("Scan QR Code")
+
+        let response = await presentPanel(panel)
+        guard response == .OK,
+              contentGenerationProvider?() == startGeneration,
+              let url = panel.url else {
+            return nil
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let resourceValues = try url.resourceValues(forKeys: [.fileSizeKey])
+        if let fileSize = resourceValues.fileSize, fileSize > TOTPQRCodeDecoder.maximumImageBytes {
+            throw TOTPQRCodeError.imageTooLarge
+        }
+
+        let data = try Data(contentsOf: url)
+        guard contentGenerationProvider?() == startGeneration else {
+            return nil
+        }
+        return data
+    }
+
+    func readClipboardImageData() -> Data? {
+        let pasteboard = NSPasteboard.general
+        for type: NSPasteboard.PasteboardType in [.png, .tiff] {
+            if let data = pasteboard.data(forType: type),
+               !data.isEmpty,
+               data.count <= TOTPQRCodeDecoder.maximumImageBytes {
+                return data
+            }
+        }
+        if let image = NSImage(pasteboard: pasteboard),
+           let tiffData = image.tiffRepresentation,
+           !tiffData.isEmpty,
+           tiffData.count <= TOTPQRCodeDecoder.maximumImageBytes {
+            return tiffData
+        }
+        return nil
+    }
+
     private func presentPanel(_ panel: NSSavePanel) async -> NSApplication.ModalResponse {
         activePanel?.cancel(nil)
         activePanel = panel

@@ -11,6 +11,7 @@ public struct ItemEditSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.platformBridge) private var platformBridge
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -30,6 +31,8 @@ public struct ItemEditSheet: View {
     @State private var hasAttemptedSave = false
     @State private var isPresentingRepromptForSave = false
     @State private var isConfirmingDiscard = false
+    @State private var isScanningTOTPQR = false
+    @State private var qrScanErrorMessage: String?
     @State private var initialFormSignature: String = ""
     @State private var typeChangeHapticTrigger = 0
     @State private var saveSuccessHapticTrigger = 0
@@ -566,33 +569,170 @@ public struct ItemEditSheet: View {
             }
 
             let totpLocked = viewModel.isTOTPRedacted || !viewModel.canViewPassword
-            TextField(
-                text: $viewModel.loginTOTP,
-                prompt: totpLocked
-                    ? Text("Hidden by organization policy", bundle: .module)
-                    : Text("otpauth:// or Base32 secret", bundle: .module)
-            ) {
-                Text("Authenticator Key (TOTP)", bundle: .module)
-            }
-            .font(VaultTokens.Typography.monospacedSecret)
-            .privacySensitive()
-            .autocorrectionDisabled()
-            .disabled(totpLocked)
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            #endif
-            .onSubmit {
-                if viewModel.isValid {
-                    saveItem()
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                TextField(
+                    text: $viewModel.loginTOTP,
+                    prompt: totpLocked
+                        ? Text("Hidden by organization policy", bundle: .module)
+                        : Text("otpauth:// or Base32 secret", bundle: .module)
+                ) {
+                    Text("Authenticator Key (TOTP)", bundle: .module)
+                }
+                .font(VaultTokens.Typography.monospacedSecret)
+                .privacySensitive()
+                .autocorrectionDisabled()
+                .disabled(totpLocked)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .onChange(of: viewModel.loginTOTP) { _, _ in
+                    qrScanErrorMessage = nil
+                }
+                .onSubmit {
+                    if viewModel.isValid {
+                        saveItem()
+                    }
+                }
+
+                if !totpLocked {
+                    Menu {
+                        if platformBridge.supportsCameraQRScanning {
+                            Button {
+                                scanTOTPQRFromCamera()
+                            } label: {
+                                Label {
+                                    Text("Scan QR Code", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "camera.viewfinder")
+                                }
+                            }
+                        }
+
+                        Button {
+                            scanTOTPQRFromImageFile()
+                        } label: {
+                            Label {
+                                Text("Scan from Image…", bundle: .module)
+                            } icon: {
+                                Image(systemName: "photo")
+                            }
+                        }
+
+                        Button {
+                            scanTOTPQRFromClipboard()
+                        } label: {
+                            Label {
+                                Text("Scan from Clipboard", bundle: .module)
+                            } icon: {
+                                Image(systemName: "doc.on.clipboard")
+                            }
+                        }
+                    } label: {
+                        Group {
+                            if isScanningTOTPQR {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        #if os(macOS)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        #else
+                        .frame(
+                            minWidth: VaultTokens.Spacing.minTouchTarget,
+                            minHeight: VaultTokens.Spacing.minTouchTarget
+                        )
+                        .contentShape(Rectangle())
+                        #endif
+                    }
+                    #if os(macOS)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help(Text("Scan Authenticator QR Code", bundle: .module))
+                    #endif
+                    .disabled(isScanningTOTPQR)
+                    .accessibilityLabel(Text("Scan Authenticator QR Code", bundle: .module))
+                    .accessibilityIdentifier("item-edit-scan-totp-qr-button")
                 }
             }
         } header: {
             Text("Login Credentials", bundle: .module)
         } footer: {
-            if case .invalidTOTPSeed(let detail) = viewModel.validationError {
+            if let qrError = qrScanErrorMessage {
+                Text(qrError)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+            } else if case .invalidTOTPSeed(let detail) = viewModel.validationError {
                 Text("Invalid authenticator key: \(detail)", bundle: .module)
                     .foregroundStyle(VaultTokens.Colors.weak)
             }
+        }
+    }
+
+    private func scanTOTPQRFromCamera() {
+        guard !isScanningTOTPQR else { return }
+        qrScanErrorMessage = nil
+        isScanningTOTPQR = true
+        Task {
+            defer { isScanningTOTPQR = false }
+            do {
+                guard let payload = try await platformBridge.scanTOTPQRCodeWithCamera() else {
+                    return
+                }
+                try viewModel.applyScannedTOTP(payload)
+                saveSuccessHapticTrigger &+= 1
+                VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+            } catch {
+                qrScanErrorMessage = error.localizedDescription
+                saveErrorHapticTrigger &+= 1
+            }
+        }
+    }
+
+    private func scanTOTPQRFromImageFile() {
+        guard !isScanningTOTPQR else { return }
+        qrScanErrorMessage = nil
+        isScanningTOTPQR = true
+        Task {
+            defer { isScanningTOTPQR = false }
+            do {
+                guard let imageData = try await platformBridge.pickTOTPQRCodeImageData() else {
+                    return
+                }
+                let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
+                try viewModel.applyScannedTOTP(uri)
+                saveSuccessHapticTrigger &+= 1
+                VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+            } catch {
+                qrScanErrorMessage = error.localizedDescription
+                saveErrorHapticTrigger &+= 1
+            }
+        }
+    }
+
+    private func scanTOTPQRFromClipboard() {
+        guard !isScanningTOTPQR else { return }
+        qrScanErrorMessage = nil
+        guard let imageData = platformBridge.readClipboardImageData() else {
+            qrScanErrorMessage = VaultSharedStrings.localized(
+                "No image found in the clipboard.",
+                locale: locale
+            )
+            saveErrorHapticTrigger &+= 1
+            return
+        }
+        do {
+            let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
+            try viewModel.applyScannedTOTP(uri)
+            saveSuccessHapticTrigger &+= 1
+            VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+        } catch {
+            qrScanErrorMessage = error.localizedDescription
+            saveErrorHapticTrigger &+= 1
         }
     }
 

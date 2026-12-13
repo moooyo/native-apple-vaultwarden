@@ -39,6 +39,21 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Performs a native WebAuthn / FIDO2 security-key or passkey assertion for 2FA sign-in
     /// and returns the Bitwarden-formatted `twoFactorToken` JSON string, or `nil` if cancelled.
     func performWebAuthnTwoFactorAssertion(_ challenge: WebAuthnTwoFactorChallenge) async throws -> String?
+
+    /// Whether this platform shell supports live camera QR code scanning (iOS / iPadOS with camera).
+    var supportsCameraQRScanning: Bool { get }
+
+    /// Presents a live camera QR code scanner and returns the validated `otpauth://` or `steam://`
+    /// URI string, or `nil` if the user cancelled.
+    func scanTOTPQRCodeWithCamera() async throws -> String?
+
+    /// Presents a platform image picker and returns the raw bytes of the selected QR code image,
+    /// or `nil` if the user cancelled.
+    func pickTOTPQRCodeImageData() async throws -> Data?
+
+    /// Returns raw image bytes currently stored on the system clipboard (e.g. a screenshot of a QR
+    /// code), or `nil` if the clipboard does not contain an image.
+    func readClipboardImageData() -> Data?
 }
 
 public extension PlatformBridge {
@@ -47,6 +62,10 @@ public extension PlatformBridge {
         _ = challenge
         return nil
     }
+    var supportsCameraQRScanning: Bool { false }
+    func scanTOTPQRCodeWithCamera() async throws -> String? { nil }
+    func pickTOTPQRCodeImageData() async throws -> Data? { nil }
+    func readClipboardImageData() -> Data? { nil }
 }
 
 /// Default no-op bridge for previews and headless tests.
