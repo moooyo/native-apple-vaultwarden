@@ -165,8 +165,8 @@ struct AutoFillCapabilitiesCoreTests {
         let condKey = try CredentialKey.generate(algorithm: .edDSA)
         let condCredID = Data("cred-cond-0004".utf8)
         let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
-        try await harness.passkeyHandoff.stageWriteOnly(
-            StagedPasskeyRegistration(
+        try await harness.eventInbox.append(
+            .passkeyRegistered(StagedPasskeyRegistration(
                 accountID: account.id,
                 cipherID: createdSummary.id,
                 rpId: "example.com",
@@ -177,38 +177,38 @@ struct AutoFillCapabilitiesCoreTests {
                 algorithm: COSEAlgorithm.edDSA.rawValue,
                 pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation),
                 creationDate: Date(timeIntervalSince1970: 1_700_000_950)
-            ),
+            )),
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
 
-        // Enqueue all 4 credential update reports via write-only public key.
-        _ = try await harness.credentialUpdateQueue.enqueue(
-            .passkeyUserNameUpdated(
+        // Enqueue credential update reports via write-only public key.
+        try await harness.eventInbox.append(.credentialUpdated(StagedCredentialUpdate(
+            accountID: account.id,
+            event: .passkeyUserNameUpdated(
                 rpID: "example.com",
                 userHandle: userHandle,
                 newName: "alice-renamed",
                 reportedAt: reportTime
-            ),
-            accountID: account.id
-        )
-        _ = try await harness.credentialUpdateQueue.enqueue(
-            .allAcceptedPasskeys(
+            )
+        )))
+        try await harness.eventInbox.append(.credentialUpdated(StagedCredentialUpdate(
+            accountID: account.id,
+            event: .allAcceptedPasskeys(
                 rpID: "example.com",
                 userHandle: userHandle,
                 acceptedCredentialIDs: [keepCredID],
                 reportedAt: reportTime
-            ),
-            accountID: account.id
-        )
-        _ = try await harness.credentialUpdateQueue.enqueue(
-            .unusedPassword(
+            )
+        )))
+        try await harness.eventInbox.append(.credentialUpdated(StagedCredentialUpdate(
+            accountID: account.id,
+            event: .unusedPassword(
                 domain: "example.com",
                 userName: "alice@example.com",
                 reportedAt: reportTime
-            ),
-            accountID: account.id
-        )
+            )
+        )))
 
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
         #expect(drained >= 3)
@@ -256,12 +256,12 @@ struct AutoFillCapabilitiesCoreTests {
         let preservedNewer = try #require(login.passkeys.first { $0.credentialID == Base64URL.encode(newerCredID) })
         #expect(preservedNewer.discoverable == "true")
 
-        // Queue is cleanly acknowledged & empty.
-        let remaining = try await harness.credentialUpdateQueue.pendingEvents(
+        // Inbox is cleanly acknowledged & empty.
+        let remaining = try await harness.eventInbox.pendingSnapshot(
             accountID: account.id,
             keyring: harness.keyring
         )
-        #expect(remaining.updates.isEmpty)
+        #expect(remaining.credentialUpdates.isEmpty)
     }
 
     @Test("drainPasskeyHandoffs imports confirmed password saves, records passwordHistory on updates, and promotes aged drafts")
@@ -302,8 +302,8 @@ struct AutoFillCapabilitiesCoreTests {
         let leaseRecord = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: account.id))
 
         // 1. Confirmed update of existing login -> should update password AND modified username and keep old password in passwordHistory.
-        try await harness.passwordSaveHandoff.stageConfirmed(
-            StagedPasswordSave(
+        try await harness.eventInbox.append(
+            .passwordSaved(StagedPasswordSave(
                 accountID: account.id,
                 sessionID: "sess-update",
                 state: .confirmed,
@@ -312,15 +312,15 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "existing.example",
                 username: "alice-updated@existing.example",
                 password: "RotatedPassword!222"
-            ),
+            )),
             keyring: harness.keyring,
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
 
         // 2. Confirmed creation of a brand-new login.
-        try await harness.passwordSaveHandoff.stageConfirmed(
-            StagedPasswordSave(
+        try await harness.eventInbox.append(
+            .passwordSaved(StagedPasswordSave(
                 accountID: account.id,
                 sessionID: "sess-new",
                 state: .confirmed,
@@ -329,15 +329,15 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "brandnew.example",
                 username: "alice@brandnew.example",
                 password: "CreatedPassword!333"
-            ),
+            )),
             keyring: harness.keyring,
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
 
         // 3. Aged unconfirmed draft (10 min old) -> promoted on drain so generated password isn't lost.
-        try await harness.passwordSaveHandoff.stageDraftWriteOnly(
-            StagedPasswordSave(
+        try await harness.eventInbox.append(
+            .passwordSaved(StagedPasswordSave(
                 accountID: account.id,
                 sessionID: "sess-aged-draft",
                 state: .draft,
@@ -347,14 +347,14 @@ struct AutoFillCapabilitiesCoreTests {
                 password: "AgedDraftPassword!444",
                 createdAt: Date().addingTimeInterval(-600),
                 updatedAt: Date().addingTimeInterval(-600)
-            ),
+            )),
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
 
         // 4. Fresh unconfirmed draft (just now) -> NOT promoted yet so imminent confirmation can supersede it.
-        try await harness.passwordSaveHandoff.stageDraftWriteOnly(
-            StagedPasswordSave(
+        try await harness.eventInbox.append(
+            .passwordSaved(StagedPasswordSave(
                 accountID: account.id,
                 sessionID: "sess-fresh-draft",
                 state: .draft,
@@ -362,7 +362,7 @@ struct AutoFillCapabilitiesCoreTests {
                 serviceIdentifier: "fresh.example",
                 username: "alice@fresh.example",
                 password: "FreshDraftPassword!555"
-            ),
+            )),
             lease: harness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )
@@ -376,19 +376,19 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(try await harness.container.revealSecret(accountID: account.id, cipherID: existingSummary.id, field: .password) == "RotatedPassword!222")
         #expect(try await harness.container.revealSecret(accountID: account.id, cipherID: existingSummary.id, field: .passwordHistory(index: 0)) == "OldPassword!111")
 
-        // Brand-new login & aged draft created; fresh draft still parked in queue.
+        // Brand-new login & aged draft created; fresh draft still parked in inbox.
         let snapshot = try await harness.container.vaultSnapshot(accountID: account.id, scope: .all)
         #expect(snapshot.summaries.contains { $0.name == "Brand New Site" })
         #expect(snapshot.summaries.contains { $0.name == "Aged Draft Site" })
         #expect(!snapshot.summaries.contains { $0.name == "Fresh Draft Site" })
 
-        let remaining = try await harness.passwordSaveHandoff.pendingEntries(
+        let remaining = try await harness.eventInbox.pendingSnapshot(
             accountID: account.id,
             keyring: harness.keyring
         )
-        #expect(remaining.confirmed.isEmpty)
-        #expect(remaining.drafts.count == 1)
-        #expect(remaining.drafts[0].sessionID == "sess-fresh-draft")
+        #expect(remaining.confirmedPasswordSaves.isEmpty)
+        #expect(remaining.draftPasswordSaves.count == 1)
+        #expect(remaining.draftPasswordSaves[0].sessionID == "sess-fresh-draft")
     }
 
     @Test("Independent biometric AutoFill requires shared Keychain biometric key; passkey drain skips trashed target")
@@ -435,8 +435,8 @@ struct AutoFillCapabilitiesCoreTests {
 
         let condKey = try CredentialKey.generate(algorithm: .es256)
         let leaseRecord = try #require(try await signedHarness.autoFillLease.activeLease(expectedAccountID: signedInfo.id))
-        try await signedHarness.passkeyHandoff.stageWriteOnly(
-            StagedPasskeyRegistration(
+        try await signedHarness.eventInbox.append(
+            .passkeyRegistered(StagedPasskeyRegistration(
                 accountID: signedInfo.id,
                 cipherID: target.id,
                 rpId: "trashed.example",
@@ -446,7 +446,7 @@ struct AutoFillCapabilitiesCoreTests {
                 credentialID: Data("cred-trashed-fallback".utf8),
                 algorithm: COSEAlgorithm.es256.rawValue,
                 pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
-            ),
+            )),
             lease: signedHarness.autoFillLease,
             expectedSessionID: leaseRecord.sessionID
         )

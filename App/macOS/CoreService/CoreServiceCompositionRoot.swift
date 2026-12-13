@@ -332,8 +332,7 @@ actor CoreServiceCompositionRoot {
         let privateKeychain: KeychainBridge
         let databaseKeyProvider: DatabaseKeyProvider
         let identityPublisher: any CredentialIdentityPublishing
-        let passkeyHandoff: PasskeyRegistrationHandoff
-        let credentialUpdateQueue: AutoFillCredentialUpdateQueue
+        let eventInbox: AutoFillEventInbox
         let sshAgentSocketPath: String
         let sshAgentCompatSocketPath: String?
     }
@@ -535,8 +534,7 @@ actor CoreServiceCompositionRoot {
             keychain: profile.keychain,
             sessionTokenStore: sessionTokenStore,
             autoFillLease: autoFillLease,
-            passkeyHandoff: profile.passkeyHandoff,
-            credentialUpdateQueue: profile.credentialUpdateQueue,
+            eventInbox: profile.eventInbox,
             identityPublisher: profile.identityPublisher,
             sshApprovalPrompter: prompter,
             configuration: configuration
@@ -578,20 +576,12 @@ actor CoreServiceCompositionRoot {
         let databaseKeyProvider = DatabaseKeyProvider(
             storage: .shared(accessGroup: accessGroup, service: service)
         )
-        let handoffDirectory = groupURL.appendingPathComponent(
-            "passkey-handoff",
+        let inboxDirectory = groupURL.appendingPathComponent(
+            "inbox",
             isDirectory: true
         )
-        let passkeyHandoff = PasskeyRegistrationHandoff(
-            directoryURL: handoffDirectory,
-            keychain: keychain
-        )
-        let updatesDirectory = groupURL.appendingPathComponent(
-            "credential-updates",
-            isDirectory: true
-        )
-        let credentialUpdateQueue = AutoFillCredentialUpdateQueue(
-            directoryURL: updatesDirectory,
+        let eventInbox = AutoFillEventInbox(
+            directoryURL: inboxDirectory,
             keychain: keychain
         )
 
@@ -608,8 +598,7 @@ actor CoreServiceCompositionRoot {
             privateKeychain: privateKeychain,
             databaseKeyProvider: databaseKeyProvider,
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
-            passkeyHandoff: passkeyHandoff,
-            credentialUpdateQueue: credentialUpdateQueue,
+            eventInbox: eventInbox,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath
         )

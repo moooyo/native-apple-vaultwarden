@@ -671,8 +671,7 @@ extension VaultContainer {
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear()
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
-        await credentialUpdateQueue?.clearAccount(accountID: accountID)
-        await passwordSaveHandoff?.clearAccount(accountID: accountID)
+        await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
 

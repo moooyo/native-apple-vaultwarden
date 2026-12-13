@@ -28,8 +28,7 @@ public actor VaultReader {
     let keyring: VaultKeyring
     private let keychain: KeychainBridge
     let lease: LockFreeAutoFillLease
-    let passkeyHandoff: PasskeyRegistrationHandoff
-    let passwordSaveHandoff: PasswordSaveHandoff?
+    let eventInbox: AutoFillEventInbox
 
     private var unlockedLease: AutoFillLeaseRecord?
 
@@ -39,15 +38,13 @@ public actor VaultReader {
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         lease: LockFreeAutoFillLease,
-        passkeyHandoff: PasskeyRegistrationHandoff,
-        passwordSaveHandoff: PasswordSaveHandoff? = nil
+        eventInbox: AutoFillEventInbox
     ) {
         self.database = database
         self.keyring = keyring
         self.keychain = keychain
         self.lease = lease
-        self.passkeyHandoff = passkeyHandoff
-        self.passwordSaveHandoff = passwordSaveHandoff
+        self.eventInbox = eventInbox
     }
 
     /// Opens the SQLCipher database at `databaseURL` strictly in `.readOnly` mode and
@@ -58,8 +55,7 @@ public actor VaultReader {
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         lease: LockFreeAutoFillLease,
-        passkeyHandoff: PasskeyRegistrationHandoff,
-        passwordSaveHandoff: PasswordSaveHandoff? = nil
+        eventInbox: AutoFillEventInbox
     ) throws {
         let db: VaultDatabase
         do {
@@ -72,8 +68,7 @@ public actor VaultReader {
             keyring: keyring,
             keychain: keychain,
             lease: lease,
-            passkeyHandoff: passkeyHandoff,
-            passwordSaveHandoff: passwordSaveHandoff
+            eventInbox: eventInbox
         )
     }
 

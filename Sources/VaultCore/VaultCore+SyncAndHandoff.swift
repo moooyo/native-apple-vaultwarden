@@ -257,36 +257,36 @@ extension VaultContainer {
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int {
         try await requireUnlocked(accountID: accountID)
 
-        var drainedCount = 0
+        guard let inbox = eventInbox else { return 0 }
 
-        if let handoff = passkeyHandoff {
-            let snapshot: PendingPasskeySnapshot
+        let snapshot: AutoFillInboxSnapshot
+        do {
+            snapshot = try await inbox.pendingSnapshot(
+                accountID: accountID,
+                keyring: keyring
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        var drainedCount = 0
+        var changedCipherIDs: [String] = []
+
+        for registration in snapshot.passkeyRegistrations {
+            let alreadyCompleted: Bool
             do {
-                snapshot = try await handoff.pendingRegistrations(
-                    accountID: accountID,
-                    keyring: keyring
+                alreadyCompleted = try await database.isPasskeyImportCompleted(
+                    id: registration.id,
+                    accountID: accountID
                 )
             } catch {
                 throw VaultCoreError.map(error)
             }
 
-            var changedCipherIDs: [String] = []
-
-            for registration in snapshot.registrations {
-                let alreadyCompleted: Bool
-                do {
-                    alreadyCompleted = try await database.isPasskeyImportCompleted(
-                        id: registration.id,
-                        accountID: accountID
-                    )
-                } catch {
-                    throw VaultCoreError.map(error)
-                }
-
-                if alreadyCompleted {
-                    try? await handoff.acknowledge(id: registration.id)
-                    continue
-                }
+            if alreadyCompleted {
+                try? await inbox.acknowledge(id: registration.id, accountID: accountID)
+                continue
+            }
 
                 let keyAlgorithm: String
                 let keyCurve: String?
@@ -465,7 +465,7 @@ extension VaultContainer {
                 }
 
                 do {
-                    try await handoff.acknowledge(id: registration.id)
+                    try await inbox.acknowledge(id: registration.id, accountID: accountID)
                 } catch {
                     // Receipt is durably committed; a subsequent drain pass will acknowledge cleanup.
                 }
@@ -476,81 +476,82 @@ extension VaultContainer {
                 }
             }
 
-            if !changedCipherIDs.isEmpty {
-                await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+        if !changedCipherIDs.isEmpty {
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: changedCipherIDs)
+        }
+
+        // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.
+        for update in snapshot.passkeySignCountUpdates {
+            let key = AutoFillInboxSnapshot.signCountKey(
+                cipherID: update.cipherID,
+                credentialID: update.credentialID
+            )
+            let eventIDs = snapshot.signCountEventIDsByKey[key] ?? [update.id]
+
+            guard let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: update.cipherID) else {
+                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+                continue
             }
 
-            // Also drain any monotonic WebAuthn `signCount` updates staged by the read-only AutoFill extension.
-            let signCountUpdates = (try? await handoff.pendingSignCounts(accountID: accountID)) ?? []
-            for update in signCountUpdates {
-                guard let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: update.cipherID) else {
-                    try? await handoff.acknowledgeSignCount(
-                        accountID: accountID,
-                        credentialID: update.credentialID,
-                        drainedSignCount: update.signCount
-                    )
-                    continue
-                }
-
-                guard var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
-                      var login = detail.login else {
-                    continue
-                }
-
-                let targetBase64URL = update.credentialIDBase64URL
-                guard let passkeyIndex = login.passkeys.firstIndex(where: { passkey in
-                    Self.passkeyCredentialIDMatches(passkey.credentialID, target: update.credentialID, targetBase64URL: targetBase64URL)
-                }) else {
-                    try? await handoff.acknowledgeSignCount(
-                        accountID: accountID,
-                        credentialID: update.credentialID,
-                        drainedSignCount: update.signCount
-                    )
-                    continue
-                }
-
-                let existingCounter = login.passkeys[passkeyIndex].counter
-                    .flatMap { UInt32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
-
-                if existingCounter < update.signCount {
-                    login.passkeys[passkeyIndex].counter = String(update.signCount)
-                    detail.login = login
-                    do {
-                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
-                        drainedCount += 1
-                    } catch {
-                        continue
-                    }
-                }
-
-                try? await handoff.acknowledgeSignCount(
-                    accountID: accountID,
-                    credentialID: update.credentialID,
-                    drainedSignCount: update.signCount
-                )
+            guard var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
+                  var login = detail.login else {
+                continue
             }
+
+            let targetBase64URL = update.credentialIDBase64URL
+            guard let passkeyIndex = login.passkeys.firstIndex(where: { passkey in
+                Self.passkeyCredentialIDMatches(passkey.credentialID, target: update.credentialID, targetBase64URL: targetBase64URL)
+            }) else {
+                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
+                continue
+            }
+
+            let existingCounter = login.passkeys[passkeyIndex].counter
+                .flatMap { UInt32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+
+            if existingCounter < update.signCount {
+                login.passkeys[passkeyIndex].counter = String(update.signCount)
+                detail.login = login
+                do {
+                    _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                    drainedCount += 1
+                } catch {
+                    continue
+                }
+            }
+
+            await inbox.acknowledge(ids: eventIDs, accountID: accountID)
         }
 
         // Drain relying-party credential update reports (`SupportsCredentialUpdate`).
-        drainedCount += await drainCredentialUpdateReports(accountID: accountID)
+        drainedCount += await drainCredentialUpdateReports(
+            updates: snapshot.credentialUpdates,
+            inbox: inbox,
+            accountID: accountID
+        )
 
         // Drain password saves staged by iOS AutoFill (`SupportsSavePasswordCredentials`).
-        drainedCount += await drainPasswordSaveHandoffs(accountID: accountID)
+        drainedCount += await drainPasswordSaveHandoffs(
+            confirmed: snapshot.confirmedPasswordSaves,
+            drafts: snapshot.draftPasswordSaves,
+            inbox: inbox,
+            accountID: accountID
+        )
 
         return drainedCount
     }
 
-    private func drainPasswordSaveHandoffs(accountID: String) async -> Int {
-        guard let queue = passwordSaveHandoff else { return 0 }
-        guard let snapshot = try? await queue.pendingEntries(accountID: accountID, keyring: keyring) else {
-            return 0
-        }
-
+    private func drainPasswordSaveHandoffs(
+        confirmed: [StagedPasswordSave],
+        drafts: [StagedPasswordSave],
+        inbox: AutoFillEventInbox,
+        accountID: String
+    ) async -> Int {
         // Import all user-confirmed saves immediately, plus unconfirmed generated-password drafts
         // older than 5 minutes so SPA/interrupted submissions never lose a generated password.
         let draftPromotionCutoff = now().addingTimeInterval(-300)
-        let eligibleDrafts = snapshot.drafts.filter { $0.updatedAt <= draftPromotionCutoff }
-        let entriesToImport = snapshot.confirmed + eligibleDrafts
+        let eligibleDrafts = drafts.filter { $0.updatedAt <= draftPromotionCutoff }
+        let entriesToImport = confirmed + eligibleDrafts
 
         var importedCount = 0
         var temporaryIdentitiesToRemove: [PublishedCredentialIdentity] = []
@@ -583,7 +584,7 @@ extension VaultContainer {
                         )
                     )
                 }
-                try? await queue.acknowledge(id: entry.id)
+                try? await inbox.acknowledge(id: entry.id, accountID: accountID)
             }
         }
         if !temporaryIdentitiesToRemove.isEmpty {
@@ -647,19 +648,18 @@ extension VaultContainer {
         return (try? await createPlaintextCipher(accountID: accountID, draft: draft)) != nil
     }
 
-    private func drainCredentialUpdateReports(accountID: String) async -> Int {
-        guard let queue = credentialUpdateQueue else { return 0 }
-        guard let snapshot = try? await queue.pendingEvents(accountID: accountID, keyring: keyring) else {
-            return 0
-        }
-
+    private func drainCredentialUpdateReports(
+        updates: [StagedCredentialUpdate],
+        inbox: AutoFillEventInbox,
+        accountID: String
+    ) async -> Int {
         var appliedCount = 0
-        for staged in snapshot.updates {
+        for staged in updates {
             let applied = await applyCredentialUpdateEvent(staged.event, accountID: accountID)
             if applied {
                 appliedCount += 1
             }
-            try? await queue.acknowledge(id: staged.id)
+            try? await inbox.acknowledge(id: staged.id, accountID: accountID)
         }
         return appliedCount
     }

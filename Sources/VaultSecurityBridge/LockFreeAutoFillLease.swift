@@ -188,39 +188,30 @@ public actor LockFreeAutoFillLease {
             return .invalid
         }
 
-        if let expectedAccountID, record.accountID != expectedAccountID {
+        let fence = MonotonicSessionFence(
+            accountID: record.accountID,
+            sessionID: record.sessionID,
+            bootSessionID: record.bootSessionID,
+            issuedAtMonotonicUptime: record.issuedAtMonotonicUptime,
+            expiresAtMonotonicUptime: record.expiresAtMonotonicUptime
+        )
+        switch fence.evaluate(
+            expectedAccountID: expectedAccountID,
+            expectedSessionID: expectedSessionID,
+            currentBootSessionID: bootSessionID(),
+            nowMonotonicUptime: monotonicUptime(),
+            enforceBootAndUptime: record.mode == .activeAppSession
+        ) {
+        case .valid:
+            return .valid(record)
+        case .accountMismatch:
             return .accountMismatch
-        }
-        if let expectedSessionID, record.sessionID != expectedSessionID {
+        case .sessionMismatch:
             return .sessionMismatch
-        }
-
-        let currentBoot = bootSessionID()
-        let now = monotonicUptime()
-
-        switch record.mode {
-        case .activeAppSession:
-            guard !currentBoot.isEmpty, record.bootSessionID == currentBoot else {
-                return .bootSessionChanged
-            }
-            if now < record.issuedAtMonotonicUptime {
-                return .expired
-            }
-            if let expiresAt = record.expiresAtMonotonicUptime, now >= expiresAt {
-                return .expired
-            }
-            return .valid(record)
-
-        case .independentBiometric:
-            if let expiresAt = record.expiresAtMonotonicUptime {
-                guard !currentBoot.isEmpty, record.bootSessionID == currentBoot else {
-                    return .bootSessionChanged
-                }
-                if now < record.issuedAtMonotonicUptime || now >= expiresAt {
-                    return .expired
-                }
-            }
-            return .valid(record)
+        case .bootSessionChanged:
+            return .bootSessionChanged
+        case .expired:
+            return .expired
         }
     }
 

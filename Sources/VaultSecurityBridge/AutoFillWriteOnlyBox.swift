@@ -419,7 +419,7 @@ public actor AutoFillWriteOnlyBox {
         entryID: String,
         keyID: String
     ) -> Data {
-        let accountTag = PasskeyRegistrationHandoff.accountTag(for: accountID)
+        let accountTag = AutoFillEventInbox.accountTag(for: accountID)
         let components = [
             "openvault.autofill.write-only.v1",
             accountTag,

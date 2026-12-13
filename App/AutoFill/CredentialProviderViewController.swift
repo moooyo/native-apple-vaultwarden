@@ -305,9 +305,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 )
 
                 // Durably stage via write-only ECIES public key BEFORE returning attestationObject.
-                let handoff = try await environment.makePasskeyHandoff()
-                try await handoff.stageWriteOnly(
-                    staged,
+                let inbox = try await environment.makeEventInbox()
+                try await inbox.append(
+                    .passkeyRegistered(staged),
                     lease: lease,
                     expectedSessionID: activeLease.sessionID
                 )
@@ -394,10 +394,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 defer { semaphore.signal() }
                 let lease = await env.makeLease()
                 guard let activeLease = try? await lease.activeLease(),
-                      let queue = try? await env.makeCredentialUpdateQueue() else {
+                      let inbox = try? await env.makeEventInbox() else {
                     return
                 }
-                _ = try? await queue.enqueue(event, accountID: activeLease.accountID)
+                let staged = StagedCredentialUpdate(accountID: activeLease.accountID, event: event)
+                try? await inbox.append(.credentialUpdated(staged))
             }
         }
         #if os(iOS)
@@ -927,9 +928,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     username: savePasswordRequest.credential.user,
                     password: savePasswordRequest.credential.password
                 )
-                let handoff = try await environment.makePasswordSaveHandoff()
-                try await handoff.stageDraftWriteOnly(
-                    entry,
+                let inbox = try await environment.makeEventInbox()
+                try await inbox.append(
+                    .passwordSaved(entry),
                     lease: lease,
                     expectedSessionID: activeLease.sessionID
                 )

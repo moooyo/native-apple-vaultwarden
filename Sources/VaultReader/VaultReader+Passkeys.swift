@@ -133,10 +133,12 @@ extension VaultReader {
                 defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
                 let dbSignCount = Self.parseSignCount(passkey.counter)
-                let stagedSignCount = await passkeyHandoff.pendingSignCount(
+                let stagedSignCount = await eventInbox.pendingSignCount(
                     accountID: accountID,
-                    credentialID: passkeyCredID
-                )
+                    cipherID: row.id,
+                    credentialID: passkeyCredID,
+                    keyring: keyring
+                ) ?? 0
                 let effectiveSignCount = max(dbSignCount, stagedSignCount)
                 let assertion = try Self.signPasskeyAssertion(
                     rpID: normalizedRPID,
@@ -148,11 +150,15 @@ extension VaultReader {
                     userVerified: userVerified
                 )
                 if assertion.nextSignCount > 0 {
-                    try? await passkeyHandoff.recordSignCount(
+                    let signCountEvent = StagedPasskeySignCount(
                         accountID: accountID,
                         cipherID: row.id,
                         credentialID: passkeyCredID,
                         signCount: assertion.nextSignCount
+                    )
+                    try? await eventInbox.append(
+                        .passkeySignCount(signCountEvent),
+                        keyring: keyring
                     )
                 }
                 return assertion
@@ -296,8 +302,8 @@ extension VaultReader {
 
         // Stage durably BEFORE returning attestationObject to the Relying Party.
         do {
-            try await passkeyHandoff.stage(
-                staged,
+            try await eventInbox.append(
+                .passkeyRegistered(staged),
                 keyring: keyring,
                 lease: lease,
                 expectedSessionID: session.sessionID
@@ -551,11 +557,11 @@ extension VaultReader {
 
     func loadPendingPasskeys(accountID: String) async throws -> [StagedPasskeyRegistration] {
         do {
-            let snapshot = try await passkeyHandoff.pendingRegistrations(
+            let snapshot = try await eventInbox.pendingSnapshot(
                 accountID: accountID,
                 keyring: keyring
             )
-            return snapshot.registrations
+            return snapshot.passkeyRegistrations
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {

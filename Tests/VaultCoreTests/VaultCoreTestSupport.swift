@@ -1074,9 +1074,7 @@ struct VaultCoreTestHarness {
     let keyring: VaultKeyring
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
-    let passkeyHandoff: PasskeyRegistrationHandoff
-    let passwordSaveHandoff: PasswordSaveHandoff
-    let credentialUpdateQueue: AutoFillCredentialUpdateQueue
+    let eventInbox: AutoFillEventInbox
     let writeOnlyBox: AutoFillWriteOnlyBox
     let server: MockBitwardenServer
     let container: VaultContainer
@@ -1117,22 +1115,10 @@ struct VaultCoreTestHarness {
             bootSessionID: { "test-boot-session-1" }
         )
 
-        let handoffDir = tempDir.appendingPathComponent("passkey-handoff")
+        let inboxDir = tempDir.appendingPathComponent("inbox")
         let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychainBridge)
-        let handoff = PasskeyRegistrationHandoff(
-            directoryURL: handoffDir,
-            keychain: keychainBridge,
-            writeOnlyBox: writeOnlyBox
-        )
-        let passwordSavesDir = tempDir.appendingPathComponent("password-save-handoff")
-        let passwordSaveHandoff = PasswordSaveHandoff(
-            directoryURL: passwordSavesDir,
-            keychain: keychainBridge,
-            writeOnlyBox: writeOnlyBox
-        )
-        let updatesDir = tempDir.appendingPathComponent("credential-updates")
-        let updatesQueue = AutoFillCredentialUpdateQueue(
-            directoryURL: updatesDir,
+        let eventInbox = AutoFillEventInbox(
+            directoryURL: inboxDir,
             keychain: keychainBridge,
             writeOnlyBox: writeOnlyBox
         )
@@ -1172,9 +1158,7 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             sessionTokenStore: sessionTokenStore,
             autoFillLease: lease,
-            passkeyHandoff: handoff,
-            passwordSaveHandoff: passwordSaveHandoff,
-            credentialUpdateQueue: updatesQueue,
+            eventInbox: eventInbox,
             writeOnlyBox: writeOnlyBox,
             configuration: config,
             apiClientFactory: apiFactory
@@ -1188,9 +1172,7 @@ struct VaultCoreTestHarness {
         self.keyring = keyring
         self.keychain = keychainBridge
         self.autoFillLease = lease
-        self.passkeyHandoff = handoff
-        self.passwordSaveHandoff = passwordSaveHandoff
-        self.credentialUpdateQueue = updatesQueue
+        self.eventInbox = eventInbox
         self.writeOnlyBox = writeOnlyBox
         self.server = server
         self.container = container

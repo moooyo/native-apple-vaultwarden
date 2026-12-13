@@ -145,21 +145,30 @@ public actor ConditionalPasskeyUpgradeTicketStore {
             return .rejected
         }
 
-        let currentBoot = bootSessionID()
-        let now = monotonicUptime()
+        let fence = MonotonicSessionFence(
+            accountID: ticket.accountID,
+            sessionID: ticket.sessionID,
+            bootSessionID: ticket.bootSessionID,
+            issuedAtMonotonicUptime: ticket.issuedAtMonotonicUptime,
+            expiresAtMonotonicUptime: ticket.expiresAtMonotonicUptime
+        )
 
         // Evict expired or reboot-invalidated tickets immediately.
-        guard !currentBoot.isEmpty,
-              ticket.bootSessionID == currentBoot,
-              now >= ticket.issuedAtMonotonicUptime,
-              now < ticket.expiresAtMonotonicUptime else {
+        let status = fence.evaluate(
+            expectedAccountID: accountID,
+            expectedSessionID: sessionID,
+            currentBootSessionID: bootSessionID(),
+            nowMonotonicUptime: monotonicUptime(),
+            enforceBootAndUptime: true
+        )
+        switch status {
+        case .bootSessionChanged, .expired:
             await clear()
             return .rejected
-        }
-
-        guard ticket.accountID == accountID,
-              ticket.sessionID == sessionID else {
+        case .accountMismatch, .sessionMismatch:
             return .rejected
+        case .valid:
+            break
         }
 
         guard let normalizedRequestedRP = BlindIndex.normalizeRPID(rpID),

@@ -22,9 +22,6 @@ extension VaultReader {
         password: String
     ) async throws -> (staged: StagedPasswordSave, recordIdentifier: String, normalizedServiceIdentifier: String) {
         let session = try await requireActiveSession()
-        guard let passwordSaveHandoff else {
-            throw VaultReaderError.storageError("Password save handoff queue unavailable.")
-        }
 
         let trimmedService = serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedService.isEmpty, !password.isEmpty else {
@@ -48,8 +45,8 @@ extension VaultReader {
         )
 
         do {
-            try await passwordSaveHandoff.stageConfirmed(
-                entry,
+            try await eventInbox.append(
+                .passwordSaved(entry),
                 keyring: keyring,
                 lease: lease,
                 expectedSessionID: session.sessionID
@@ -273,14 +270,13 @@ extension VaultReader {
     }
 
     func loadConfirmedPasswordSaves(accountID: String) async -> [StagedPasswordSave] {
-        guard let passwordSaveHandoff else { return [] }
-        guard let snapshot = try? await passwordSaveHandoff.pendingEntries(
+        guard let snapshot = try? await eventInbox.pendingSnapshot(
             accountID: accountID,
             keyring: keyring
         ) else {
             return []
         }
-        return snapshot.confirmed
+        return snapshot.confirmedPasswordSaves
     }
 
     func matchingConfirmedPasswordSave(

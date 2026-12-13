@@ -789,7 +789,7 @@ struct VaultReaderTests {
             passphrase: fixture.passphrase,
             keychain: fixture.keychain,
             lease: fixture.lease,
-            passkeyHandoff: fixture.handoff
+            eventInbox: fixture.eventInbox
         )
 
         _ = try await fixture.publishLease(mode: .activeAppSession, lifetime: 600)
@@ -900,7 +900,10 @@ struct VaultReaderTests {
         )
         #expect(second.nextSignCount == 7)
 
-        let staged = try await fixture.handoff.pendingSignCounts(accountID: fixture.accountID)
+        let staged = try await fixture.eventInbox.pendingSnapshot(
+            accountID: fixture.accountID,
+            keyring: fixture.keyring
+        ).passkeySignCountUpdates
         #expect(staged.count == 1)
         #expect(staged[0].cipherID == "cipher-pk-counter")
         #expect(staged[0].signCount == 7)
@@ -1038,8 +1041,8 @@ struct VaultReaderTests {
             algorithm: COSEAlgorithm.es256.rawValue,
             pkcs8PrivateKeyBase64URL: Base64URL.encode(condKey.pkcs8Representation)
         )
-        try await fixture.handoff.stageWriteOnly(
-            staged,
+        try await fixture.eventInbox.append(
+            .passkeyRegistered(staged),
             lease: fixture.lease,
             expectedSessionID: leaseRecord.sessionID
         )
@@ -1200,15 +1203,7 @@ struct VaultReaderTests {
         let fixture = try await VaultReaderTestFixture()
         defer { Task { await fixture.cleanup() } }
 
-        let pwHandoffDir = fixture.tempDir.appendingPathComponent("password-save-handoff", isDirectory: true)
-        let pwHandoff = PasswordSaveHandoff(directoryURL: pwHandoffDir, keychain: fixture.keychain)
-        let readerWithSaves = VaultReader(
-            database: fixture.readerDB,
-            keychain: fixture.keychain,
-            lease: fixture.lease,
-            passkeyHandoff: fixture.handoff,
-            passwordSaveHandoff: pwHandoff
-        )
+        let readerWithSaves = fixture.reader
 
         _ = try await fixture.publishLease()
         _ = try await readerWithSaves.unlockWithBiometrics(reason: "Unlock for save")
@@ -1247,15 +1242,7 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let nowStr = BitwardenJSON.formatISO8601Date(Date())
-        let pwHandoffDir = fixture.tempDir.appendingPathComponent("pw-hardening", isDirectory: true)
-        let pwHandoff = PasswordSaveHandoff(directoryURL: pwHandoffDir, keychain: fixture.keychain)
-        let reader = VaultReader(
-            database: fixture.readerDB,
-            keychain: fixture.keychain,
-            lease: fixture.lease,
-            passkeyHandoff: fixture.handoff,
-            passwordSaveHandoff: pwHandoff
-        )
+        let reader = fixture.reader
 
         // 1. Reprompt-protected login (must be excluded from textInsertableItems/Fields AND conditional upgrade).
         let repromptPayload = CipherPayload(

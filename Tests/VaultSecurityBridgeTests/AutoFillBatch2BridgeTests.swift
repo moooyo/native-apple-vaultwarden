@@ -176,7 +176,7 @@ struct AutoFillBatch2BridgeTests {
         #expect(opened == plaintext)
     }
 
-    @Test("PasskeyRegistrationHandoff.stageWriteOnly coexists with v3 symmetric registrations")
+    @Test("AutoFillEventInbox stages both interactive and background write-only passkey registrations")
     func passkeyHandoffWriteOnlyCoexistence() async throws {
         let dir = try makeTempDir("handoff-wo")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -188,7 +188,7 @@ struct AutoFillBatch2BridgeTests {
             monotonicUptime: { 100 },
             bootSessionID: { "boot-1" }
         )
-        let handoff = PasskeyRegistrationHandoff(
+        let inbox = AutoFillEventInbox(
             directoryURL: dir,
             keychain: keychain,
             writeOnlyBox: box
@@ -204,8 +204,8 @@ struct AutoFillBatch2BridgeTests {
             mode: .independentBiometric
         )
 
-        // 1. Stage interactive v3 symmetric passkey while unlocked.
-        let symmetricReg = StagedPasskeyRegistration(
+        // 1. Stage interactive passkey while unlocked.
+        let interactiveReg = StagedPasskeyRegistration(
             accountID: "acct-1",
             rpId: "interactive.example.com",
             userName: "alice",
@@ -214,8 +214,8 @@ struct AutoFillBatch2BridgeTests {
             pkcs8PrivateKeyBase64URL: Base64URL.encode(Data("pkcs8-sym".utf8)),
             creationDate: Date(timeIntervalSince1970: 1_700_000_000)
         )
-        try await handoff.stage(
-            symmetricReg,
+        try await inbox.append(
+            .passkeyRegistered(interactiveReg),
             keyring: keyring,
             lease: lease,
             expectedSessionID: leaseRecord.sessionID
@@ -233,20 +233,20 @@ struct AutoFillBatch2BridgeTests {
             pkcs8PrivateKeyBase64URL: Base64URL.encode(Data("pkcs8-wo".utf8)),
             creationDate: Date(timeIntervalSince1970: 1_700_000_010)
         )
-        try await handoff.stageWriteOnly(
-            writeOnlyReg,
+        try await inbox.append(
+            .passkeyRegistered(writeOnlyReg),
             lease: lease,
             expectedSessionID: leaseRecord.sessionID
         )
 
         // 3. Unlock keyring and verify BOTH entries decrypt in chronological order.
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
-        let snapshot = try await handoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
-        #expect(snapshot.registrations.count == 2)
+        let snapshot = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        #expect(snapshot.passkeyRegistrations.count == 2)
         #expect(snapshot.quarantinedCount == 0)
-        #expect(snapshot.registrations[0].credentialID == Data("cred-sym".utf8))
-        #expect(snapshot.registrations[1].credentialID == Data("cred-wo".utf8))
-        #expect(snapshot.registrations[1].cipherID == "cipher-login-42")
+        #expect(snapshot.passkeyRegistrations[0].credentialID == Data("cred-sym".utf8))
+        #expect(snapshot.passkeyRegistrations[1].credentialID == Data("cred-wo".utf8))
+        #expect(snapshot.passkeyRegistrations[1].cipherID == "cipher-login-42")
     }
 
     @Test("ConditionalPasskeyUpgradeTicketStore enforces single-use, RP hierarchy, TTL, boot session, and excludeCredentials")
@@ -380,18 +380,18 @@ struct AutoFillBatch2BridgeTests {
         )
     }
 
-    @Test("AutoFillCredentialUpdateQueue enqueues write-only while locked, isolates accounts, enforces cap, and drains cleanly")
+    @Test("AutoFillEventInbox enqueues credential updates write-only while locked, isolates accounts, enforces cap, and drains cleanly")
     func credentialUpdateQueueRoundTripAndBounds() async throws {
         let dir = try makeTempDir("cred-updates")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let keychain = makeBridge()
         let box = AutoFillWriteOnlyBox(keychain: keychain)
-        let queue = AutoFillCredentialUpdateQueue(
+        let inbox = AutoFillEventInbox(
             directoryURL: dir,
             keychain: keychain,
             writeOnlyBox: box,
-            maximumPendingEntries: 4
+            maximumPendingEntries: 3
         )
         let keyring = VaultKeyring()
         let keyA = try SymmetricCryptoKey.random()
@@ -408,49 +408,41 @@ struct AutoFillBatch2BridgeTests {
         // Lock keyring: non-UI extension enqueues all 4 event types using ONLY public keys.
         await keyring.lockAll()
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let id1 = try await queue.enqueue(
-            .passkeyUserNameUpdated(rpID: "example.com", userHandle: Data("uh1".utf8), newName: "new@example.com", reportedAt: now),
-            accountID: "acct-a"
-        )
-        let id2 = try await queue.enqueue(
-            .unknownPasskey(rpID: "example.com", credentialID: Data("bad-cred".utf8), reportedAt: now),
-            accountID: "acct-a"
-        )
-        let id3 = try await queue.enqueue(
-            .allAcceptedPasskeys(rpID: "example.com", userHandle: Data("uh1".utf8), acceptedCredentialIDs: [Data("good-cred".utf8)], reportedAt: now),
-            accountID: "acct-a"
-        )
-        _ = try await queue.enqueue(
-            .unusedPassword(domain: "other.example", userName: "bob", reportedAt: now),
-            accountID: "acct-b"
-        )
+        let u1 = StagedCredentialUpdate(accountID: "acct-a", event: .passkeyUserNameUpdated(rpID: "example.com", userHandle: Data("uh1".utf8), newName: "new@example.com", reportedAt: now))
+        let u2 = StagedCredentialUpdate(accountID: "acct-a", event: .unknownPasskey(rpID: "example.com", credentialID: Data("bad-cred".utf8), reportedAt: now))
+        let u3 = StagedCredentialUpdate(accountID: "acct-a", event: .allAcceptedPasskeys(rpID: "example.com", userHandle: Data("uh1".utf8), acceptedCredentialIDs: [Data("good-cred".utf8)], reportedAt: now))
+        let uB = StagedCredentialUpdate(accountID: "acct-b", event: .unusedPassword(domain: "other.example", userName: "bob", reportedAt: now))
 
-        // Queue cap (4) blocks a 5th pending entry.
+        try await inbox.append(.credentialUpdated(u1))
+        try await inbox.append(.credentialUpdated(u2))
+        try await inbox.append(.credentialUpdated(u3))
+        try await inbox.append(.credentialUpdated(uB))
+
+        // Per-account cap (3) blocks a 4th pending entry for acct-a.
         await #expect(throws: SecurityBridgeError.storageUnavailable) {
-            _ = try await queue.enqueue(
-                .unusedPassword(domain: "overflow.example", userName: "bob", reportedAt: now),
-                accountID: "acct-a"
-            )
+            try await inbox.append(.credentialUpdated(
+                StagedCredentialUpdate(accountID: "acct-a", event: .unusedPassword(domain: "overflow.example", userName: "bob", reportedAt: now))
+            ))
         }
 
         // Unlock and verify account isolation.
         _ = try await keyring.unlock(accountID: "acct-a", userKey: keyA)
         _ = try await keyring.unlock(accountID: "acct-b", userKey: keyB)
 
-        let snapA = try await queue.pendingEvents(accountID: "acct-a", keyring: keyring)
-        #expect(snapA.updates.count == 3)
-        #expect(Set(snapA.updates.map(\.id)) == Set([id1, id2, id3]))
+        let snapA = try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)
+        #expect(snapA.credentialUpdates.count == 3)
+        #expect(Set(snapA.credentialUpdates.map(\.id)) == Set([u1.id, u2.id, u3.id]))
 
-        let snapB = try await queue.pendingEvents(accountID: "acct-b", keyring: keyring)
-        #expect(snapB.updates.count == 1)
+        let snapB = try await inbox.pendingSnapshot(accountID: "acct-b", keyring: keyring)
+        #expect(snapB.credentialUpdates.count == 1)
 
-        try await queue.acknowledge(id: id1)
-        let snapAAfterAck = try await queue.pendingEvents(accountID: "acct-a", keyring: keyring)
-        #expect(snapAAfterAck.updates.count == 2)
+        try await inbox.acknowledge(id: u1.id, accountID: "acct-a")
+        let snapAAfterAck = try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)
+        #expect(snapAAfterAck.credentialUpdates.count == 2)
 
-        await queue.clearAccount(accountID: "acct-a")
-        #expect((try await queue.pendingEvents(accountID: "acct-a", keyring: keyring)).updates.isEmpty)
-        #expect((try await queue.pendingEvents(accountID: "acct-b", keyring: keyring)).updates.count == 1)
+        await inbox.clearAccount(accountID: "acct-a")
+        #expect((try await inbox.pendingSnapshot(accountID: "acct-a", keyring: keyring)).credentialUpdates.isEmpty)
+        #expect((try await inbox.pendingSnapshot(accountID: "acct-b", keyring: keyring)).credentialUpdates.count == 1)
     }
 
     @Test("Transient Keychain errors during writeOnlyBox.open never quarantine or delete staged passkeys, passwords, or updates")
@@ -465,18 +457,8 @@ struct AutoFillBatch2BridgeTests {
             secureEnclave: InMemorySecureEnclaveKeyStore()
         )
         let box = AutoFillWriteOnlyBox(keychain: keychain)
-        let passkeyHandoff = PasskeyRegistrationHandoff(
-            directoryURL: dir.appendingPathComponent("pk"),
-            keychain: keychain,
-            writeOnlyBox: box
-        )
-        let passwordHandoff = PasswordSaveHandoff(
-            directoryURL: dir.appendingPathComponent("pw"),
-            keychain: keychain,
-            writeOnlyBox: box
-        )
-        let updateQueue = AutoFillCredentialUpdateQueue(
-            directoryURL: dir.appendingPathComponent("upd"),
+        let inbox = AutoFillEventInbox(
+            directoryURL: dir.appendingPathComponent("inbox"),
             keychain: keychain,
             writeOnlyBox: box
         )
@@ -487,7 +469,7 @@ struct AutoFillBatch2BridgeTests {
         _ = try await keyring.unlock(accountID: "acct-1", userKey: userKey)
         try await box.ensureKeyPair(accountID: "acct-1", keyring: keyring)
 
-        try await passkeyHandoff.stageWriteOnly(
+        try await inbox.append(.passkeyRegistered(
             StagedPasskeyRegistration(
                 accountID: "acct-1",
                 rpId: "example.com",
@@ -496,8 +478,8 @@ struct AutoFillBatch2BridgeTests {
                 credentialID: Data("cred-transient".utf8),
                 pkcs8PrivateKeyBase64URL: Base64URL.encode(Data("pkcs8-bytes".utf8))
             )
-        )
-        try await passwordHandoff.stageDraftWriteOnly(
+        ))
+        try await inbox.append(.passwordSaved(
             StagedPasswordSave(
                 accountID: "acct-1",
                 sessionID: "sess-transient",
@@ -507,44 +489,32 @@ struct AutoFillBatch2BridgeTests {
                 username: "alice",
                 password: "GeneratedTransient!1"
             )
-        )
-        _ = try await updateQueue.enqueue(
-            .unknownPasskey(rpID: "example.com", credentialID: Data("c1".utf8), reportedAt: Date()),
-            accountID: "acct-1"
-        )
+        ))
+        try await inbox.append(.credentialUpdated(
+            StagedCredentialUpdate(
+                accountID: "acct-1",
+                event: .unknownPasskey(rpID: "example.com", credentialID: Data("c1".utf8), reportedAt: Date())
+            )
+        ))
 
         // Simulate transient locked-device Keychain error when reading the write-only private key!
         store.failAccount = OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: "acct-1")
 
-        let pkDuringOutage = try await passkeyHandoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
-        #expect(pkDuringOutage.registrations.isEmpty)
-        #expect(pkDuringOutage.quarantinedCount == 0)
-        #expect(pkDuringOutage.unreadableCount == 1)
-
-        let pwDuringOutage = try await passwordHandoff.pendingEntries(accountID: "acct-1", keyring: keyring)
-        #expect(pwDuringOutage.drafts.isEmpty)
-        #expect(pwDuringOutage.quarantinedCount == 0)
-        #expect(pwDuringOutage.unreadableCount == 1)
-
-        let updDuringOutage = try await updateQueue.pendingEvents(accountID: "acct-1", keyring: keyring)
-        #expect(updDuringOutage.updates.isEmpty)
-        #expect(updDuringOutage.quarantinedCount == 0)
-        #expect(updDuringOutage.unreadableCount == 1)
+        let duringOutage = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        #expect(duringOutage.passkeyRegistrations.isEmpty)
+        #expect(duringOutage.draftPasswordSaves.isEmpty)
+        #expect(duringOutage.credentialUpdates.isEmpty)
+        #expect(duringOutage.quarantinedCount == 0)
+        #expect(duringOutage.unreadableCount == 3)
 
         // Once Keychain recovers, ALL THREE staged items must decrypt intact!
         store.failAccount = nil
 
-        let pkRecovered = try await passkeyHandoff.pendingRegistrations(accountID: "acct-1", keyring: keyring)
-        #expect(pkRecovered.registrations.count == 1)
-        #expect(pkRecovered.quarantinedCount == 0)
-
-        let pwRecovered = try await passwordHandoff.pendingEntries(accountID: "acct-1", keyring: keyring)
-        #expect(pwRecovered.drafts.count == 1)
-        #expect(pwRecovered.quarantinedCount == 0)
-
-        let updRecovered = try await updateQueue.pendingEvents(accountID: "acct-1", keyring: keyring)
-        #expect(updRecovered.updates.count == 1)
-        #expect(updRecovered.quarantinedCount == 0)
+        let recovered = try await inbox.pendingSnapshot(accountID: "acct-1", keyring: keyring)
+        #expect(recovered.passkeyRegistrations.count == 1)
+        #expect(recovered.draftPasswordSaves.count == 1)
+        #expect(recovered.credentialUpdates.count == 1)
+        #expect(recovered.quarantinedCount == 0)
     }
 }
 

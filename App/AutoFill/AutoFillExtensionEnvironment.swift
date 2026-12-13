@@ -42,28 +42,12 @@ actor AutoFillExtensionEnvironment {
         ConditionalPasskeyUpgradeTicketStore(keychain: sharedKeychain())
     }
 
-    /// Lightweight write-only passkey registration handoff queue (no SQLCipher).
-    func makePasskeyHandoff() throws -> PasskeyRegistrationHandoff {
+    /// Unified lock-free ECIES append-only event inbox (no SQLCipher).
+    func makeEventInbox() throws -> AutoFillEventInbox {
         let groupURL = try sharedGroupURL()
         let keychain = sharedKeychain()
-        let handoffDir = groupURL.appendingPathComponent("passkey-handoff", isDirectory: true)
-        return PasskeyRegistrationHandoff(directoryURL: handoffDir, keychain: keychain)
-    }
-
-    /// Lightweight write-only credential update inbox for `SupportsCredentialUpdate` (no SQLCipher).
-    func makeCredentialUpdateQueue() throws -> AutoFillCredentialUpdateQueue {
-        let groupURL = try sharedGroupURL()
-        let keychain = sharedKeychain()
-        let updatesDir = groupURL.appendingPathComponent("credential-updates", isDirectory: true)
-        return AutoFillCredentialUpdateQueue(directoryURL: updatesDir, keychain: keychain)
-    }
-
-    /// Lightweight password save handoff queue for iOS `SupportsSavePasswordCredentials` (no SQLCipher).
-    func makePasswordSaveHandoff() throws -> PasswordSaveHandoff {
-        let groupURL = try sharedGroupURL()
-        let keychain = sharedKeychain()
-        let savesDir = groupURL.appendingPathComponent("password-save-handoff", isDirectory: true)
-        return PasswordSaveHandoff(directoryURL: savesDir, keychain: keychain)
+        let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
+        return AutoFillEventInbox(directoryURL: inboxDir, keychain: keychain)
     }
 
     func makeReader() async throws -> VaultReader {
@@ -85,19 +69,16 @@ actor AutoFillExtensionEnvironment {
         defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let databaseURL = groupURL.appendingPathComponent("openvault.sqlite", isDirectory: false)
-        let handoffDir = groupURL.appendingPathComponent("passkey-handoff", isDirectory: true)
-        let passwordSavesDir = groupURL.appendingPathComponent("password-save-handoff", isDirectory: true)
+        let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let lease = LockFreeAutoFillLease(keychain: keychain)
-        let handoff = PasskeyRegistrationHandoff(directoryURL: handoffDir, keychain: keychain)
-        let passwordSaves = PasswordSaveHandoff(directoryURL: passwordSavesDir, keychain: keychain)
+        let inbox = AutoFillEventInbox(directoryURL: inboxDir, keychain: keychain)
 
         let created = try VaultReader(
             databaseURL: databaseURL,
             passphrase: passphrase,
             keychain: keychain,
             lease: lease,
-            passkeyHandoff: handoff,
-            passwordSaveHandoff: passwordSaves
+            eventInbox: inbox
         )
         self.reader = created
         return created

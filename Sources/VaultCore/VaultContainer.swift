@@ -97,9 +97,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let keychain: KeychainBridge
     let sessionTokenStore: any SessionTokenStoring
     let autoFillLease: LockFreeAutoFillLease
-    let passkeyHandoff: PasskeyRegistrationHandoff?
-    let passwordSaveHandoff: PasswordSaveHandoff?
-    let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
+    let eventInbox: AutoFillEventInbox?
     let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
     let identityPublisher: any CredentialIdentityPublishing
@@ -160,9 +158,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         keychain: KeychainBridge,
         sessionTokenStore: (any SessionTokenStoring)? = nil,
         autoFillLease: LockFreeAutoFillLease? = nil,
-        passkeyHandoff: PasskeyRegistrationHandoff? = nil,
-        passwordSaveHandoff: PasswordSaveHandoff? = nil,
-        credentialUpdateQueue: AutoFillCredentialUpdateQueue? = nil,
+        eventInbox: AutoFillEventInbox? = nil,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
@@ -178,10 +174,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.keychain = keychain
         self.sessionTokenStore = sessionTokenStore ?? KeychainSessionTokenStore(keychain: keychain)
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
-        self.passkeyHandoff = passkeyHandoff
-        self.passwordSaveHandoff = passwordSaveHandoff
+        self.eventInbox = eventInbox
         self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
-        self.credentialUpdateQueue = credentialUpdateQueue
         self.conditionalTicketStore = conditionalTicketStore
             ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
         self.identityPublisher = identityPublisher

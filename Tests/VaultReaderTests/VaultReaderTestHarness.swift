@@ -168,7 +168,7 @@ struct VaultReaderTestFixture {
     let keychain: KeychainBridge
     let clock: TestClock
     let lease: LockFreeAutoFillLease
-    let handoff: PasskeyRegistrationHandoff
+    let eventInbox: AutoFillEventInbox
     let reader: VaultReader
 
     init(accountID: String = "acct-autofill-1") async throws {
@@ -177,7 +177,7 @@ struct VaultReaderTestFixture {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let dbURL = dir.appendingPathComponent("vault.sqlite")
-        let handoffDir = dir.appendingPathComponent("passkey-handoff", isDirectory: true)
+        let inboxDir = dir.appendingPathComponent("inbox", isDirectory: true)
         let passphrase = try SecureRandom.bytes(32)
         let userKey = try SymmetricCryptoKey.random()
 
@@ -212,8 +212,8 @@ struct VaultReaderTestFixture {
             monotonicUptime: { clock.uptime },
             bootSessionID: { clock.bootSessionID }
         )
-        let handoff = PasskeyRegistrationHandoff(
-            directoryURL: handoffDir,
+        let eventInbox = AutoFillEventInbox(
+            directoryURL: inboxDir,
             keychain: keychain
         )
         let keyring = VaultKeyring()
@@ -222,12 +222,12 @@ struct VaultReaderTestFixture {
             keyring: keyring,
             keychain: keychain,
             lease: lease,
-            passkeyHandoff: handoff
+            eventInbox: eventInbox
         )
 
         self.tempDir = dir
         self.dbURL = dbURL
-        self.handoffDir = handoffDir
+        self.handoffDir = inboxDir
         self.passphrase = passphrase
         self.accountID = accountID
         self.userKey = userKey
@@ -239,7 +239,7 @@ struct VaultReaderTestFixture {
         self.keychain = keychain
         self.clock = clock
         self.lease = lease
-        self.handoff = handoff
+        self.eventInbox = eventInbox
         self.reader = reader
     }
 

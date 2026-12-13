@@ -539,18 +539,9 @@ final class IOSCompositionRoot {
 
             let keyring = VaultKeyring()
             let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
-            let passkeyHandoff = PasskeyRegistrationHandoff(
-                directoryURL: handoffDirectory,
-                keychain: keychain
-            )
-            let passwordSavesDirectory = dataDirectory.appendingPathComponent("password-save-handoff", isDirectory: true)
-            let passwordSaveHandoff = PasswordSaveHandoff(
-                directoryURL: passwordSavesDirectory,
-                keychain: keychain
-            )
-            let updatesDirectory = dataDirectory.appendingPathComponent("credential-updates", isDirectory: true)
-            let credentialUpdateQueue = AutoFillCredentialUpdateQueue(
-                directoryURL: updatesDirectory,
+            let inboxDirectory = dataDirectory.appendingPathComponent("inbox", isDirectory: true)
+            let eventInbox = AutoFillEventInbox(
+                directoryURL: inboxDirectory,
                 keychain: keychain
             )
             let identityPublisher = ASCredentialIdentityPublisher()
@@ -569,9 +560,7 @@ final class IOSCompositionRoot {
                 keychain: keychain,
                 sessionTokenStore: sessionTokenStore,
                 autoFillLease: autoFillLease,
-                passkeyHandoff: passkeyHandoff,
-                passwordSaveHandoff: passwordSaveHandoff,
-                credentialUpdateQueue: credentialUpdateQueue,
+                eventInbox: eventInbox,
                 identityPublisher: identityPublisher,
                 configuration: configuration
             )
