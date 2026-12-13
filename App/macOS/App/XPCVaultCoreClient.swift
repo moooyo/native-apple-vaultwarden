@@ -855,6 +855,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         try await rpcClient.updateCorePolicyPreferences(patch)
     }
 
+    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
+        try await rpcClient.fetchWebsiteIcon(accountID: accountID, domain: domain)
+    }
+
     func sshAgentStatus() async -> SSHAgentStatus {
         await rpcClient.sshAgentStatus()
     }

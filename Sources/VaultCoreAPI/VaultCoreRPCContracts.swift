@@ -229,6 +229,9 @@ public protocol CoreUIService: Sendable {
 
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
 
+    @RPCMethod(idempotent: true)
+    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data?
+
     // MARK: - SSH Agent Settings (Read/Toggle Only)
 
     @RPCMethod(idempotent: true)
@@ -715,6 +718,10 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 
     public func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
         try await service.updateCorePolicyPreferences(patch)
+    }
+
+    public func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
+        try await service.fetchWebsiteIcon(accountID: accountID, domain: domain)
     }
 
     public func sshAgentStatus() async -> SSHAgentStatus {

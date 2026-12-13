@@ -69,6 +69,7 @@ public struct VaultItemRow: View, Equatable {
                         ItemTileBadge(
                             symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                             monogram: summary.name,
+                            iconDomain: useWebsiteMonogram ? summary.domains.first : nil,
                             accentColor: badgeAccent,
                             size: 32
                         )
@@ -109,6 +110,7 @@ public struct VaultItemRow: View, Equatable {
                     ItemTileBadge(
                         symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                         monogram: summary.name,
+                        iconDomain: useWebsiteMonogram ? summary.domains.first : nil,
                         accentColor: badgeAccent,
                         size: 36
                     )

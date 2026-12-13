@@ -85,6 +85,11 @@ public typealias VaultAPIClientFactory = @Sendable (
     _ authMiddleware: AuthMiddleware
 ) -> BitwardenAPIClient
 
+/// Factory closure for constructing per-account `WebsiteIconFetcher` instances.
+public typealias WebsiteIconFetcherFactory = @Sendable (
+    _ environment: ServerEnvironment
+) -> WebsiteIconFetcher
+
 /// Core domain actor composing cryptographic keyring, SQLCipher storage, security bridge,
 /// Bitwarden/Vaultwarden REST networking, synchronization, transfer, audit, and SSH agent services.
 ///
@@ -110,6 +115,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let mutationCoordinator: VaultMutationCoordinator
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
+    let websiteIconFetcherFactory: WebsiteIconFetcherFactory
     let projectionCoordinator: ProjectionCoordinator
     let now: @Sendable () -> Date
 
@@ -193,6 +199,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         mutationCoordinator: VaultMutationCoordinator = VaultMutationCoordinator(),
         configuration: VaultContainerConfiguration = VaultContainerConfiguration(),
         apiClientFactory: VaultAPIClientFactory? = nil,
+        websiteIconFetcherFactory: WebsiteIconFetcherFactory? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.database = database
@@ -220,8 +227,37 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 authMiddleware: auth
             )
         }
+        self.websiteIconFetcherFactory = websiteIconFetcherFactory ?? { environment in
+            WebsiteIconFetcher(environment: environment, enabled: true)
+        }
         self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
+    }
+
+    // MARK: - Website Icons
+
+    /// Fetches, validates, downsamples (<=128px PNG), and caches a public website icon via
+    /// the account's hardened `WebsiteIconFetcher` so the zero-network UI process never opens
+    /// sockets or parses untrusted remote image containers.
+    public func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
+        try await requireUnlocked(accountID: accountID)
+        guard WebsiteIconFetcher.isAllowedDomain(domain) else {
+            return nil
+        }
+
+        let accountRow = try await requireAccountRow(accountID: accountID)
+        let environment = try serverEnvironment(for: accountRow)
+
+        let fetcher: WebsiteIconFetcher
+        if let cached = accountRuntimes[accountID]?.iconFetcher, cached.environment == environment {
+            fetcher = cached.fetcher
+        } else {
+            let created = websiteIconFetcherFactory(environment)
+            withRuntime(accountID) { $0.iconFetcher = (environment: environment, fetcher: created) }
+            fetcher = created
+        }
+
+        return await fetcher.iconData(for: domain)
     }
 
     deinit {
@@ -342,6 +378,12 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         if let client = detached.signalRClient {
             Task { await client.disconnect() }
         }
+        if let fetcher = detached.iconFetcher {
+            Task {
+                await fetcher.setEnabled(false)
+                await fetcher.clearCache()
+            }
+        }
         if let indexDB = detached.searchIndexDatabase {
             try? await indexDB.suspendAndClose()
         }
@@ -360,6 +402,12 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             if let client = detached.signalRClient {
                 Task { await client.disconnect() }
             }
+            if let fetcher = detached.iconFetcher {
+                Task {
+                    await fetcher.setEnabled(false)
+                    await fetcher.clearCache()
+                }
+            }
             if let indexDB = detached.searchIndexDatabase {
                 try? await indexDB.suspendAndClose()
             }
@@ -374,6 +422,12 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         detached?.pushTask?.cancel()
         if let client = detached?.signalRClient {
             Task { await client.disconnect() }
+        }
+        if let fetcher = detached?.iconFetcher {
+            Task {
+                await fetcher.setEnabled(false)
+                await fetcher.clearCache()
+            }
         }
         if let indexDB = detached?.searchIndexDatabase {
             try? await indexDB.suspendAndClose()

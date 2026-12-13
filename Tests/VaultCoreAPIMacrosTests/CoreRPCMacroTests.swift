@@ -575,6 +575,7 @@ final class CoreRPCMacroTests: XCTestCase {
             "healthReport",
             "generatorHistory",
             "corePolicyPreferences",
+            "fetchWebsiteIcon",
             "sshAgentStatus",
         ]
         for methodName in expectedIdempotent {

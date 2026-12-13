@@ -42,7 +42,19 @@ struct OpenVaultMacApp: App {
         Window("OpenVault", id: "main") {
             MacRootSceneView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
+                .environment(\.websiteIconCache, appState.websiteIconCache)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+                .onChange(of: appState.sessionModel.phase, initial: true) { _, newPhase in
+                    let unlockedID: String? = if case .unlocked(let acct) = newPhase { acct.id } else { nil }
+                    appState.websiteIconCache.configure(
+                        accountID: unlockedID,
+                        enabled: appState.settingsModel.showWebsiteIcons
+                    )
+                }
+                .onChange(of: appState.settingsModel.showWebsiteIcons) { _, enabled in
+                    let unlockedID: String? = if case .unlocked(let acct) = appState.sessionModel.phase { acct.id } else { nil }
+                    appState.websiteIconCache.configure(accountID: unlockedID, enabled: enabled)
+                }
                 .task {
                     await appState.startIfNeeded(appDelegate: appDelegate)
                 }
@@ -58,6 +70,7 @@ struct OpenVaultMacApp: App {
         Settings {
             MacSettingsHostView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
+                .environment(\.websiteIconCache, appState.websiteIconCache)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
         }
 
@@ -71,6 +84,7 @@ struct OpenVaultMacApp: App {
         ) {
             MacMenuBarPopoverView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
+                .environment(\.websiteIconCache, appState.websiteIconCache)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
         }
         .menuBarExtraStyle(.window)
