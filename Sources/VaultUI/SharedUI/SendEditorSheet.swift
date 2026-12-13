@@ -33,7 +33,25 @@ struct SendEditorSheet: View {
     @State private var disabled: Bool
     @State private var hideEmail: Bool
     @State private var pickerError: String?
+    @State private var isConfirmingDiscard = false
     @FocusState private var isNameFieldFocused: Bool
+
+    private var hasUnsavedChanges: Bool {
+        if let existing {
+            return name != existing.name
+                || textContent != (existing.text ?? "")
+                || textHidden != existing.textHidden
+                || notes != (existing.notes ?? "")
+                || !password.isEmpty
+                || disabled != existing.disabled
+                || hideEmail != existing.hideEmail
+        }
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !textContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || selectedFileURL != nil
+            || !password.isEmpty
+            || !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     init(
         viewModel: SendWorkspaceViewModel,
@@ -286,7 +304,11 @@ struct SendEditorSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        onDismiss()
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            onDismiss()
+                        }
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
@@ -363,12 +385,27 @@ struct SendEditorSheet: View {
                 cleanupStagedSendFileFallback(selectedFileURL)
             }
         }
-        .interactiveDismissDisabled(viewModel.isSubmitting)
+        .interactiveDismissDisabled(viewModel.isSubmitting || hasUnsavedChanges)
         #if os(macOS)
         .macScreenCaptureProtected()
         #else
         .presentationDragIndicator(.visible)
         #endif
+        .confirmationDialog(
+            Text("Discard Unsaved Changes?", bundle: .module),
+            isPresented: $isConfirmingDiscard,
+            titleVisibility: .visible
+        ) {
+            Button(role: .destructive) {
+                onDismiss()
+            } label: {
+                Text("Discard Changes", bundle: .module)
+            }
+            Button(role: .cancel) {
+            } label: {
+                Text("Keep Editing", bundle: .module)
+            }
+        }
     }
 
     private func pickFile() {

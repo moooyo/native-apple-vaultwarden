@@ -217,19 +217,31 @@ public struct SyncStatusScreen: View {
                                 .foregroundStyle(VaultTokens.Colors.fair)
                         }
 
-                        HStack(spacing: VaultTokens.Spacing.sm) {
+                        let conflictActionsLayout = dynamicTypeSize.isAccessibilitySize
+                            ? AnyLayout(VStackLayout(spacing: VaultTokens.Spacing.sm))
+                            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.sm))
+
+                        conflictActionsLayout {
                             Button {
+                                syncHapticTrigger &+= 1
                                 resolve(row: row, action: .useServer)
                             } label: {
                                 Text("Use Server", bundle: .module)
                                     .frame(maxWidth: .infinity)
+                                    #if !os(macOS)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                                    #endif
                             }
                             .buttonStyle(.bordered)
+                            #if !os(macOS)
+                            .controlSize(.large)
+                            #endif
                             .disabled(viewModel.isResolvingOutbox)
 
                             #if os(macOS)
                             let useDarkHighContrast = colorScheme == .dark && contrast == .increased && !viewModel.isResolvingOutbox
                             Button {
+                                syncHapticTrigger &+= 1
                                 resolve(row: row, action: .keepLocalCopy)
                             } label: {
                                 Group {
@@ -246,6 +258,7 @@ public struct SyncStatusScreen: View {
                             .disabled(viewModel.isResolvingOutbox)
                             #else
                             Button {
+                                syncHapticTrigger &+= 1
                                 resolve(row: row, action: .keepLocalCopy)
                             } label: {
                                 Text("Keep Local Copy", bundle: .module)
@@ -258,8 +271,10 @@ public struct SyncStatusScreen: View {
                                             )
                                     )
                                     .frame(maxWidth: .infinity)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                             }
                             .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
                             .disabled(viewModel.isResolvingOutbox)
                             #endif
                         }

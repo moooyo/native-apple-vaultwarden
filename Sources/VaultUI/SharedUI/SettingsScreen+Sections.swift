@@ -53,10 +53,18 @@ extension SettingsScreen {
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.sm))
                 : AnyLayout(HStackLayout())
 
+            let syncDotColor: Color = if syncModel.errorMessage != nil {
+                VaultTokens.Colors.weak
+            } else if syncModel.hasOutboxIssues {
+                VaultTokens.Colors.fair
+            } else {
+                VaultTokens.Colors.strong
+            }
+
             syncLayout {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(VaultTokens.Colors.strong)
+                        .fill(syncDotColor)
                         .frame(width: 7, height: 7)
                     if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
                         Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
@@ -76,16 +84,26 @@ extension SettingsScreen {
                         _ = try? await syncModel.sync(accountID: account.id)
                     }
                 } label: {
-                    if syncModel.isSyncing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("Sync Now", bundle: .module)
-                            .font(VaultTokens.Typography.footnote.weight(.semibold))
+                    Group {
+                        if syncModel.isSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Sync Now", bundle: .module)
+                                .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        }
                     }
+                    #if !os(macOS)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 14)
+                    #endif
                 }
                 .buttonStyle(.bordered)
+                #if os(macOS)
                 .controlSize(.small)
+                #else
+                .controlSize(.regular)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                #endif
                 .disabled(syncModel.isSyncing)
                 .accessibilityLabel(Text("Sync Now", bundle: .module))
             }

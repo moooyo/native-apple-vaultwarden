@@ -138,6 +138,7 @@ struct IOSWindowPrivacyShieldOverlay: UIViewRepresentable {
                     let created = UIWindow(windowScene: scene)
                     created.windowLevel = .alert + 1
                     created.backgroundColor = .clear
+                    created.accessibilityViewIsModal = true
                     let controller = UIHostingController(rootView: IOSPrivacyShieldContent())
                     controller.view.backgroundColor = .clear
                     created.rootViewController = controller

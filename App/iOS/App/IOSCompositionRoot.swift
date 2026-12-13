@@ -161,9 +161,6 @@ final class IOSCompositionRoot {
         case .inactive:
             if !hasActiveScene {
                 foregroundReady = false
-                if backgroundEnteredAt == nil {
-                    backgroundEnteredAt = clock.now
-                }
             }
         case .background:
             if !hasActiveScene {
@@ -281,7 +278,7 @@ final class IOSCompositionRoot {
                    ) {
                     await enforceTimeoutAction(for: account.id, settingsModel: settingsModel, sessionModel: sessionModel)
                 }
-                bootstrapError = "Vault database configuration is unavailable."
+                bootstrapError = String(localized: "Vault database configuration is unavailable.")
                 if hasActiveScene {
                     foregroundReady = true
                 }
@@ -457,17 +454,36 @@ final class IOSCompositionRoot {
 
         pendingScreenLockEnforcement = true
         let accountID = account.id
-        Task { @MainActor [weak self] in
+        let previous = lifecycleTask
+        lifecycleTask = Task { @MainActor [weak self] in
+            await previous?.value
             guard let self else { return }
             let token = BackgroundTaskToken()
             token.begin(name: "OpenVault.ScreenLockTimeout")
             defer { token.end() }
+
+            if self.isDatabaseSuspended && settingsModel.timeoutAction == .signOut {
+                // SQLCipher is closed in background; clear in-memory state immediately and
+                // retain `pendingScreenLockEnforcement = true` so `prepareForeground()` completes
+                // database account deletion right after reopening SQLCipher.
+                settingsModel.clearAllTimeouts()
+                self.clearUnlockedViewModels()
+                self.clipboard.clearIfOwned()
+                await sessionModel.lockAll()
+                return
+            }
+
             await self.enforceTimeoutAction(
                 for: accountID,
                 settingsModel: settingsModel,
                 sessionModel: sessionModel
             )
-            self.pendingScreenLockEnforcement = false
+            if case .unlocked = sessionModel.phase {
+                // Retain flag so foreground return retries enforcement if sign-out failed.
+                self.pendingScreenLockEnforcement = true
+            } else {
+                self.pendingScreenLockEnforcement = false
+            }
         }
     }
 
@@ -658,8 +674,10 @@ final class IOSCompositionRoot {
             }
         }
 
-        if settingsModel.isSessionExpired(for: accountID, at: now) {
-            return true
+        if settingsModel.autoLockPolicy != .immediately || backgroundEnteredAt != nil {
+            if settingsModel.isSessionExpired(for: accountID, at: now) {
+                return true
+            }
         }
 
         return false

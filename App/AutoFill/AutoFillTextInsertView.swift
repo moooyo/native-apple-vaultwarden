@@ -38,11 +38,16 @@ struct AutoFillTextInsertView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else if let errorMessage {
-                    ContentUnavailableView(
-                        "Unable to Load Vault",
-                        systemImage: "lock.slash",
-                        description: Text(errorMessage)
-                    )
+                    ContentUnavailableView {
+                        Label("Unable to Load Vault", systemImage: "lock.slash")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("Try Again") {
+                            Task { await reloadItems() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else if items.isEmpty {
                     ContentUnavailableView(
                         "No Matching Items",
@@ -197,11 +202,16 @@ private struct AutoFillTextInsertFieldListView: View {
             if isLoading {
                 ProgressView()
             } else if let errorMessage {
-                ContentUnavailableView(
-                    "Unable to Decrypt Item",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(errorMessage)
-                )
+                ContentUnavailableView {
+                    Label("Unable to Decrypt Item", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(errorMessage)
+                } actions: {
+                    Button("Try Again") {
+                        Task { await loadFields() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else if fields.isEmpty {
                 ContentUnavailableView(
                     "No Insertable Fields",
@@ -243,14 +253,19 @@ private struct AutoFillTextInsertFieldListView: View {
         .navigationTitle(item.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            do {
-                fields = try await onLoadFields(item.cipherID)
-                errorMessage = nil
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-            isLoading = false
+            await loadFields()
         }
+    }
+
+    private func loadFields() async {
+        isLoading = true
+        do {
+            fields = try await onLoadFields(item.cipherID)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        isLoading = false
     }
 }
 #endif

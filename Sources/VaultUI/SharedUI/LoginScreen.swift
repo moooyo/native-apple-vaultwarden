@@ -900,6 +900,7 @@ public struct LoginScreen: View {
                     .textFieldStyle(.roundedBorder)
                     .font(VaultTokens.Typography.monospacedCode)
                     .textContentType(.oneTimeCode)
+                    .privacySensitive()
                     .environment(\.layoutDirection, .leftToRight)
                     .autocorrectionDisabled()
                     #if os(iOS)
@@ -910,6 +911,20 @@ public struct LoginScreen: View {
                             : .default
                     )
                     .submitLabel(.done)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            if focusedField == .twoFactorCode {
+                                Spacer()
+                                Button {
+                                    submitLogin()
+                                } label: {
+                                    Text("Done", bundle: .module)
+                                        .fontWeight(.semibold)
+                                }
+                                .disabled(!viewModel.canSubmit)
+                            }
+                        }
+                    }
                     #endif
                     .focused($focusedField, equals: .twoFactorCode)
                     .onSubmit {
@@ -938,12 +953,20 @@ public struct LoginScreen: View {
                     } label: {
                         Text("Back to Sign In", bundle: .module)
                             .frame(maxWidth: .infinity)
+                            #if !os(macOS)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                            #endif
                     }
                     .buttonStyle(.bordered)
+                    #if !os(macOS)
+                    .controlSize(.large)
+                    #endif
+                    .disabled(viewModel.isSubmitting)
 
                     // Reserve Resend Email button height at the foot so switching methods never shifts layout
                     // and Authenticator mode never shows an empty gap between visible buttons (§5.1, §9.6 #4)
                     Button {
+                        emailResentBanner = false
                         Task {
                             await viewModel.requestEmailCode()
                             if viewModel.errorMessage == nil {
@@ -964,13 +987,23 @@ public struct LoginScreen: View {
                             )
                         }
                         .frame(maxWidth: .infinity)
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                        #endif
                     }
                     .buttonStyle(.bordered)
+                    #if !os(macOS)
+                    .controlSize(.large)
+                    #endif
                     .disabled(viewModel.twoFactorProvider != .email || viewModel.isRequestingEmailCode)
                     .opacity(viewModel.twoFactorProvider == .email ? 1 : 0)
                     .accessibilityHidden(viewModel.twoFactorProvider != .email)
                 }
             }
+        }
+        .vaultShake(trigger: authFailureCount)
+        .onChange(of: viewModel.twoFactorProvider) { _, _ in
+            emailResentBanner = false
         }
     }
 

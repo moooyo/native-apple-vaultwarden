@@ -145,36 +145,41 @@ struct IOSFolderDetailView: View {
                 .accessibilityLabel("New Item")
             }
         }
-        .task(id: "\(account.id)::\(folderID)::\(revisionToken)::\(vaultListModel.summaries.count)") {
+        .task(id: "\(account.id)::\(folderID)::\(revisionToken)::\(vaultListModel.summaries.count)::\(vaultListModel.sortOrder)") {
             await loadFolderItems()
+        }
+    }
+
+    private func sortFolderItems(_ items: [CipherSummary]) -> [CipherSummary] {
+        items.sorted { lhs, rhs in
+            switch vaultListModel.sortOrder {
+            case .name:
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.id < rhs.id
+            case .modifiedDate:
+                if lhs.revisionDate != rhs.revisionDate { return lhs.revisionDate > rhs.revisionDate }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            case .type:
+                if lhs.type.rawValue != rhs.type.rawValue { return lhs.type.rawValue < rhs.type.rawValue }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
         }
     }
 
     private func loadFolderItems() async {
         if vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
-            folderItems = vaultListModel.recentActiveSummaries
-                .filter { $0.folderID == folderID }
-                .sorted { lhs, rhs in
-                    let cmp = lhs.name.localizedStandardCompare(rhs.name)
-                    if cmp != .orderedSame {
-                        return cmp == .orderedAscending
-                    }
-                    return lhs.id < rhs.id
-                }
+            folderItems = sortFolderItems(
+                vaultListModel.recentActiveSummaries.filter { $0.folderID == folderID }
+            )
             return
         }
         isLoading = true
         defer { isLoading = false }
         if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
-            folderItems = snapshot.summaries
-                .filter { $0.folderID == folderID }
-                .sorted { lhs, rhs in
-                    let cmp = lhs.name.localizedStandardCompare(rhs.name)
-                    if cmp != .orderedSame {
-                        return cmp == .orderedAscending
-                    }
-                    return lhs.id < rhs.id
-                }
+            folderItems = sortFolderItems(
+                snapshot.summaries.filter { $0.folderID == folderID }
+            )
         }
     }
 }
@@ -190,6 +195,7 @@ struct IOSHiddenItemsView: View {
     let folders: [FolderSummary]
     let showUsername: Bool
     let showWebsiteIcons: Bool
+    let revisionToken: UInt64
     let onSelectCipher: ((String) -> Void)?
     let onMutated: () -> Void
 
@@ -203,6 +209,7 @@ struct IOSHiddenItemsView: View {
     @State private var editPresentation: IOSEditPresentation?
     @State private var warningHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
+    @State private var successHapticTrigger: Int = 0
     @State private var detailDismissSignal: Int = 0
     @State private var detailReloadToken: Int = 0
 
@@ -215,6 +222,7 @@ struct IOSHiddenItemsView: View {
         folders: [FolderSummary],
         showUsername: Bool,
         showWebsiteIcons: Bool = true,
+        revisionToken: UInt64 = 0,
         onSelectCipher: ((String) -> Void)? = nil,
         onMutated: @escaping () -> Void
     ) {
@@ -226,6 +234,7 @@ struct IOSHiddenItemsView: View {
         self.folders = folders
         self.showUsername = showUsername
         self.showWebsiteIcons = showWebsiteIcons
+        self.revisionToken = revisionToken
         self.onSelectCipher = onSelectCipher
         self.onMutated = onMutated
         let model = VaultListViewModel(core: core)
@@ -299,6 +308,7 @@ struct IOSHiddenItemsView: View {
         .navigationTitle(includeArchivedSection ? "Trash & Archive" : (scope == .trashed ? "Trash" : "Archived"))
         .vaultHaptic(.warning, trigger: warningHapticTrigger)
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
+        .vaultHaptic(.success, trigger: successHapticTrigger)
         .navigationDestination(for: String.self) { cipherID in
             let isTrashedItem = viewModel.summaries.contains(where: { $0.id == cipherID && $0.isTrashed })
             let archiveTargetModel = includeArchivedSection ? archivedViewModel : viewModel
@@ -382,7 +392,7 @@ struct IOSHiddenItemsView: View {
                 }
             }
         }
-        .task(id: accountID) {
+        .task(id: "\(accountID)|\(revisionToken)") {
             await reloadHiddenLists()
         }
         .alert(
@@ -448,6 +458,7 @@ struct IOSHiddenItemsView: View {
                     editPresentation = nil
                 }
             )
+            .presentationSizing(.form)
         }
     }
 
@@ -487,9 +498,11 @@ struct IOSHiddenItemsView: View {
                     do {
                         if isTrashed {
                             try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            successHapticTrigger &+= 1
                             showToast(restoreMessage(for: summary))
                         } else {
                             try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
                         await reloadHiddenLists()
@@ -538,9 +551,11 @@ struct IOSHiddenItemsView: View {
                     do {
                         if isTrashed {
                             try await model.restoreCipher(accountID: accountID, cipherID: summary.id)
+                            successHapticTrigger &+= 1
                             showToast(restoreMessage(for: summary))
                         } else {
                             try await model.unarchiveCipher(accountID: accountID, cipherID: summary.id)
+                            successHapticTrigger &+= 1
                             showToast(IOSLocalized.text("Unarchived \"\(summary.name)\"", locale: locale))
                         }
                         await reloadHiddenLists()

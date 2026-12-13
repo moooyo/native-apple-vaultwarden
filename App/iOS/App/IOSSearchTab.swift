@@ -37,6 +37,7 @@ struct IOSSearchTab: View {
         NavigationStack(path: $searchPath) {
             searchListContent
             .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Search")
             .searchable(text: $searchModel.searchQuery, isPresented: $isSearchPresented, prompt: Text("Search vault"))
             .toolbar {
@@ -126,16 +127,18 @@ struct IOSSearchTab: View {
                         editPresentation = nil
                     }
                 )
+                .presentationSizing(.form)
             }
         }
     }
 
     private var searchListContent: some View {
         let trimmedQuery = searchModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasActiveChipFilter = searchModel.typeFilter != nil || searchModel.favoritesOnly || searchModel.codesOnly
 
         return List {
-            // Hide type filter chips once search text is active (§5.5)
-            if trimmedQuery.isEmpty {
+            // Keep type filter chips visible whenever a chip filter is active so active filters are never silently hidden.
+            if trimmedQuery.isEmpty || hasActiveChipFilter {
                 Section {
                     IOSTypeFilterStrip(
                         vaultListModel: searchModel,
@@ -149,7 +152,7 @@ struct IOSSearchTab: View {
                 }
             }
 
-            if trimmedQuery.isEmpty && searchModel.typeFilter == nil && !searchModel.favoritesOnly && !searchModel.codesOnly {
+            if trimmedQuery.isEmpty && !hasActiveChipFilter {
                 ContentUnavailableView(
                     "Search Vault",
                     systemImage: "magnifyingglass",
@@ -160,8 +163,14 @@ struct IOSSearchTab: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
             } else if searchModel.summaries.isEmpty {
-                ContentUnavailableView.search(text: searchModel.searchQuery)
-                    .listRowBackground(Color.clear)
+                Group {
+                    if trimmedQuery.isEmpty {
+                        ContentUnavailableView.search
+                    } else {
+                        ContentUnavailableView.search(text: searchModel.searchQuery)
+                    }
+                }
+                .listRowBackground(Color.clear)
             } else {
                 let count = searchModel.summaries.count
                 Section(count == 1 ? "1 Result" : "\(count) Results") {

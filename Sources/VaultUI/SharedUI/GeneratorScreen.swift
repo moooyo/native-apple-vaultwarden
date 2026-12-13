@@ -231,15 +231,19 @@ public struct GeneratorScreen: View {
     // MARK: - Output Card (Fixed Height Invariant §9.6 #10)
 
     private func outputCard(viewModel: GeneratorViewModel) -> some View {
-        ConcentricRectangleCard {
+        return ConcentricRectangleCard {
+            let outputLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: VaultTokens.Spacing.sm))
+
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                outputLayout {
                     Group {
                         if viewModel.mode == .username {
                             Text(viewModel.generatedValue.isEmpty ? "—" : viewModel.generatedValue)
                                 .font(VaultTokens.Typography.monospacedCode)
                                 .foregroundStyle(.primary)
-                                .lineLimit(3)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 5 : 3)
                                 .minimumScaleFactor(0.75)
                                 .textSelection(.enabled)
                         } else {
@@ -247,7 +251,7 @@ public struct GeneratorScreen: View {
                                 viewModel.generatedValue,
                                 font: VaultTokens.Typography.monospacedCode,
                                 isRevealed: true,
-                                lineLimit: 3
+                                lineLimit: dynamicTypeSize.isAccessibilitySize ? 5 : 3
                             )
                             .minimumScaleFactor(0.75)
                         }
@@ -258,7 +262,7 @@ public struct GeneratorScreen: View {
 
                     InlineCopyBadge(isPresented: $showCopiedBadge, trigger: copyTrigger)
                 }
-                .frame(height: outputBoxHeight)
+                .frame(minHeight: outputBoxHeight)
 
                 // Render the real strength bar invisibly in username mode so vertical geometry
                 // stays pixel-identical across all 3 modes and Dynamic Type sizes (§9.6 #10).
@@ -706,7 +710,10 @@ public struct GeneratorScreen: View {
     private func mobileHistorySheet(viewModel: GeneratorViewModel) -> some View {
         NavigationStack {
             List {
-                if viewModel.history.isEmpty {
+                if viewModel.isLoadingHistory && viewModel.history.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, alignment: .center)
+                } else if viewModel.history.isEmpty {
                     ContentUnavailableView {
                         Label {
                             Text("History", bundle: .module)
@@ -727,7 +734,7 @@ public struct GeneratorScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !viewModel.history.isEmpty {
-                    ToolbarItem(placement: .cancellationAction) {
+                    ToolbarItem(placement: .topBarLeading) {
                         Button(role: .destructive) {
                             showClearHistoryConfirmation = true
                         } label: {
@@ -735,11 +742,9 @@ public struct GeneratorScreen: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .close) {
                         showHistorySheet = false
-                    } label: {
-                        Text("Done", bundle: .module)
                     }
                 }
             }

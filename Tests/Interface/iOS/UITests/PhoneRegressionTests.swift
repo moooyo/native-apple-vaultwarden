@@ -168,7 +168,9 @@ final class PhoneRegressionTests: XCTestCase {
         if historyButton.waitForExistence(timeout: 4), historyButton.isHittable {
             historyButton.tap()
             XCTAssertTrue(app.staticTexts["canyon-velvet-lantern-49"].firstMatch.waitForExistence(timeout: 6))
-            let closeHistory = app.buttons["Done"].firstMatch
+            let closeHistory = app.buttons["Close"].firstMatch.exists
+                ? app.buttons["Close"].firstMatch
+                : app.buttons["Done"].firstMatch
             if closeHistory.waitForExistence(timeout: 3) {
                 closeHistory.tap()
             }

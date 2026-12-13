@@ -290,8 +290,14 @@ struct SendDetailContent: View {
                             Image(systemName: "lock.open")
                         }
                         .frame(maxWidth: .infinity)
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                        #endif
                     }
                     .buttonStyle(.bordered)
+                    #if !os(macOS)
+                    .controlSize(.large)
+                    #endif
                     .disabled(isSubmitting)
                 }
 
@@ -305,8 +311,14 @@ struct SendDetailContent: View {
                     }
                     .foregroundStyle(VaultTokens.Colors.weak)
                     .frame(maxWidth: .infinity)
+                    #if !os(macOS)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                    #endif
                 }
                 .buttonStyle(.bordered)
+                #if !os(macOS)
+                .controlSize(.large)
+                #endif
                 .tint(VaultTokens.Colors.weak)
                 .disabled(isSubmitting)
             }
@@ -371,6 +383,11 @@ struct SendDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .close, action: onClose)
+                }
+                #else
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         onClose()
@@ -378,6 +395,7 @@ struct SendDetailSheet: View {
                         Text("Done", bundle: .module)
                     }
                 }
+                #endif
             }
         }
         #if os(iOS)
