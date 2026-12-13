@@ -166,6 +166,13 @@ public enum VaultHealthAnalyzer {
                 )
             }
 
+            // Skip password decryption, strength evaluation, and reuse clustering for
+            // viewPassword-restricted or master-password-reprompted items so health reports
+            // cannot serve as a password equality or strength oracle for restricted secrets.
+            guard row.viewPassword && row.reprompt == 0 else {
+                continue
+            }
+
             // Decrypt password transiently into a wipeable byte buffer, evaluate strength,
             // fold into the ephemeral salted SHA-256 reuse index, and erase immediately.
             if let encPassword = login.password {

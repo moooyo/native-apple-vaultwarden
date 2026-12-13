@@ -18,10 +18,14 @@ final class XPCClientHandle: @unchecked Sendable {
     let connection: NSXPCConnection
     let processIdentifier: pid_t
 
-    init(id: UUID = UUID(), connection: NSXPCConnection) {
+    init(
+        id: UUID = UUID(),
+        connection: NSXPCConnection,
+        processIdentifier: pid_t? = nil
+    ) {
         self.id = id
         self.connection = connection
-        self.processIdentifier = connection.processIdentifier
+        self.processIdentifier = processIdentifier ?? connection.processIdentifier
     }
 
     func sendSessionEvent(_ eventData: Data) {
@@ -29,6 +33,13 @@ final class XPCClientHandle: @unchecked Sendable {
             // Connection teardown is handled by the connection's invalidationHandler.
         } as? OpenVaultClientCallbackXPCProtocol
         proxy?.didEmitSessionEvent(eventData)
+    }
+
+    func cancelSSHApproval(_ requestID: String) {
+        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
+            // Connection teardown is handled by the connection's invalidationHandler.
+        } as? OpenVaultExtendedClientCallbackXPCProtocol
+        proxy?.cancelSSHApproval(requestID)
     }
 
     func requestSSHApproval(
@@ -93,6 +104,20 @@ final class XPCClientHandle: @unchecked Sendable {
 final class XPCClientRegistry: Sendable {
     private let clients = OSAllocatedUnfairLock(initialState: [XPCClientHandle]())
 
+    /// Atomically verifies the single-host-PID invariant and registers a new client handle
+    /// under one lock so concurrent `shouldAcceptNewConnection` calls can never race past
+    /// the PID check.
+    func tryRegisterClient(connection: NSXPCConnection, pid: pid_t) -> XPCClientHandle? {
+        let handle = XPCClientHandle(connection: connection, processIdentifier: pid)
+        return clients.withLock { list in
+            if let existing = list.last, existing.processIdentifier != pid {
+                return nil
+            }
+            list.append(handle)
+            return handle
+        }
+    }
+
     func register(_ client: XPCClientHandle) {
         clients.withLock { list in
             list.removeAll { $0.id == client.id }
@@ -144,7 +169,9 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
 
         private let state = OSAllocatedUnfairLock(initialState: State())
 
-        func install(_ continuation: CheckedContinuation<SSHApprovalDecision, Never>) {
+        /// Installs the continuation and returns `true` if still pending, or `false` if already completed.
+        @discardableResult
+        func install(_ continuation: CheckedContinuation<SSHApprovalDecision, Never>) -> Bool {
             let immediate: SSHApprovalDecision? = state.withLock { s in
                 if s.isCompleted {
                     return s.earlyResult ?? .denied
@@ -154,22 +181,27 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
             }
             if let immediate {
                 continuation.resume(returning: immediate)
+                return false
             }
+            return true
         }
 
-        func resume(_ decision: SSHApprovalDecision) {
-            let pending: CheckedContinuation<SSHApprovalDecision, Never>? = state.withLock { s in
-                guard !s.isCompleted else { return nil }
+        /// Resumes the continuation if not already completed. Returns `true` if this call completed it.
+        @discardableResult
+        func resume(_ decision: SSHApprovalDecision) -> Bool {
+            let result: (completed: Bool, pending: CheckedContinuation<SSHApprovalDecision, Never>?) = state.withLock { s in
+                guard !s.isCompleted else { return (false, nil) }
                 s.isCompleted = true
                 if let existing = s.continuation {
                     s.continuation = nil
-                    return existing
+                    return (true, existing)
                 } else {
                     s.earlyResult = decision
-                    return nil
+                    return (true, nil)
                 }
             }
-            pending?.resume(returning: decision)
+            result.pending?.resume(returning: decision)
+            return result.completed
         }
     }
 
@@ -192,10 +224,13 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
             return .denied
         }
 
+        let requestID = request.requestID.uuidString
         let box = ContinuationBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<SSHApprovalDecision, Never>) in
-                box.install(continuation)
+                guard box.install(continuation) else {
+                    return
+                }
                 client.requestSSHApproval(requestData) { decisionData in
                     guard let decisionData,
                           let decoded = try? XPCWireCodec.decode(
@@ -209,7 +244,9 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
                 }
             }
         } onCancel: {
-            box.resume(.denied)
+            if box.resume(.denied) {
+                client.cancelSSHApproval(requestID)
+            }
         }
     }
 }
@@ -398,6 +435,10 @@ actor CoreServiceCompositionRoot {
 
     nonisolated var activeClientPID: pid_t? {
         clientRegistry.activeClient()?.processIdentifier
+    }
+
+    nonisolated func tryRegisterClient(connection: NSXPCConnection, pid: pid_t) -> XPCClientHandle? {
+        clientRegistry.tryRegisterClient(connection: connection, pid: pid)
     }
 
     nonisolated func registerClient(_ client: XPCClientHandle) {

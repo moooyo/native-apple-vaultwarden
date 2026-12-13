@@ -124,6 +124,12 @@ actor MockVaultCoreService: VaultCoreServicing {
     var totpCodeHandler: (@Sendable (String, String, Date) async throws -> TOTPCodeSnapshot)?
     var importHandler: (@Sendable (Data, TransferImportFormat, String?, String?) async throws -> TransferImportSummary)?
     var exportHandler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?
+    var generatorHistoryHandler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?
+    var recordGeneratedSecretHandler: (@Sendable (String, String) async throws -> Void)?
+    var createSendHandler: (@Sendable (String, SendDraftInput, URL?) async throws -> PlaintextSend)?
+    var updateSendHandler: (@Sendable (String, String, SendDraftInput) async throws -> PlaintextSend)?
+    var removeSendPasswordHandler: (@Sendable (String, String) async throws -> PlaintextSend)?
+    var deleteSendHandler: (@Sendable (String, String) async throws -> Void)?
     var emailCodeError: (any Error)?
     var passwordHintError: (any Error)?
     var biometricToggleError: (any Error)?
@@ -234,6 +240,30 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     func setExportHandler(_ handler: (@Sendable (String, TransferExportFormat, String?) async throws -> TransferExportPayload)?) {
         exportHandler = handler
+    }
+
+    func setGeneratorHistoryHandler(_ handler: (@Sendable (String) async throws -> [GeneratorHistoryItem])?) {
+        generatorHistoryHandler = handler
+    }
+
+    func setRecordGeneratedSecretHandler(_ handler: (@Sendable (String, String) async throws -> Void)?) {
+        recordGeneratedSecretHandler = handler
+    }
+
+    func setCreateSendHandler(_ handler: (@Sendable (String, SendDraftInput, URL?) async throws -> PlaintextSend)?) {
+        createSendHandler = handler
+    }
+
+    func setUpdateSendHandler(_ handler: (@Sendable (String, String, SendDraftInput) async throws -> PlaintextSend)?) {
+        updateSendHandler = handler
+    }
+
+    func setRemoveSendPasswordHandler(_ handler: (@Sendable (String, String) async throws -> PlaintextSend)?) {
+        removeSendPasswordHandler = handler
+    }
+
+    func setDeleteSendHandler(_ handler: (@Sendable (String, String) async throws -> Void)?) {
+        deleteSendHandler = handler
     }
 
     // MARK: - VaultCoreServicing: Events & Accounts
@@ -660,6 +690,9 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func createSend(accountID: String, draft: SendDraftInput, fileURL: URL?) async throws -> PlaintextSend {
+        if let createSendHandler {
+            return try await createSendHandler(accountID, draft, fileURL)
+        }
         let created = PlaintextSend(
             id: "send-\(sends.count + 1)",
             accessID: "access-\(sends.count + 1)",
@@ -683,6 +716,9 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func updateSend(accountID: String, sendID: String, draft: SendDraftInput) async throws -> PlaintextSend {
+        if let updateSendHandler {
+            return try await updateSendHandler(accountID, sendID, draft)
+        }
         guard let index = sends.firstIndex(where: { $0.id == sendID }) else {
             throw VaultCoreError.storage("Send not found")
         }
@@ -705,6 +741,9 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func removeSendPassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+        if let removeSendPasswordHandler {
+            return try await removeSendPasswordHandler(accountID, sendID)
+        }
         guard let index = sends.firstIndex(where: { $0.id == sendID }) else {
             throw VaultCoreError.storage("Send not found")
         }
@@ -713,6 +752,10 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func deleteSend(accountID: String, sendID: String) async throws {
+        if let deleteSendHandler {
+            try await deleteSendHandler(accountID, sendID)
+            return
+        }
         sends.removeAll { $0.id == sendID }
     }
 
@@ -789,10 +832,17 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem] {
-        generatorHistoryItems
+        if let generatorHistoryHandler {
+            return try await generatorHistoryHandler(accountID)
+        }
+        return generatorHistoryItems
     }
 
     func recordGeneratedSecret(accountID: String, value: String) async throws {
+        if let recordGeneratedSecretHandler {
+            try await recordGeneratedSecretHandler(accountID, value)
+            return
+        }
         generatorHistoryItems.insert(GeneratorHistoryItem(value: value), at: 0)
     }
 

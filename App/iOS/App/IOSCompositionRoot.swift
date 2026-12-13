@@ -67,6 +67,7 @@ final class IOSCompositionRoot {
     private var protectedDataObserver: (any NSObjectProtocol)?
 
     init() {
+        Self.cleanupTemporaryStagingDirectories()
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
             object: nil,
@@ -356,9 +357,16 @@ final class IOSCompositionRoot {
         auditModel?.clear()
         syncModel?.clear()
 
-        let sendStagingRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("openvault-send-staging", isDirectory: true)
-        try? FileManager.default.removeItem(at: sendStagingRoot)
+        Self.cleanupTemporaryStagingDirectories()
+    }
+
+    /// Removes orphaned plaintext Send and export staging directories from `tmp/`.
+    private static func cleanupTemporaryStagingDirectories() {
+        let tempDir = FileManager.default.temporaryDirectory
+        for directoryName in ["openvault-send-staging", "openvault-export-staging"] {
+            let directoryURL = tempDir.appendingPathComponent(directoryName, isDirectory: true)
+            try? FileManager.default.removeItem(at: directoryURL)
+        }
     }
 
     /// Triggers a single best-effort vault sync whenever an unlocked session generation begins

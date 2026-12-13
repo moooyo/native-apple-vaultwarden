@@ -61,6 +61,7 @@ public final class GeneratorViewModel {
     private let random: any RandomSource
     private var lastPlusTag: String?
     private var lastCatchAllLocalPart: String?
+    private var requestID: UInt64 = 0
 
     public init(
         core: (any VaultCoreServicing)? = nil,
@@ -209,12 +210,17 @@ public final class GeneratorViewModel {
     /// Loads encrypted generator history for `accountID`.
     public func loadHistory(accountID: String) async {
         guard let core else { return }
+        requestID &+= 1
+        let currentRequestID = requestID
         isLoadingHistory = true
         errorMessage = nil
         do {
-            history = try await core.generatorHistory(accountID: accountID)
+            let loaded = try await core.generatorHistory(accountID: accountID)
+            guard currentRequestID == requestID else { return }
+            history = loaded
             isLoadingHistory = false
         } catch {
+            guard currentRequestID == requestID else { return }
             isLoadingHistory = false
             errorMessage = error.localizedDescription
         }
@@ -229,17 +235,25 @@ public final class GeneratorViewModel {
     /// Persists `value` into encrypted generator history and refreshes `history`.
     public func recordSecret(_ value: String, accountID: String) async {
         guard let core, !value.isEmpty else { return }
+        requestID &+= 1
+        let currentRequestID = requestID
         errorMessage = nil
         do {
             try await core.recordGeneratedSecret(accountID: accountID, value: value)
-            history = try await core.generatorHistory(accountID: accountID)
+            guard currentRequestID == requestID else { return }
+            let loaded = try await core.generatorHistory(accountID: accountID)
+            guard currentRequestID == requestID else { return }
+            history = loaded
         } catch {
+            guard currentRequestID == requestID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     /// Clears all persisted generator history entries for `accountID`.
     public func clearHistory(accountID: String) async {
+        requestID &+= 1
+        let currentRequestID = requestID
         guard let core else {
             history = []
             return
@@ -247,14 +261,17 @@ public final class GeneratorViewModel {
         errorMessage = nil
         do {
             try await core.clearGeneratorHistory(accountID: accountID)
+            guard currentRequestID == requestID else { return }
             history = []
         } catch {
+            guard currentRequestID == requestID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     /// Clears transient generated output, username inputs, and cached history (e.g. on vault lock/account switch).
     public func clear() {
+        requestID &+= 1
         generatedValue = ""
         entropyBits = 0
         strengthLevel = .veryWeak

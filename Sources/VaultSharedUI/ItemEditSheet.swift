@@ -341,6 +341,7 @@ public struct ItemEditSheet: View {
                     }
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
+                .privacySensitive()
                 .autocorrectionDisabled()
                 .disabled(!viewModel.canViewPassword)
                 #if os(iOS)
@@ -414,6 +415,7 @@ public struct ItemEditSheet: View {
                 Text("Authenticator Key (TOTP)", bundle: .module)
             }
             .font(VaultTokens.Typography.monospacedSecret)
+            .privacySensitive()
             .autocorrectionDisabled()
             #if os(iOS)
             .textInputAutocapitalization(.never)
@@ -520,6 +522,7 @@ public struct ItemEditSheet: View {
                 Text("Card Number", bundle: .module)
             }
             .font(VaultTokens.Typography.monospacedSecret)
+            .privacySensitive()
             #if os(iOS)
             .keyboardType(.numberPad)
             #endif
@@ -563,6 +566,7 @@ public struct ItemEditSheet: View {
                     }
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
+                .privacySensitive()
                 .disabled(!viewModel.canViewPassword)
 
                 if viewModel.canViewPassword {
@@ -641,12 +645,15 @@ public struct ItemEditSheet: View {
             SecureField(text: $viewModel.identitySSN, prompt: Text("Social Security Number", bundle: .module)) {
                 Text("Social Security Number", bundle: .module)
             }
+            .privacySensitive()
             TextField(text: $viewModel.identityPassportNumber, prompt: Text("Passport number", bundle: .module)) {
                 Text("Passport Number", bundle: .module)
             }
+            .privacySensitive()
             TextField(text: $viewModel.identityLicenseNumber, prompt: Text("License number", bundle: .module)) {
                 Text("License Number", bundle: .module)
             }
+            .privacySensitive()
         } header: {
             Text("Contact & Identification", bundle: .module)
         }
@@ -692,6 +699,7 @@ public struct ItemEditSheet: View {
                     .accessibilityHidden(true)
                 TextEditor(text: $viewModel.sshPrivateKey)
                     .font(VaultTokens.Typography.monospacedSecret)
+                    .privacySensitive()
                     .frame(minHeight: 96)
                     .autocorrectionDisabled()
                     #if os(iOS)
@@ -747,6 +755,7 @@ public struct ItemEditSheet: View {
 
         Section {
             TextEditor(text: $viewModel.notes)
+                .privacySensitive()
                 .frame(minHeight: viewModel.type == .secureNote ? 220 : 96)
                 .accessibilityLabel(Text("Notes", bundle: .module))
         } header: {
@@ -813,6 +822,7 @@ public struct ItemEditSheet: View {
                             Text("Value", bundle: .module)
                         }
                         .font(VaultTokens.Typography.monospacedSecret)
+                        .privacySensitive()
                     case .text, .linked:
                         TextField(
                             text: $field.value,

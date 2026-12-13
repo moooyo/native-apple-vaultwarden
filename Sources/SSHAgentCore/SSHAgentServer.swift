@@ -65,6 +65,7 @@ public actor SSHAgentServer {
     private let keyring: VaultKeyring
     private let prompter: any SSHApprovalPrompter
     private let accountIDProvider: @Sendable () async -> String?
+    private let peerResolver: @Sendable (Int32) throws -> SSHPeerIdentity
     private let ioQueue = DispatchQueue(
         label: "dev.moooyo.openvault.ssh-agent.io",
         qos: .userInitiated
@@ -92,11 +93,32 @@ public actor SSHAgentServer {
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
         accountIDProvider: (@Sendable () async -> String?)? = nil
     ) {
+        self.init(
+            configuration: configuration,
+            database: database,
+            keyring: keyring,
+            prompter: prompter,
+            approvalCache: approvalCache,
+            accountIDProvider: accountIDProvider,
+            peerResolver: SSHPeerIdentity.resolve(socketFD:)
+        )
+    }
+
+    init(
+        configuration: SSHAgentConfiguration,
+        database: VaultDatabase,
+        keyring: VaultKeyring,
+        prompter: any SSHApprovalPrompter,
+        approvalCache: SSHApprovalCache = SSHApprovalCache(),
+        accountIDProvider: (@Sendable () async -> String?)? = nil,
+        peerResolver: @escaping @Sendable (Int32) throws -> SSHPeerIdentity
+    ) {
         self.configuration = configuration
         self.database = database
         self.keyring = keyring
         self.prompter = prompter
         self.approvalCache = approvalCache
+        self.peerResolver = peerResolver
         if let accountIDProvider {
             self.accountIDProvider = accountIDProvider
         } else {
@@ -234,7 +256,7 @@ public actor SSHAgentServer {
 
             do {
                 try Self.configureAcceptedClientSocket(clientFD)
-                let peer = try SSHPeerIdentity.resolve(socketFD: clientFD)
+                let peer = try peerResolver(clientFD)
                 let connectionID = UUID()
                 let socket = AsyncUnixSocket(fd: clientFD, queue: ioQueue)
                 let config = configuration
@@ -445,10 +467,11 @@ public actor SSHAgentServer {
         let fingerprint = SSHKeyEncoding.fingerprint(forPublicKeyBlob: request.keyBlob)
         let hostKeyFP = sessionBinding?.hostKeyFingerprint
 
-        // 4. Fast path: unlocked vault + valid cached approval for (account, cipher, hostKey, peer).
+        // 4. Fast path: unlocked vault + code-signed peer + valid cached approval for (account, cipher, hostKey, peer).
+        // M-9: Unsigned or ad-hoc peers are never eligible for cached approvals.
         let unlockedBeforePrompt = await keyring.isUnlocked(accountID: accountID)
         let hasCachedApproval: Bool
-        if unlockedBeforePrompt {
+        if unlockedBeforePrompt && peer.isCodeSigned {
             hasCachedApproval = await approvalCache.isApproved(
                 accountID: accountID,
                 cipherID: matched.cipherID,
@@ -505,6 +528,7 @@ public actor SSHAgentServer {
 
             // Re-check cache after waiting in FIFO queue (an earlier prompt may have cached approval).
             if unlockedNow,
+               peer.isCodeSigned,
                await approvalCache.isApproved(
                    accountID: accountID,
                    cipherID: matched.cipherID,
@@ -543,12 +567,15 @@ public actor SSHAgentServer {
                 guard await keyring.isUnlocked(accountID: accountID) else {
                     return false
                 }
+                // M-9: Never cache approvals for unsigned or ad-hoc peers; clamp to `.once` so
+                // replacing an executable at a user-writable path can never inherit approval.
+                let effectiveDuration: SSHApprovalDuration = peer.isCodeSigned ? duration : .once
                 await approvalCache.recordApproval(
                     accountID: accountID,
                     cipherID: matched.cipherID,
                     verifiedHostKeyFingerprint: hostKeyFP,
                     peer: peer,
-                    duration: duration
+                    duration: effectiveDuration
                 )
                 return true
             }

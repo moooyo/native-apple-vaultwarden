@@ -81,7 +81,7 @@ public struct SendWorkspaceScreen: View {
                             shareURL: viewModel.shareURL(for: activeSend, serverBaseURL: serverBaseURL),
                             isSubmitting: viewModel.isSubmitting,
                             onCopyLink: { link in
-                                platformBridge.copyPlaintext(link)
+                                platformBridge.copySecret(link, lifetime: clipboardLifetime)
                                 copyHapticTrigger &+= 1
                             },
                             onCopySecretText: { secretText in
@@ -173,6 +173,7 @@ public struct SendWorkspaceScreen: View {
                 viewModel: viewModel,
                 accountID: accountID,
                 serverBaseURL: serverBaseURL,
+                clipboardLifetime: clipboardLifetime,
                 existing: nil,
                 onDismiss: { isPresentingCreateSheet = false }
             )
@@ -187,6 +188,7 @@ public struct SendWorkspaceScreen: View {
                 viewModel: viewModel,
                 accountID: accountID,
                 serverBaseURL: serverBaseURL,
+                clipboardLifetime: clipboardLifetime,
                 existing: send,
                 onDismiss: { editingSend = nil }
             )
@@ -202,7 +204,7 @@ public struct SendWorkspaceScreen: View {
                 shareURL: viewModel.shareURL(for: send, serverBaseURL: serverBaseURL),
                 isSubmitting: viewModel.isSubmitting,
                 onCopyLink: { link in
-                    platformBridge.copyPlaintext(link)
+                    platformBridge.copySecret(link, lifetime: clipboardLifetime)
                     copyHapticTrigger &+= 1
                 },
                 onCopySecretText: { secretText in
@@ -573,7 +575,7 @@ public struct SendWorkspaceScreen: View {
             // Hide copy-link action for expired or disabled Sends (§5.13, §9.4)
             if let shareLink, !isUnavailable {
                 Button {
-                    platformBridge.copyPlaintext(shareLink)
+                    platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     copyHapticTrigger &+= 1
                     copiedSendID = send.id
                 } label: {
@@ -592,7 +594,7 @@ public struct SendWorkspaceScreen: View {
         .contextMenu {
             if let shareLink, !isUnavailable {
                 Button {
-                    platformBridge.copyPlaintext(shareLink)
+                    platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     copyHapticTrigger &+= 1
                     copiedSendID = send.id
                 } label: {

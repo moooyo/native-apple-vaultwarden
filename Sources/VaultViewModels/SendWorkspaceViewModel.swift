@@ -86,9 +86,15 @@ public final class SendWorkspaceViewModel {
             throw error
         }
 
+        requestID &+= 1
+        let currentRequestID = requestID
         isSubmitting = true
         errorMessage = nil
-        defer { isSubmitting = false }
+        defer {
+            if currentRequestID == requestID {
+                isSubmitting = false
+            }
+        }
 
         do {
             let created = try await core.createSend(
@@ -96,10 +102,13 @@ public final class SendWorkspaceViewModel {
                 draft: draft,
                 fileURL: fileURL
             )
+            guard currentRequestID == requestID else { return created }
             upsertSend(created)
             return created
         } catch {
-            errorMessage = error.localizedDescription
+            if currentRequestID == requestID {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -117,9 +126,15 @@ public final class SendWorkspaceViewModel {
             throw error
         }
 
+        requestID &+= 1
+        let currentRequestID = requestID
         isSubmitting = true
         errorMessage = nil
-        defer { isSubmitting = false }
+        defer {
+            if currentRequestID == requestID {
+                isSubmitting = false
+            }
+        }
 
         do {
             let updated = try await core.updateSend(
@@ -127,10 +142,13 @@ public final class SendWorkspaceViewModel {
                 sendID: sendID,
                 draft: draft
             )
+            guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
             return updated
         } catch {
-            errorMessage = error.localizedDescription
+            if currentRequestID == requestID {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
@@ -138,31 +156,49 @@ public final class SendWorkspaceViewModel {
     /// Removes the access password from a Send and updates its local record.
     @discardableResult
     public func removePassword(accountID: String, sendID: String) async throws -> PlaintextSend {
+        requestID &+= 1
+        let currentRequestID = requestID
         isSubmitting = true
         errorMessage = nil
-        defer { isSubmitting = false }
+        defer {
+            if currentRequestID == requestID {
+                isSubmitting = false
+            }
+        }
 
         do {
             let updated = try await core.removeSendPassword(accountID: accountID, sendID: sendID)
+            guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
             return updated
         } catch {
-            errorMessage = error.localizedDescription
+            if currentRequestID == requestID {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     /// Permanently deletes a Send and removes it from `sends`.
     public func deleteSend(accountID: String, sendID: String) async throws {
+        requestID &+= 1
+        let currentRequestID = requestID
         isSubmitting = true
         errorMessage = nil
-        defer { isSubmitting = false }
+        defer {
+            if currentRequestID == requestID {
+                isSubmitting = false
+            }
+        }
 
         do {
             try await core.deleteSend(accountID: accountID, sendID: sendID)
+            guard currentRequestID == requestID else { return }
             sends.removeAll { $0.id == sendID }
         } catch {
-            errorMessage = error.localizedDescription
+            if currentRequestID == requestID {
+                errorMessage = error.localizedDescription
+            }
             throw error
         }
     }

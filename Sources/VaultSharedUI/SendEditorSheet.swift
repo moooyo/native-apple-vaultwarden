@@ -14,6 +14,7 @@ struct SendEditorSheet: View {
     let viewModel: SendWorkspaceViewModel
     let accountID: String
     let serverBaseURL: String
+    let clipboardLifetime: TimeInterval?
     let existing: PlaintextSend?
     let onDismiss: () -> Void
 
@@ -40,12 +41,14 @@ struct SendEditorSheet: View {
         viewModel: SendWorkspaceViewModel,
         accountID: String,
         serverBaseURL: String,
+        clipboardLifetime: TimeInterval? = nil,
         existing: PlaintextSend?,
         onDismiss: @escaping () -> Void
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
         self.serverBaseURL = serverBaseURL
+        self.clipboardLifetime = clipboardLifetime
         self.existing = existing
         self.onDismiss = onDismiss
 
@@ -401,7 +404,7 @@ struct SendEditorSheet: View {
                         fileURL: selectedFileURL
                     )
                     if let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
-                        platformBridge.copyPlaintext(shareLink)
+                        platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
                     }
                 }
                 onDismiss()

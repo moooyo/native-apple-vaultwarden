@@ -554,6 +554,7 @@ extension VaultContainer {
     }
 
     public func disableBiometricUnlock(accountID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
         let session = try await requireSessionRow(accountID: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
@@ -570,6 +571,7 @@ extension VaultContainer {
 
         if autoFillAccessMode == .independentBiometric {
             autoFillAccessMode = .activeAppSession
+            _ = try? await applyCorePolicyPatch(CorePolicyPatch(autoFillIndependentBiometric: false))
             if session.isActive, await keyring.isUnlocked(accountID: accountID) {
                 try? await publishAutoFillLeaseIfAvailable(
                     accountID: accountID,
@@ -591,13 +593,13 @@ extension VaultContainer {
 
         if enabled {
             if let targetAccountID {
+                try await requireUnlocked(accountID: targetAccountID)
                 let hasBio = await hasSharedKeychainBiometricUnlock(accountID: targetAccountID)
                 guard hasBio else {
                     throw VaultCoreError.biometricUnavailable
                 }
                 autoFillAccessMode = .independentBiometric
-                if await keyring.isUnlocked(accountID: targetAccountID),
-                   let session = try? await database.session(accountID: targetAccountID),
+                if let session = try? await database.session(accountID: targetAccountID),
                    session.isActive {
                     _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
                     try? await publishAutoFillLeaseIfAvailable(
@@ -606,6 +608,7 @@ extension VaultContainer {
                     )
                 }
             } else {
+                try await requireAnyUnlockedAccount()
                 autoFillAccessMode = .independentBiometric
             }
         } else {
@@ -622,7 +625,7 @@ extension VaultContainer {
                 try? await autoFillLease.revoke()
             }
         }
-        _ = try? await updateCorePolicyPreferences(
+        _ = try? await applyCorePolicyPatch(
             CorePolicyPatch(autoFillIndependentBiometric: enabled)
         )
     }

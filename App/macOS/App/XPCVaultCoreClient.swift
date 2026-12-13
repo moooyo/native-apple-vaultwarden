@@ -130,6 +130,15 @@ private final class MacHostCredentialIdentityStore: Sendable {
     }
 }
 
+// MARK: - Extended Client Callback XPC Protocol
+
+/// Matching extended callback protocol negotiated with `OpenVaultCore.xpc` for out-of-band
+/// SSH approval panel cancellation on top of `OpenVaultClientCallbackXPCProtocol`.
+@objc(OpenVaultExtendedClientCallbackXPCProtocol)
+private protocol OpenVaultExtendedClientCallbackXPCProtocol: OpenVaultClientCallbackXPCProtocol {
+    func cancelSSHApproval(_ requestID: String)
+}
+
 // MARK: - XPC Vault Core Client
 
 /// Host-app XPC client implementing `VaultCoreServicing` over the embedded
@@ -137,6 +146,32 @@ private final class MacHostCredentialIdentityStore: Sendable {
 /// sandbox-crossing file-handle transfer, and immediate memory reclamation on lock.
 final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     typealias SSHApprovalHandler = @MainActor @Sendable (XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO
+    typealias CancelSSHApprovalHandler = @MainActor @Sendable (String) -> Void
+
+    private final class SendableMutableDataBox: @unchecked Sendable {
+        let data: NSMutableData
+
+        init(copying source: inout Data) {
+            let buffer = NSMutableData(capacity: source.count) ?? NSMutableData()
+            source.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, !raw.isEmpty {
+                    buffer.append(base, length: raw.count)
+                }
+            }
+            LocalDatabaseKeyLoader.erase(&source)
+            self.data = buffer
+        }
+
+        func erase() {
+            if data.length > 0 {
+                _ = memset_s(data.mutableBytes, data.length, 0, data.length)
+            }
+        }
+
+        deinit {
+            erase()
+        }
+    }
 
     private final class SendableXPCConnectionBox: @unchecked Sendable {
         let id = UUID()
@@ -153,9 +188,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         var connectionEpoch: UInt64 = 0
         var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
         var sshApprovalHandler: SSHApprovalHandler?
+        var cancelSSHApprovalHandler: CancelSSHApprovalHandler?
     }
 
-    private final class CallbackExportedObject: NSObject, OpenVaultClientCallbackXPCProtocol, @unchecked Sendable {
+    private final class CallbackExportedObject: NSObject, OpenVaultExtendedClientCallbackXPCProtocol, @unchecked Sendable {
         weak var client: XPCVaultCoreClient?
 
         func didEmitSessionEvent(_ eventData: Data) {
@@ -172,6 +208,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 return
             }
             client.handleIncomingSSHApproval(requestData, reply: reply)
+        }
+
+        func cancelSSHApproval(_ requestID: String) {
+            client?.handleIncomingCancelSSHApproval(requestID)
         }
 
         func publishCredentialIdentities(
@@ -217,6 +257,12 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     /// requests interactive SSH signing approval.
     func setSSHApprovalHandler(_ handler: SSHApprovalHandler?) {
         state.withLock { $0.sshApprovalHandler = handler }
+    }
+
+    /// Registers or replaces the `@MainActor` cancellation handler invoked when `OpenVaultCore.xpc`
+    /// cancels or times out a pending SSH signing approval request.
+    func setCancelSSHApprovalHandler(_ handler: CancelSSHApprovalHandler?) {
+        state.withLock { $0.cancelSSHApprovalHandler = handler }
     }
 
     // MARK: - Events & Accounts
@@ -872,7 +918,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             let boxID = box.id
 
             connection.remoteObjectInterface = NSXPCInterface(with: OpenVaultCoreXPCProtocol.self)
-            connection.exportedInterface = NSXPCInterface(with: OpenVaultClientCallbackXPCProtocol.self)
+            connection.exportedInterface = NSXPCInterface(with: OpenVaultExtendedClientCallbackXPCProtocol.self)
             connection.exportedObject = callbackObject
 
             connection.interruptionHandler = { [weak self] in
@@ -1004,14 +1050,25 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             }
         }
 
-        // Use a single NSMutableData buffer so wiping after XPC transmission zeroes the exact
-        // backing storage in place without triggering Swift Data Copy-on-Write duplication.
-        let mutablePassphrase = NSMutableData(data: try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists))
-        defer {
-            if mutablePassphrase.length > 0 {
-                _ = memset_s(mutablePassphrase.mutableBytes, mutablePassphrase.length, 0, mutablePassphrase.length)
-            }
-        }
+        // M-13: Load into a mutable buffer, erase the intermediate Keychain Data copy immediately,
+        // and pass a zero-copy Data view over the single NSMutableData backing storage so wiping
+        // in `defer` zeroes the exact transmitted bytes in place.
+        let passphraseBox: SendableMutableDataBox = try {
+            var rawData = try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists)
+            defer { LocalDatabaseKeyLoader.erase(&rawData) }
+            return SendableMutableDataBox(copying: &rawData)
+        }()
+        defer { passphraseBox.erase() }
+
+        let wirePassphrase: Data = passphraseBox.data.length > 0
+            ? Data(
+                bytesNoCopy: passphraseBox.data.mutableBytes,
+                count: passphraseBox.data.length,
+                deallocator: .custom { _, _ in
+                    passphraseBox.erase()
+                }
+            )
+            : Data()
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let finished = OSAllocatedUnfairLock(initialState: false)
@@ -1029,7 +1086,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
                 return
             }
-            proxy.bootstrapWithDatabasePassphrase(mutablePassphrase as Data) { errorMessage in
+            proxy.bootstrapWithDatabasePassphrase(wirePassphrase) { errorMessage in
                 if let errorMessage {
                     resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
                 } else {
@@ -1216,6 +1273,17 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         Task { @MainActor in
             let decision = await handler(request)
             sendDecision(decision)
+        }
+    }
+
+    private func handleIncomingCancelSSHApproval(_ requestID: String) {
+        let handler = state.withLock { $0.cancelSSHApprovalHandler }
+        Task { @MainActor in
+            if let handler {
+                handler(requestID)
+            } else {
+                MacSSHApprovalPresenter.cancelActive(requestID: requestID)
+            }
         }
     }
 

@@ -75,6 +75,7 @@ extension ItemDetailScreen {
                                             .accessibilityLabel(Text("Password", bundle: .module))
                                             .textFieldStyle(.roundedBorder)
                                             .font(VaultTokens.Typography.monospacedSecret)
+                                            .privacySensitive()
                                             .modifier(InPlaceCredentialInputModifier())
                                             .onSubmit { saveInPlaceEdit(original: cipher) }
 
@@ -101,6 +102,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("Authenticator Key (TOTP)", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
@@ -175,6 +177,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("Card Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .environment(\.layoutDirection, .leftToRight)
                                         .modifier(InPlaceCredentialInputModifier())
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -217,6 +220,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("Security Code", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .modifier(InPlaceCredentialInputModifier())
                                         .frame(width: 100)
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
@@ -346,6 +350,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("Social Security Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
@@ -354,6 +359,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("Passport Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                                 Divider()
@@ -362,6 +368,7 @@ extension ItemDetailScreen {
                                         .accessibilityLabel(Text("License Number", bundle: .module))
                                         .textFieldStyle(.roundedBorder)
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .onSubmit { saveInPlaceEdit(original: cipher) }
                                 }
                             }
@@ -382,6 +389,7 @@ extension ItemDetailScreen {
                                     TextEditor(text: $draftSSHPrivateKey)
                                         .accessibilityLabel(Text("Private Key", bundle: .module))
                                         .font(VaultTokens.Typography.monospacedSecret)
+                                        .privacySensitive()
                                         .modifier(InPlaceCredentialInputModifier())
                                         .frame(minHeight: 72)
                                         .scrollContentBackground(.hidden)
@@ -437,6 +445,7 @@ extension ItemDetailScreen {
                             TextEditor(text: $draftNotes)
                                 .accessibilityLabel(Text("Notes", bundle: .module))
                                 .font(VaultTokens.Typography.body)
+                                .privacySensitive()
                                 .frame(minHeight: 84)
                                 .scrollContentBackground(.hidden)
                                 .padding(6)
@@ -450,7 +459,7 @@ extension ItemDetailScreen {
                     #if !os(macOS)
                     if cipher.deletedDate == nil {
                         Button(role: .destructive) {
-                            isEditingInPlace = false
+                            cancelInPlaceEdit()
                             onTrash()
                         } label: {
                             Label {
@@ -595,8 +604,10 @@ extension ItemDetailScreen {
         draftIdentityPassport = ""
         draftIdentityLicense = ""
         draftSSHPrivateKey = ""
-        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
-            isEditingInPlace = false
+        if isEditingInPlace {
+            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
+                isEditingInPlace = false
+            }
         }
     }
 
@@ -712,10 +723,7 @@ extension ItemDetailScreen {
                     return
                 }
                 await viewModel.load(accountID: targetAccountID, cipherID: targetCipherID)
-                activeEditDraft = nil
-                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24)) {
-                    isEditingInPlace = false
-                }
+                cancelInPlaceEdit()
             } catch {
                 guard accountID == targetAccountID, cipherID == targetCipherID else {
                     return

@@ -34,12 +34,11 @@ extension VaultContainer {
         guard detail.edit else {
             throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
         }
-        if detail.reprompt != 0 {
-            guard let repromptPassword, !repromptPassword.isEmpty else {
-                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
-            }
-            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
-        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: detail.reprompt,
+            repromptPassword: repromptPassword
+        )
         return CipherEditDraft(redacting: detail, id: row.id)
     }
 
@@ -53,21 +52,20 @@ extension VaultContainer {
 
         let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
         let detail = try await decryptSingleRow(accountID: accountID, row: row)
-        if detail.reprompt != 0 {
-            guard let repromptPassword, !repromptPassword.isEmpty else {
-                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
-            }
-            try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
-        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: detail.reprompt,
+            repromptPassword: repromptPassword
+        )
         if !detail.viewPassword {
             switch field {
-            case .password, .totp, .cardCode, .passwordHistory:
+            case .password, .totp, .cardCode, .passwordHistory, .sshPrivateKey:
                 throw VaultCoreError.invalidInput("Password viewing is restricted by organization permissions.")
             case .customField(let index):
                 if detail.fields.indices.contains(index), detail.fields[index].type == .hidden {
                     throw VaultCoreError.invalidInput("Hidden field viewing is restricted by organization permissions.")
                 }
-            case .notes, .cardNumber, .identitySSN, .identityPassportNumber, .identityLicenseNumber, .sshPrivateKey:
+            case .notes, .cardNumber, .identitySSN, .identityPassportNumber, .identityLicenseNumber:
                 break
             }
         }
@@ -110,6 +108,12 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard row.viewPassword else {
+            throw VaultCoreError.invalidInput("Password viewing is restricted by organization permissions.")
+        }
+        guard row.reprompt == 0 else {
+            throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+        }
         let input = try Self.makeCipherRecordInput(from: row)
         let rawTOTP: String?
         do {
@@ -160,6 +164,9 @@ extension VaultContainer {
         snapshots.reserveCapacity(totpIDs.count)
 
         for row in activeRows where totpIDs.contains(row.id) {
+            guard row.viewPassword, row.reprompt == 0 else {
+                continue
+            }
             guard let input = try? Self.makeCipherRecordInput(from: row),
                   let rawTOTP = try? await keyring.decryptLoginTOTP(accountID: accountID, record: input),
                   !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -201,6 +208,15 @@ extension VaultContainer {
         let existingRow = try await loadResolvedCipherRow(accountID: accountID, cipherID: patch.cipherID)
         var existingDetail = try await decryptSingleRow(accountID: accountID, row: existingRow)
         existingDetail.id = existingRow.id
+
+        guard existingDetail.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
+        try await requireRepromptVerificationIfNeeded(
+            accountID: accountID,
+            reprompt: existingDetail.reprompt,
+            repromptPassword: patch.repromptPassword
+        )
 
         let updatedDetail: PlaintextCipher
         do {
@@ -444,6 +460,12 @@ extension VaultContainer {
     public func trashCipher(accountID: String, cipherID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
+        guard existing.reprompt == 0 else {
+            throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+        }
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -473,6 +495,9 @@ extension VaultContainer {
     public func restoreCipher(accountID: String, cipherID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -498,6 +523,12 @@ extension VaultContainer {
     public func archiveCipher(accountID: String, cipherID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
+        guard existing.reprompt == 0 else {
+            throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+        }
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -523,6 +554,9 @@ extension VaultContainer {
     public func unarchiveCipher(accountID: String, cipherID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
+        guard existing.edit else {
+            throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+        }
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -549,10 +583,21 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let resolvedID: String
+        let existingRow: CipherRow?
         do {
             resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
+            existingRow = try await database.cipher(id: resolvedID, accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
+        }
+
+        if let existingRow {
+            guard existingRow.edit else {
+                throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
+            }
+            guard existingRow.reprompt == 0 else {
+                throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+            }
         }
 
         let hasPending = (try? await database.hasPendingOutbox(
@@ -648,6 +693,18 @@ extension VaultContainer {
     }
 
     // MARK: - Internal Helpers
+
+    private func requireRepromptVerificationIfNeeded(
+        accountID: String,
+        reprompt: Int,
+        repromptPassword: String?
+    ) async throws {
+        guard reprompt != 0 else { return }
+        guard let repromptPassword, !repromptPassword.isEmpty else {
+            throw VaultCoreError.invalidInput("Master password verification is required for this item.")
+        }
+        try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+    }
 
     func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
         do {

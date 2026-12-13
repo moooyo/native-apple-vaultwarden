@@ -40,13 +40,27 @@ private final class SSHApprovalNSPanel: NSPanel {
 
 // MARK: - Presenter
 
-/// Presents a non-activating 400 x 444 Liquid Glass approval panel whenever `OpenVaultCore.xpc`
-/// receives an SSH signing request, starting fresh Touch ID immediately on appearance,
-/// supporting type-to-reveal password fallback without shifting layout, and enforcing a silent
-/// 30-second idle deadline (§7.14).
+/// Presents a non-activating Liquid Glass approval panel whenever `OpenVaultCore.xpc`
+/// receives an SSH signing request, displaying full peer executable path and code-signing
+/// status, enforcing a 450 ms anti-clickjacking cooldown, supporting master-password fallback
+/// without shifting layout, and enforcing an uncancelled idle deadline (§7.14).
 @MainActor
 final class MacSSHApprovalPresenter {
-    private static let panelSize = NSSize(width: 400, height: 444)
+    /// Shared presenter instance. All live instances also register weakly so out-of-band
+    /// XPC cancellation callbacks always dismiss the active or queued panel.
+    static let shared = MacSSHApprovalPresenter()
+
+    private struct WeakPresenterBox {
+        weak var value: MacSSHApprovalPresenter?
+    }
+
+    private struct PendingWaiter {
+        let requestID: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private static var livePresenters: [WeakPresenterBox] = []
+    private static let panelSize = NSSize(width: 420, height: 504)
     private static let defaultTimeoutSeconds: TimeInterval = 30
 
     private var activePanel: NSPanel?
@@ -54,7 +68,8 @@ final class MacSSHApprovalPresenter {
     private var activeRequestID: UUID?
     private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
     private var activeTimeoutTrigger: (() -> Void)?
-    private var pendingWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingWaiters: [PendingWaiter] = []
+    private var cancelledRequestIDs: Set<UUID> = []
     private var isPresenting: Bool = false
 
     /// Unlock hooks wired by `MacAppState` so locked-vault SSH approvals unlock the vault before signing (§7.14).
@@ -62,9 +77,58 @@ final class MacSSHApprovalPresenter {
     var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
     var localeProvider: (() -> Locale?)?
 
+    init() {
+        Self.livePresenters.removeAll { $0.value == nil }
+        Self.livePresenters.append(WeakPresenterBox(value: self))
+    }
+
+    /// Cancels an active or queued SSH approval matching `requestID` across all live presenters.
+    static func cancelActive(requestID: String) {
+        livePresenters.removeAll { $0.value == nil }
+        for box in livePresenters {
+            box.value?.cancel(requestID: requestID)
+        }
+    }
+
+    /// Immediately dismisses the active panel or cancels a queued waiter matching `requestID`
+    /// with `.denied` when notified by `OpenVaultCore.xpc`.
+    func cancel(requestID: String) {
+        guard let uuid = UUID(uuidString: requestID) else { return }
+
+        if activeRequestID == uuid {
+            activeResolution?(.denied)
+            return
+        }
+
+        if let index = pendingWaiters.firstIndex(where: { $0.requestID == uuid }) {
+            let waiter = pendingWaiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+            return
+        }
+
+        cancelledRequestIDs.insert(uuid)
+        if cancelledRequestIDs.count > 64 {
+            cancelledRequestIDs.removeAll(keepingCapacity: false)
+            cancelledRequestIDs.insert(uuid)
+        }
+    }
+
     func present(_ request: XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO {
-        await acquirePresentationSlot()
+        let requestID = request.requestID
+
+        if cancelledRequestIDs.remove(requestID) != nil {
+            return .denied
+        }
+
+        let acquired = await acquirePresentationSlot(for: requestID)
+        guard acquired else {
+            return .denied
+        }
         defer { releasePresentationSlot() }
+
+        if cancelledRequestIDs.remove(requestID) != nil {
+            return .denied
+        }
 
         guard !Task.isCancelled else {
             return .denied
@@ -77,7 +141,6 @@ final class MacSSHApprovalPresenter {
         let effectiveTimeout = min(request.remainingTimeoutSeconds, Self.defaultTimeoutSeconds)
 
         let deadline = Date().addingTimeInterval(effectiveTimeout)
-        let requestID = UUID()
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<XPCSSHApprovalDecisionDTO, Never>) in
@@ -178,20 +241,34 @@ final class MacSSHApprovalPresenter {
         }
     }
 
-    private func acquirePresentationSlot() async {
+    private func acquirePresentationSlot(for requestID: UUID) async -> Bool {
         if !isPresenting {
             isPresenting = true
-            return
+            return true
         }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            pendingWaiters.append(continuation)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled || cancelledRequestIDs.remove(requestID) != nil {
+                    continuation.resume(returning: false)
+                    return
+                }
+                pendingWaiters.append(PendingWaiter(requestID: requestID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let index = self.pendingWaiters.firstIndex(where: { $0.requestID == requestID }) {
+                    let waiter = self.pendingWaiters.remove(at: index)
+                    waiter.continuation.resume(returning: false)
+                }
+            }
         }
     }
 
     private func releasePresentationSlot() {
         if let next = pendingWaiters.first {
             pendingWaiters.removeFirst()
-            next.resume()
+            next.continuation.resume(returning: true)
         } else {
             isPresenting = false
         }
@@ -277,6 +354,8 @@ private enum SSHApprovalPhase: Equatable {
 }
 
 private struct SSHApprovalPanelView: View {
+    private static let antiClickjackingCooldown: Duration = .milliseconds(450)
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -293,6 +372,7 @@ private struct SSHApprovalPanelView: View {
     let onDeny: () -> Void
 
     @State private var selectedDuration: SSHDurationChoice = SSHDurationChoice.defaultFromSettings()
+    @State private var presentedAt: ContinuousClock.Instant = .now
     @State private var phase: SSHApprovalPhase = .waiting
     @State private var failCount: Int = 0
     @State private var isClosing: Bool = false
@@ -304,6 +384,10 @@ private struct SSHApprovalPanelView: View {
     @State private var clearTask: Task<Void, Never>?
     @FocusState private var isPasswordFocused: Bool
     @FocusState private var isPanelFocused: Bool
+
+    private var isWithinApprovalCooldown: Bool {
+        presentedAt.duration(to: .now) < Self.antiClickjackingCooldown
+    }
 
     var body: some View {
         GlassScrim(cornerRadius: 30) {
@@ -400,6 +484,7 @@ private struct SSHApprovalPanelView: View {
                                         : .opacity.combined(with: .offset(y: -10))
                                 )
                                 .onTapGesture {
+                                    guard !isWithinApprovalCooldown else { return }
                                     if request.isVaultLocked {
                                         revealPasswordInput(initialCharacter: nil)
                                     } else {
@@ -408,6 +493,7 @@ private struct SSHApprovalPanelView: View {
                                 }
                                 .accessibilityAddTraits(.isButton)
                                 .accessibilityAction {
+                                    guard !isWithinApprovalCooldown else { return }
                                     if request.isVaultLocked {
                                         revealPasswordInput(initialCharacter: nil)
                                     } else {
@@ -451,9 +537,9 @@ private struct SSHApprovalPanelView: View {
             .padding(.top, 20)
             .padding(.horizontal, 20)
             .padding(.bottom, 18)
-            .frame(width: 400, height: 444)
+            .frame(width: 420, height: 504)
         }
-        .frame(width: 400, height: 444)
+        .frame(width: 420, height: 504)
         .scaleEffect(isClosing && !reduceMotion ? 0.96 : 1.0)
         .opacity(isClosing ? 0 : (phase == .verifying ? 0.65 : 1))
         .animation(
@@ -467,6 +553,11 @@ private struct SSHApprovalPanelView: View {
             handleKeyPress(press)
         }
         .onAppear {
+            // M-10: Start the 450 ms anti-clickjacking cooldown on actual presentation.
+            presentedAt = .now
+            if !request.peer.isCodeSigned {
+                selectedDuration = .once
+            }
             // Option A non-overlapping flow: let the user inspect peer, host, and key details first
             // before explicitly initiating the system Touch ID modal (tap Touch ID or press Return).
             isPanelFocused = true
@@ -486,17 +577,19 @@ private struct SSHApprovalPanelView: View {
     // MARK: - Card Rows (All 15pt per §7.14)
 
     private var peerRow: some View {
-        HStack(alignment: .center, spacing: 14) {
+        HStack(alignment: .top, spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(
                         LinearGradient(
-                            colors: [Color(white: 0.23), Color(white: 0.11)],
+                            colors: request.peer.isCodeSigned
+                                ? [Color(white: 0.23), Color(white: 0.11)]
+                                : [Color.orange.opacity(0.85), Color.red.opacity(0.80)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
-                Image(systemName: "terminal.fill")
+                Image(systemName: request.peer.isCodeSigned ? "terminal.fill" : "exclamationmark.triangle.fill")
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -509,21 +602,40 @@ private struct SSHApprovalPanelView: View {
             }
             .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(request.peer.displayName)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(request.peer.displayName)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    peerSigningBadge
+                }
+
+                // M-9: Always display the full executable path without truncation so `/tmp/ssh`
+                // cannot spoof `/usr/bin/ssh`.
+                if let executablePath = request.peer.executablePath, !executablePath.isEmpty {
+                    Text(executablePath)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .textSelection(.enabled)
+                } else {
+                    Text("PID \(request.peer.pid)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
 
                 if let host = request.verifiedHostName, !host.isEmpty {
                     Text("Connecting to \(host)")
-                        .font(.system(size: 15))
+                        .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
 
                 Text("Requesting SSH key")
-                    .font(.system(size: 15))
+                    .font(.system(size: 14))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -532,6 +644,57 @@ private struct SSHApprovalPanelView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var peerSigningBadge: some View {
+        if !request.peer.isCodeSigned {
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Unsigned Process")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(Color.orange)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                Color.orange.opacity(0.16),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.orange.opacity(0.55), lineWidth: 0.75)
+            }
+        } else if let teamID = request.peer.teamIdentifier, !teamID.isEmpty {
+            HStack(spacing: 3) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Team \(teamID)")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                VaultTokens.Colors.subtleFill,
+                in: Capsule()
+            )
+        } else {
+            HStack(spacing: 3) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Apple Platform")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                VaultTokens.Colors.subtleFill,
+                in: Capsule()
+            )
+        }
     }
 
     private var keyRow: some View {
@@ -563,34 +726,42 @@ private struct SSHApprovalPanelView: View {
 
             Spacer()
 
-            Menu {
-                ForEach(SSHDurationChoice.allCases) { choice in
-                    Button {
-                        selectedDuration = choice
-                    } label: {
-                        if choice == selectedDuration {
-                            Label(choice.title, systemImage: "checkmark")
-                        } else {
-                            Text(choice.title)
+            if request.peer.isCodeSigned {
+                Menu {
+                    ForEach(SSHDurationChoice.allCases) { choice in
+                        Button {
+                            selectedDuration = choice
+                        } label: {
+                            if choice == selectedDuration {
+                                Label(choice.title, systemImage: "checkmark")
+                            } else {
+                                Text(choice.title)
+                            }
                         }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(selectedDuration.title)
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(selectedDuration.title)
-                        .font(.system(size: 15))
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Approval Duration")
+                .accessibilityValue(Text(selectedDuration.title))
+            } else {
+                Text(SSHDurationChoice.once.title)
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Approval Duration")
+                    .accessibilityValue(Text(SSHDurationChoice.once.title))
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Approval Duration")
-            .accessibilityValue(Text(selectedDuration.title))
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 13)
@@ -668,7 +839,6 @@ private struct SSHApprovalPanelView: View {
                             showPasswordField = false
                         }
                         isPanelFocused = true
-                        startBiometricApproval()
                         return .handled
                     }
                     return .ignored
@@ -729,6 +899,7 @@ private struct SSHApprovalPanelView: View {
 
     private func startBiometricApproval() {
         guard phase != .approved && !isClosing else { return }
+        guard !isWithinApprovalCooldown else { return }
         guard Date() < deadline else {
             dismissWithAnimation { onDeny() }
             return
@@ -744,14 +915,17 @@ private struct SSHApprovalPanelView: View {
             phase = .verifying
             do {
                 if request.isVaultLocked, let onUnlockWithBiometrics {
-                    // Commit approval timer before starting unlock so slow biometric/KDF completion
-                    // never unlocks the vault while timing out and denying the SSH request.
-                    onApprovalCommitted()
+                    // H-8: Keep the approval deadline active during authentication; only cancel
+                    // `activeTimeoutTask` inside `completeApproval()` once auth succeeds.
                     try await onUnlockWithBiometrics(request.accountID, reason, nil)
                 } else {
                     try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
+                guard Date() < deadline else {
+                    dismissWithAnimation { onDeny() }
+                    return
+                }
                 completeApproval()
             } catch let coreError as VaultCoreError {
                 guard !Task.isCancelled else { return }
@@ -784,6 +958,7 @@ private struct SSHApprovalPanelView: View {
 
     private func triggerSystemAuthenticationFallback() {
         guard phase != .approved, !isClosing else { return }
+        guard !isWithinApprovalCooldown else { return }
         guard Date() < deadline else {
             dismissWithAnimation { onDeny() }
             return
@@ -797,7 +972,7 @@ private struct SSHApprovalPanelView: View {
             phase = .verifying
             do {
                 try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
                 guard Date() < deadline else {
                     dismissWithAnimation { onDeny() }
                     return
@@ -821,7 +996,8 @@ private struct SSHApprovalPanelView: View {
 
     private func submitPasswordFallback() {
         let enteredPassword = passwordDraft
-        guard !enteredPassword.isEmpty, phase != .verifying, phase != .approved else { return }
+        guard !enteredPassword.isEmpty, phase != .verifying, phase != .approved, !isClosing else { return }
+        guard !isWithinApprovalCooldown else { return }
         guard Date() < deadline else {
             dismissWithAnimation { onDeny() }
             return
@@ -831,13 +1007,19 @@ private struct SSHApprovalPanelView: View {
 
         authTask = Task { @MainActor in
             phase = .verifying
-            onApprovalCommitted()
             do {
                 guard let onUnlockWithMasterPassword else {
                     throw VaultCoreError.invalidCredentials
                 }
+                // H-8: Keep the approval deadline alive while verifying the master password so
+                // an incorrect password never disables auto-deny timeout.
                 try await onUnlockWithMasterPassword(request.accountID, enteredPassword)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
+                guard Date() < deadline else {
+                    passwordDraft = ""
+                    dismissWithAnimation { onDeny() }
+                    return
+                }
                 passwordDraft = ""
                 completeApproval()
             } catch {
@@ -871,7 +1053,7 @@ private struct SSHApprovalPanelView: View {
     private func completeApproval() {
         onApprovalCommitted()
         passwordDraft = ""
-        let chosen = selectedDuration.dto
+        let chosen = request.peer.isCodeSigned ? selectedDuration.dto : .once
         phase = .approved
         // Deliver approval immediately so SSH handshake doesn't stall behind the dismissal animation.
         onApprove(chosen)
@@ -898,31 +1080,28 @@ private struct SSHApprovalPanelView: View {
         guard phase != .approved, !isClosing else {
             return .ignored
         }
-        let disallowed: EventModifiers = [.command, .control, .option]
-        guard press.modifiers.intersection(disallowed).isEmpty else { return .ignored }
-        guard press.characters.count == 1,
-              let scalar = press.characters.unicodeScalars.first,
-              scalar != " ",
-              !CharacterSet.controlCharacters.contains(scalar),
-              !CharacterSet.newlines.contains(scalar) else {
+        if showPasswordField && isPasswordFocused {
             return .ignored
         }
-        if showPasswordField {
-            guard !isPasswordFocused else { return .ignored }
-            passwordDraft.append(press.characters)
-            isPasswordFocused = true
+        // M-10: Swallow keyboard triggers during the initial 450 ms anti-clickjacking cooldown.
+        guard !isWithinApprovalCooldown else {
             return .handled
         }
-        if request.isVaultLocked {
-            // Keep passive Touch ID active while the master-password field is revealed (§7.14, §7.2).
-            revealPasswordInput(initialCharacter: press.characters)
-        } else {
-            // Cancel active Touch ID only before opening macOS system password authentication dialog.
-            authTask?.cancel()
-            phase = .waiting
-            triggerSystemAuthenticationFallback()
+        let disallowed: EventModifiers = [.command, .control, .option]
+        guard press.modifiers.intersection(disallowed).isEmpty else {
+            return .ignored
         }
-        return .handled
+        // M-10: Never trigger Touch ID or system authentication on arbitrary printable characters;
+        // require an explicit Enter/Return key press or explicit button tap after cooldown.
+        if press.key == .return {
+            if showPasswordField {
+                submitPasswordFallback()
+            } else if phase == .waiting || phase == .failed {
+                startBiometricApproval()
+            }
+            return .handled
+        }
+        return .ignored
     }
 
     private func revealPasswordInput(initialCharacter: String?) {

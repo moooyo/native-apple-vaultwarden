@@ -203,12 +203,10 @@ public struct ItemDetailScreen: View {
         }
         .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
             showPasswordHistory = false
-            isEditingInPlace = false
-            activeEditDraft = nil
+            cancelInPlaceEdit()
             showItemInfoPopover = false
             copiedNoteBadge = false
             dismissToast()
-            inPlaceError = nil
             await viewModel.load(accountID: accountID, cipherID: cipherID)
         }
         .onChange(of: contextResetToken) { _, _ in
@@ -229,13 +227,15 @@ public struct ItemDetailScreen: View {
             showItemInfoPopover.toggle()
         }
         .onDisappear {
-            isEditingInPlace = false
-            activeEditDraft = nil
+            cancelInPlaceEdit()
             toastTask?.cancel()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
+                if isEditingInPlace {
+                    cancelInPlaceEdit()
+                }
                 viewModel.hideAllSecrets()
             }
         }
@@ -755,10 +755,22 @@ public struct ItemDetailScreen: View {
 
     func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let url = URL(string: trimmed), url.scheme != nil {
-            return url
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("//") else { return nil }
+        let candidate: URL?
+        if let parsed = URL(string: trimmed), parsed.scheme != nil {
+            candidate = parsed
+        } else if trimmed.contains("://") {
+            return nil
+        } else {
+            candidate = URL(string: "https://\(trimmed)")
         }
-        return URL(string: "https://\(trimmed)")
+        guard let url = candidate,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
     }
 }

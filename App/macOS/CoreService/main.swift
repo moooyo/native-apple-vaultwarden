@@ -22,6 +22,7 @@ private final class WeakXPCConnection: @unchecked Sendable {
 // MARK: - Exported XPC Service Object
 
 private enum FileStagingError: Error, Sendable {
+    case nonRegularFile
     case exceedsLimit(Int)
     case ioFailure(String)
 }
@@ -30,7 +31,8 @@ private enum FileStagingError: Error, Sendable {
 /// to the shared `CoreServiceCompositionRoot`.
 final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchecked Sendable {
     private static let maximumRequestBytes = XPCTransportLimits.maximumRequestBytes
-    private static let maximumStagedFileBytes = XPCTransportLimits.maximumStagedFileBytes
+    private static let maximumImportFileBytes = 32 * 1_024 * 1_024
+    private static let maximumSendFileBytes = 100 * 1_024 * 1_024
 
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
@@ -106,13 +108,19 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
                 do {
                     let tempURL = try Self.stageFileHandle(
                         transferredHandle.handle,
-                        maximumBytes: Self.maximumStagedFileBytes
+                        maximumBytes: Self.maximumStagedBytes(for: decodedRequest)
                     )
                     stagedFileURL = tempURL
                     effectiveRequest = try Self.attachStagedFile(
                         tempURL,
                         to: decodedRequest
                     )
+                } catch FileStagingError.nonRegularFile {
+                    Self.replyEncoded(
+                        .error(.invalidInput("Transferred FileHandle must reference a regular file.")),
+                        to: reply
+                    )
+                    return
                 } catch FileStagingError.exceedsLimit(let limit) {
                     Self.replyEncoded(
                         .error(.invalidInput("Transferred file exceeds the \(limit)-byte limit.")),
@@ -133,6 +141,15 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
                     return
                 }
             } else {
+                // C-2: Never trust a client-supplied fileURL over XPC without a transferred FileHandle.
+                if case .createSend(_, let draft, let fileURL) = decodedRequest,
+                   draft.type == .file || fileURL != nil {
+                    Self.replyEncoded(
+                        .error(.invalidInput("File Send over XPC requires a transferred FileHandle.")),
+                        to: reply
+                    )
+                    return
+                }
                 effectiveRequest = decodedRequest
             }
 
@@ -203,6 +220,17 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     // MARK: - File Staging & Reply Helpers
 
+    private static func maximumStagedBytes(for request: XPCRequestEnvelope) -> Int {
+        switch request {
+        case .importVault:
+            return maximumImportFileBytes
+        case .createSend:
+            return maximumSendFileBytes
+        default:
+            return maximumImportFileBytes
+        }
+    }
+
     private static func attachStagedFile(
         _ stagedURL: URL,
         to request: XPCRequestEnvelope
@@ -234,12 +262,26 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
     }
 
     /// Streams `handle` into an exclusively created `0o600` temporary file inside the
-    /// XPC service's sandbox temporary directory, enforcing `maximumBytes`.
+    /// XPC service's sandbox temporary directory, verifying it references a regular file
+    /// and enforcing `maximumBytes`.
     private static func stageFileHandle(
         _ handle: FileHandle,
         maximumBytes: Int
     ) throws -> URL {
         defer { try? handle.close() }
+
+        // M-14: Reject non-regular descriptors (pipes, FIFOs, sockets, devices) before reading
+        // so a stalled pipe/FIFO can never exhaust the Swift cooperative thread pool.
+        var st = stat()
+        guard Darwin.fstat(handle.fileDescriptor, &st) == 0 else {
+            throw FileStagingError.ioFailure("Unable to inspect transferred file descriptor (errno=\(errno)).")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw FileStagingError.nonRegularFile
+        }
+        if st.st_size > Int64(maximumBytes) {
+            throw FileStagingError.exceedsLimit(maximumBytes)
+        }
 
         try? handle.seek(toOffset: 0)
 
@@ -404,26 +446,31 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
             return false
         }
 
-        // Enforce single host PID while a primary host connection is active.
-        if let activeClient = compositionRoot.activeClientPID,
-           activeClient != newConnection.processIdentifier {
-            logger.error(
-                "Rejected XPC connection from secondary PID \(newConnection.processIdentifier) while host PID \(activeClient) is active"
-            )
+        #if OPENVAULT_SIGNED_PROFILE
+        // H-7: Fail closed when Info.plist signing metadata is missing, unexpanded, or malformed.
+        guard let rawHostBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String,
+              let rawTeamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String else {
+            logger.error("Rejected XPC connection: missing code-signing Info.plist metadata in signed profile")
             return false
         }
-
-        #if OPENVAULT_SIGNED_PROFILE
-        if let hostBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String,
-           let teamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String,
-           !hostBundleID.isEmpty, !hostBundleID.contains("$("),
-           !teamID.isEmpty, !teamID.contains("$(") {
-            let requirement = "anchor apple generic and identifier \"\(hostBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
-            newConnection.setCodeSigningRequirement(requirement)
+        let hostBundleID = rawHostBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let teamID = rawTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidHostBundleID = !hostBundleID.isEmpty
+            && !hostBundleID.contains("$(")
+            && !hostBundleID.contains("${")
+            && !hostBundleID.contains("\"")
+            && !hostBundleID.contains("'")
+            && !hostBundleID.contains("\\")
+        let isValidTeamID = teamID.count == 10
+            && teamID.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        guard isValidHostBundleID, isValidTeamID else {
+            logger.error("Rejected XPC connection: invalid OpenVaultHostBundleID or OpenVaultDevelopmentTeam metadata")
+            return false
         }
+        let requirement = "anchor apple generic and identifier \"\(hostBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+        newConnection.setCodeSigningRequirement(requirement)
         #endif
 
-        let clientHandle = XPCClientHandle(connection: newConnection)
         let exportedObject = XPCServiceExportedObject(
             compositionRoot: compositionRoot,
             connection: newConnection
@@ -431,7 +478,19 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
 
         newConnection.exportedInterface = NSXPCInterface(with: OpenVaultCoreXPCProtocol.self)
         newConnection.exportedObject = exportedObject
-        newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultClientCallbackXPCProtocol.self)
+        newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultExtendedClientCallbackXPCProtocol.self)
+
+        // H-7: Enforce single host PID and register client atomically under one lock before resuming.
+        let pid = newConnection.processIdentifier
+        guard let clientHandle = compositionRoot.tryRegisterClient(
+            connection: newConnection,
+            pid: pid
+        ) else {
+            logger.error(
+                "Rejected XPC connection from secondary PID \(pid) while another host PID is active"
+            )
+            return false
+        }
 
         let clientID = clientHandle.id
         let root = compositionRoot
@@ -448,9 +507,6 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
             }
         }
 
-        // Register synchronously before resuming so push events and SSH approvals observe
-        // this client from the very first RPC onward.
-        root.registerClient(clientHandle)
         newConnection.resume()
         return true
     }

@@ -387,7 +387,7 @@ public struct CodesScreen: View {
                         }
                         if let domain = entry.summary.domains.first, !domain.isEmpty {
                             LabeledContent {
-                                if let url = URL(string: domain.contains("://") ? domain : "https://\(domain)") {
+                                if let url = Self.normalizedWebURL(from: domain) {
                                     Button {
                                         openURL(url)
                                     } label: {
@@ -428,6 +428,27 @@ public struct CodesScreen: View {
             .padding(.horizontal, 48)
             .padding(.top, 36)
         }
+    }
+
+    private static func normalizedWebURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("//") else { return nil }
+        let candidate: URL?
+        if let parsed = URL(string: trimmed), parsed.scheme != nil {
+            candidate = parsed
+        } else if trimmed.contains("://") {
+            return nil
+        } else {
+            candidate = URL(string: "https://\(trimmed)")
+        }
+        guard let url = candidate,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
     }
     #endif
 

@@ -1029,6 +1029,41 @@ struct VaultCoreTests {
         let emptyAccountsResp = await XPCRequestDispatcher.dispatch(.accounts, using: harness.container)
         #expect(emptyAccountsResp == .accounts([]))
 
+        // Core policy preference mutations require at least one unlocked account.
+        let lockedPolicyResp = await XPCRequestDispatcher.dispatch(
+            .updateCorePolicyPreferences(patch: CorePolicyPatch(
+                conditionalPasskeyUpgradeEnabled: false,
+                copyCodeAfterFill: false,
+                sshApprovalPolicy: .cache15Minutes
+            )),
+            using: harness.container
+        )
+        #expect(lockedPolicyResp == .error(.locked))
+
+        let policyFixture = try harness.server.addAccount(
+            email: "policy@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        _ = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: policyFixture.email,
+                password: policyFixture.password
+            )
+        )
+
+        // Direct autoFillIndependentBiometric mutation through updateCorePolicyPreferences is rejected.
+        let bypassedBioResp = await XPCRequestDispatcher.dispatch(
+            .updateCorePolicyPreferences(patch: CorePolicyPatch(autoFillIndependentBiometric: true)),
+            using: harness.container
+        )
+        if case .error(.invalidInput) = bypassedBioResp {
+            // Expected rejection.
+        } else {
+            Issue.record("Expected .error(.invalidInput) for direct autoFillIndependentBiometric patch, got \(bypassedBioResp)")
+        }
+
         // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via XPC dispatcher.
         let updatedPolicyResp = await XPCRequestDispatcher.dispatch(
             .updateCorePolicyPreferences(patch: CorePolicyPatch(
@@ -1397,6 +1432,551 @@ struct VaultCoreTests {
         #expect(renamed.name == "Restricted Org Login Renamed")
         await #expect(throws: VaultCoreError.self) {
             _ = try await harness.container.revealSecret(accountID: info.id, cipherID: created.id, field: .password)
+        }
+    }
+
+    @Test("patchCipher and cipher lifecycle enforce reprompt verification and edit permission")
+    func repromptAndEditEnforcementOnPatchAndLifecycle() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "reprompt-enforce@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        ) else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let created = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Reprompted Login",
+                reprompt: 1,
+                login: PlaintextLogin(username: "admin", password: "SecretPassword!1")
+            )
+        )
+
+        // Missing repromptPassword must fail for both field edits and attempts to clear reprompt.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(cipherID: created.id, name: "Tampered Name")
+            )
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(cipherID: created.id, reprompt: 0)
+            )
+        }
+
+        // Wrong repromptPassword must fail with .invalidCredentials.
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(
+                    cipherID: created.id,
+                    reprompt: 0,
+                    repromptPassword: "WrongMasterPassword!"
+                )
+            )
+        }
+
+        // Destructive lifecycle actions must reject reprompt == 1 items.
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.trashCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.archiveCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: created.id)
+        }
+
+        // Supplying the valid master password allows editing and clearing reprompt.
+        let updated = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(
+                cipherID: created.id,
+                name: "Verified Rename",
+                reprompt: 0,
+                repromptPassword: accountFixture.password
+            )
+        )
+        #expect(updated.name == "Verified Rename")
+        #expect(updated.reprompt == 0)
+
+        // Read-only cipher (edit == false) rejects patch and all lifecycle mutations.
+        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
+        let readOnlyRow = CipherRow(
+            id: storedRow.id,
+            accountID: storedRow.accountID,
+            type: storedRow.type,
+            folderID: storedRow.folderID,
+            organizationID: storedRow.organizationID,
+            favorite: storedRow.favorite,
+            reprompt: 0,
+            edit: false,
+            viewPassword: storedRow.viewPassword,
+            revisionDate: storedRow.revisionDate,
+            creationDate: storedRow.creationDate,
+            deletedDate: storedRow.deletedDate,
+            archivedDate: storedRow.archivedDate,
+            encName: storedRow.encName,
+            encNotes: storedRow.encNotes,
+            encBlob: storedRow.encBlob,
+            encCipherKey: storedRow.encCipherKey
+        )
+        try await harness.database.upsertCiphers([readOnlyRow])
+
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(cipherID: created.id, name: "Should Reject")
+            )
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.trashCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.restoreCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.archiveCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.unarchiveCipher(accountID: info.id, cipherID: created.id)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: created.id)
+        }
+    }
+
+    @Test("FieldPatch blocks hidden-to-text cloning and duplicate originalIndex when viewPassword == false")
+    func fieldPatchBlocksHiddenCloningAndDuplicateIndex() async throws {
+        let baseCipher = PlaintextCipher(
+            id: "c-hidden-test",
+            type: .login,
+            name: "Org Secret",
+            edit: true,
+            viewPassword: false,
+            login: PlaintextLogin(username: "user", password: "pw"),
+            fields: [
+                PlaintextField(type: .hidden, name: "API Token", value: "s3cr3t-token"),
+                PlaintextField(type: .text, name: "Env", value: "prod"),
+            ]
+        )
+
+        // Duplicate originalIndex cloning a hidden field into a text field must be rejected.
+        let duplicateClonePatch = CipherPatch(
+            cipherID: "c-hidden-test",
+            fields: [
+                FieldPatch(originalIndex: 0, type: .hidden, name: "API Token", value: .unchanged),
+                FieldPatch(originalIndex: 0, type: .text, name: "Leaked Token", value: .unchanged),
+                FieldPatch(originalIndex: 1, type: .text, name: "Env", value: .unchanged),
+            ]
+        )
+        #expect(throws: CipherPatchError.invalidFieldReference) {
+            _ = try baseCipher.applying(duplicateClonePatch)
+        }
+
+        // Direct type conversion of a hidden field to text with .unchanged must be rejected.
+        let typeConvertPatch = CipherPatch(
+            cipherID: "c-hidden-test",
+            fields: [
+                FieldPatch(originalIndex: 0, type: .text, name: "API Token", value: .unchanged),
+                FieldPatch(originalIndex: 1, type: .text, name: "Env", value: .unchanged),
+            ]
+        )
+        #expect(throws: CipherPatchError.restrictedFieldMutation("hiddenCustomField")) {
+            _ = try baseCipher.applying(typeConvertPatch)
+        }
+
+        // Legitimate edit retaining hidden field as .hidden + .unchanged succeeds.
+        let validPatch = CipherPatch(
+            cipherID: "c-hidden-test",
+            fields: [
+                FieldPatch(originalIndex: 0, type: .hidden, name: "API Token", value: .unchanged),
+                FieldPatch(originalIndex: 1, type: .text, name: "Env", value: .replace("staging")),
+            ]
+        )
+        let applied = try baseCipher.applying(validPatch)
+        #expect(applied.fields.count == 2)
+        #expect(applied.fields[0].type == .hidden)
+        #expect(applied.fields[0].value == "s3cr3t-token")
+        #expect(applied.fields[1].value == "staging")
+    }
+
+    @Test("SSH private keys enforce viewPassword == false across revealSecret, cipherEditDraft, and patchCipher")
+    func sshPrivateKeyEnforcesViewPasswordFalse() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "ssh-restricted@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        ) else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let created = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .sshKey,
+                name: "Prod Bastion Key",
+                sshKey: PlaintextSshKey(
+                    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nTOPSECRETKEYDATA\n-----END OPENSSH PRIVATE KEY-----",
+                    publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST prod@corp",
+                    keyFingerprint: "SHA256:testfingerprint"
+                )
+            )
+        )
+
+        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
+        let restrictedRow = CipherRow(
+            id: storedRow.id,
+            accountID: storedRow.accountID,
+            type: storedRow.type,
+            folderID: storedRow.folderID,
+            organizationID: storedRow.organizationID,
+            favorite: storedRow.favorite,
+            reprompt: storedRow.reprompt,
+            edit: storedRow.edit,
+            viewPassword: false,
+            revisionDate: storedRow.revisionDate,
+            creationDate: storedRow.creationDate,
+            deletedDate: storedRow.deletedDate,
+            archivedDate: storedRow.archivedDate,
+            encName: storedRow.encName,
+            encNotes: storedRow.encNotes,
+            encBlob: storedRow.encBlob,
+            encCipherKey: storedRow.encCipherKey
+        )
+        try await harness.database.upsertCiphers([restrictedRow])
+
+        // revealSecret must reject .sshPrivateKey when viewPassword == false.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.revealSecret(
+                accountID: info.id,
+                cipherID: created.id,
+                field: .sshPrivateKey
+            )
+        }
+
+        // cipherEditDraft must redact sshKey.privateKey and never carry private key plaintext on the wire.
+        let editDraft = try await harness.container.cipherEditDraft(accountID: info.id, cipherID: created.id)
+        #expect(editDraft.sshKey?.privateKey == .redacted)
+        let draftWire = String(decoding: try XPCWireCodec.encode(XPCResponseEnvelope.cipherEditDraft(editDraft)), as: UTF8.self)
+        #expect(!draftWire.contains("TOPSECRETKEYDATA"))
+
+        // patchCipher must reject replacing or clearing sshKey.privateKey when viewPassword == false.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(
+                    cipherID: created.id,
+                    sshKey: SSHKeyPatch(privateKey: .replace("attacker-key"))
+                )
+            )
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(
+                    cipherID: created.id,
+                    sshKey: SSHKeyPatch(privateKey: .clear)
+                )
+            )
+        }
+
+        // Non-secret SSH patch with privateKey: .unchanged succeeds.
+        harness.server.setOffline(true)
+        let updated = try await harness.container.patchCipher(
+            accountID: info.id,
+            patch: CipherPatch(
+                cipherID: created.id,
+                name: "Prod Bastion Key Renamed",
+                sshKey: SSHKeyPatch(privateKey: .unchanged, publicKey: .replace("ssh-ed25519 AAAAC3UPDATED prod@corp"))
+            )
+        )
+        #expect(updated.name == "Prod Bastion Key Renamed")
+    }
+
+    @Test("totpCode and activeTOTPCodes enforce viewPassword and reprompt restrictions")
+    func totpEnforcesViewPasswordAndReprompt() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "totp-guard@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        ) else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        let allowed = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Allowed TOTP",
+                login: PlaintextLogin(username: "u1", password: "p1", totp: "JBSWY3DPEHPK3PXP")
+            )
+        )
+        let restricted = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Restricted TOTP",
+                login: PlaintextLogin(username: "u2", password: "p2", totp: "JBSWY3DPEHPK3PXP")
+            )
+        )
+        let reprompted = try await harness.container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Reprompted TOTP",
+                reprompt: 1,
+                login: PlaintextLogin(username: "u3", password: "p3", totp: "JBSWY3DPEHPK3PXP")
+            )
+        )
+
+        let storedRestricted = try #require(try await harness.database.cipher(id: restricted.id, accountID: info.id))
+        try await harness.database.upsertCiphers([
+            CipherRow(
+                id: storedRestricted.id,
+                accountID: storedRestricted.accountID,
+                type: storedRestricted.type,
+                folderID: storedRestricted.folderID,
+                organizationID: storedRestricted.organizationID,
+                favorite: storedRestricted.favorite,
+                reprompt: storedRestricted.reprompt,
+                edit: storedRestricted.edit,
+                viewPassword: false,
+                revisionDate: storedRestricted.revisionDate,
+                creationDate: storedRestricted.creationDate,
+                deletedDate: storedRestricted.deletedDate,
+                archivedDate: storedRestricted.archivedDate,
+                encName: storedRestricted.encName,
+                encNotes: storedRestricted.encNotes,
+                encBlob: storedRestricted.encBlob,
+                encCipherKey: storedRestricted.encCipherKey
+            )
+        ])
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_010)
+        let allowedSnapshot = try await harness.container.totpCode(
+            accountID: info.id,
+            cipherID: allowed.id,
+            at: fixedDate
+        )
+        #expect(allowedSnapshot.cipherID == allowed.id)
+        #expect(allowedSnapshot.code.count == 6)
+
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.totpCode(accountID: info.id, cipherID: restricted.id, at: fixedDate)
+        }
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await harness.container.totpCode(accountID: info.id, cipherID: reprompted.id, at: fixedDate)
+        }
+
+        let activeSnapshots = try await harness.container.activeTOTPCodes(accountID: info.id, at: fixedDate)
+        #expect(activeSnapshots.map(\.cipherID) == [allowed.id])
+    }
+
+    @Test("resolveOutboxIssue(.keepLocalCopy) preserves viewPassword == false and reprompt on restricted org items")
+    func resolveOutboxKeepLocalCopyPreservesRestrictedPermissions() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "outbox-org@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        ) else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        // Seed a server-side restricted organization cipher (`viewPassword == false`, `reprompt == 1`).
+        let baseServerCipher = try harness.server.makeCipherResponse(
+            email: accountFixture.email,
+            id: "org-restricted-cipher",
+            name: "Corp Prod DB",
+            username: "dba",
+            password: "SuperSecretCorpPassword!"
+        )
+        let orgServerCipher = CipherResponse(
+            id: baseServerCipher.id,
+            organizationId: "org-corp-1",
+            folderId: nil,
+            type: baseServerCipher.type,
+            name: baseServerCipher.name,
+            notes: baseServerCipher.notes,
+            favorite: false,
+            reprompt: 1,
+            edit: true,
+            viewPassword: false,
+            login: baseServerCipher.login,
+            card: nil,
+            identity: nil,
+            secureNote: nil,
+            sshKey: nil,
+            fields: nil,
+            attachments: nil,
+            collectionIds: nil,
+            passwordHistory: nil,
+            key: baseServerCipher.key,
+            revisionDate: baseServerCipher.revisionDate,
+            creationDate: baseServerCipher.creationDate,
+            deletedDate: nil,
+            archivedDate: nil
+        )
+        harness.server.addCipher(email: accountFixture.email, cipher: orgServerCipher)
+
+        let encBlob = try CipherPayload(from: orgServerCipher).encodedJSON()
+        let localOrgRow = CipherRow(
+            id: orgServerCipher.id,
+            accountID: info.id,
+            type: orgServerCipher.type.rawValue,
+            folderID: nil,
+            organizationID: "org-corp-1",
+            favorite: false,
+            reprompt: 1,
+            edit: true,
+            viewPassword: false,
+            revisionDate: BitwardenJSON.formatISO8601Date(orgServerCipher.revisionDate),
+            creationDate: BitwardenJSON.formatISO8601Date(orgServerCipher.revisionDate),
+            deletedDate: nil,
+            archivedDate: nil,
+            encName: orgServerCipher.name.stringValue,
+            encNotes: orgServerCipher.notes?.stringValue,
+            encBlob: encBlob,
+            encCipherKey: orgServerCipher.key?.stringValue
+        )
+        try await harness.database.upsertCiphers([localOrgRow])
+
+        let outboxPayload = OutboxCipherPayload(
+            type: orgServerCipher.type,
+            name: orgServerCipher.name,
+            notes: orgServerCipher.notes,
+            folderId: nil,
+            organizationId: "org-corp-1",
+            favorite: false,
+            reprompt: 0,
+            key: orgServerCipher.key,
+            payload: CipherPayload(from: orgServerCipher)
+        )
+        try await harness.database.enqueueAndCoalesceOutbox(
+            OutboxDraft(
+                accountID: info.id,
+                opType: .update,
+                entityType: .cipher,
+                entityID: orgServerCipher.id,
+                payloadJSON: try outboxPayload.encodedJSON(),
+                lastKnownRevisionDate: localOrgRow.revisionDate,
+                issue: .updateConflict
+            )
+        )
+
+        let conflictEntry = try #require(
+            try await harness.container.pendingOutbox(accountID: info.id)
+                .first(where: { $0.entityID == orgServerCipher.id })
+        )
+        try await harness.container.resolveOutboxIssue(
+            accountID: info.id,
+            outboxID: conflictEntry.id,
+            action: .keepLocalCopy
+        )
+
+        let postOutbox = try await harness.container.pendingOutbox(accountID: info.id)
+        let copyOutbox = try #require(postOutbox.first(where: { $0.opType == .create }))
+        let copyRow = try #require(
+            try await harness.database.cipher(id: copyOutbox.entityID, accountID: info.id)
+        )
+        #expect(copyRow.organizationID == "org-corp-1")
+        #expect(copyRow.viewPassword == false)
+        #expect(copyRow.edit == true)
+        #expect(copyRow.reprompt == 1)
+    }
+
+    @Test("Locked vault rejects clearGeneratorHistory, pendingOutbox, policy/SSH, and biometric mutation RPCs")
+    func lockedVaultRejectsSecurityAndPolicyRPCs() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let accountFixture = try harness.server.addAccount(
+            email: "locked-rpc@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: accountFixture.email,
+                password: accountFixture.password
+            )
+        ) else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        try await harness.container.recordGeneratedSecret(accountID: info.id, value: "GenSecret!2026")
+        try await harness.container.enableBiometricUnlock(accountID: info.id)
+
+        _ = await harness.container.lockAll()
+
+        await #expect(throws: VaultCoreError.locked) {
+            try await harness.container.clearGeneratorHistory(accountID: info.id)
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.pendingOutbox(accountID: info.id)
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.updateCorePolicyPreferences(CorePolicyPatch(copyCodeAfterFill: false))
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            try await harness.container.disableBiometricUnlock(accountID: info.id)
+        }
+        await #expect(throws: VaultCoreError.locked) {
+            try await harness.container.setAutoFillIndependentBiometric(true, accountID: info.id)
         }
     }
 }

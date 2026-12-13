@@ -437,8 +437,8 @@ public enum SecretPatch<Value: Codable & Sendable & Equatable>: Codable, Sendabl
 /// Editable draft returned by `cipherEditDraft(accountID:cipherID:)`.
 ///
 /// Never carries `passkeys[].keyValue` or `passwordHistory` plaintext.
-/// When `viewPassword == false`, password, TOTP seed, card security code, and hidden custom
-/// field values arrive as `.redacted`.
+/// When `viewPassword == false`, password, TOTP seed, card security code, SSH private key,
+/// and hidden custom field values arrive as `.redacted`.
 public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
     public var id: String { cipherID }
     public let cipherID: String
@@ -545,7 +545,7 @@ public struct CipherEditDraft: Identifiable, Codable, Sendable, Equatable {
 
         if let ssh = cipher.sshKey {
             self.sshKey = SSHKeyEditDraft(
-                privateKey: .from(ssh.privateKey, allowPlaintext: true),
+                privateKey: .from(ssh.privateKey, allowPlaintext: canView),
                 publicKey: ssh.publicKey,
                 keyFingerprint: ssh.keyFingerprint
             )
@@ -958,6 +958,7 @@ public struct CipherPatch: Codable, Sendable, Equatable {
     public var secureNote: PlaintextSecureNote?
     public var sshKey: SSHKeyPatch?
     public var fields: [FieldPatch]?
+    public var repromptPassword: String?
 
     public init(
         cipherID: String,
@@ -971,7 +972,8 @@ public struct CipherPatch: Codable, Sendable, Equatable {
         identity: IdentityPatch? = nil,
         secureNote: PlaintextSecureNote? = nil,
         sshKey: SSHKeyPatch? = nil,
-        fields: [FieldPatch]? = nil
+        fields: [FieldPatch]? = nil,
+        repromptPassword: String? = nil
     ) {
         self.cipherID = cipherID
         self.name = name
@@ -985,6 +987,7 @@ public struct CipherPatch: Codable, Sendable, Equatable {
         self.secureNote = secureNote
         self.sshKey = sshKey
         self.fields = fields
+        self.repromptPassword = repromptPassword
     }
 }
 
@@ -1091,6 +1094,11 @@ extension PlaintextCipher {
         }
 
         if let sshPatch = patch.sshKey, updated.type == .sshKey {
+            if !viewPassword {
+                if case .unchanged = sshPatch.privateKey {} else {
+                    throw CipherPatchError.restrictedFieldMutation("sshPrivateKey")
+                }
+            }
             var ssh = updated.sshKey ?? PlaintextSshKey()
             ssh.privateKey = Self.applySecretPatch(sshPatch.privateKey, to: ssh.privateKey)
             ssh.publicKey = Self.applySecretPatch(sshPatch.publicKey, to: ssh.publicKey)
@@ -1102,6 +1110,7 @@ extension PlaintextCipher {
             let existingFields = updated.fields
             var resolved: [PlaintextField] = []
             resolved.reserveCapacity(fieldPatches.count)
+            var usedOriginalIndices = Set<Int>()
 
             if !viewPassword {
                 let existingHiddenIndices = Set(
@@ -1109,7 +1118,9 @@ extension PlaintextCipher {
                 )
                 let retainedHiddenIndices = Set(
                     fieldPatches.compactMap { entry -> Int? in
-                        guard entry.type == .hidden, let idx = entry.originalIndex else { return nil }
+                        guard entry.type == .hidden,
+                              case .unchanged = entry.value,
+                              let idx = entry.originalIndex else { return nil }
                         return idx
                     }
                 )
@@ -1119,11 +1130,23 @@ extension PlaintextCipher {
             }
 
             for entry in fieldPatches {
+                if let idx = entry.originalIndex {
+                    guard existingFields.indices.contains(idx) else {
+                        throw CipherPatchError.invalidFieldReference
+                    }
+                    guard usedOriginalIndices.insert(idx).inserted else {
+                        throw CipherPatchError.invalidFieldReference
+                    }
+                }
+
                 let value: String?
                 switch entry.value {
                 case .unchanged:
                     guard let idx = entry.originalIndex, existingFields.indices.contains(idx) else {
                         throw CipherPatchError.invalidFieldReference
+                    }
+                    if !viewPassword && existingFields[idx].type == .hidden && entry.type != .hidden {
+                        throw CipherPatchError.restrictedFieldMutation("hiddenCustomField")
                     }
                     value = existingFields[idx].value
                 case .replace(let newValue):

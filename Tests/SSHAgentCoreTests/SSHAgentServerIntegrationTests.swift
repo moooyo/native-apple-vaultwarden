@@ -230,11 +230,21 @@ struct SSHAgentServerIntegrationTests {
             compatibilitySymlinkPath: ctx.symlinkPath,
             knownHosts: knownHosts
         )
+        let signedPeer = SSHPeerIdentity(
+            uid: Darwin.geteuid(),
+            pid: Darwin.getpid(),
+            signingIdentifier: "com.apple.openssh.ssh",
+            teamIdentifier: nil,
+            executablePath: "/usr/bin/ssh",
+            displayName: "ssh",
+            isCodeSigned: true
+        )
         let server = SSHAgentServer(
             configuration: config,
             database: ctx.database,
             keyring: ctx.keyring,
-            prompter: prompter
+            prompter: prompter,
+            peerResolver: { _ in signedPeer }
         )
 
         try await server.start()
@@ -594,6 +604,111 @@ struct SSHAgentServerIntegrationTests {
         #expect(results == [true, true, true])
         #expect(await prompter.totalCalls == 3)
         #expect(await prompter.maxConcurrent == 1)
+
+        await server.stop()
+        await ctx.cleanup()
+    }
+
+    @Test("Unsigned peers clamp cached approval durations (.untilLock and .minutes) to .once and reprompt every time")
+    func unsignedPeerApprovalDurationClampedToOnce() async throws {
+        let ctx = try await TestVaultContext.make()
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "unsigned-peer-test")
+        let hostFixture = try SSHTestKeyFixtures.generateEd25519(comment: "host-unsigned-test")
+        try await ctx.insertSSHKeyCipher(id: "cipher-unsigned", name: "Unsigned Test Key", fixture: edFixture)
+
+        let knownHosts = SSHKnownHosts(lines: [
+            "staging.example.com ssh-ed25519 \(hostFixture.publicKeyBlob.base64EncodedString())",
+        ])
+        let unsignedPeer = SSHPeerIdentity(
+            uid: Darwin.geteuid(),
+            pid: Darwin.getpid(),
+            signingIdentifier: nil,
+            teamIdentifier: nil,
+            executablePath: "/tmp/ssh",
+            displayName: "ssh",
+            isCodeSigned: false
+        )
+
+        let prompter = MockPrompter(decision: .approved(duration: .untilLock))
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(
+                socketPath: ctx.socketPath,
+                knownHosts: knownHosts
+            ),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            peerResolver: { _ in unsignedPeer }
+        )
+
+        try await server.start()
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            // Bind session so hostKeyFingerprint is present (which WOULD enable caching for signed peers).
+            let sessionID = Data("unsigned-peer-session-id-32bytes".utf8)
+            let hostKey = try SSHSigningKey.parse(privateKeyPEM: hostFixture.openSSHPEM)
+            let hostSig = try hostKey.sign(data: sessionID)
+            #expect(try client.send(.sessionBind(SSHSessionBindRequest(
+                hostKeyBlob: hostFixture.publicKeyBlob,
+                sessionID: sessionID,
+                signatureBlob: hostSig,
+                forwardingFlag: 0
+            ))) == .success)
+
+            let authPayload = SSHUserAuthRequest(
+                sessionID: sessionID,
+                userName: "git",
+                serviceName: "ssh-connection",
+                methodName: SSHAgentProtocol.hostBoundMethodName,
+                hasSignature: true,
+                algorithmName: "ssh-ed25519",
+                publicKeyBlob: edFixture.publicKeyBlob,
+                hostKeyBlob: hostFixture.publicKeyBlob
+            ).encode()
+
+            // 1. Even with `.untilLock`, two sign requests from an unsigned peer MUST prompt twice and cache 0 entries.
+            for expectedPromptCount in 1...2 {
+                let resp = try client.send(.signRequest(SSHSignRequest(
+                    keyBlob: edFixture.publicKeyBlob,
+                    data: authPayload,
+                    flags: 0
+                )))
+                guard case .signResponse(let sigBlob) = resp else {
+                    Issue.record("Expected signResponse, got \(resp)")
+                    await server.stop()
+                    await ctx.cleanup()
+                    return
+                }
+                #expect(try SSHSigningKey.verifySignature(sigBlob, for: authPayload, publicKeyBlob: edFixture.publicKeyBlob))
+                #expect(await prompter.receivedRequests.count == expectedPromptCount)
+                #expect(await server.approvalCache.activeCount() == 0)
+            }
+
+            // 2. With `.minutes(15)`, an unsigned peer MUST STILL be clamped to `.once` and prompt on every request.
+            await prompter.setDecision(.approved(duration: .minutes(15)))
+            for expectedPromptCount in 3...4 {
+                let resp = try client.send(.signRequest(SSHSignRequest(
+                    keyBlob: edFixture.publicKeyBlob,
+                    data: authPayload,
+                    flags: 0
+                )))
+                guard case .signResponse(let sigBlob) = resp else {
+                    Issue.record("Expected signResponse, got \(resp)")
+                    await server.stop()
+                    await ctx.cleanup()
+                    return
+                }
+                #expect(try SSHSigningKey.verifySignature(sigBlob, for: authPayload, publicKeyBlob: edFixture.publicKeyBlob))
+                #expect(await prompter.receivedRequests.count == expectedPromptCount)
+                #expect(await server.approvalCache.activeCount() == 0)
+            }
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
 
         await server.stop()
         await ctx.cleanup()

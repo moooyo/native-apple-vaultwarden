@@ -14,7 +14,16 @@ import VaultStorage
 
 // MARK: - In-Process Anonymous NSXPCListener Test Harness
 
+private enum TestFileStagingError: Error, Sendable {
+    case nonRegularFile
+    case exceedsLimit(Int)
+    case ioFailure(String)
+}
+
 private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVaultCoreXPCProtocol, @unchecked Sendable {
+    private static let maximumImportFileBytes = 32 * 1_024 * 1_024
+    private static let maximumSendFileBytes = 100 * 1_024 * 1_024
+
     let listener: NSXPCListener
     private let service: any VaultCoreServicing
     private let activeBiometricTasks = OSAllocatedUnfairLock<[UUID: Task<Void, Never>]>(initialState: [:])
@@ -53,6 +62,81 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
         return true
     }
 
+    static func stageFileHandle(_ handle: FileHandle, maximumBytes: Int) throws -> URL {
+        defer { try? handle.close() }
+
+        var st = stat()
+        guard Darwin.fstat(handle.fileDescriptor, &st) == 0 else {
+            throw TestFileStagingError.ioFailure("Unable to inspect transferred file descriptor (errno=\(errno)).")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw TestFileStagingError.nonRegularFile
+        }
+        if st.st_size > Int64(maximumBytes) {
+            throw TestFileStagingError.exceedsLimit(maximumBytes)
+        }
+
+        try? handle.seek(toOffset: 0)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xpc-test-staged-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw TestFileStagingError.ioFailure("Unable to create staged file (errno=\(errno)).")
+        }
+        var closed = false
+        var succeeded = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+            if !succeeded { try? FileManager.default.removeItem(at: tempURL) }
+        }
+
+        var totalWritten = 0
+        while true {
+            guard let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
+                break
+            }
+            totalWritten += chunk.count
+            if totalWritten > maximumBytes {
+                throw TestFileStagingError.exceedsLimit(maximumBytes)
+            }
+            let wroteAll = chunk.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        return false
+                    }
+                    if n == 0 { return false }
+                    offset += n
+                }
+                return true
+            }
+            guard wroteAll else {
+                throw TestFileStagingError.ioFailure("Write failure")
+            }
+        }
+        guard Darwin.close(fd) == 0 else {
+            closed = true
+            throw TestFileStagingError.ioFailure("Close failure")
+        }
+        closed = true
+        succeeded = true
+        return tempURL
+    }
+
+    private static func maximumStagedBytes(for request: XPCRequestEnvelope) -> Int {
+        switch request {
+        case .importVault:
+            return maximumImportFileBytes
+        case .createSend:
+            return maximumSendFileBytes
+        default:
+            return maximumImportFileBytes
+        }
+    }
+
     func invoke(
         _ requestData: Data,
         fileHandle: FileHandle?,
@@ -76,21 +160,63 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
             return
         }
 
+        var stagedURL: URL?
         var effectiveRequest = decoded
         if let fileHandle {
-            defer { try? fileHandle.close() }
-            if case .importVault(let accountID, let inlineData, let format, let password, let folderID) = decoded,
-               inlineData.isEmpty {
-                try? fileHandle.seek(toOffset: 0)
-                let streamed = (try? fileHandle.readToEnd()) ?? Data()
-                effectiveRequest = .importVault(
-                    accountID: accountID,
-                    data: streamed,
-                    format: format,
-                    password: password,
-                    destinationFolderID: folderID
+            do {
+                let tempURL = try Self.stageFileHandle(
+                    fileHandle,
+                    maximumBytes: Self.maximumStagedBytes(for: decoded)
                 )
+                stagedURL = tempURL
+                switch decoded {
+                case .createSend(let accountID, var draft, let originalFileURL):
+                    let trimmed = draft.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if (trimmed?.isEmpty ?? true),
+                       let originalName = originalFileURL?.lastPathComponent,
+                       !originalName.isEmpty {
+                        draft.fileName = originalName
+                    }
+                    effectiveRequest = .createSend(accountID: accountID, draft: draft, fileURL: tempURL)
+                case .importVault(let accountID, let inlineData, let format, let password, let folderID)
+                    where inlineData.isEmpty:
+                    let streamed = try Data(contentsOf: tempURL)
+                    effectiveRequest = .importVault(
+                        accountID: accountID,
+                        data: streamed,
+                        format: format,
+                        password: password,
+                        destinationFolderID: folderID
+                    )
+                default:
+                    effectiveRequest = decoded
+                }
+            } catch TestFileStagingError.nonRegularFile {
+                let err = try? XPCWireCodec.encode(
+                    XPCResponseEnvelope.error(.invalidInput("Transferred FileHandle must reference a regular file."))
+                )
+                reply(err, nil)
+                return
+            } catch TestFileStagingError.exceedsLimit(let limit) {
+                let err = try? XPCWireCodec.encode(
+                    XPCResponseEnvelope.error(.invalidInput("Transferred file exceeds the \(limit)-byte limit."))
+                )
+                reply(err, nil)
+                return
+            } catch {
+                let err = try? XPCWireCodec.encode(
+                    XPCResponseEnvelope.error(.storage(error.localizedDescription))
+                )
+                reply(err, nil)
+                return
             }
+        } else if case .createSend(_, let draft, let fileURL) = decoded,
+                  draft.type == .file || fileURL != nil {
+            let err = try? XPCWireCodec.encode(
+                XPCResponseEnvelope.error(.invalidInput("File Send over XPC requires a transferred FileHandle."))
+            )
+            reply(err, nil)
+            return
         }
 
         let bioID: UUID?
@@ -100,8 +226,12 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
             bioID = nil
         }
 
-        let task = Task { [service, activeBiometricTasks, biometricUnlockHook] in
+        let capturedStagedURL = stagedURL
+        let task = Task { [service, activeBiometricTasks, biometricUnlockHook, effectiveRequest] in
             defer {
+                if let capturedStagedURL {
+                    try? FileManager.default.removeItem(at: capturedStagedURL)
+                }
                 if let bioID {
                     activeBiometricTasks.withLock { _ = $0.removeValue(forKey: bioID) }
                 }
@@ -444,6 +574,138 @@ struct XPCTrustBoundaryContractTests {
 
         // Clean up socket before harness deletes temp directory.
         await harness.container.stopSSHAgentForTeardown()
+    }
+
+    @Test("XPCFileSendTrustBoundary: rejects file Send or client-supplied fileURL without transferred FileHandle")
+    func rejectsFileSendWithoutTransferredFileHandle() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try harness.server.addAccount(
+            email: "xpc-send-boundary@example.com",
+            password: "CorrectHorseBatteryStaple!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await harness.container.signIn(
+            LoginRequest(serverURL: harness.server.baseURLString, email: account.email, password: account.password)
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        // Create a real file on disk to ensure the server refuses to open client-supplied paths directly.
+        let secretFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xpc-sandbox-secret-\(UUID().uuidString).txt")
+        try Data("DO-NOT-READ-WITHOUT-FILEHANDLE".utf8).write(to: secretFileURL)
+        defer { try? FileManager.default.removeItem(at: secretFileURL) }
+
+        let host = AnonymousXPCHost(service: harness.container)
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        let deletionDate = Date().addingTimeInterval(3600)
+
+        // 1. File Send with real fileURL but fileHandle == nil MUST be rejected with .invalidInput.
+        let fileDraft = SendDraftInput(
+            type: .file,
+            name: "Untrusted File Send",
+            fileName: "secret.txt",
+            deletionDate: deletionDate
+        )
+        let fileSendReply = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.createSend(
+                    accountID: info.id,
+                    draft: fileDraft,
+                    fileURL: secretFileURL
+                )
+            ),
+            fileHandle: nil
+        )
+        let fileSendResponse = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: fileSendReply)
+        if case .error(.invalidInput(let message)) = fileSendResponse {
+            #expect(message.contains("FileHandle"))
+        } else {
+            Issue.record("Expected .invalidInput rejection for file Send without FileHandle, got \(fileSendResponse)")
+        }
+
+        // 2. Even a .text Send carrying a non-nil fileURL without a FileHandle MUST be rejected.
+        let textWithURLDraft = SendDraftInput(
+            type: .text,
+            name: "Sneaky Text Send With Path",
+            text: "hello",
+            deletionDate: deletionDate
+        )
+        let sneakyReply = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.createSend(
+                    accountID: info.id,
+                    draft: textWithURLDraft,
+                    fileURL: secretFileURL
+                )
+            ),
+            fileHandle: nil
+        )
+        let sneakyResponse = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: sneakyReply)
+        if case .error(.invalidInput(let message)) = sneakyResponse {
+            #expect(message.contains("FileHandle"))
+        } else {
+            Issue.record("Expected .invalidInput rejection for text Send with fileURL and no FileHandle, got \(sneakyResponse)")
+        }
+    }
+
+    @Test("XPCFileStagingHardening: stageFileHandle rejects a Pipe() FileHandle without blocking")
+    func stageFileHandleRejectsPipeWithoutBlocking() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let host = AnonymousXPCHost(service: harness.container)
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        // Keep write end open with zero bytes written: a naive blocking read would hang indefinitely.
+        let pipe = Pipe()
+        defer {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+        }
+
+        // Direct unit check on stageFileHandle helper.
+        #expect(throws: TestFileStagingError.self) {
+            _ = try AnonymousXPCHost.stageFileHandle(
+                pipe.fileHandleForReading,
+                maximumBytes: 32 * 1_024 * 1_024
+            )
+        }
+
+        // Over real NSXPCListener.anonymous() using a fresh Pipe().
+        let xpcPipe = Pipe()
+        defer {
+            try? xpcPipe.fileHandleForReading.close()
+            try? xpcPipe.fileHandleForWriting.close()
+        }
+
+        let replyData = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(
+                XPCRequestEnvelope.importVault(
+                    accountID: "acct-pipe",
+                    data: Data(),
+                    format: .bitwardenJSON,
+                    password: nil,
+                    destinationFolderID: nil
+                )
+            ),
+            fileHandle: xpcPipe.fileHandleForReading
+        )
+        let response = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
+        if case .error(.invalidInput(let message)) = response {
+            #expect(message.contains("regular file"))
+        } else {
+            Issue.record("Expected .invalidInput rejection for Pipe FileHandle, got \(response)")
+        }
     }
 }
 #endif

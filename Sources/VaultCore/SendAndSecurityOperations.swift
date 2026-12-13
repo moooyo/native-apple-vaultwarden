@@ -588,6 +588,7 @@ extension VaultContainer {
     }
 
     public func clearGeneratorHistory(accountID: String) async throws {
+        try await requireUnlocked(accountID: accountID)
         do {
             try await database.clearGenerationHistory(accountID: accountID)
         } catch {
@@ -598,6 +599,13 @@ extension VaultContainer {
     // MARK: - Core Policy Preferences (`app_preference`)
 
     private static let corePolicyPreferenceKey = "openvault.core.policy.v1"
+
+    func requireAnyUnlockedAccount() async throws {
+        let unlocked = await keyring.unlockedAccountIDs()
+        guard !unlocked.isEmpty else {
+            throw VaultCoreError.locked
+        }
+    }
 
     public func corePolicyPreferences() async throws -> CorePolicySnapshot {
         do {
@@ -620,6 +628,16 @@ extension VaultContainer {
     }
 
     public func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        try await requireAnyUnlockedAccount()
+        if patch.autoFillIndependentBiometric != nil {
+            throw VaultCoreError.invalidInput(
+                "Use setAutoFillIndependentBiometric to modify independent biometric AutoFill."
+            )
+        }
+        return try await applyCorePolicyPatch(patch)
+    }
+
+    func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
         var current = try await corePolicyPreferences()
         if let value = patch.autoFillIndependentBiometric {
             current.autoFillIndependentBiometric = value
@@ -702,6 +720,19 @@ extension VaultContainer {
         _ enabled: Bool,
         useBitwardenCompatPath: Bool
     ) async throws -> SSHAgentStatus {
+        try await requireAnyUnlockedAccount()
+        return try await applySSHAgentEnabled(
+            enabled,
+            useBitwardenCompatPath: useBitwardenCompatPath,
+            persistPolicy: true
+        )
+    }
+
+    private func applySSHAgentEnabled(
+        _ enabled: Bool,
+        useBitwardenCompatPath: Bool,
+        persistPolicy: Bool
+    ) async throws -> SSHAgentStatus {
         if !enabled {
             if let server = sshAgentServer {
                 await server.stop()
@@ -709,9 +740,11 @@ extension VaultContainer {
             }
             sshAgentEnabled = false
             sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
-            _ = try? await updateCorePolicyPreferences(
-                CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
-            )
+            if persistPolicy {
+                _ = try? await applyCorePolicyPatch(
+                    CorePolicyPatch(sshAgentEnabled: false, sshAgentUseCompatPath: useBitwardenCompatPath)
+                )
+            }
             return await sshAgentStatus()
         }
 
@@ -757,9 +790,11 @@ extension VaultContainer {
         sshAgentServer = server
         sshAgentEnabled = true
         sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
-        _ = try? await updateCorePolicyPreferences(
-            CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
-        )
+        if persistPolicy {
+            _ = try? await applyCorePolicyPatch(
+                CorePolicyPatch(sshAgentEnabled: true, sshAgentUseCompatPath: useBitwardenCompatPath)
+            )
+        }
         return await sshAgentStatus()
     }
 
@@ -781,9 +816,10 @@ extension VaultContainer {
               policy.sshAgentEnabled else {
             return
         }
-        _ = try? await setSSHAgentEnabled(
+        _ = try? await applySSHAgentEnabled(
             true,
-            useBitwardenCompatPath: policy.sshAgentUseCompatPath
+            useBitwardenCompatPath: policy.sshAgentUseCompatPath,
+            persistPolicy: false
         )
     }
 

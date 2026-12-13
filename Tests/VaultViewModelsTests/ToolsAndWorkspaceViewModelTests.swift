@@ -212,6 +212,52 @@ struct GeneratorViewModelTests {
         await vmA.clearHistory(accountID: "acct-1")
         #expect(vmA.history.isEmpty)
     }
+
+    @Test("clear() fences stale in-flight loadHistory and recordSecret write-backs")
+    func clearFencesStaleHistoryWriteBacks() async {
+        let mock = MockVaultCoreService()
+        let loadGate = AsyncGate()
+        await mock.setGeneratorHistoryHandler { _ in
+            await loadGate.enterAndWaitForRelease()
+            return [GeneratorHistoryItem(value: "acct-a-secret-password")]
+        }
+
+        let vm = GeneratorViewModel(core: mock)
+        let loadTask = Task {
+            await vm.loadHistory(accountID: "acct-a")
+        }
+        await loadGate.waitUntilStarted()
+        #expect(vm.isLoadingHistory == true)
+
+        // Vault lock / account switch while loadHistory is in flight.
+        vm.clear()
+        #expect(vm.isLoadingHistory == false)
+
+        await loadGate.release()
+        await loadTask.value
+
+        #expect(vm.history.isEmpty)
+        #expect(vm.isLoadingHistory == false)
+
+        // Also fence in-flight recordSecret across both await suspension points.
+        let recordGate = AsyncGate()
+        await mock.setRecordGeneratedSecretHandler { _, _ in
+            await recordGate.enterAndWaitForRelease()
+        }
+        await mock.setGeneratorHistoryHandler { _ in
+            [GeneratorHistoryItem(value: "acct-a-recorded-secret")]
+        }
+
+        let recordTask = Task {
+            await vm.recordSecret("acct-a-recorded-secret", accountID: "acct-a")
+        }
+        await recordGate.waitUntilStarted()
+        vm.clear()
+        await recordGate.release()
+        await recordTask.value
+
+        #expect(vm.history.isEmpty)
+    }
 }
 
 @Suite("SendWorkspaceViewModel Tests")
@@ -302,6 +348,127 @@ struct SendWorkspaceViewModelTests {
         )
         #expect(constructed == "https://vault.example.com/#/send/abc123/-__-AQ")
         #expect(vm.shareURL(for: existingText, serverBaseURL: "https://vault.example.com", key: keyBytes) == "https://vault.example.com/#/send/acc-1/-__-AQ")
+    }
+
+    @Test("clear() fences stale in-flight createSend, updateSend, removePassword, and deleteSend write-backs")
+    func clearFencesStaleSendMutations() async throws {
+        let mock = MockVaultCoreService()
+        let vm = SendWorkspaceViewModel(core: mock)
+
+        // 1. In-flight createSend cleared before completion must not write back into sends.
+        let createGate = AsyncGate()
+        let staleCreated = PlaintextSend(
+            id: "stale-created",
+            accessID: "acc-stale-1",
+            type: .text,
+            name: "Account A Secret",
+            text: "secret-a",
+            revisionDate: Date(timeIntervalSince1970: 500),
+            deletionDate: Date(timeIntervalSince1970: 900)
+        )
+        await mock.setCreateSendHandler { _, _, _ in
+            await createGate.enterAndWaitForRelease()
+            return staleCreated
+        }
+
+        let createTask = Task {
+            try await vm.createSend(
+                accountID: "acct-a",
+                draft: SendDraftInput(
+                    type: .text,
+                    name: "Account A Secret",
+                    text: "secret-a",
+                    deletionDate: Date(timeIntervalSinceNow: 3600)
+                )
+            )
+        }
+        await createGate.waitUntilStarted()
+        #expect(vm.isSubmitting == true)
+        vm.clear()
+        #expect(vm.isSubmitting == false)
+        await createGate.release()
+        _ = try await createTask.value
+        #expect(vm.sends.isEmpty)
+        #expect(vm.isSubmitting == false)
+
+        // 2. In-flight updateSend cleared before completion must not write back into sends.
+        let updateGate = AsyncGate()
+        let staleUpdated = PlaintextSend(
+            id: "stale-updated",
+            accessID: "acc-stale-2",
+            type: .text,
+            name: "Account A Updated",
+            text: "secret-a-2",
+            revisionDate: Date(timeIntervalSince1970: 600),
+            deletionDate: Date(timeIntervalSince1970: 900)
+        )
+        await mock.setUpdateSendHandler { _, _, _ in
+            await updateGate.enterAndWaitForRelease()
+            return staleUpdated
+        }
+
+        let updateTask = Task {
+            try await vm.updateSend(
+                accountID: "acct-a",
+                sendID: "stale-updated",
+                draft: SendDraftInput(
+                    type: .text,
+                    name: "Account A Updated",
+                    text: "secret-a-2",
+                    deletionDate: Date(timeIntervalSinceNow: 3600)
+                )
+            )
+        }
+        await updateGate.waitUntilStarted()
+        vm.clear()
+        await updateGate.release()
+        _ = try await updateTask.value
+        #expect(vm.sends.isEmpty)
+        #expect(vm.isSubmitting == false)
+
+        // 3. In-flight removePassword cleared before completion must not write back into sends.
+        let removePasswordGate = AsyncGate()
+        await mock.setRemoveSendPasswordHandler { _, _ in
+            await removePasswordGate.enterAndWaitForRelease()
+            return staleUpdated
+        }
+
+        let removePasswordTask = Task {
+            try await vm.removePassword(accountID: "acct-a", sendID: "stale-updated")
+        }
+        await removePasswordGate.waitUntilStarted()
+        vm.clear()
+        await removePasswordGate.release()
+        _ = try await removePasswordTask.value
+        #expect(vm.sends.isEmpty)
+        #expect(vm.isSubmitting == false)
+
+        // 4. In-flight deleteSend cleared before completion must not mutate a newly loaded session's sends.
+        let deleteGate = AsyncGate()
+        await mock.setDeleteSendHandler { _, _ in
+            await deleteGate.enterAndWaitForRelease()
+        }
+        let accountBSend = PlaintextSend(
+            id: "shared-id",
+            accessID: "acc-b",
+            type: .text,
+            name: "Account B Send",
+            text: "secret-b",
+            revisionDate: Date(timeIntervalSince1970: 700),
+            deletionDate: Date(timeIntervalSince1970: 900)
+        )
+        await mock.setSends([accountBSend])
+
+        let deleteTask = Task {
+            try await vm.deleteSend(accountID: "acct-a", sendID: "shared-id")
+        }
+        await deleteGate.waitUntilStarted()
+        vm.clear()
+        await vm.load(accountID: "acct-b")
+        #expect(vm.sends.map(\.id) == ["shared-id"])
+        await deleteGate.release()
+        try await deleteTask.value
+        #expect(vm.sends.map(\.id) == ["shared-id"])
     }
 }
 

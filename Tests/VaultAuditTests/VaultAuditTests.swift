@@ -61,6 +61,8 @@ struct VaultAuditTests {
             uris: [String] = [],
             usePerItemKey: Bool = true,
             organizationID: String? = nil,
+            reprompt: Int = 0,
+            viewPassword: Bool = true,
             archivedDate: String? = nil,
             deletedDate: String? = nil
         ) async throws {
@@ -70,6 +72,8 @@ struct VaultAuditTests {
                 type: .login,
                 name: name,
                 organizationID: organizationID,
+                reprompt: reprompt,
+                viewPassword: viewPassword,
                 login: PlaintextLogin(
                     username: username,
                     password: password,
@@ -88,6 +92,8 @@ struct VaultAuditTests {
                 accountID: targetAccount,
                 type: CipherType.login.rawValue,
                 organizationID: organizationID,
+                reprompt: reprompt,
+                viewPassword: viewPassword,
                 revisionDate: "2026-06-01T00:00:00.000Z",
                 creationDate: "2026-05-01T00:00:00.000Z",
                 deletedDate: deletedDate,
@@ -753,5 +759,71 @@ struct VaultAuditTests {
         #expect(!LoginURIInspector.isInsecureHTTP(""))
         #expect(!LoginURIInspector.isInsecureHTTP("   "))
         #expect(!LoginURIInspector.isInsecureHTTP("http://"))
+    }
+
+    @Test("Excludes viewPassword == false and reprompt != 0 logins from weak and reused password findings")
+    func excludesRestrictedAndRepromptedLoginsFromPasswordOracle() async throws {
+        let fixture = try await AuditFixture()
+
+        let probeWeakPassword = "password"
+        let probeStrongPassword = "Z9#kL4$mN7!pQ2@rS5%t"
+
+        // Attacker-controlled personal probe logins sharing the same passwords.
+        try await fixture.insertLogin(
+            id: "probe-strong",
+            name: "Probe Strong",
+            username: "probe@example.com",
+            password: probeStrongPassword,
+            uris: ["https://probe.example.com"]
+        )
+
+        // Restricted organization-style item (`viewPassword == false`) with a weak password AND
+        // a second restricted item sharing the strong probe password.
+        try await fixture.insertLogin(
+            id: "restricted-weak",
+            name: "Restricted Weak",
+            username: "ops@corp.example",
+            password: probeWeakPassword,
+            uris: ["https://corp.example"],
+            viewPassword: false
+        )
+        try await fixture.insertLogin(
+            id: "restricted-reused-probe",
+            name: "Restricted Reused Probe",
+            username: "ops2@corp.example",
+            password: probeStrongPassword,
+            uris: ["https://corp2.example"],
+            viewPassword: false
+        )
+
+        // Master-password-reprompted item (`reprompt == 1`) with weak & shared password.
+        try await fixture.insertLogin(
+            id: "reprompted-weak",
+            name: "Reprompted Weak",
+            username: "admin@example.com",
+            password: probeWeakPassword,
+            uris: ["https://admin.example.com"],
+            reprompt: 1
+        )
+        try await fixture.insertLogin(
+            id: "reprompted-reused-probe",
+            name: "Reprompted Reused Probe",
+            username: "admin2@example.com",
+            password: probeStrongPassword,
+            uris: ["https://admin2.example.com"],
+            reprompt: 1
+        )
+
+        let report = try await VaultHealthAnalyzer.analyze(
+            accountID: fixture.accountID,
+            database: fixture.database,
+            keyring: fixture.keyring
+        )
+
+        #expect(report.weakFindings.isEmpty)
+        #expect(report.reusedGroups.isEmpty)
+        #expect(report.overallSeverity == .good)
+
+        await fixture.cleanup()
     }
 }

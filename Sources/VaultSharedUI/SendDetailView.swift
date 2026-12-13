@@ -121,6 +121,7 @@ struct SendDetailContent: View {
                             Text(shareURL)
                                 .font(VaultTokens.Typography.monospacedSecret)
                                 .environment(\.layoutDirection, .leftToRight)
+                                .privacySensitive()
                                 .textSelection(.enabled)
 
                             HStack(spacing: VaultTokens.Spacing.sm) {

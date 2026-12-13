@@ -47,6 +47,7 @@ extension VaultContainer {
     }
 
     public func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
+        try await requireUnlocked(accountID: accountID)
         do {
             return try await database.outbox(accountID: accountID)
         } catch {
@@ -151,6 +152,27 @@ extension VaultContainer {
                 // Respect `outbox.folder_id` (which `deleteFolder` clears to NULL) so deleted folders are not resurrected.
                 let authoritativeFolderID = try? await database.outboxFolderID(id: target.id, accountID: accountID)
                 outboxPayload.folderId = authoritativeFolderID
+
+                // Inherit organization permissions and reprompt conservatively from both local and server rows
+                // so `.keepLocalCopy` can never elevate `viewPassword` or `edit` or clear `reprompt`.
+                let existingRow = try? await database.cipher(id: resolvedID, accountID: accountID)
+                let effectiveOrganizationID = outboxPayload.organizationId
+                    ?? existingRow?.organizationID
+                    ?? serverRow?.organizationID
+                let isOrganizationCipher = !(effectiveOrganizationID?.isEmpty ?? true)
+                let inheritedEdit = (existingRow?.edit ?? true) && (serverRow?.edit ?? true)
+                let inheritedViewPassword: Bool
+                if isOrganizationCipher {
+                    inheritedViewPassword = (existingRow?.viewPassword ?? false) && (serverRow?.viewPassword ?? false)
+                } else {
+                    inheritedViewPassword = (existingRow?.viewPassword ?? true) && (serverRow?.viewPassword ?? true)
+                }
+                let inheritedReprompt = max(
+                    outboxPayload.reprompt,
+                    max(existingRow?.reprompt ?? 0, serverRow?.reprompt ?? 0)
+                )
+                outboxPayload.organizationId = effectiveOrganizationID
+                outboxPayload.reprompt = inheritedReprompt
                 let sanitizedPayloadJSON = try Self.encodeOutboxCipherPayload(outboxPayload)
 
                 let freshID = UUID().uuidString.lowercased()
@@ -161,11 +183,11 @@ extension VaultContainer {
                     accountID: accountID,
                     type: outboxPayload.type.rawValue,
                     folderID: authoritativeFolderID,
-                    organizationID: outboxPayload.organizationId,
+                    organizationID: effectiveOrganizationID,
                     favorite: outboxPayload.favorite,
-                    reprompt: outboxPayload.reprompt,
-                    edit: true,
-                    viewPassword: true,
+                    reprompt: inheritedReprompt,
+                    edit: inheritedEdit,
+                    viewPassword: inheritedViewPassword,
                     revisionDate: nowISO,
                     creationDate: nowISO,
                     deletedDate: nil,
