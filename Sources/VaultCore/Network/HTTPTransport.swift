@@ -476,6 +476,54 @@ public final class HTTPTransport: Sendable {
         )
     }
 
+    /// Streams an HTTP response body directly to `destinationURL` on disk without buffering the
+    /// full payload in memory, enforcing redirect blocking, optional server SPKI/CA/mTLS pinning,
+    /// and a strict `maximumResponseBytes` ceiling.
+    public func downloadToFile(
+        _ request: URLRequest,
+        destinationURL: URL,
+        applyServerPin: Bool = true,
+        maximumResponseBytes: Int
+    ) async throws -> HTTPURLResponse {
+        guard let expectedURL = request.url else {
+            throw NetworkingError.invalidServerURL
+        }
+        var sanitizedRequest = request
+        sanitizedRequest.httpShouldHandleCookies = false
+        sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if applyServerPin {
+            ServerEnvironment.applyCustomHeaders(customHeaders, to: &sanitizedRequest)
+        }
+
+        let outputHandle: FileHandle
+        do {
+            outputHandle = try FileHandle(forWritingTo: destinationURL)
+            try outputHandle.truncate(atOffset: 0)
+        } catch {
+            throw NetworkingError.transport(
+                code: -1,
+                description: "Unable to open destination file for download: \(error.localizedDescription)"
+            )
+        }
+        defer {
+            try? outputHandle.close()
+        }
+
+        let dataTask = session.dataTask(with: sanitizedRequest)
+        let (_, response) = try await executeBoundedTask(
+            dataTask,
+            expectedURL: expectedURL,
+            isCipherCreate: false,
+            pinnedSPKISHA256: applyServerPin ? pinnedSPKISHA256 : [],
+            customRootCADER: applyServerPin ? customRootCADER : [],
+            clientCertificatePKCS12: applyServerPin ? clientCertificatePKCS12 : nil,
+            clientCertificatePassword: applyServerPin ? clientCertificatePassword : nil,
+            maximumResponseBytes: maximumResponseBytes,
+            outputFileHandle: outputHandle
+        )
+        return response
+    }
+
     private func executeBoundedTask(
         _ task: URLSessionDataTask,
         expectedURL: URL,
@@ -484,7 +532,8 @@ public final class HTTPTransport: Sendable {
         customRootCADER: [Data],
         clientCertificatePKCS12: Data?,
         clientCertificatePassword: String?,
-        maximumResponseBytes: Int
+        maximumResponseBytes: Int,
+        outputFileHandle: FileHandle? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         let delegate = BoundedHTTPDelegate(
             expectedURL: expectedURL,
@@ -493,7 +542,8 @@ public final class HTTPTransport: Sendable {
             pinnedSPKISHA256: pinnedSPKISHA256,
             customRootCADER: customRootCADER,
             clientCertificatePKCS12: clientCertificatePKCS12,
-            clientCertificatePassword: clientCertificatePassword
+            clientCertificatePassword: clientCertificatePassword,
+            outputFileHandle: outputFileHandle
         )
         task.delegate = delegate
 
@@ -608,10 +658,12 @@ public final class HTTPTransport: Sendable {
 // MARK: - Streaming Bounded Response Delegate
 
 private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
-    private struct State: Sendable {
+    private struct State: @unchecked Sendable {
         var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
         var httpResponse: HTTPURLResponse?
         var buffer = Data()
+        var bytesWritten: Int = 0
+        var outputFileHandle: FileHandle?
         var finished = false
         var cancelled = false
     }
@@ -626,7 +678,7 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
     private let maximumResponseBytes: Int
     private let isCipherCreate: Bool
     private let securityDelegate: DirectHTTPDelegate
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state: OSAllocatedUnfairLock<State>
 
     init(
         expectedURL: URL,
@@ -635,7 +687,8 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         pinnedSPKISHA256: Set<Data>,
         customRootCADER: [Data] = [],
         clientCertificatePKCS12: Data? = nil,
-        clientCertificatePassword: String? = nil
+        clientCertificatePassword: String? = nil,
+        outputFileHandle: FileHandle? = nil
     ) {
         self.expectedURL = expectedURL
         self.maximumResponseBytes = maximumResponseBytes
@@ -646,6 +699,7 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
             clientCertificatePKCS12: clientCertificatePKCS12,
             clientCertificatePassword: clientCertificatePassword
         )
+        self.state = OSAllocatedUnfairLock(initialState: State(outputFileHandle: outputFileHandle))
         super.init()
     }
 
@@ -777,7 +831,7 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         let shouldAllow = state.withLock { state -> Bool in
             guard !state.cancelled, !state.finished else { return false }
             state.httpResponse = httpResponse
-            if response.expectedContentLength > 0 {
+            if state.outputFileHandle == nil, response.expectedContentLength > 0 {
                 let expected = Int(clamping: response.expectedContentLength)
                 let capacity = min(expected, min(maximumResponseBytes, Self.maxInitialBufferCapacity))
                 state.buffer.reserveCapacity(capacity)
@@ -799,24 +853,49 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        let overflowContinuation = state.withLock { state -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+        let failure: (CheckedContinuation<(Data, HTTPURLResponse), Error>, Error)? = state.withLock { state in
             guard !state.cancelled, !state.finished, state.httpResponse != nil else {
                 return nil
             }
+            if let handle = state.outputFileHandle {
+                if data.count > maximumResponseBytes - state.bytesWritten {
+                    state.finished = true
+                    let cont = state.continuation
+                    state.continuation = nil
+                    return cont.map { ($0, Self.responseTooLargeError) }
+                }
+                do {
+                    if !data.isEmpty {
+                        try handle.write(contentsOf: data)
+                        state.bytesWritten += data.count
+                    }
+                    return nil
+                } catch {
+                    state.finished = true
+                    let cont = state.continuation
+                    state.continuation = nil
+                    let mapped = NetworkingError.transport(
+                        code: -1,
+                        description: "Unable to write downloaded response chunk: \(error.localizedDescription)"
+                    )
+                    return cont.map { ($0, mapped) }
+                }
+            }
+
             if data.count > maximumResponseBytes - state.buffer.count {
                 state.finished = true
                 state.buffer.removeAll(keepingCapacity: false)
                 let cont = state.continuation
                 state.continuation = nil
-                return cont
+                return cont.map { ($0, Self.responseTooLargeError) }
             }
             state.buffer.append(data)
             return nil
         }
 
-        if let overflowContinuation {
+        if let (cont, error) = failure {
             dataTask.cancel()
-            overflowContinuation.resume(throwing: Self.responseTooLargeError)
+            cont.resume(throwing: error)
         }
     }
 

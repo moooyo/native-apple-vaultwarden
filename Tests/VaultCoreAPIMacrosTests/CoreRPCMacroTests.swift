@@ -600,6 +600,9 @@ final class CoreRPCMacroTests: XCTestCase {
         // Staged FileHandle input limits.
         XCTAssertEqual(uiByName["createSend"]?.stagedInputLimit, 100 * 1024 * 1024)
         XCTAssertEqual(uiByName["importVault"]?.stagedInputLimit, 100 * 1024 * 1024)
+        XCTAssertEqual(uiByName["uploadAttachment"]?.stagedInputLimit, 100 * 1024 * 1024)
+        XCTAssertEqual(uiByName["downloadAttachment"]?.stagedInputLimit, 0)
+        XCTAssertEqual(uiByName["deleteAttachment"]?.stagedInputLimit, 0)
         XCTAssertEqual(uiByName["accounts"]?.stagedInputLimit, 0)
         XCTAssertEqual(uiByName["revealSecret"]?.stagedInputLimit, 0)
 

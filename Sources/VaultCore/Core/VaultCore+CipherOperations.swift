@@ -740,7 +740,7 @@ extension VaultContainer {
 
     // MARK: - Internal Helpers
 
-    private func requireRepromptVerificationIfNeeded(
+    func requireRepromptVerificationIfNeeded(
         accountID: String,
         reprompt: Int,
         repromptPassword: String?

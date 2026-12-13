@@ -241,6 +241,21 @@ public struct SummaryPageResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Decrypted cipher attachment payload returned by `downloadAttachment(...)`.
+/// Over macOS XPC, `data` is streamed out-of-band via an anonymous unlinked `FileHandle`
+/// so large attachments never hit the 4 MiB OVRP binary-plist frame cap.
+public struct DownloadedAttachment: Codable, Sendable, Equatable {
+    public let id: String
+    public let fileName: String
+    public let data: Data
+
+    public init(id: String, fileName: String, data: Data) {
+        self.id = id
+        self.fileName = fileName
+        self.data = data
+    }
+}
+
 /// Compact (~1–2 KiB) SQL-aggregated sidebar/overview snapshot for an unlocked account.
 /// Eliminates transferring the entire vault summary list across XPC on unlock and sync.
 public struct VaultOverview: Codable, Sendable, Equatable {

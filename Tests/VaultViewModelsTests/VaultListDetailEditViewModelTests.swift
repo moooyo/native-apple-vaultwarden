@@ -565,4 +565,53 @@ struct ItemEditViewModelTests {
         #expect(!vm.isRevealed(.password))
         #expect(vm.revealedValues[.password] == nil)
     }
+
+    @Test("ItemDetailViewModel uploads, downloads, and deletes attachments with reprompt forwarding")
+    func itemDetailAttachmentLifecycleAndReprompt() async throws {
+        let mock = MockVaultCoreService()
+        let cipher = PlaintextCipher(
+            type: .secureNote,
+            name: "Reprompt Attachment Note",
+            reprompt: 1
+        )
+        await mock.setCipherDetail(cipher, id: "att-item-1")
+        await mock.setExpectedRepromptPassword("MasterPass!42")
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vm-att-\(UUID().uuidString.lowercased()).txt")
+        let content = Data("view-model-attachment-body".utf8)
+        try content.write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let vm = ItemDetailViewModel(core: mock)
+        await vm.load(accountID: "acct-1", cipherID: "att-item-1")
+        #expect(vm.requiresReprompt == true)
+
+        // Wrong reprompt password fails and clears busy state.
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await vm.uploadAttachment(fileURL: tempFile, fileName: "notes.txt", repromptPassword: "wrong")
+        }
+        #expect(vm.isUploadingAttachment == false)
+
+        // Correct reprompt password uploads and updates vm.cipher.
+        let afterUpload = try await vm.uploadAttachment(
+            fileURL: tempFile,
+            fileName: "notes.txt",
+            repromptPassword: "MasterPass!42"
+        )
+        #expect(vm.isUploadingAttachment == false)
+        #expect(vm.cipher?.attachments.count == 1)
+        let attID = try #require(afterUpload.attachments.first?.id)
+
+        // Download with correct reprompt password returns exact bytes.
+        let downloaded = try await vm.downloadAttachment(id: attID, repromptPassword: "MasterPass!42")
+        #expect(vm.activeAttachmentID == nil)
+        #expect(downloaded.fileName == "notes.txt")
+        #expect(downloaded.data == content)
+
+        // Delete with correct reprompt password removes attachment from vm.cipher.
+        _ = try await vm.deleteAttachment(id: attID, repromptPassword: "MasterPass!42")
+        #expect(vm.activeAttachmentID == nil)
+        #expect(vm.cipher?.attachments.isEmpty == true)
+    }
 }

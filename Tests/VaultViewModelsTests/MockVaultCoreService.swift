@@ -99,6 +99,10 @@ actor MockVaultCoreService: VaultCoreServicing {
         revealSecretDelay = delay
     }
 
+    func setExpectedRepromptPassword(_ password: String?) {
+        expectedRepromptPassword = password
+    }
+
     var signInRequests: [LoginRequest] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
     var passwordHintRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String)] = []
@@ -112,6 +116,11 @@ actor MockVaultCoreService: VaultCoreServicing {
     var unarchivedCipherIDs: [String] = []
     var deletedCipherIDs: [String] = []
     var recordedUseCalls: [(cipherID: String, context: String)] = []
+    var expectedRepromptPassword: String?
+    var attachmentPayloadsByID: [String: Data] = [:]
+    var attachmentUploadCalls: [(cipherID: String, fileName: String?, repromptPassword: String?)] = []
+    var attachmentDownloadCalls: [(cipherID: String, attachmentID: String, repromptPassword: String?)] = []
+    var attachmentDeleteCalls: [(cipherID: String, attachmentID: String, repromptPassword: String?)] = []
     var resolvedOutboxCalls: [(outboxID: Int64, action: OutboxResolutionAction)] = []
     var biometricUnlockCallCount = 0
     var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
@@ -744,6 +753,91 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     func recordUse(accountID: String, cipherID: String, context: String) async throws {
         recordedUseCalls.append((cipherID: cipherID, context: context))
+    }
+
+    func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        fileURL: URL,
+        fileName: String?,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        attachmentUploadCalls.append((cipherID: cipherID, fileName: fileName, repromptPassword: repromptPassword))
+        guard var cipher = ciphersByID[cipherID] else {
+            throw VaultCoreError.invalidInput("Cipher \(cipherID) not found")
+        }
+        if cipher.reprompt != 0,
+           let expected = expectedRepromptPassword,
+           repromptPassword != expected {
+            throw VaultCoreError.invalidCredentials
+        }
+        let data = try Data(contentsOf: fileURL)
+        let resolvedName = (fileName?.isEmpty == false) ? fileName! : fileURL.lastPathComponent
+        let newID = "att-\(attachmentPayloadsByID.count + 1)"
+        attachmentPayloadsByID[newID] = data
+        cipher.attachments.append(
+            PlaintextAttachment(
+                id: newID,
+                fileName: resolvedName,
+                size: String(data.count),
+                sizeName: ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file),
+                url: nil,
+                hasEncryptionKey: true
+            )
+        )
+        ciphersByID[cipherID] = cipher
+        return CipherDetailView(redacting: cipher, id: cipherID)
+    }
+
+    func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment {
+        attachmentDownloadCalls.append((
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        ))
+        guard let cipher = ciphersByID[cipherID] else {
+            throw VaultCoreError.invalidInput("Cipher \(cipherID) not found")
+        }
+        if cipher.reprompt != 0,
+           let expected = expectedRepromptPassword,
+           repromptPassword != expected {
+            throw VaultCoreError.invalidCredentials
+        }
+        guard let att = cipher.attachments.first(where: { $0.id == attachmentID }) else {
+            throw VaultCoreError.invalidInput("Attachment \(attachmentID) not found")
+        }
+        let data = attachmentPayloadsByID[attachmentID] ?? Data()
+        return DownloadedAttachment(id: att.id, fileName: att.fileName, data: data)
+    }
+
+    func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        attachmentDeleteCalls.append((
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        ))
+        guard var cipher = ciphersByID[cipherID] else {
+            throw VaultCoreError.invalidInput("Cipher \(cipherID) not found")
+        }
+        if cipher.reprompt != 0,
+           let expected = expectedRepromptPassword,
+           repromptPassword != expected {
+            throw VaultCoreError.invalidCredentials
+        }
+        cipher.attachments.removeAll { $0.id == attachmentID }
+        attachmentPayloadsByID.removeValue(forKey: attachmentID)
+        ciphersByID[cipherID] = cipher
+        return CipherDetailView(redacting: cipher, id: cipherID)
     }
 
     // MARK: - VaultCoreServicing: Folders

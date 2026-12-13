@@ -65,6 +65,26 @@ public protocol VaultItemServicing: Sendable {
     func emptyTrash(accountID: String) async throws -> Int
     func recordUse(accountID: String, cipherID: String, context: String) async throws
 
+    func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        fileURL: URL,
+        fileName: String?,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
+    func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment
+    func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
+
     func createFolder(accountID: String, name: String) async throws -> FolderSummary
     func renameFolder(accountID: String, folderID: String, name: String) async throws -> FolderSummary
     func deleteFolder(accountID: String, folderID: String) async throws

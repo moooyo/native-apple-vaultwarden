@@ -1236,5 +1236,103 @@ struct XPCTrustBoundaryContractTests {
         #expect(streamedData.count > CoreRPCWireCodec.maximumFrameBytes)
         #expect(String(data: streamedData, encoding: .utf8)?.contains("Huge Export Item") == true)
     }
+
+    @Test("Bidirectional FileHandle XPC streaming: >5 MiB attachment upload and download bypass 4 MiB frame cap and enforce C-2")
+    func largeAttachmentUploadAndDownloadStreamOverAnonymousXPC() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "large-attach@example.com",
+            password: "LargeAttachStreamPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let account) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        let created = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(type: .secureNote, name: "Large Attachment Host")
+        )
+
+        let host = AnonymousCoreUIXPCHost(service: harness.container)
+        let transport = RecordingAnonymousCoreUITransport(connection: host.makeConnection())
+        defer { transport.connectionBox.connection.invalidate() }
+        let remoteCore = CoreUIServiceRPCClient(transport: transport)
+
+        // C-2 invariant: calling uploadAttachment over XPC without an attached FileHandle MUST fail.
+        await #expect(throws: VaultCoreError.self) {
+            _ = try await remoteCore.uploadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                originalFileName: "missing-fd.bin",
+                repromptPassword: nil
+            )
+        }
+
+        // Upload a 5.2 MiB payload (> CoreRPCWireCodec.maximumFrameBytes = 4 MiB) via FileHandle.
+        let payloadCount = 5 * 1024 * 1024 + 200 * 1024
+        let pattern = Data((0..<256).map { UInt8($0) })
+        var largePayload = Data()
+        largePayload.reserveCapacity(payloadCount)
+        while largePayload.count + pattern.count <= payloadCount {
+            largePayload.append(pattern)
+        }
+        largePayload.append(pattern.prefix(payloadCount - largePayload.count))
+        let uploadHandle = try CoreRPCAnonymousFileHandle.make(
+            containing: largePayload,
+            prefix: "openvault-test-att-up"
+        )
+        defer { try? uploadHandle.close() }
+
+        let uploadedDetail = try await CoreRPCClientContext.$outgoingFileHandle.withValue(
+            CoreRPCSendableFileHandle(uploadHandle)
+        ) {
+            try await remoteCore.uploadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                originalFileName: "large-bundle.bin",
+                repromptPassword: nil
+            )
+        }
+        #expect(uploadedDetail.attachments.count == 1)
+        let attachment = try #require(uploadedDetail.attachments.first)
+        #expect(attachment.fileName == "large-bundle.bin")
+
+        // Download the 5.2 MiB attachment back via server -> client anonymous FileHandle streaming.
+        let incomingBox = CoreRPCFileHandleBox()
+        let downloadMeta = try await CoreRPCClientContext.$incomingFileHandleBox.withValue(incomingBox) {
+            try await remoteCore.downloadAttachment(
+                accountID: account.id,
+                cipherID: created.id,
+                attachmentID: attachment.id,
+                repromptPassword: nil
+            )
+        }
+        #expect(transport.lastReplyBytes.count < 4_096)
+        #expect(downloadMeta.data.isEmpty)
+        #expect(downloadMeta.fileName == "large-bundle.bin")
+
+        let downloadedHandle = try #require(incomingBox.take()?.handle)
+        let downloadedBytes = try CoreRPCAnonymousFileHandle.readAll(from: downloadedHandle)
+        #expect(downloadedBytes == largePayload)
+
+        // Delete over XPC.
+        let deletedDetail = try await remoteCore.deleteAttachment(
+            accountID: account.id,
+            cipherID: created.id,
+            attachmentID: attachment.id,
+            repromptPassword: nil
+        )
+        #expect(deletedDetail.attachments.isEmpty)
+    }
 }
 #endif

@@ -552,6 +552,39 @@ extension VaultDatabase {
         }
     }
 
+    /// Replaces all attachment rows for `(accountID, cipherID)` atomically.
+    public func replaceAttachments(
+        accountID: String,
+        cipherID: String,
+        rows: [AttachmentRow]
+    ) throws {
+        try transaction {
+            let deleteStmt = try prepareWrite(
+                "DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2;"
+            )
+            try deleteStmt.bind(accountID, at: 1)
+            try deleteStmt.bind(cipherID, at: 2)
+            try deleteStmt.stepDone()
+
+            if !rows.isEmpty {
+                try upsertAttachmentsInCurrentTransaction(rows)
+            }
+        }
+    }
+
+    /// Deletes a single attachment row for `(accountID, cipherID, id)`.
+    public func deleteAttachment(id: String, cipherID: String, accountID: String) throws {
+        try transaction {
+            let stmt = try prepareWrite(
+                "DELETE FROM attachment WHERE account_id = ?1 AND cipher_id = ?2 AND id = ?3;"
+            )
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(cipherID, at: 2)
+            try stmt.bind(id, at: 3)
+            try stmt.stepDone()
+        }
+    }
+
     /// Returns all attachment rows for `(accountID, cipherID)`.
     public func attachments(accountID: String, cipherID: String) throws -> [AttachmentRow] {
         let sql = """
