@@ -4,7 +4,7 @@ import VaultProtocol
 
 // MARK: - Single-Source NSXPCInterface Protocols
 
-/// Primary RPC interface exported by `OpenVaultCore.xpc` to `OpenVault.app`.
+/// Primary UI RPC interface exported by `OpenVaultCore` on `core-ui` to `OpenVault.app`.
 @objc(OpenVaultCoreXPCProtocol)
 public protocol OpenVaultCoreXPCProtocol {
     func invoke(
@@ -15,13 +15,27 @@ public protocol OpenVaultCoreXPCProtocol {
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void)
 
+    /// Reports `(schemaVersion, schemaDigest, bundleVersion)` for upgrade & contract verification.
+    func handshake(_ reply: @escaping @Sendable (UInt16, UInt64, String) -> Void)
+
     /// Cancels an in-flight core-owned biometric authentication dialog (`LAContext.invalidate()`).
     func cancelBiometricAuth(_ requestID: String)
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void)
 }
 
-/// Callback interface exported by `OpenVault.app` to `OpenVaultCore.xpc`.
+/// Dedicated SSH-signing RPC interface exported by `OpenVaultCore` on `core-ssh` strictly to `OpenVaultSSHBridge`.
+@objc(OpenVaultCoreSSHXPCProtocol)
+public protocol OpenVaultCoreSSHXPCProtocol {
+    func invokeSSH(
+        _ requestData: Data,
+        reply: @escaping @Sendable (Data?, String?) -> Void
+    )
+
+    func cancelSSHRequest(_ requestID: String)
+}
+
+/// Callback interface exported by `OpenVault.app` to `OpenVaultCore`.
 @objc(OpenVaultClientCallbackXPCProtocol)
 public protocol OpenVaultClientCallbackXPCProtocol {
     func didEmitSessionEvent(_ eventData: Data)
@@ -30,6 +44,8 @@ public protocol OpenVaultClientCallbackXPCProtocol {
         _ requestData: Data,
         reply: @escaping @Sendable (Data) -> Void
     )
+
+    func cancelSSHApproval(_ requestID: String)
 
     func publishCredentialIdentities(
         _ commandData: Data,

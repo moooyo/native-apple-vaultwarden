@@ -886,10 +886,10 @@ struct VaultCoreTests {
         #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
     }
 
-    // MARK: - 7. Compact Binary Codec & Distributed Actor Round-Trip
+    // MARK: - 7. OVRP Binary Plist Codec & @CoreRPC Round-Trip
 
-    @Test("XPCBinaryCodec round-trip, compactness, determinism, and hostile input bounds")
-    func xpcBinaryCodecRoundTripCompactnessAndBounds() async throws {
+    @Test("CoreRPCWireCodec round-trip, compactness, and hostile input bounds")
+    func coreRPCWireCodecRoundTripCompactnessAndBounds() async throws {
         let fixedDate = Date(timeIntervalSince1970: 1_700_000_000.5)
         let sampleUUID = UUID()
         let sampleURL = try #require(URL(string: "https://vault.example.com/identity/connect/token?scope=api"))
@@ -946,14 +946,12 @@ struct VaultCoreTests {
             )
         )
 
-        let encodedProbeA = try XPCBinaryCodec.encode(probe)
-        let encodedProbeB = try XPCBinaryCodec.encode(probe)
-        #expect(encodedProbeA == encodedProbeB) // Deterministic across repeated encodes.
-        #expect(Array(encodedProbeA.prefix(5)) == [0x4F, 0x56, 0x58, 0x42, 0x01])
-        let decodedProbe = try XPCBinaryCodec.decode(CodecProbe.self, from: encodedProbeA)
+        let encodedProbe = try CoreRPCWireCodec.encodePayload(probe)
+        #expect(String(decoding: encodedProbe.prefix(6), as: UTF8.self) == "bplist")
+        let decodedProbe = try CoreRPCWireCodec.decodePayload(CodecProbe.self, from: encodedProbe)
         #expect(decodedProbe == probe)
 
-        // 2. Round-trip every VaultCoreError case losslessly.
+        // 2. Round-trip every VaultCoreError case losslessly inside OVRP error response frames.
         let allErrors: [VaultCoreError] = [
             .locked,
             .notAuthenticated,
@@ -976,10 +974,22 @@ struct VaultCoreTests {
             .sshAgentError("Peer denied"),
         ]
         for coreError in allErrors {
-            let reply = XPCInvocationReply.coreError(coreError)
-            let bytes = try XPCWireCodec.encode(reply)
-            let decoded = try XPCWireCodec.decode(XPCInvocationReply.self, from: bytes)
-            #expect(decoded == reply)
+            let errorFrame = CoreRPCWireCodec.encodeErrorResponseFrame(
+                .coreError(coreError),
+                opcode: 1,
+                schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
+                schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
+            )
+            #expect(Array(errorFrame.prefix(4)) == CoreRPCWireCodec.magic)
+            let decoded = try CoreRPCWireCodec.decodeResponseFrame(
+                CoreUIServiceResponse.self,
+                from: errorFrame
+            )
+            if case .failure(let wireError) = decoded {
+                #expect(wireError == .coreError(coreError))
+            } else {
+                Issue.record("Expected failure wire error for \(coreError)")
+            }
         }
 
         // 3. Round-trip core domain models & verify binary compactness against JSON.
@@ -1083,100 +1093,61 @@ struct VaultCoreTests {
         #expect(binaryExportBytes.count < jsonExportBytes.count)
         #expect(try XPCWireCodec.decode(TransferExportPayload.self, from: binaryExportBytes) == binaryExport)
 
-        // 4. Hostile / malformed binary frames throw cleanly without crashing or OOMing.
-        #expect(throws: XPCBinaryCodecError.invalidMagic) {
-            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x00, 0x01, 0x02]))
+        // 4. Hostile / malformed OVRP headers and non-binary plist payloads throw cleanly before decoding.
+        #expect(throws: CoreRPCWireError.self) {
+            _ = try CoreRPCWireCodec.inspectRawHeader(Data([0x00, 0x01, 0x02]))
         }
-        #expect(throws: XPCBinaryCodecError.invalidMagic) {
-            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4A, 0x53, 0x4F, 0x4E, 0x01, 0x00]))
+        #expect(throws: CoreRPCWireError.self) {
+            _ = try CoreRPCWireCodec.inspectRawHeader(Data(repeating: 0x4A, count: CoreRPCWireCodec.baseHeaderSize))
         }
-        #expect(throws: XPCBinaryCodecError.unsupportedVersion(2)) {
-            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4F, 0x56, 0x58, 0x42, 0x02, 0x00]))
+        // Truncated biometric UUID (flag bit 0 set but only 17 bytes present).
+        var truncatedBio = Data(CoreRPCWireCodec.magic)
+        truncatedBio.append(contentsOf: [0x01, 0x00, 0x01, 0x00])
+        truncatedBio.append(contentsOf: Array(repeating: 0x00, count: 8))
+        truncatedBio.append(CoreRPCWireCodec.FrameFlags.hasBiometricRequestID.rawValue)
+        #expect(throws: CoreRPCWireError.self) {
+            _ = try CoreRPCWireCodec.inspectRawHeader(truncatedBio)
         }
-        #expect(throws: XPCBinaryCodecError.unknownTag(0xFE)) {
-            _ = try XPCBinaryCodec.decode(Int.self, from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0xFE]))
-        }
-        // Truncated string length claiming 100 bytes when only 2 follow.
-        #expect(throws: XPCBinaryCodecError.unexpectedEndOfData) {
-            _ = try XPCBinaryCodec.decode(
-                String.self,
-                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x07, 100, 0x41, 0x42])
-            )
-        }
-        // Hostile array claiming 500,000 elements in a 10-byte frame (remaining-byte check rejects before alloc).
-        #expect(throws: XPCBinaryCodecError.unexpectedEndOfData) {
-            _ = try XPCBinaryCodec.decode(
-                [Int].self,
-                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x0C, 0xA0, 0xC2, 0x1E])
-            )
-        }
-        // Hostile array claiming > maximumContainerElements (e.g. 2,097,152).
-        #expect(throws: XPCBinaryCodecError.containerTooLarge(2_097_152)) {
-            _ = try XPCBinaryCodec.decode(
-                [Int].self,
-                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x0C, 0x80, 0x80, 0x80, 0x01])
-            )
-        }
-        // Excessive nesting depth (> 64 nested arrays).
-        var deeplyNested = Data([0x4F, 0x56, 0x58, 0x42, 0x01])
-        for _ in 0..<(XPCBinaryCodec.maximumDepth + 2) {
-            deeplyNested.append(contentsOf: [0x0C, 0x01]) // array of length 1
-        }
-        deeplyNested.append(0x00) // null leaf
-        #expect(throws: XPCBinaryCodecError.maxDepthExceeded(XPCBinaryCodec.maximumDepth)) {
-            _ = try XPCBinaryCodec.decode(Int?.self, from: deeplyNested)
-        }
-        // Trailing garbage byte after a valid root value.
-        var withTrailing = try XPCBinaryCodec.encode(42)
-        withTrailing.append(0xFF)
-        #expect(throws: XPCBinaryCodecError.trailingBytes(1)) {
-            _ = try XPCBinaryCodec.decode(Int.self, from: withTrailing)
-        }
-        // Malformed varint (10th byte > 0x01 overflows UInt64).
-        #expect(throws: XPCBinaryCodecError.malformedVarint) {
-            _ = try XPCBinaryCodec.decode(
-                UInt64.self,
-                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x04, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
-            )
-        }
-        // Invalid UTF-8 sequence in string.
-        #expect(throws: XPCBinaryCodecError.invalidUTF8) {
-            _ = try XPCBinaryCodec.decode(
-                String.self,
-                from: Data([0x4F, 0x56, 0x58, 0x42, 0x01, 0x07, 0x02, 0xFF, 0xFE])
-            )
+        // XML plist rejected in favor of strictly binary bplist00 payloads.
+        let xmlPlist = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>".utf8)
+        #expect(throws: CoreRPCWireError.self) {
+            _ = try CoreRPCWireCodec.decodePayload([String: String].self, from: xmlPlist)
         }
     }
 
-    @Test("VaultCoreDistributedActor local-to-remote dispatch preserves structured errors and core policy persistence")
-    func xpcDistributedActorDispatchAndPolicyPersistence() async throws {
-        final class LoopbackTransport: XPCDistributedTransport, @unchecked Sendable {
-            let serverSystem: XPCDistributedActorSystem
-            let serverActor: VaultCoreDistributedActor
+    @Test("CoreUIServiceRPCClient and CoreUIServiceRPCDispatcher preserve structured errors, rate limits, and core policy persistence")
+    func coreRPCDispatchRateLimitAndPolicyPersistence() async throws {
+        final class LoopbackTransport: CoreRPCClientTransport, @unchecked Sendable {
+            let dispatcher: CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter>
 
-            init(service: any VaultCoreServicing) {
-                let sys = XPCDistributedActorSystem()
-                self.serverSystem = sys
-                self.serverActor = VaultCoreDistributedActor(service: service, actorSystem: sys)
+            init(service: any VaultCoreServicing, rateLimiter: (any CoreRPCRateLimiting)? = nil) {
+                self.dispatcher = CoreUIServiceRPCDispatcher(
+                    service: VaultCoreUIServiceAdapter(service: service),
+                    rateLimiter: rateLimiter
+                )
             }
 
-            func sendInvocation(
-                _ data: Data,
-                targetIdentifier: String,
-                fileHandle: XPCSendableFileHandle?
+            func send(
+                requestData: Data,
+                metadata: CoreRPCMethodMetadata,
+                schemaVersion: UInt16,
+                schemaDigest: UInt64,
+                biometricRequestID: UUID?
             ) async throws -> Data {
-                _ = targetIdentifier
-                _ = fileHandle
-                return await serverSystem.handleIncomingInvocationData(data, targetActor: serverActor)
+                _ = metadata
+                _ = schemaVersion
+                _ = schemaDigest
+                _ = biometricRequestID
+                return await dispatcher.dispatch(requestData)
             }
         }
 
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let transport = LoopbackTransport(service: harness.container)
-        let clientSystem = XPCDistributedActorSystem(transport: transport)
-        let remoteCore = try VaultCoreDistributedActor.resolve(id: .coreService, using: clientSystem)
+        let limiter = CoreRPCSlidingWindowRateLimiter(maxRequests: 2, window: .seconds(60))
+        let transport = LoopbackTransport(service: harness.container, rateLimiter: limiter)
+        let remoteCore = CoreUIServiceRPCClient(transport: transport)
 
         await #expect(throws: VaultCoreError.locked) {
             _ = try await remoteCore.vaultSnapshot(accountID: "missing-account", scope: .active)
@@ -1200,13 +1171,16 @@ struct VaultCoreTests {
             password: "CorrectHorseBatteryStaple!2026",
             kdfParameters: .pbkdf2(iterations: 5_000)
         )
-        _ = try await remoteCore.signIn(
+        guard case .authenticated(let signedInAccount) = try await remoteCore.signIn(
             LoginRequest(
                 serverURL: harness.server.baseURLString,
                 email: policyFixture.email,
                 password: policyFixture.password
             )
-        )
+        ) else {
+            Issue.record("Expected authenticated signIn outcome")
+            return
+        }
 
         // Direct autoFillIndependentBiometric mutation through updateCorePolicyPreferences is rejected.
         do {
@@ -1218,7 +1192,7 @@ struct VaultCoreTests {
             // Expected rejection.
         }
 
-        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via distributed actor.
+        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via @CoreRPC.
         let updatedPolicy = try await remoteCore.updateCorePolicyPreferences(
             CorePolicyPatch(
                 conditionalPasskeyUpgradeEnabled: false,
@@ -1232,6 +1206,53 @@ struct VaultCoreTests {
 
         let reloadedPolicy = try await remoteCore.corePolicyPreferences()
         #expect(reloadedPolicy == updatedPolicy)
+
+        // Rate-limited `.secretReveal` allows first 2 calls and rejects the 3rd.
+        let cipher = try await remoteCore.createCipher(
+            accountID: signedInAccount.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "RateLimit Login",
+                login: PlaintextLogin(username: "u", password: "SecretPassword!1")
+            )
+        )
+        #expect(try await remoteCore.revealSecret(accountID: signedInAccount.id, cipherID: cipher.id, field: .password, repromptPassword: nil) == "SecretPassword!1")
+        #expect(try await remoteCore.revealSecret(accountID: signedInAccount.id, cipherID: cipher.id, field: .password, repromptPassword: nil) == "SecretPassword!1")
+        do {
+            _ = try await remoteCore.revealSecret(
+                accountID: signedInAccount.id,
+                cipherID: cipher.id,
+                field: .password,
+                repromptPassword: nil
+            )
+            Issue.record("Expected rate-limit rejection on 3rd revealSecret call")
+        } catch VaultCoreError.invalidInput(let msg) {
+            #expect(msg.contains("Rate limit"))
+        }
+
+        // Opcode smuggling defense-in-depth: header claims `accounts` opcode while body is `revealSecret`.
+        let accountsMeta = try #require(CoreUIServiceMethodDescriptor.all.first(where: { $0.name == "accounts" }))
+        let smuggledFrame = try CoreRPCWireCodec.encodeRequestFrame(
+            CoreUIServiceRequest.revealSecret(
+                accountID: signedInAccount.id,
+                cipherID: cipher.id,
+                field: .password,
+                repromptPassword: nil
+            ),
+            opcode: accountsMeta.opcode,
+            schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
+            schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
+        )
+        let smuggledReply = await transport.dispatcher.dispatch(smuggledFrame)
+        let decodedSmuggled = try CoreRPCWireCodec.decodeResponseFrame(
+            CoreUIServiceResponse.self,
+            from: smuggledReply
+        )
+        if case .failure(.invalidFrame(let message)) = decodedSmuggled {
+            #expect(message.contains("Opcode mismatch"))
+        } else {
+            Issue.record("Expected .invalidFrame on opcode smuggling, got \(decodedSmuggled)")
+        }
     }
 
     @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")

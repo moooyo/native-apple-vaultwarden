@@ -1,5 +1,7 @@
+import AppKit
 import Darwin
 import Foundation
+import LocalAuthentication
 import os
 import SSHAgentCore
 import VaultCore
@@ -11,9 +13,102 @@ import VaultSecurityBridge
 import VaultStorage
 import VaultSync
 
+// MARK: - Process Lifecycle Exit Helpers
+
+enum CoreProcessLifecycle {
+    private static let exitedFlag = OSAllocatedUnfairLock(initialState: false)
+
+    static func exitProcessOnce() {
+        let shouldExit = exitedFlag.withLock { alreadyExited -> Bool in
+            if alreadyExited { return false }
+            alreadyExited = true
+            return true
+        }
+        if shouldExit {
+            Darwin._exit(0)
+        }
+    }
+
+    /// Safety fallback timer in case connection invalidation or shutdown teardown stalls.
+    static func scheduleFallbackExit(after delay: DispatchTimeInterval = .milliseconds(500)) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            exitProcessOnce()
+        }
+    }
+}
+
+// MARK: - Core-Owned Hardware Touch ID Presence Evaluator
+
+/// Evaluates fresh hardware user presence (Touch ID / system authentication) strictly inside
+/// `OpenVaultCore.app` so `OpenVault.app` UI can never spoof or bypass SSH approval presence.
+enum CoreBiometricPresenceEvaluator {
+    private final class SendableLAContextBox: @unchecked Sendable {
+        let context: LAContext
+        init(_ context: LAContext) { self.context = context }
+    }
+
+    /// Evaluates fresh Touch ID (falling back to `.deviceOwnerAuthentication` only if biometry
+    /// is unavailable on this Mac, e.g. clamshell mode without Touch ID sensor).
+    static func evaluateForUnlockedSSHApproval(reason: String) async throws {
+        let context = LAContext()
+        context.touchIDAuthenticationAllowableReuseDuration = 0
+
+        let policy: LAPolicy
+        var availabilityError: NSError?
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &availabilityError) {
+            policy = .deviceOwnerAuthenticationWithBiometrics
+            context.localizedFallbackTitle = ""
+        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &availabilityError) {
+            policy = .deviceOwnerAuthentication
+        } else {
+            throw mapLAError(availabilityError, defaultError: .biometricUnavailable)
+        }
+
+        let box = SendableLAContextBox(context)
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            do {
+                let succeeded = try await box.context.evaluatePolicy(policy, localizedReason: reason)
+                guard succeeded else {
+                    throw VaultCoreError.biometricFailed
+                }
+            } catch let coreError as VaultCoreError {
+                throw coreError
+            } catch {
+                throw mapLAError(error, defaultError: .biometricFailed)
+            }
+        } onCancel: {
+            box.context.invalidate()
+        }
+    }
+
+    private static func mapLAError(
+        _ error: (any Error)?,
+        defaultError: VaultCoreError
+    ) -> VaultCoreError {
+        guard let nsError = error as NSError?,
+              nsError.domain == LAError.errorDomain,
+              let code = LAError.Code(rawValue: nsError.code) else {
+            return defaultError
+        }
+        switch code {
+        case .userCancel, .appCancel, .systemCancel:
+            return .biometricCanceled
+        case .userFallback:
+            return .biometricFallbackToPassword
+        case .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout, .passcodeNotSet:
+            return .biometricUnavailable
+        case .authenticationFailed, .invalidContext, .notInteractive:
+            return .biometricFailed
+        default:
+            return defaultError
+        }
+    }
+}
+
 // MARK: - Connected UI Client Registry
 
-/// Thread-safe handle wrapping an accepted `NSXPCConnection` from `OpenVault.app`.
+/// Thread-safe handle wrapping an accepted `NSXPCConnection` from `OpenVault.app` on `core-ui`.
 final class XPCClientHandle: @unchecked Sendable {
     let id: UUID
     let connection: NSXPCConnection
@@ -31,15 +126,15 @@ final class XPCClientHandle: @unchecked Sendable {
 
     func sendSessionEvent(_ eventData: Data) {
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
-            // Connection teardown is handled by the connection's invalidationHandler.
+            // Connection teardown is handled by the connection's interruption/invalidation handlers.
         } as? OpenVaultClientCallbackXPCProtocol
         proxy?.didEmitSessionEvent(eventData)
     }
 
     func cancelSSHApproval(_ requestID: String) {
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in
-            // Connection teardown is handled by the connection's invalidationHandler.
-        } as? OpenVaultExtendedClientCallbackXPCProtocol
+            // Connection teardown is handled by the connection's interruption/invalidation handlers.
+        } as? OpenVaultClientCallbackXPCProtocol
         proxy?.cancelSSHApproval(requestID)
     }
 
@@ -100,45 +195,95 @@ final class XPCClientHandle: @unchecked Sendable {
     }
 }
 
-/// Lock-protected registry of currently connected UI clients, used for zero-polling
-/// session event broadcasting and SSH signing approval forwarding.
+/// Lock-protected registry of currently connected UI clients (`core-ui`), supporting single-PID
+/// pinning, zero-polling session event broadcasting, and SSH fallback UI wake waiters.
 final class XPCClientRegistry: Sendable {
-    private let clients = OSAllocatedUnfairLock(initialState: [XPCClientHandle]())
+    private struct State: Sendable {
+        var clients: [XPCClientHandle] = []
+        var connectWaiters: [UUID: CheckedContinuation<XPCClientHandle?, Never>] = [:]
+    }
 
-    /// Atomically verifies the single-host-PID invariant and registers a new client handle
-    /// under one lock so concurrent `shouldAcceptNewConnection` calls can never race past
-    /// the PID check.
-    func tryRegisterClient(connection: NSXPCConnection, pid: pid_t) -> XPCClientHandle? {
-        let handle = XPCClientHandle(connection: connection, processIdentifier: pid)
-        return clients.withLock { list in
-            if let existing = list.last, existing.processIdentifier != pid {
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// Atomically verifies the single-host-PID invariant, registers the client handle, and wakes
+    /// any pending `openvault://ssh-approval/<requestID>` waiters.
+    func tryRegisterClient(_ handle: XPCClientHandle) -> XPCClientHandle? {
+        let pendingWaiters: [CheckedContinuation<XPCClientHandle?, Never>]? = state.withLock { s in
+            if let existing = s.clients.last, existing.processIdentifier != handle.processIdentifier {
                 return nil
             }
-            list.append(handle)
-            return handle
+            s.clients.append(handle)
+            let waiters = Array(s.connectWaiters.values)
+            s.connectWaiters.removeAll()
+            return waiters
+        }
+        guard let pendingWaiters else { return nil }
+        for waiter in pendingWaiters {
+            waiter.resume(returning: handle)
+        }
+        return handle
+    }
+
+    /// Idempotently unregisters `id`, returning whether an entry was removed and the remaining count.
+    @discardableResult
+    func unregister(id: UUID) -> (removed: Bool, remainingCount: Int) {
+        state.withLock { s in
+            let before = s.clients.count
+            s.clients.removeAll { $0.id == id }
+            return (s.clients.count < before, s.clients.count)
         }
     }
 
-    func register(_ client: XPCClientHandle) {
-        clients.withLock { list in
-            list.removeAll { $0.id == client.id }
-            list.append(client)
+    func failAllConnectWaiters() {
+        let waiters = state.withLock { s -> [CheckedContinuation<XPCClientHandle?, Never>] in
+            let all = Array(s.connectWaiters.values)
+            s.connectWaiters.removeAll()
+            return all
         }
-    }
-
-    func unregister(id: UUID) {
-        clients.withLock { list in
-            list.removeAll { $0.id == id }
+        for waiter in waiters {
+            waiter.resume(returning: nil)
         }
     }
 
     var clientCount: Int {
-        clients.withLock { $0.count }
+        state.withLock { $0.clients.count }
     }
 
     func activeClient() -> XPCClientHandle? {
-        clients.withLock { list in
-            list.last
+        state.withLock { $0.clients.last }
+    }
+
+    /// Waits for a `core-ui` client to connect (or returns the currently connected client immediately).
+    func waitForActiveClient(timeout: Duration) async -> XPCClientHandle? {
+        guard !Task.isCancelled else { return nil }
+        if let existing = activeClient() {
+            return existing
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<XPCClientHandle?, Never>) in
+                let immediate: XPCClientHandle? = state.withLock { s in
+                    if let existing = s.clients.last {
+                        return existing
+                    }
+                    s.connectWaiters[waiterID] = continuation
+                    return nil
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                    return
+                }
+                Task.detached { [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard let self else { return }
+                    let timedOut = self.state.withLock { $0.connectWaiters.removeValue(forKey: waiterID) }
+                    timedOut?.resume(returning: nil)
+                }
+            }
+        } onCancel: {
+            let cancelled = state.withLock { $0.connectWaiters.removeValue(forKey: waiterID) }
+            cancelled?.resume(returning: nil)
         }
     }
 
@@ -146,21 +291,53 @@ final class XPCClientRegistry: Sendable {
         guard let eventData = try? XPCWireCodec.encode(event) else {
             return
         }
-        let snapshot = clients.withLock { $0 }
+        let snapshot = state.withLock { $0.clients }
         for client in snapshot {
             client.sendSessionEvent(eventData)
         }
     }
 }
 
-// MARK: - XPC SSH Approval Prompter
+/// Lock-protected single-PID registry for `OpenVaultSSHBridge` connections on `core-ssh`.
+final class SSHBridgeClientRegistry: Sendable {
+    private struct Entry: Sendable {
+        let id: UUID
+        let pid: pid_t
+    }
 
-/// Bridges `SSHApprovalPrompter` inside `OpenVaultCore.xpc` to the active connected
-/// `OpenVault.app` UI client over `OpenVaultClientCallbackXPCProtocol`.
-///
-/// Fails closed (`.denied`) whenever no UI client is connected, the XPC callback fails,
-/// the reply cannot be decoded, or the calling task is cancelled (e.g. approval timeout).
-final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
+    private let entries = OSAllocatedUnfairLock(initialState: [Entry]())
+
+    func tryRegister(pid: pid_t) -> UUID? {
+        let id = UUID()
+        return entries.withLock { list in
+            if let existing = list.last, existing.pid != pid {
+                return nil
+            }
+            list.append(Entry(id: id, pid: pid))
+            return id
+        }
+    }
+
+    @discardableResult
+    func unregister(id: UUID) -> Bool {
+        entries.withLock { list in
+            let before = list.count
+            list.removeAll { $0.id == id }
+            return list.count < before
+        }
+    }
+}
+
+// MARK: - Core-Owned SSH Approval Prompter (Headless Touch ID + UI Duration + URL Fallback)
+
+/// Enforces Core-owned hardware presence for all SSH signing requests:
+/// - **Unlocked + UI connected**: UI `MacSSHApprovalPanel` selects duration (`Once`/`15m`/`Until Lock`),
+///   then Core itself evaluates `LAContext` Touch ID before approving.
+/// - **Locked + biometric enabled**: Core evaluates headless Touch ID via `unlockWithBiometrics`
+///   directly inside `OpenVaultCore.app` without waking `OpenVault.app`.
+/// - **Master-password fallback**: uses connected `core-ui` client or wakes `OpenVault.app` via
+///   `openvault://ssh-approval/<requestID>` and forwards the locked approval prompt once connected.
+final class CoreSSHApprovalPrompter: SSHApprovalPrompter, @unchecked Sendable {
     private final class ContinuationBox: @unchecked Sendable {
         private struct State {
             var continuation: CheckedContinuation<SSHApprovalDecision, Never>?
@@ -170,7 +347,6 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
 
         private let state = OSAllocatedUnfairLock(initialState: State())
 
-        /// Installs the continuation and returns `true` if still pending, or `false` if already completed.
         @discardableResult
         func install(_ continuation: CheckedContinuation<SSHApprovalDecision, Never>) -> Bool {
             let immediate: SSHApprovalDecision? = state.withLock { s in
@@ -187,7 +363,6 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
             return true
         }
 
-        /// Resumes the continuation if not already completed. Returns `true` if this call completed it.
         @discardableResult
         func resume(_ decision: SSHApprovalDecision) -> Bool {
             let result: (completed: Bool, pending: CheckedContinuation<SSHApprovalDecision, Never>?) = state.withLock { s in
@@ -207,18 +382,99 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
     }
 
     private let clientRegistry: XPCClientRegistry
+    private let containerBox = OSAllocatedUnfairLock<VaultContainer?>(initialState: nil)
+    private let logger = Logger(
+        subsystem: OpenVaultConstants.xpcServiceName,
+        category: "SSHApproval"
+    )
 
     init(clientRegistry: XPCClientRegistry) {
         self.clientRegistry = clientRegistry
+    }
+
+    func attachContainer(_ container: VaultContainer?) {
+        containerBox.withLock { $0 = container }
     }
 
     func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
         guard !Task.isCancelled else {
             return .denied
         }
-        guard let client = clientRegistry.activeClient() else {
+
+        let reason = Self.localizedBiometricReason(for: request)
+
+        if !request.isVaultLocked {
+            // Case 1: Vault is already unlocked.
+            if let client = clientRegistry.activeClient() {
+                // UI panel collects duration choice; Core — never UI — enforces hardware Touch ID.
+                let uiDecision = await requestUIApproval(request, on: client)
+                guard case .approved(let duration) = uiDecision else {
+                    return .denied
+                }
+                guard !Task.isCancelled else { return .denied }
+                do {
+                    try await CoreBiometricPresenceEvaluator.evaluateForUnlockedSSHApproval(reason: reason)
+                    return .approved(duration: duration)
+                } catch {
+                    return .denied
+                }
+            } else {
+                // Defensive headless path if unlocked without an active UI connection.
+                do {
+                    try await CoreBiometricPresenceEvaluator.evaluateForUnlockedSSHApproval(reason: reason)
+                    return .approved(duration: .once)
+                } catch {
+                    return .denied
+                }
+            }
+        }
+
+        // Case 2: Vault is locked.
+        if let container = containerBox.withLock({ $0 }),
+           await container.isBiometricUnlockEnabled(accountID: request.accountID) {
+            do {
+                _ = try await container.unlockWithBiometrics(
+                    accountID: request.accountID,
+                    reason: reason,
+                    externalizedContext: nil
+                )
+                guard !Task.isCancelled else { return .denied }
+                return .approved(duration: .once)
+            } catch VaultCoreError.biometricCanceled {
+                return .denied
+            } catch VaultCoreError.biometricFallbackToPassword, VaultCoreError.biometricUnavailable {
+                logger.notice("Falling back from headless Touch ID to master-password UI prompt for SSH request \(request.requestID.uuidString, privacy: .public)")
+            } catch {
+                logger.error("Headless Touch ID unlock failed for SSH request: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+                return .denied
+            }
+        }
+
+        // Case 3: Master-password fallback (biometrics disabled or user selected fallback).
+        guard !Task.isCancelled else { return .denied }
+
+        let targetClient: XPCClientHandle?
+        if let existing = clientRegistry.activeClient() {
+            targetClient = existing
+        } else {
+            let remaining = Self.remainingDuration(until: request.deadline)
+            guard remaining > .zero else { return .denied }
+            openMasterPasswordApprovalURL(requestID: request.requestID)
+            targetClient = await clientRegistry.waitForActiveClient(timeout: remaining)
+        }
+
+        guard !Task.isCancelled, let targetClient else {
             return .denied
         }
+
+        return await requestUIApproval(request, on: targetClient)
+    }
+
+    private func requestUIApproval(
+        _ request: SSHApprovalRequest,
+        on client: XPCClientHandle
+    ) async -> SSHApprovalDecision {
+        guard !Task.isCancelled else { return .denied }
 
         let requestDTO = XPCSSHApprovalRequestDTO(request)
         guard let requestData = try? XPCWireCodec.encode(requestDTO) else {
@@ -250,11 +506,39 @@ final class XPCSSHApprovalPrompter: SSHApprovalPrompter, Sendable {
             }
         }
     }
+
+    private func openMasterPasswordApprovalURL(requestID: UUID) {
+        guard let url = URL(string: "openvault://ssh-approval/\(requestID.uuidString)") else {
+            return
+        }
+        DispatchQueue.main.async { [logger] in
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.open(url, configuration: config) { _, error in
+                if let error {
+                    logger.error("Failed to open master-password SSH approval URL: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+                }
+            }
+        }
+    }
+
+    private static func remainingDuration(until deadline: ContinuousClock.Instant) -> Duration {
+        let delta = ContinuousClock.now.duration(to: deadline)
+        return delta > .zero ? delta : .zero
+    }
+
+    static func localizedBiometricReason(for request: SSHApprovalRequest) -> String {
+        let host = request.verifiedHostName ?? request.verifiedHostKeyFingerprint
+        if let host, !host.isEmpty {
+            return "Approve SSH signing for \(request.peer.displayName) connecting to \(host) using \"\(request.itemName)\""
+        }
+        return "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
+    }
 }
 
 // MARK: - XPC Credential Identity Publisher
 
-/// Relays AutoFill credential identity publishing from `OpenVaultCore.xpc` to the connected
+/// Relays AutoFill credential identity publishing from `OpenVaultCore.app` to the connected
 /// `OpenVault.app` host process so `ASCredentialIdentityStore.shared` runs inside the containing
 /// app bundle that embeds `OpenVaultAutoFill.appex`.
 final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendable {
@@ -314,18 +598,36 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
                 }
             }
         } onCancel: {
-            // Note: continuation will be released via timeout or reply; mark finished to avoid double resume.
+            // Continuation completes via timeout or reply.
         }
+    }
+}
+
+// MARK: - Isolated CoreSSH Service Implementation
+
+/// Dedicated `CoreSSHService` implementation bound strictly to Listener B (`core-ssh`),
+/// routing signing and cancellation through `CoreServiceCompositionRoot` for ephemeral
+/// unlock cleanup and task cancellation.
+struct CompositionRootSSHService: CoreSSHService, Sendable {
+    let compositionRoot: CoreServiceCompositionRoot
+
+    func signSSHRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
+        try await compositionRoot.performSSHSignRequest(request)
+    }
+
+    func cancelSSHRequest(requestID: UUID) async {
+        compositionRoot.cancelSSHSignRequest(requestID: requestID)
     }
 }
 
 // MARK: - Core Service Composition Root
 
-/// Signed-only composition root inside `OpenVaultCore.xpc`.
+/// Signed-only composition root inside the nested `OpenVaultCore.app` Mach Agent.
 ///
-/// Lazily initializes `VaultDatabase` and `VaultContainer` on first RPC, subscribes to
-/// `VaultContainer.events()` to push session updates to all connected UI clients without polling,
-/// and coordinates clean teardown on `shutdownForLock`.
+/// Lazily initializes `VaultDatabase` and `VaultContainer` on first RPC from either `core-ui`
+/// or `core-ssh`, broadcasts session events to connected UI clients without polling, owns
+/// hardware Touch ID evaluation for SSH signing, and enforces the unified exit invariant:
+/// `canExit = !anyAccountUnlocked && activeUIConnections == 0 && activeSSHSignRequests == 0`.
 actor CoreServiceCompositionRoot {
     private struct ProfileDependencies: Sendable {
         let privateDataDirectory: URL
@@ -341,25 +643,38 @@ actor CoreServiceCompositionRoot {
         let sshAgentCompatSocketPath: String?
     }
 
+    private struct LifecycleState: Sendable {
+        var activeSSHSignRequests: Int = 0
+        var pendingLockAndExitAfterSSH: Bool = false
+        var teardownClaimed: Bool = false
+    }
+
     nonisolated let clientRegistry: XPCClientRegistry
-    nonisolated let distributedActorSystem = XPCDistributedActorSystem()
+    nonisolated let sshBridgeRegistry: SSHBridgeClientRegistry
+    private let sshApprovalPrompter: CoreSSHApprovalPrompter
+    private let rateLimiter = CoreRPCSlidingWindowRateLimiter()
+    private let lifecycleState = OSAllocatedUnfairLock(initialState: LifecycleState())
+    private let shuttingDownFlag = OSAllocatedUnfairLock(initialState: false)
+    private let activeSSHSignTasks = OSAllocatedUnfairLock<[UUID: Task<SSHBridgeSignResponse, Error>]>(initialState: [:])
 
     private let logger = Logger(
         subsystem: OpenVaultConstants.xpcServiceName,
         category: "CompositionRoot"
     )
     private var activeContainer: VaultContainer?
-    private var activeDistributedActor: VaultCoreDistributedActor?
+    private var activeRPCDispatcher: CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter>?
+    private var activeSSHDispatcher: CoreSSHServiceRPCDispatcher<CompositionRootSSHService>?
     private var bootstrapTask: Task<VaultContainer, Error>?
     private var eventForwardingTask: Task<Void, Never>?
-    private var sshBridgeConnection: NSXPCConnection?
-    private var sshBridgeConnectionID: UUID?
-    private var sshBridgeReconnectTask: Task<Void, Never>?
     private var isShuttingDown = false
-    private let shuttingDownFlag = OSAllocatedUnfairLock(initialState: false)
 
-    init(clientRegistry: XPCClientRegistry = XPCClientRegistry()) {
+    init(
+        clientRegistry: XPCClientRegistry = XPCClientRegistry(),
+        sshBridgeRegistry: SSHBridgeClientRegistry = SSHBridgeClientRegistry()
+    ) {
         self.clientRegistry = clientRegistry
+        self.sshBridgeRegistry = sshBridgeRegistry
+        self.sshApprovalPrompter = CoreSSHApprovalPrompter(clientRegistry: clientRegistry)
         Self.sweepStagedFilesOnStartup()
     }
 
@@ -377,6 +692,8 @@ actor CoreServiceCompositionRoot {
         }
     }
 
+    // MARK: - Synchronous Lifecycle & Connection State
+
     nonisolated var isShuttingDownNow: Bool {
         shuttingDownFlag.withLock { $0 }
     }
@@ -389,21 +706,134 @@ actor CoreServiceCompositionRoot {
         clientRegistry.clientCount
     }
 
-    nonisolated var activeClientPID: pid_t? {
-        clientRegistry.activeClient()?.processIdentifier
+    nonisolated var activeSSHSignRequestCount: Int {
+        lifecycleState.withLock { $0.activeSSHSignRequests }
     }
 
-    nonisolated func tryRegisterClient(connection: NSXPCConnection, pid: pid_t) -> XPCClientHandle? {
-        clientRegistry.tryRegisterClient(connection: connection, pid: pid)
+    nonisolated func tryRegisterUIClient(connection: NSXPCConnection, pid: pid_t) -> XPCClientHandle? {
+        let handle = XPCClientHandle(connection: connection, processIdentifier: pid)
+        return lifecycleState.withLock { state -> XPCClientHandle? in
+            guard !state.teardownClaimed, !isShuttingDownNow else {
+                return nil
+            }
+            guard let registered = clientRegistry.tryRegisterClient(handle) else {
+                return nil
+            }
+            // A fresh UI connection supersedes any deferred lock-after-SSH request.
+            state.pendingLockAndExitAfterSSH = false
+            return registered
+        }
     }
 
-    nonisolated func registerClient(_ client: XPCClientHandle) {
-        clientRegistry.register(client)
+    nonisolated func handleUIClientDisconnected(id: UUID) {
+        let shouldTriggerExitCheck: Bool = lifecycleState.withLock { state in
+            let result = clientRegistry.unregister(id: id)
+            guard result.removed, result.remainingCount == 0 else {
+                return false
+            }
+            state.pendingLockAndExitAfterSSH = true
+            return true
+        }
+        if shouldTriggerExitCheck {
+            Task { [weak self] in
+                await self?.evaluateUnifiedExitIfNeeded(reason: "all core-ui clients disconnected")
+            }
+        }
     }
 
-    nonisolated func unregisterClient(id: UUID) {
-        clientRegistry.unregister(id: id)
+    nonisolated func tryRegisterSSHBridgeClient(pid: pid_t) -> UUID? {
+        lifecycleState.withLock { state -> UUID? in
+            guard !state.teardownClaimed, !isShuttingDownNow else {
+                return nil
+            }
+            return sshBridgeRegistry.tryRegister(pid: pid)
+        }
     }
+
+    nonisolated func unregisterSSHBridgeClient(id: UUID) {
+        _ = sshBridgeRegistry.unregister(id: id)
+    }
+
+    nonisolated func beginSSHSignRequest() -> Bool {
+        lifecycleState.withLock { state in
+            guard !state.teardownClaimed, !isShuttingDownNow else {
+                return false
+            }
+            state.activeSSHSignRequests += 1
+            return true
+        }
+    }
+
+    nonisolated func endSSHSignRequest() {
+        let shouldCheckExit: Bool = lifecycleState.withLock { state in
+            state.activeSSHSignRequests = max(0, state.activeSSHSignRequests - 1)
+            return state.activeSSHSignRequests == 0 && clientRegistry.clientCount == 0
+        }
+        if shouldCheckExit {
+            Task { [weak self] in
+                await self?.evaluateUnifiedExitIfNeeded(reason: "SSH sign request completed")
+            }
+        }
+    }
+
+    nonisolated func requestLockShutdownFromUI() {
+        let shouldExitImmediately: Bool = lifecycleState.withLock { state in
+            state.pendingLockAndExitAfterSSH = true
+            return state.activeSSHSignRequests == 0
+        }
+        if shouldExitImmediately {
+            markShuttingDown()
+        }
+    }
+
+    /// Evaluates the unified exit invariant:
+    /// `canExit = !anyAccountUnlocked && activeUIConnections == 0 && activeSSHSignRequests == 0`
+    /// (also enforcing unconditional lock + exit whenever `pendingLockAndExitAfterSSH` was set
+    /// by `core-ui` dropping to zero clients).
+    func evaluateUnifiedExitIfNeeded(reason: String) async {
+        let snapshot = lifecycleState.withLock { state in
+            (
+                uiCount: clientRegistry.clientCount,
+                sshCount: state.activeSSHSignRequests,
+                pendingLock: state.pendingLockAndExitAfterSSH,
+                alreadyClaimed: state.teardownClaimed
+            )
+        }
+        guard !snapshot.alreadyClaimed,
+              snapshot.uiCount == 0,
+              snapshot.sshCount == 0 else {
+            return
+        }
+
+        let anyUnlocked = await hasAnyUnlockedAccount()
+        guard !anyUnlocked || snapshot.pendingLock else {
+            return
+        }
+
+        let claimed = lifecycleState.withLock { state -> Bool in
+            guard !state.teardownClaimed,
+                  clientRegistry.clientCount == 0,
+                  state.activeSSHSignRequests == 0 else {
+                return false
+            }
+            state.teardownClaimed = true
+            return true
+        }
+        guard claimed else { return }
+
+        markShuttingDown()
+        logger.notice("Unified exit triggered (\(reason, privacy: .public)); locking vault and exiting.")
+        CoreProcessLifecycle.scheduleFallbackExit(after: .seconds(5))
+        await shutdownForLock()
+        CoreProcessLifecycle.exitProcessOnce()
+    }
+
+    func hasAnyUnlockedAccount() async -> Bool {
+        guard let activeContainer else { return false }
+        return await activeContainer.hasAnyUnlockedAccount()
+    }
+
+    // MARK: - Container & Dispatchers
 
     /// Returns the initialized `VaultContainer`, coalescing concurrent cold-start RPCs
     /// onto a single bootstrap task.
@@ -423,8 +853,9 @@ actor CoreServiceCompositionRoot {
         }
 
         let registry = clientRegistry
+        let prompter = sshApprovalPrompter
         let task = Task<VaultContainer, Error> {
-            try await Self.bootstrapContainer(clientRegistry: registry)
+            try await Self.bootstrapContainer(clientRegistry: registry, prompter: prompter)
         }
         bootstrapTask = task
 
@@ -436,9 +867,9 @@ actor CoreServiceCompositionRoot {
                 throw VaultCoreError.locked
             }
             activeContainer = initialized
+            sshApprovalPrompter.attachContainer(initialized)
             bootstrapTask = nil
             await startEventForwarding(from: initialized)
-            connectToExternalSSHBridge(container: initialized)
             logger.notice("OpenVaultCore container initialized.")
             return initialized
         } catch {
@@ -450,27 +881,101 @@ actor CoreServiceCompositionRoot {
         }
     }
 
-    /// Returns the lazily initialized `VaultCoreDistributedActor` hosting `container()`.
-    func distributedActor() async throws -> VaultCoreDistributedActor {
+    /// Returns the lazily initialized `CoreUIServiceRPCDispatcher` hosting `container()`.
+    func rpcDispatcher() async throws -> CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter> {
         let container = try await self.container()
-        if let activeDistributedActor {
-            return activeDistributedActor
+        if let activeRPCDispatcher {
+            return activeRPCDispatcher
         }
-        let actor = VaultCoreDistributedActor(
-            service: container,
-            actorSystem: distributedActorSystem
+        let dispatcher = CoreUIServiceRPCDispatcher(
+            service: VaultCoreUIServiceAdapter(service: container),
+            rateLimiter: rateLimiter
         )
-        activeDistributedActor = actor
-        return actor
+        activeRPCDispatcher = dispatcher
+        return dispatcher
     }
 
-    /// Locks every account, wipes key material, stops the SSH agent, checkpoints and closes
-    /// SQLCipher cleanly, and cancels event forwarding in preparation for `exit(0)`.
+    /// Returns the lazily initialized `CoreSSHServiceRPCDispatcher` for Listener B (`core-ssh`).
+    func sshRPCDispatcher() -> CoreSSHServiceRPCDispatcher<CompositionRootSSHService> {
+        if let activeSSHDispatcher {
+            return activeSSHDispatcher
+        }
+        let dispatcher = CoreSSHServiceRPCDispatcher(
+            service: CompositionRootSSHService(compositionRoot: self)
+        )
+        activeSSHDispatcher = dispatcher
+        return dispatcher
+    }
+
+    // MARK: - Isolated SSH Signing + Ephemeral Unlock Cleanup
+
+    func performSSHSignRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
+        let container = try await self.container()
+        let wasUnlockedBeforeSign = await container.isAccountUnlocked(accountID: request.accountID)
+        let requestID = request.requestID
+
+        let task = Task<SSHBridgeSignResponse, Error> {
+            try await container.signSSHBridgeRequest(request)
+        }
+        activeSSHSignTasks.withLock { $0[requestID] = task }
+        defer {
+            activeSSHSignTasks.withLock { _ = $0.removeValue(forKey: requestID) }
+        }
+
+        let response: SSHBridgeSignResponse
+        do {
+            response = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        } catch {
+            if !wasUnlockedBeforeSign,
+               clientRegistry.clientCount == 0,
+               await container.isAccountUnlocked(accountID: request.accountID) {
+                _ = await container.lock(accountID: request.accountID)
+            }
+            throw error
+        }
+
+        // Ephemeral headless unlock cleanup: if Core unlocked solely to serve this SSH sign
+        // request without an active OpenVault.app UI session, re-lock immediately before returning.
+        if !wasUnlockedBeforeSign,
+           clientRegistry.clientCount == 0,
+           await container.isAccountUnlocked(accountID: request.accountID) {
+            _ = await container.lock(accountID: request.accountID)
+        }
+
+        return response
+    }
+
+    nonisolated func cancelSSHSignRequest(requestID: UUID) {
+        let task = activeSSHSignTasks.withLock { $0.removeValue(forKey: requestID) }
+        task?.cancel()
+        if let activeUI = clientRegistry.activeClient() {
+            activeUI.cancelSSHApproval(requestID.uuidString)
+        }
+    }
+
+    // MARK: - Shutdown & Teardown
+
+    /// Locks every account, wipes key material, checkpoints and closes SQLCipher cleanly,
+    /// and cancels event forwarding in preparation for `Darwin._exit(0)`.
     func shutdownForLock() async {
         markShuttingDown()
         isShuttingDown = true
-        activeDistributedActor = nil
-        disconnectExternalSSHBridge()
+        activeRPCDispatcher = nil
+        activeSSHDispatcher = nil
+        clientRegistry.failAllConnectWaiters()
+
+        let inFlightSSHTasks = activeSSHSignTasks.withLock { tasks -> [Task<SSHBridgeSignResponse, Error>] in
+            let list = Array(tasks.values)
+            tasks.removeAll()
+            return list
+        }
+        for task in inFlightSSHTasks {
+            task.cancel()
+        }
 
         if let task = bootstrapTask {
             if let bootstrapped = try? await task.value, activeContainer == nil {
@@ -478,6 +983,8 @@ actor CoreServiceCompositionRoot {
             }
             bootstrapTask = nil
         }
+
+        sshApprovalPrompter.attachContainer(nil)
 
         if let container = activeContainer {
             await Self.teardownContainer(container)
@@ -510,7 +1017,8 @@ actor CoreServiceCompositionRoot {
     }
 
     private static func bootstrapContainer(
-        clientRegistry: XPCClientRegistry
+        clientRegistry: XPCClientRegistry,
+        prompter: CoreSSHApprovalPrompter
     ) async throws -> VaultContainer {
         let profile = try makeProfileDependencies(clientRegistry: clientRegistry)
         let databaseURL = profile.privateDataDirectory.appendingPathComponent(
@@ -541,7 +1049,6 @@ actor CoreServiceCompositionRoot {
 
         let keyring = VaultKeyring()
         let autoFillLease = LockFreeAutoFillLease(keychain: profile.keychain)
-        let prompter = XPCSSHApprovalPrompter(clientRegistry: clientRegistry)
         let initialAutoFillMode: AutoFillAccessMode =
             OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled()
             ? .independentBiometric
@@ -567,141 +1074,6 @@ actor CoreServiceCompositionRoot {
             sshApprovalPrompter: prompter,
             configuration: configuration
         )
-    }
-
-    /// Connects `OpenVaultCore.xpc` to the independent `OpenVaultSSHBridge` LaunchAgent Mach
-    /// service (code-signing verified) so incoming `SIGN_REQUEST`s execute JIT inside Core.
-    private func connectToExternalSSHBridge(container: VaultContainer) {
-        guard !isShuttingDown, !isShuttingDownNow else {
-            return
-        }
-        guard let machService = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeMachService") as? String,
-              let bridgeBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeBundleID") as? String,
-              let teamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String,
-              !machService.isEmpty,
-              !machService.contains("$("),
-              !bridgeBundleID.isEmpty,
-              !bridgeBundleID.contains("$("),
-              teamID.count == 10,
-              teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
-            return
-        }
-
-        final class BridgeCallback: NSObject, OpenVaultSSHBridgeHostCallbackXPCProtocol, @unchecked Sendable {
-            let container: VaultContainer
-            init(container: VaultContainer) { self.container = container }
-
-            func performSSHSign(_ requestData: Data, reply: @escaping @Sendable (Data) -> Void) {
-                guard let request = try? XPCWireCodec.decode(SSHBridgeSignRequest.self, from: requestData) else {
-                    let denied = (try? XPCWireCodec.encode(SSHBridgeSignResponse.denied("Invalid sign request."))) ?? Data()
-                    reply(denied)
-                    return
-                }
-                Task { [container] in
-                    let response: SSHBridgeSignResponse
-                    do {
-                        response = try await container.signSSHBridgeRequest(request)
-                    } catch {
-                        response = .denied(LogRedaction.redact(error.localizedDescription))
-                    }
-                    let encoded = (try? XPCWireCodec.encode(response)) ?? Data()
-                    reply(encoded)
-                }
-            }
-        }
-
-        disconnectExternalSSHBridge()
-
-        let conn = NSXPCConnection(machServiceName: machService, options: [])
-        let requirement = "anchor apple generic and identifier \"\(bridgeBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
-        conn.setCodeSigningRequirement(requirement)
-        conn.remoteObjectInterface = NSXPCInterface(with: OpenVaultSSHBridgeXPCProtocol.self)
-        conn.exportedInterface = NSXPCInterface(with: OpenVaultSSHBridgeHostCallbackXPCProtocol.self)
-        conn.exportedObject = BridgeCallback(container: container)
-
-        let connectionID = UUID()
-        sshBridgeConnection = conn
-        sshBridgeConnectionID = connectionID
-
-        conn.interruptionHandler = { [weak self] in
-            Task { [weak self] in
-                await self?.handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: false)
-            }
-        }
-        conn.invalidationHandler = { [weak self] in
-            Task { [weak self] in
-                await self?.handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: true)
-            }
-        }
-
-        conn.resume()
-
-        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
-            let message = LogRedaction.redact(error.localizedDescription)
-            Task { [weak self] in
-                await self?.handleSSHBridgeRegistrationError(connectionID: connectionID, message: message)
-            }
-        } as? OpenVaultSSHBridgeXPCProtocol
-        proxy?.registerHostSigner { _ in }
-    }
-
-    private func disconnectExternalSSHBridge() {
-        sshBridgeReconnectTask?.cancel()
-        sshBridgeReconnectTask = nil
-        sshBridgeConnectionID = nil
-        if let existing = sshBridgeConnection {
-            sshBridgeConnection = nil
-            existing.interruptionHandler = nil
-            existing.invalidationHandler = nil
-            existing.invalidate()
-        }
-    }
-
-    private func handleSSHBridgeConnectionClosed(connectionID: UUID, invalidated: Bool) {
-        guard sshBridgeConnectionID == connectionID else { return }
-        if let existing = sshBridgeConnection {
-            sshBridgeConnection = nil
-            sshBridgeConnectionID = nil
-            existing.interruptionHandler = nil
-            existing.invalidationHandler = nil
-            if !invalidated {
-                existing.invalidate()
-            }
-        }
-        guard !isShuttingDown, !isShuttingDownNow else { return }
-        logger.notice(
-            "OpenVaultSSHBridge XPC connection \(invalidated ? "invalidated" : "interrupted", privacy: .public); scheduling reconnect check."
-        )
-        scheduleSSHBridgeReconnect()
-    }
-
-    private func handleSSHBridgeRegistrationError(connectionID: UUID, message: String) {
-        guard sshBridgeConnectionID == connectionID else { return }
-        logger.warning("OpenVaultSSHBridge registerHostSigner failed: \(message, privacy: .public)")
-        handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: false)
-    }
-
-    private func scheduleSSHBridgeReconnect() {
-        guard !isShuttingDown, !isShuttingDownNow, sshBridgeReconnectTask == nil else { return }
-        sshBridgeReconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self else { return }
-            await self.attemptSSHBridgeReconnectIfEnabled()
-        }
-    }
-
-    private func attemptSSHBridgeReconnectIfEnabled() async {
-        sshBridgeReconnectTask = nil
-        guard !isShuttingDown, !isShuttingDownNow,
-              sshBridgeConnection == nil,
-              let container = activeContainer else {
-            return
-        }
-        let status = await container.sshAgentStatus()
-        guard status.isEnabled, !isShuttingDown, !isShuttingDownNow, sshBridgeConnection == nil else {
-            return
-        }
-        connectToExternalSSHBridge(container: container)
     }
 
     private static func makeProfileDependencies(
@@ -740,6 +1112,10 @@ actor CoreServiceCompositionRoot {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
             )
+            var excludedValues = URLResourceValues()
+            excludedValues.isExcludedFromBackup = true
+            var mutableDir = privateDataDirectory
+            try? mutableDir.setResourceValues(excludedValues)
         } catch {
             throw VaultCoreError.storage(
                 "Unable to create Core private data directory: \(LogRedaction.redact(error.localizedDescription))"
@@ -755,7 +1131,7 @@ actor CoreServiceCompositionRoot {
                 service: service
             )
         )
-        // Core-private Keychain bound exclusively to OpenVaultCore.xpc's own application-identifier
+        // Core-private Keychain bound exclusively to OpenVaultCore.app's own application-identifier
         // access group (never granted to OpenVault.app or OpenVaultAutoFill-macOS).
         let privateKeychain = KeychainBridge(
             configuration: .dataProtection(

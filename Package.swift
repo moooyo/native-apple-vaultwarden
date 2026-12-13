@@ -1,4 +1,5 @@
 // swift-tools-version: 6.2
+import CompilerPluginSupport
 import PackageDescription
 
 let package = Package(
@@ -27,6 +28,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/sqlcipher/SQLCipher.swift.git", exact: "4.17.0"),
+        .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "602.0.0"),
     ],
     targets: [
         // MARK: - L0: Pure Cryptography, Generators, Protocol, FIDO2
@@ -203,6 +205,27 @@ let package = Package(
             dependencies: ["SSHAgentCore", "VaultCrypto", "VaultProtocol", "VaultKeyring", "VaultStorage"]
         ),
 
+        // Build-time-only compiler plugin for `@CoreRPC` and `@RPCMethod` macro expansion.
+        // `swift-syntax` is strictly confined to build time with zero shipped runtime dependency.
+        .macro(
+            name: "VaultCoreAPIMacros",
+            dependencies: [
+                .product(name: "SwiftSyntax", package: "swift-syntax"),
+                .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
+                .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
+                .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
+            ]
+        ),
+        .testTarget(
+            name: "VaultCoreAPIMacrosTests",
+            dependencies: [
+                "VaultCoreAPIMacros",
+                "VaultCoreAPI",
+                "VaultProtocol",
+                .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
+            ]
+        ),
+
         // Pure-Swift protocol, DTO, and XPC wire contract with zero SQLCipher / networking / transfer deps.
         // macOS UI (`OpenVault.app`) and L3 layers depend ONLY on `VaultCoreAPI`, keeping
         // SQLCipher, VaultKeyring, VaultTransfer, and networking strictly inside `OpenVaultCore.xpc`.
@@ -210,6 +233,7 @@ let package = Package(
             name: "VaultCoreAPI",
             dependencies: [
                 "VaultProtocol",
+                "VaultCoreAPIMacros",
             ]
         ),
 
@@ -235,6 +259,7 @@ let package = Package(
             name: "VaultCoreTests",
             dependencies: [
                 "VaultCore",
+                "VaultCoreAPI",
                 "VaultCrypto",
                 "VaultProtocol",
                 "VaultFido2",

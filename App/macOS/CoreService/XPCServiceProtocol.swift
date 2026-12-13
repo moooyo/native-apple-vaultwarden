@@ -4,15 +4,6 @@ import VaultCoreAPI
 import VaultProtocol
 import VaultSync
 
-// MARK: - Extended Client Callback XPC Protocol
-
-/// Extended callback interface exported by `OpenVault.app` to `OpenVaultCore.xpc`,
-/// adding out-of-band SSH approval cancellation on top of `OpenVaultClientCallbackXPCProtocol`.
-@objc(OpenVaultExtendedClientCallbackXPCProtocol)
-protocol OpenVaultExtendedClientCallbackXPCProtocol: OpenVaultClientCallbackXPCProtocol {
-    func cancelSSHApproval(_ requestID: String)
-}
-
 // MARK: - CoreService Domain Mappers for VaultCoreAPI Single-Source XPC DTOs
 
 extension XPCSSHPeerIdentityDTO {

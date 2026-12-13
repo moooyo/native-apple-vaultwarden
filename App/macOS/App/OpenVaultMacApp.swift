@@ -49,6 +49,9 @@ struct OpenVaultMacApp: App {
                 .task {
                     await appState.startIfNeeded(appDelegate: appDelegate)
                 }
+                .onOpenURL { url in
+                    appState.handleIncomingURL(url)
+                }
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
@@ -255,6 +258,21 @@ private struct MacRootSceneView: View {
 
     var body: some View {
         ZStack {
+            if let preflightIssue = appState.preflightIssue {
+                MacCoreAgentPreflightView(
+                    issue: preflightIssue,
+                    onOpenLoginItems: {
+                        MacCoreAgentPreflight.openLoginItemsSettings()
+                    },
+                    onRetry: {
+                        Task {
+                            await appState.retryPreflightAndStart()
+                        }
+                    }
+                )
+                .frame(minWidth: 560, minHeight: 420)
+                .transition(.opacity)
+            } else {
             switch activePhase {
             case .loading:
                 VStack(spacing: VaultTokens.Spacing.md) {
@@ -341,6 +359,7 @@ private struct MacRootSceneView: View {
                 }
                 .zIndex(1)
                 .transition(.opacity)
+            }
             }
         }
         .background(
@@ -434,6 +453,50 @@ private struct MacRootSceneView: View {
                 await appState.syncModel.loadOutbox(accountID: account.id)
             }
         }
+    }
+}
+
+// MARK: - Core Agent Preflight Recovery View
+
+private struct MacCoreAgentPreflightView: View {
+    let issue: CoreAgentPreflightIssue
+    let onOpenLoginItems: () -> Void
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(spacing: VaultTokens.Spacing.lg) {
+            OpenVaultAppIconTile(size: 64)
+
+            VStack(spacing: VaultTokens.Spacing.sm) {
+                Text(issue.title)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text(issue.message)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+
+            HStack(spacing: VaultTokens.Spacing.md) {
+                if issue.canOpenLoginItemsSettings {
+                    Button("Open Login Items Settings") {
+                        onOpenLoginItems()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+
+                Button("Retry") {
+                    onRetry()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+            }
+        }
+        .padding(VaultTokens.Spacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

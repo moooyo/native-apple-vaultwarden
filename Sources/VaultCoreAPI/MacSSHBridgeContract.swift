@@ -1,9 +1,9 @@
 import Foundation
 import VaultProtocol
 
-/// Structured OpenSSH `SSH_AGENTC_SIGN_REQUEST` relayed from the zero-privilege
-/// `OpenVaultSSHBridge` LaunchAgent through `OpenVault.app` into `OpenVaultCore.xpc`
-/// for interactive approval + single-item JIT signing.
+/// Structured OpenSSH `SSH_AGENTC_SIGN_REQUEST` relayed directly from the zero-privilege
+/// `OpenVaultSSHBridge` LaunchAgent to `OpenVaultCore.app` over the isolated `core-ssh`
+/// Mach endpoint for Core-owned approval and single-item JIT signing.
 public struct SSHBridgeSignRequest: Codable, Sendable, Equatable {
     public let requestID: UUID
     public let accountID: String
@@ -81,23 +81,3 @@ public struct SSHBridgeSignResponse: Codable, Sendable, Equatable {
     }
 }
 
-#if os(macOS)
-/// Mach XPC protocol exported by the `OpenVaultSSHBridge` LaunchAgent (`SMAppService`).
-/// `OpenVault.app` connects to this Mach service and registers its signing callback interface.
-@objc(OpenVaultSSHBridgeXPCProtocol)
-public protocol OpenVaultSSHBridgeXPCProtocol {
-    func registerHostSigner(_ reply: @escaping @Sendable (Bool) -> Void)
-    func ping(_ reply: @escaping @Sendable (Bool) -> Void)
-    func reloadIdentities(_ reply: @escaping @Sendable (Bool) -> Void)
-}
-
-/// Callback XPC protocol exported by `OpenVault.app` to `OpenVaultSSHBridge` for relaying
-/// `SSH_AGENTC_SIGN_REQUEST` payloads to `OpenVaultCore.xpc` (with Option A Touch ID approval).
-@objc(OpenVaultSSHBridgeHostCallbackXPCProtocol)
-public protocol OpenVaultSSHBridgeHostCallbackXPCProtocol {
-    func performSSHSign(
-        _ requestData: Data,
-        reply: @escaping @Sendable (Data) -> Void
-    )
-}
-#endif

@@ -172,6 +172,7 @@ BUILD_ARGS=(
   -destination "$XCODE_DEST"
   -derivedDataPath "$DERIVED"
   -onlyUsePackageVersionsFromResolvedFile
+  -skipMacroValidation
   "OPENVAULT_BUNDLE_ID=$BUNDLE_ID"
 )
 

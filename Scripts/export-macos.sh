@@ -169,6 +169,7 @@ BUILD_ARGS=(
   -destination "platform=macOS"
   -derivedDataPath "$DERIVED"
   -onlyUsePackageVersionsFromResolvedFile
+  -skipMacroValidation
   "ARCHS=$ARCHS"
   ONLY_ACTIVE_ARCH=NO
   "DEVELOPMENT_TEAM=$TEAM_ID"
@@ -197,15 +198,18 @@ echo "==> Building signed OpenVault (archs=$ARCHS)..."
 xcodebuild "${BUILD_ARGS[@]}" build
 
 APP_PATH="$DERIVED/Build/Products/Release/OpenVault.app"
-XPC_PATH="$APP_PATH/Contents/XPCServices/OpenVaultCore.xpc"
+CORE_PATH="$APP_PATH/Contents/Helpers/OpenVaultCore.app"
+SSH_BRIDGE_PATH="$APP_PATH/Contents/MacOS/OpenVaultSSHBridge"
 AUTOFILL_PATH="$APP_PATH/Contents/PlugIns/OpenVaultAutoFill.appex"
 test -d "$APP_PATH" || { echo "Missing built app at $APP_PATH" >&2; exit 1; }
-test -d "$XPC_PATH" || { echo "Missing embedded XPC service at $XPC_PATH" >&2; exit 1; }
+test -d "$CORE_PATH" || { echo "Missing nested OpenVaultCore helper at $CORE_PATH" >&2; exit 1; }
+test -x "$SSH_BRIDGE_PATH" || { echo "Missing embedded OpenVaultSSHBridge binary at $SSH_BRIDGE_PATH" >&2; exit 1; }
 test -d "$AUTOFILL_PATH" || { echo "Missing embedded macOS AutoFill extension at $AUTOFILL_PATH" >&2; exit 1; }
 
 echo "==> Verifying bundle signatures..."
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-codesign --verify --deep --strict --verbose=2 "$XPC_PATH"
+codesign --verify --deep --strict --verbose=2 "$CORE_PATH"
+codesign --verify --deep --strict --verbose=2 "$SSH_BRIDGE_PATH"
 codesign --verify --deep --strict --verbose=2 "$AUTOFILL_PATH"
 
 echo "==> Verifying Option A zero-privilege security boundaries..."

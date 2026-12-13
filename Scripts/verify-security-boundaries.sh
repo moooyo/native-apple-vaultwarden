@@ -52,11 +52,13 @@ def load_plist(path: pathlib.Path) -> dict:
         return plistlib.load(f)
 
 
-# 1. macOS UI entitlements: strictly allowlisted to sandbox + user-selected files only.
+# 1. macOS UI entitlements: strictly allowlisted to sandbox + user-selected files + single core-ui Mach lookup.
 allowed_mac_ui_entitlements = {
     "com.apple.security.app-sandbox",
     "com.apple.security.files.user-selected.read-write",
+    "com.apple.security.temporary-exception.mach-lookup.global-name",
 }
+expected_mac_ui_mach_lookup = ["$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ui"]
 for rel in [
     "Config/Entitlements/OpenVault-macOS.entitlements",
 ]:
@@ -71,6 +73,16 @@ for rel in [
         fail(f"{rel}: missing required entitlement key(s): {', '.join(missing)}")
     if data.get("com.apple.security.app-sandbox") is not True:
         fail(f"{rel}: com.apple.security.app-sandbox must be true")
+    mach_lookup = data.get("com.apple.security.temporary-exception.mach-lookup.global-name")
+    if mach_lookup != expected_mac_ui_mach_lookup:
+        fail(
+            f"{rel}: temporary-exception.mach-lookup.global-name must equal "
+            f"{expected_mac_ui_mach_lookup!r} (got {mach_lookup!r})"
+        )
+    if isinstance(mach_lookup, list):
+        for entry in mach_lookup:
+            if not isinstance(entry, str) or "core-ssh" in entry or "*" in entry:
+                fail(f"{rel}: forbidden Mach lookup entry '{entry}'")
 
 # 2. macOS UI Info.plist must not declare App Group or Keychain Access Group keys.
 mac_info = load_plist(repo / "App/macOS/App/Info-macOS.plist")
@@ -196,11 +208,58 @@ else:
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", ssh_bridge_block):
             fail(f"Config/project.yml: OpenVaultSSHBridge must not link '{forbidden}'")
 
-# 8. Optional live signed `.app` bundle entitlement verification.
+# 7d. Nested OpenVaultCore.app Mach Agent & LaunchAgent templates invariants.
+core_info = load_plist(repo / "App/macOS/CoreService/Info-CoreService.plist")
+if core_info.get("CFBundlePackageType") != "APPL":
+    fail("App/macOS/CoreService/Info-CoreService.plist: CFBundlePackageType must be 'APPL'")
+if core_info.get("LSBackgroundOnly") is not True:
+    fail("App/macOS/CoreService/Info-CoreService.plist: LSBackgroundOnly must be true")
+if "XPCService" in core_info:
+    fail("App/macOS/CoreService/Info-CoreService.plist: obsolete XPCService dictionary must be removed")
+if "OpenVaultSSHBridgeMachService" in core_info:
+    fail("App/macOS/CoreService/Info-CoreService.plist: obsolete reverse OpenVaultSSHBridgeMachService must be removed")
+
+core_tpl_path = repo / "App/macOS/CoreService/dev.moooyo.openvault.core.plist.in"
+bridge_tpl_path = repo / "App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist.in"
+legacy_bridge_plist = repo / "App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist"
+if legacy_bridge_plist.exists():
+    fail("App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist: legacy static plist must be replaced by .plist.in template")
+if not core_tpl_path.exists():
+    fail("App/macOS/CoreService/dev.moooyo.openvault.core.plist.in: missing Core LaunchAgent template")
+else:
+    core_tpl = load_plist(core_tpl_path)
+    if core_tpl.get("BundleProgram") != "Contents/Helpers/OpenVaultCore.app/Contents/MacOS/OpenVaultCore":
+        fail("dev.moooyo.openvault.core.plist.in: unexpected BundleProgram")
+    if core_tpl.get("ProcessType") != "Interactive":
+        fail("dev.moooyo.openvault.core.plist.in: ProcessType must be Interactive")
+    if core_tpl.get("RunAtLoad") is not False or core_tpl.get("KeepAlive") is not False:
+        fail("dev.moooyo.openvault.core.plist.in: RunAtLoad and KeepAlive must both be false")
+    expected_mach = {
+        "__DEVELOPMENT_TEAM__.__OPENVAULT_BUNDLE_ID__.shared.core-ui": True,
+        "__DEVELOPMENT_TEAM__.__OPENVAULT_BUNDLE_ID__.shared.core-ssh": True,
+    }
+    if core_tpl.get("MachServices") != expected_mach:
+        fail(f"dev.moooyo.openvault.core.plist.in: MachServices must equal {expected_mach!r}")
+
+if not bridge_tpl_path.exists():
+    fail("App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist.in: missing SSHBridge LaunchAgent template")
+else:
+    bridge_tpl = load_plist(bridge_tpl_path)
+    if bridge_tpl.get("RunAtLoad") is not True:
+        fail("dev.moooyo.openvault.ssh-bridge.plist.in: RunAtLoad must be true")
+    if "MachServices" in bridge_tpl:
+        fail("dev.moooyo.openvault.ssh-bridge.plist.in: SSHBridge must expose ZERO MachServices")
+
+# 8. Optional live signed `.app` bundle entitlement & Mach Agent packaging verification.
 if app_bundle is not None:
     if not app_bundle.exists():
         fail(f"--app bundle does not exist: {app_bundle}")
     else:
+        ui_live_info = load_plist(app_bundle / "Contents/Info.plist")
+        expected_ui_mach = ui_live_info.get("OpenVaultCoreUIMachService", "")
+        if not isinstance(expected_ui_mach, str) or not expected_ui_mach.endswith(".shared.core-ui") or "$(" in expected_ui_mach:
+            fail(f"{app_bundle}: invalid OpenVaultCoreUIMachService '{expected_ui_mach}' in Info.plist")
+
         proc = subprocess.run(
             ["codesign", "-d", "--entitlements", ":-", str(app_bundle)],
             capture_output=True,
@@ -226,6 +285,81 @@ if app_bundle is not None:
                     if key in live_entitlements:
                         fail(f"{app_bundle}: live signed macOS UI bundle carries forbidden entitlement '{key}'")
 
+                allowed_live_ui_keys = {
+                    "com.apple.security.app-sandbox",
+                    "com.apple.security.files.user-selected.read-write",
+                    "com.apple.security.temporary-exception.mach-lookup.global-name",
+                    "com.apple.application-identifier",
+                    "com.apple.developer.team-identifier",
+                    "com.apple.security.get-task-allow",
+                }
+                extra_live = sorted(set(live_entitlements.keys()) - allowed_live_ui_keys)
+                if extra_live:
+                    fail(f"{app_bundle}: unexpected live entitlement key(s) on macOS UI bundle: {', '.join(extra_live)}")
+
+                live_mach = live_entitlements.get("com.apple.security.temporary-exception.mach-lookup.global-name")
+                if live_mach != [expected_ui_mach]:
+                    fail(
+                        f"{app_bundle}: live UI mach-lookup exception must equal [{expected_ui_mach!r}] "
+                        f"(got {live_mach!r})"
+                    )
+                if isinstance(live_mach, list):
+                    for entry in live_mach:
+                        if not isinstance(entry, str) or "core-ssh" in entry or "*" in entry or "$(" in entry:
+                            fail(f"{app_bundle}: forbidden live UI Mach lookup entry '{entry}'")
+
+        # Nested OpenVaultCore.app helper verification (and absence of legacy OpenVaultCore.xpc).
+        legacy_xpc = app_bundle / "Contents/XPCServices/OpenVaultCore.xpc"
+        if legacy_xpc.exists():
+            fail(f"{app_bundle}: legacy Contents/XPCServices/OpenVaultCore.xpc must not exist")
+
+        core_helper = app_bundle / "Contents/Helpers/OpenVaultCore.app"
+        if not core_helper.is_dir():
+            fail(f"{app_bundle}: missing nested helper bundle Contents/Helpers/OpenVaultCore.app")
+        else:
+            core_profile = core_helper / "Contents/embedded.provisionprofile"
+            if not core_profile.is_file():
+                fail(f"{core_helper}: missing embedded.provisionprofile")
+            core_live_info = load_plist(core_helper / "Contents/Info.plist")
+            if core_live_info.get("CFBundlePackageType") != "APPL" or core_live_info.get("LSBackgroundOnly") is not True:
+                fail(f"{core_helper}: Info.plist must specify CFBundlePackageType=APPL and LSBackgroundOnly=true")
+            core_ui_mach = core_live_info.get("OpenVaultCoreUIMachService", "")
+            core_ssh_mach = core_live_info.get("OpenVaultCoreSSHMachService", "")
+            if core_ui_mach != expected_ui_mach:
+                fail(f"{core_helper}: OpenVaultCoreUIMachService '{core_ui_mach}' does not match UI '{expected_ui_mach}'")
+            if not isinstance(core_ssh_mach, str) or not core_ssh_mach.endswith(".shared.core-ssh") or "$(" in core_ssh_mach:
+                fail(f"{core_helper}: invalid OpenVaultCoreSSHMachService '{core_ssh_mach}'")
+
+            # Verify rendered LaunchAgent plists in Contents/Library/LaunchAgents/.
+            core_plist_name = ui_live_info.get("OpenVaultCoreLaunchAgentPlist", "dev.moooyo.openvault.core.plist")
+            bridge_plist_name = ui_live_info.get("OpenVaultSSHBridgeLaunchAgentPlist", "dev.moooyo.openvault.ssh-bridge.plist")
+            rendered_core_plist = app_bundle / "Contents/Library/LaunchAgents" / core_plist_name
+            rendered_bridge_plist = app_bundle / "Contents/Library/LaunchAgents" / bridge_plist_name
+
+            for label, plist_path in [("core", rendered_core_plist), ("ssh-bridge", rendered_bridge_plist)]:
+                if not plist_path.is_file():
+                    fail(f"{app_bundle}: missing rendered LaunchAgent plist {plist_path.relative_to(app_bundle)}")
+                    continue
+                raw_text = plist_path.read_text(encoding="utf-8")
+                if re.search(r"(__[A-Z0-9_]+__|\$\(|\$\{)", raw_text):
+                    fail(f"{plist_path}: contains unexpanded template or Xcode build-setting placeholder")
+
+            if rendered_core_plist.is_file():
+                core_agent = load_plist(rendered_core_plist)
+                expected_rendered_mach = {core_ui_mach: True, core_ssh_mach: True}
+                if core_agent.get("MachServices") != expected_rendered_mach:
+                    fail(
+                        f"{rendered_core_plist}: MachServices {core_agent.get('MachServices')!r} "
+                        f"must equal {expected_rendered_mach!r}"
+                    )
+                if core_agent.get("BundleProgram") != "Contents/Helpers/OpenVaultCore.app/Contents/MacOS/OpenVaultCore":
+                    fail(f"{rendered_core_plist}: unexpected BundleProgram '{core_agent.get('BundleProgram')}'")
+
+            if rendered_bridge_plist.is_file():
+                bridge_agent = load_plist(rendered_bridge_plist)
+                if "MachServices" in bridge_agent:
+                    fail(f"{rendered_bridge_plist}: rendered SSHBridge LaunchAgent must have ZERO MachServices")
+
         autofill_bundle = app_bundle / "Contents/PlugIns/OpenVaultAutoFill.appex"
         if autofill_bundle.exists():
             af_proc = subprocess.run(
@@ -246,6 +380,28 @@ if app_bundle is not None:
             embedded_sqlcipher = autofill_bundle / "Contents/Frameworks/SQLCipher.framework"
             if embedded_sqlcipher.exists():
                 fail(f"{autofill_bundle}: AutoFill extension must not embed SQLCipher.framework")
+
+        # Verify ZERO SwiftSyntax / libSwiftSyntax runtime artifacts are embedded or linked.
+        for candidate in app_bundle.rglob("*"):
+            lowered = candidate.name.lower()
+            if "swiftsyntax" in lowered:
+                fail(f"{app_bundle}: forbidden build-time SwiftSyntax artifact embedded at {candidate.relative_to(app_bundle)}")
+
+        binaries_to_check = [
+            app_bundle / "Contents/MacOS/OpenVault",
+            app_bundle / "Contents/MacOS/OpenVaultSSHBridge",
+            app_bundle / "Contents/Helpers/OpenVaultCore.app/Contents/MacOS/OpenVaultCore",
+            app_bundle / "Contents/PlugIns/OpenVaultAutoFill.appex/Contents/MacOS/OpenVaultAutoFill",
+        ]
+        for binary in binaries_to_check:
+            if binary.is_file():
+                otool_proc = subprocess.run(
+                    ["otool", "-L", str(binary)],
+                    capture_output=True,
+                    text=True,
+                )
+                if otool_proc.returncode == 0 and "swiftsyntax" in otool_proc.stdout.lower():
+                    fail(f"{binary.relative_to(app_bundle)}: must not link SwiftSyntax at runtime")
 
 if failures:
     print("Security boundary verification FAILED:", file=sys.stderr)

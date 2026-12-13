@@ -6,7 +6,15 @@ import ServiceManagement
 /// from the containing `OpenVault.app` bundle (requires zero additional entitlements).
 @MainActor
 enum MacSSHBridgeServiceController {
-    static let launchAgentPlistName = "dev.moooyo.openvault.ssh-bridge.plist"
+    static var launchAgentPlistName: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeLaunchAgentPlist") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$("), !trimmed.contains("${") {
+                return trimmed
+            }
+        }
+        return "dev.moooyo.openvault.ssh-bridge.plist"
+    }
 
     private static let logger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault",

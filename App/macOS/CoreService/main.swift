@@ -1,4 +1,5 @@
 import Darwin
+import Dispatch
 import Foundation
 import os
 import VaultCore
@@ -20,7 +21,49 @@ private final class WeakXPCConnection: @unchecked Sendable {
     }
 }
 
-// MARK: - Exported XPC Service Object
+// MARK: - Info.plist Validation & Code-Signing Helpers
+
+private enum CoreSigningValidator {
+    static func validatedMachServiceName(forKey key: String) -> String? {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: key) as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("$("),
+              !trimmed.contains("${"),
+              !trimmed.contains("__") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func makeCodeSigningRequirement(
+        bundleIDInfoKey: String,
+        teamIDInfoKey: String = "OpenVaultDevelopmentTeam"
+    ) -> String? {
+        guard let rawBundleID = Bundle.main.object(forInfoDictionaryKey: bundleIDInfoKey) as? String,
+              let rawTeamID = Bundle.main.object(forInfoDictionaryKey: teamIDInfoKey) as? String else {
+            return nil
+        }
+        let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let teamID = rawTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isValidBundleID = !bundleID.isEmpty
+            && !bundleID.contains("$(")
+            && !bundleID.contains("${")
+            && !bundleID.contains("\"")
+            && !bundleID.contains("'")
+            && !bundleID.contains("\\")
+        let isValidTeamID = teamID.count == 10
+            && teamID.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        guard isValidBundleID, isValidTeamID else {
+            return nil
+        }
+        return "anchor apple generic and identifier \"\(bundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+}
+
+// MARK: - Exported UI XPC Service Object (`core-ui`)
 
 private enum FileStagingError: Error, Sendable {
     case nonRegularFile
@@ -28,12 +71,10 @@ private enum FileStagingError: Error, Sendable {
     case ioFailure(String)
 }
 
-/// Exported per-connection `OpenVaultCoreXPCProtocol` handler dispatching binary distributed-actor
-/// invocation frames to the shared `CoreServiceCompositionRoot`.
-final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchecked Sendable {
-    private static let maximumRequestBytes = XPCTransportLimits.maximumRequestBytes
-    private static let maximumImportFileBytes = 32 * 1_024 * 1_024
-    private static let maximumSendFileBytes = 100 * 1_024 * 1_024
+/// Exported per-connection `OpenVaultCoreXPCProtocol` handler on `core-ui` dispatching
+/// `"OVRP"` binary plist `@CoreRPC` frames to `CoreUIServiceRPCDispatcher`.
+final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchecked Sendable {
+    private static let maximumRequestBytes = CoreRPCWireCodec.maximumFrameBytes
 
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
@@ -59,29 +100,37 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
             if let transferredHandle {
                 try? transferredHandle.handle.close()
             }
-            Self.replyCoreError(
-                .invalidInput("XPC request exceeds the \(Self.maximumRequestBytes)-byte limit."),
+            Self.replyWireError(
+                .frameTooLarge(actualBytes: requestData.count, maxBytes: Self.maximumRequestBytes),
+                opcode: 0,
                 to: reply
             )
             return
         }
 
-        let metadata: XPCInvocationMetadata
+        let inspection: CoreRPCHeaderInspection
         do {
-            metadata = try XPCDistributedActorSystem.inspectInvocationHeader(requestData)
+            inspection = try CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter>.inspectHeader(requestData)
+        } catch let wireError as CoreRPCWireError {
+            if let transferredHandle {
+                try? transferredHandle.handle.close()
+            }
+            Self.replyWireError(wireError, opcode: 0, to: reply)
+            return
         } catch {
             if let transferredHandle {
                 try? transferredHandle.handle.close()
             }
-            reply(
-                nil,
-                "Invalid XPC invocation frame: \(LogRedaction.redact(error.localizedDescription))"
+            Self.replyWireError(
+                .invalidFrame(LogRedaction.redact(error.localizedDescription)),
+                opcode: 0,
+                to: reply
             )
             return
         }
 
-        let biometricRequestID = metadata.biometricRequestID
-        let methodName = metadata.methodName
+        let biometricRequestID = inspection.biometricRequestID
+        let metadata = inspection.metadata
 
         let task = Task { [compositionRoot, activeBiometricTasks] in
             defer {
@@ -98,55 +147,68 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
             }
 
             if let transferredHandle {
+                guard metadata.stagedInputLimit > 0 else {
+                    try? transferredHandle.handle.close()
+                    Self.replyCoreError(
+                        .invalidInput("Method \(metadata.name) does not accept a transferred FileHandle."),
+                        opcode: metadata.opcode,
+                        to: reply
+                    )
+                    return
+                }
                 do {
                     stagedFileURL = try Self.stageFileHandle(
                         transferredHandle.handle,
-                        maximumBytes: Self.maximumStagedBytes(forMethodName: methodName)
+                        maximumBytes: metadata.stagedInputLimit
                     )
                 } catch FileStagingError.nonRegularFile {
                     Self.replyCoreError(
                         .invalidInput("Transferred FileHandle must reference a regular file."),
+                        opcode: metadata.opcode,
                         to: reply
                     )
                     return
                 } catch FileStagingError.exceedsLimit(let limit) {
                     Self.replyCoreError(
                         .invalidInput("Transferred file exceeds the \(limit)-byte limit."),
+                        opcode: metadata.opcode,
                         to: reply
                     )
                     return
                 } catch FileStagingError.ioFailure(let message) {
                     Self.replyCoreError(
                         .storage(LogRedaction.redact(message)),
+                        opcode: metadata.opcode,
                         to: reply
                     )
                     return
                 } catch {
                     Self.replyCoreError(
                         .storage(LogRedaction.redact(error.localizedDescription)),
+                        opcode: metadata.opcode,
                         to: reply
                     )
                     return
                 }
             }
 
-            let distributedActor: VaultCoreDistributedActor
+            let dispatcher: CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter>
             do {
-                distributedActor = try await compositionRoot.distributedActor()
+                dispatcher = try await compositionRoot.rpcDispatcher()
             } catch let coreError as VaultCoreError {
-                Self.replyCoreError(coreError, to: reply)
+                Self.replyCoreError(coreError, opcode: metadata.opcode, to: reply)
                 return
             } catch {
                 Self.replyCoreError(
                     .storage(LogRedaction.redact(error.localizedDescription)),
+                    opcode: metadata.opcode,
                     to: reply
                 )
                 return
             }
 
-            let responseData = await compositionRoot.distributedActorSystem.handleIncomingInvocationData(
+            let responseData = await dispatcher.dispatch(
                 requestData,
-                targetActor: distributedActor,
                 stagedFileURL: stagedFileURL
             )
             reply(responseData, nil)
@@ -160,6 +222,15 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         reply(true)
     }
 
+    func handshake(_ reply: @escaping @Sendable (UInt16, UInt64, String) -> Void) {
+        let bundleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
+        reply(
+            CoreUIServiceMethodDescriptor.schemaVersion,
+            CoreUIServiceMethodDescriptor.schemaDigest,
+            bundleVersion
+        )
+    }
+
     func cancelBiometricAuth(_ requestID: String) {
         guard let uuid = UUID(uuidString: requestID) else { return }
         let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }
@@ -167,39 +238,27 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
     }
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
-        compositionRoot.markShuttingDown()
+        compositionRoot.requestLockShutdownFromUI()
 
         Task { [compositionRoot] in
-            await compositionRoot.shutdownForLock()
-            reply()
-            Self.scheduleFallbackExit()
+            if compositionRoot.activeSSHSignRequestCount == 0 {
+                await compositionRoot.shutdownForLock()
+                reply()
+                CoreProcessLifecycle.scheduleFallbackExit()
+            } else {
+                reply()
+            }
         }
     }
 
     // MARK: - File Staging & Reply Helpers
 
-    private static func maximumStagedBytes(forMethodName methodName: String) -> Int {
-        switch methodName {
-        case "importVault":
-            return maximumImportFileBytes
-        case "createSend":
-            return maximumSendFileBytes
-        default:
-            return maximumImportFileBytes
-        }
-    }
-
-    /// Streams `handle` into an exclusively created `0o600` temporary file inside the
-    /// XPC service's sandbox temporary directory, verifying it references a regular file
-    /// and enforcing `maximumBytes`.
     private static func stageFileHandle(
         _ handle: FileHandle,
         maximumBytes: Int
     ) throws -> URL {
         defer { try? handle.close() }
 
-        // M-14: Reject non-regular descriptors (pipes, FIFOs, sockets, devices) before reading
-        // so a stalled pipe/FIFO can never exhaust the Swift cooperative thread pool.
         var st = stat()
         guard Darwin.fstat(handle.fileDescriptor, &st) == 0 else {
             throw FileStagingError.ioFailure("Unable to inspect transferred file descriptor (errno=\(errno)).")
@@ -306,52 +365,155 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 
     private static func replyCoreError(
         _ error: VaultCoreError,
+        opcode: UInt16,
         to reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
-        reply(XPCDistributedActorSystem.encodeReply(.coreError(error)), nil)
+        replyWireError(.coreError(error), opcode: opcode, to: reply)
     }
 
-    private static let exitedFlag = OSAllocatedUnfairLock(initialState: false)
-
-    static func exitProcessOnce() {
-        let shouldExit = exitedFlag.withLock { alreadyExited -> Bool in
-            if alreadyExited { return false }
-            alreadyExited = true
-            return true
-        }
-        if shouldExit {
-            Darwin._exit(0)
-        }
-    }
-
-    /// Safety fallback timer in case the client connection never invalidates after `shutdownForLock`
-    /// or unexpected disconnect teardown stalls. Normal teardown exits immediately once `shutdownForLock`
-    /// completes and all clients disconnect.
-    static func scheduleFallbackExit(after delay: DispatchTimeInterval = .milliseconds(500)) {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
-            exitProcessOnce()
-        }
+    private static func replyWireError(
+        _ error: CoreRPCWireError,
+        opcode: UInt16,
+        to reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        reply(
+            CoreRPCWireCodec.encodeErrorResponseFrame(
+                error,
+                opcode: opcode,
+                schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
+                schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
+            ),
+            nil
+        )
     }
 }
 
-// MARK: - NSXPCListener Delegate & Entry Point
+// MARK: - Exported SSH XPC Service Object (`core-ssh`)
 
-/// `NSXPCListenerDelegate` authenticating incoming host-app connections by effective UID,
-/// wiring bidirectional XPC interfaces, and tracking active UI clients for push events and SSH approvals.
-final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
-    private enum ClientRegistrationResult {
-        case accepted(XPCClientHandle)
-        case shuttingDown
-        case secondaryPID
-    }
+/// Exported per-connection `OpenVaultCoreSSHXPCProtocol` handler strictly on `core-ssh`,
+/// serving ONLY `signSSHRequest` and `cancelSSHRequest` to `OpenVaultSSHBridge`.
+final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @unchecked Sendable {
+    private static let maximumRequestBytes = CoreRPCWireCodec.maximumFrameBytes
 
     private let compositionRoot: CoreServiceCompositionRoot
-    /// Guards atomic client registration vs. last-client teardown scheduling (`true` once
-    /// zero-client shutdown has been claimed so concurrent invalidations never double-trigger).
-    private let lifecycleLock = OSAllocatedUnfairLock(initialState: false)
+    private weak var connection: NSXPCConnection?
+
+    init(
+        compositionRoot: CoreServiceCompositionRoot,
+        connection: NSXPCConnection
+    ) {
+        self.compositionRoot = compositionRoot
+        self.connection = connection
+        super.init()
+    }
+
+    func invokeSSH(
+        _ requestData: Data,
+        reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        guard requestData.count <= Self.maximumRequestBytes else {
+            Self.replyWireError(
+                .frameTooLarge(actualBytes: requestData.count, maxBytes: Self.maximumRequestBytes),
+                opcode: 0,
+                to: reply
+            )
+            return
+        }
+
+        let inspection: CoreRPCHeaderInspection
+        do {
+            inspection = try CoreSSHServiceRPCDispatcher<CompositionRootSSHService>.inspectHeader(requestData)
+        } catch let wireError as CoreRPCWireError {
+            Self.replyWireError(wireError, opcode: 0, to: reply)
+            return
+        } catch {
+            Self.replyWireError(
+                .invalidFrame(LogRedaction.redact(error.localizedDescription)),
+                opcode: 0,
+                to: reply
+            )
+            return
+        }
+
+        let isSignRequest = (inspection.metadata.name == "signSSHRequest")
+        if isSignRequest {
+            guard compositionRoot.beginSSHSignRequest() else {
+                Self.replyCoreError(.locked, opcode: inspection.metadata.opcode, to: reply)
+                return
+            }
+        }
+
+        let weakConn = WeakXPCConnection(connection)
+        Task { [compositionRoot] in
+            let dispatcher = await compositionRoot.sshRPCDispatcher()
+            let responseData = await dispatcher.dispatch(requestData)
+            reply(responseData, nil)
+
+            if isSignRequest {
+                let ended = OSAllocatedUnfairLock(initialState: false)
+                let finishOnce: @Sendable () -> Void = {
+                    let shouldEnd = ended.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
+                    }
+                    if shouldEnd {
+                        compositionRoot.endSSHSignRequest()
+                    }
+                }
+                if let conn = weakConn.value {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250)) {
+                        finishOnce()
+                    }
+                    conn.scheduleSendBarrierBlock {
+                        finishOnce()
+                    }
+                } else {
+                    finishOnce()
+                }
+            }
+        }
+    }
+
+    func cancelSSHRequest(_ requestID: String) {
+        guard let uuid = UUID(uuidString: requestID) else { return }
+        compositionRoot.cancelSSHSignRequest(requestID: uuid)
+    }
+
+    private static func replyCoreError(
+        _ error: VaultCoreError,
+        opcode: UInt16,
+        to reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        replyWireError(.coreError(error), opcode: opcode, to: reply)
+    }
+
+    private static func replyWireError(
+        _ error: CoreRPCWireError,
+        opcode: UInt16,
+        to reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        reply(
+            CoreRPCWireCodec.encodeErrorResponseFrame(
+                error,
+                opcode: opcode,
+                schemaVersion: CoreSSHServiceMethodDescriptor.schemaVersion,
+                schemaDigest: CoreSSHServiceMethodDescriptor.schemaDigest
+            ),
+            nil
+        )
+    }
+}
+
+// MARK: - Listener A Delegate (`core-ui`)
+
+/// Authenticates `OpenVault.app` connections on `core-ui` by UID, Team ID + Host Bundle ID
+/// code-signing requirement, and single active PID (releasing on both interruption and invalidation).
+final class CoreUIListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private let compositionRoot: CoreServiceCompositionRoot
     private let logger = Logger(
         subsystem: OpenVaultConstants.xpcServiceName,
-        category: "XPCListener"
+        category: "CoreUIListener"
     )
 
     init(compositionRoot: CoreServiceCompositionRoot) {
@@ -363,109 +525,55 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
         _ listener: NSXPCListener,
         shouldAcceptNewConnection newConnection: NSXPCConnection
     ) -> Bool {
+        _ = listener
         guard !compositionRoot.isShuttingDownNow else {
-            logger.notice("Rejected XPC connection while OpenVaultCore is shutting down for lock")
+            logger.notice("Rejected core-ui connection while OpenVaultCore is shutting down")
             return false
         }
 
         let expectedUID = Darwin.geteuid()
         guard newConnection.effectiveUserIdentifier == expectedUID else {
-            logger.error(
-                "Rejected XPC connection from mismatched UID \(newConnection.effectiveUserIdentifier) (expected \(expectedUID))"
-            )
+            logger.error("Rejected core-ui connection from mismatched UID \(newConnection.effectiveUserIdentifier)")
             return false
         }
 
-        // H-7: Unconditionally fail closed when Info.plist signing metadata is missing, unexpanded, or malformed.
-        guard let rawHostBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String,
-              let rawTeamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String else {
-            logger.error("Rejected XPC connection: missing code-signing Info.plist metadata")
+        guard let requirement = CoreSigningValidator.makeCodeSigningRequirement(
+            bundleIDInfoKey: "OpenVaultHostBundleID"
+        ) else {
+            logger.error("Rejected core-ui connection: missing or invalid signing metadata")
             return false
         }
-        let hostBundleID = rawHostBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let teamID = rawTeamID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isValidHostBundleID = !hostBundleID.isEmpty
-            && !hostBundleID.contains("$(")
-            && !hostBundleID.contains("${")
-            && !hostBundleID.contains("\"")
-            && !hostBundleID.contains("'")
-            && !hostBundleID.contains("\\")
-        let isValidTeamID = teamID.count == 10
-            && teamID.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
-        guard isValidHostBundleID, isValidTeamID else {
-            logger.error("Rejected XPC connection: invalid OpenVaultHostBundleID or OpenVaultDevelopmentTeam metadata")
-            return false
-        }
-        let requirement = "anchor apple generic and identifier \"\(hostBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
         newConnection.setCodeSigningRequirement(requirement)
 
-        let exportedObject = XPCServiceExportedObject(
+        let exportedObject = CoreUIXPCExportedObject(
             compositionRoot: compositionRoot,
             connection: newConnection
         )
-
         newConnection.exportedInterface = NSXPCInterface(with: OpenVaultCoreXPCProtocol.self)
         newConnection.exportedObject = exportedObject
-        newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultExtendedClientCallbackXPCProtocol.self)
+        newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultClientCallbackXPCProtocol.self)
 
-        // H-7: Enforce single host PID, check shutdown state, and register client atomically under one lock before resuming.
         let pid = newConnection.processIdentifier
-        let registration = lifecycleLock.withLockUnchecked { teardownScheduled -> ClientRegistrationResult in
-            guard !teardownScheduled, !compositionRoot.isShuttingDownNow else {
-                return .shuttingDown
-            }
-            guard let handle = compositionRoot.tryRegisterClient(
-                connection: newConnection,
-                pid: pid
-            ) else {
-                return .secondaryPID
-            }
-            return .accepted(handle)
-        }
-        let clientHandle: XPCClientHandle
-        switch registration {
-        case .accepted(let handle):
-            clientHandle = handle
-        case .shuttingDown:
-            logger.notice("Rejected XPC connection while OpenVaultCore is shutting down for lock")
-            return false
-        case .secondaryPID:
-            logger.error(
-                "Rejected XPC connection from secondary PID \(pid) while another host PID is active"
-            )
+        guard let clientHandle = compositionRoot.tryRegisterUIClient(connection: newConnection, pid: pid) else {
+            logger.error("Rejected core-ui connection from PID \(pid) (shutting down or secondary PID)")
             return false
         }
 
         let clientID = clientHandle.id
         let root = compositionRoot
-        let lifecycleLock = self.lifecycleLock
+        let weakConn = WeakXPCConnection(newConnection)
 
+        // Release PID slot on BOTH interruptionHandler and invalidationHandler so a crashed or
+        // restarted UI process is never blocked by a stale slot and triggers unconditional lock teardown.
         newConnection.interruptionHandler = { [logger] in
-            logger.notice("XPC client connection interrupted (id=\(clientID.uuidString, privacy: .public))")
+            logger.notice("core-ui connection interrupted (id=\(clientID.uuidString, privacy: .public))")
+            root.handleUIClientDisconnected(id: clientID)
+            weakConn.value?.invalidate()
         }
 
         newConnection.invalidationHandler = { [logger] in
-            let teardown: (shouldShutdown: Bool, wasAlreadyShuttingDown: Bool) = lifecycleLock.withLock { teardownScheduled in
-                root.unregisterClient(id: clientID)
-                guard !teardownScheduled, root.activeClientCount == 0 else {
-                    return (false, false)
-                }
-                teardownScheduled = true
-                let alreadyShuttingDown = root.isShuttingDownNow
-                root.markShuttingDown()
-                return (true, alreadyShuttingDown)
-            }
-            logger.notice("XPC client connection invalidated (id=\(clientID.uuidString, privacy: .public))")
-            if teardown.shouldShutdown {
-                if !teardown.wasAlreadyShuttingDown {
-                    logger.notice("Last XPC client disconnected without explicit lock; locking vault and revoking leases before exit")
-                    XPCServiceExportedObject.scheduleFallbackExit(after: .seconds(5))
-                }
-                Task {
-                    await root.shutdownForLock()
-                    XPCServiceExportedObject.exitProcessOnce()
-                }
-            }
+            logger.notice("core-ui connection invalidated (id=\(clientID.uuidString, privacy: .public))")
+            root.handleUIClientDisconnected(id: clientID)
         }
 
         newConnection.resume()
@@ -473,11 +581,103 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
     }
 }
 
-let compositionRoot = CoreServiceCompositionRoot()
-let serviceDelegate = CoreServiceDelegate(compositionRoot: compositionRoot)
-let serviceListener = NSXPCListener.service()
-serviceListener.delegate = serviceDelegate
+// MARK: - Listener B Delegate (`core-ssh`)
 
-withExtendedLifetime(serviceDelegate) {
-    serviceListener.resume()
+/// Authenticates `OpenVaultSSHBridge` connections on `core-ssh` by UID, Team ID + Bridge Bundle ID
+/// code-signing requirement, and single active PID (releasing on both interruption and invalidation).
+final class CoreSSHListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private let compositionRoot: CoreServiceCompositionRoot
+    private let logger = Logger(
+        subsystem: OpenVaultConstants.xpcServiceName,
+        category: "CoreSSHListener"
+    )
+
+    init(compositionRoot: CoreServiceCompositionRoot) {
+        self.compositionRoot = compositionRoot
+        super.init()
+    }
+
+    func listener(
+        _ listener: NSXPCListener,
+        shouldAcceptNewConnection newConnection: NSXPCConnection
+    ) -> Bool {
+        _ = listener
+        guard !compositionRoot.isShuttingDownNow else {
+            logger.notice("Rejected core-ssh connection while OpenVaultCore is shutting down")
+            return false
+        }
+
+        let expectedUID = Darwin.geteuid()
+        guard newConnection.effectiveUserIdentifier == expectedUID else {
+            logger.error("Rejected core-ssh connection from mismatched UID \(newConnection.effectiveUserIdentifier)")
+            return false
+        }
+
+        guard let requirement = CoreSigningValidator.makeCodeSigningRequirement(
+            bundleIDInfoKey: "OpenVaultSSHBridgeBundleID"
+        ) else {
+            logger.error("Rejected core-ssh connection: missing or invalid signing metadata")
+            return false
+        }
+        newConnection.setCodeSigningRequirement(requirement)
+
+        let exportedObject = CoreSSHXPCExportedObject(
+            compositionRoot: compositionRoot,
+            connection: newConnection
+        )
+        newConnection.exportedInterface = NSXPCInterface(with: OpenVaultCoreSSHXPCProtocol.self)
+        newConnection.exportedObject = exportedObject
+
+        let pid = newConnection.processIdentifier
+        guard let bridgeID = compositionRoot.tryRegisterSSHBridgeClient(pid: pid) else {
+            logger.error("Rejected core-ssh connection from PID \(pid) (shutting down or secondary Bridge PID)")
+            return false
+        }
+
+        let root = compositionRoot
+        let weakConn = WeakXPCConnection(newConnection)
+
+        newConnection.interruptionHandler = { [logger] in
+            logger.notice("core-ssh connection interrupted (id=\(bridgeID.uuidString, privacy: .public))")
+            root.unregisterSSHBridgeClient(id: bridgeID)
+            weakConn.value?.invalidate()
+        }
+
+        newConnection.invalidationHandler = { [logger] in
+            logger.notice("core-ssh connection invalidated (id=\(bridgeID.uuidString, privacy: .public))")
+            root.unregisterSSHBridgeClient(id: bridgeID)
+        }
+
+        newConnection.resume()
+        return true
+    }
+}
+
+// MARK: - Dual Mach Service Entry Point
+
+private let startupLogger = Logger(
+    subsystem: OpenVaultConstants.xpcServiceName,
+    category: "Main"
+)
+
+guard let coreUIMachService = CoreSigningValidator.validatedMachServiceName(forKey: "OpenVaultCoreUIMachService"),
+      let coreSSHMachService = CoreSigningValidator.validatedMachServiceName(forKey: "OpenVaultCoreSSHMachService") else {
+    startupLogger.fault("OpenVaultCore: missing or unexpanded Mach service names in Info.plist.")
+    Darwin._exit(1)
+}
+
+let compositionRoot = CoreServiceCompositionRoot()
+let uiDelegate = CoreUIListenerDelegate(compositionRoot: compositionRoot)
+let sshDelegate = CoreSSHListenerDelegate(compositionRoot: compositionRoot)
+
+let uiListener = NSXPCListener(machServiceName: coreUIMachService)
+uiListener.delegate = uiDelegate
+
+let sshListener = NSXPCListener(machServiceName: coreSSHMachService)
+sshListener.delegate = sshDelegate
+
+withExtendedLifetime((compositionRoot, uiDelegate, sshDelegate, uiListener, sshListener)) {
+    uiListener.resume()
+    sshListener.resume()
+    dispatchMain()
 }

@@ -9,14 +9,14 @@ public enum XPCTransportLimits {
     public static let maximumStagedFileBytes = 100 * 1_024 * 1_024
 }
 
-/// Canonical compact binary wire codec (`XPCBinaryCodec`) shared by distributed actor frames,
-/// push session events, SSH approval callbacks, AutoFill identity commands, and SSH bridge signing.
+/// Canonical binary Property List wire codec (`CoreRPCWireCodec`) shared by push session events,
+/// SSH approval callbacks, AutoFill identity commands, and SSH bridge DTOs.
 public enum XPCWireCodec {
     public static func encode<T: Encodable>(_ value: T) throws -> Data {
-        try XPCBinaryCodec.encode(value)
+        try CoreRPCWireCodec.encodePayload(value)
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-        try XPCBinaryCodec.decode(type, from: data)
+        try CoreRPCWireCodec.decodePayload(type, from: data)
     }
 }

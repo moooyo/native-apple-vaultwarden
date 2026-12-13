@@ -30,7 +30,7 @@
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultDevelopmentTeam</key>
 	<string>$(DEVELOPMENT_TEAM)</string>
-	<key>OpenVaultSSHBridgeMachService</key>
-	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.ssh-bridge</string>
+	<key>OpenVaultCoreSSHMachService</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ssh</string>
 </dict>
 </plist>

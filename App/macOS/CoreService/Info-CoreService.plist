@@ -17,11 +17,15 @@
 	<key>CFBundleName</key>
 	<string>OpenVault</string>
 	<key>CFBundlePackageType</key>
-	<string>XPC!</string>
+	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>OpenVaultAppGroupID</key>
 	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
 	<key>OpenVaultDevelopmentTeam</key>
@@ -36,16 +40,11 @@
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultXPCServiceName</key>
 	<string>$(OPENVAULT_BUNDLE_ID).core</string>
+	<key>OpenVaultCoreUIMachService</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ui</string>
+	<key>OpenVaultCoreSSHMachService</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ssh</string>
 	<key>OpenVaultSSHBridgeBundleID</key>
 	<string>$(OPENVAULT_BUNDLE_ID).ssh-bridge</string>
-	<key>OpenVaultSSHBridgeMachService</key>
-	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.ssh-bridge</string>
-	<key>XPCService</key>
-	<dict>
-		<key>ServiceType</key>
-		<string>Application</string>
-		<key>RunLoopType</key>
-		<string>dispatch_main</string>
-	</dict>
 </dict>
 </plist>

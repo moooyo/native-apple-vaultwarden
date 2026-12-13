@@ -438,6 +438,19 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    public func isAccountUnlocked(accountID: String) async -> Bool {
+        await keyring.isUnlocked(accountID: accountID)
+    }
+
+    public func hasAnyUnlockedAccount() async -> Bool {
+        let unlocked = await keyring.unlockedAccountIDs()
+        return !unlocked.isEmpty
+    }
+
+    public func isBiometricUnlockEnabled(accountID: String) async -> Bool {
+        await keychain.isBiometricUnlockEnabled(accountID: accountID)
+    }
+
     func requireUnlocked(accountID: String) async throws {
         guard await keyring.isUnlocked(accountID: accountID) else {
             throw VaultCoreError.locked

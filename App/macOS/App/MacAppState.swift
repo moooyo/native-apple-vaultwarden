@@ -141,10 +141,12 @@ final class MacAppState {
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
+    private var hasStartedSession: Bool = false
     private var autoSyncTask: Task<Void, Never>?
     private var lastAutoSyncedGeneration: UUID?
 
     // Shared UI command & sheet state driven from menu bar shortcuts and main workspace.
+    var preflightIssue: CoreAgentPreflightIssue?
     var sidebarSelection: MacSidebarDestination? = .allItems
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
@@ -212,6 +214,9 @@ final class MacAppState {
             }
         )
         sshPresenter.localeProvider = { [weak self] in self?.localeOverride }
+        core.setPreflightIssueHandler { [weak self] issue in
+            self?.preflightIssue = issue
+        }
         sessionModel.onContentGenerationRotated = { [weak self] in
             self?.handleContentGenerationChanged()
         }
@@ -224,7 +229,12 @@ final class MacAppState {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.drainAutoFillHandoffsOnForeground()
+                guard let self else { return }
+                if self.preflightIssue != nil {
+                    await self.retryPreflightAndStart()
+                } else {
+                    await self.drainAutoFillHandoffsOnForeground()
+                }
             }
         }
     }
@@ -290,8 +300,41 @@ final class MacAppState {
             guard let self, self.sessionModel.phase.isUnlocked else { return }
             self.lockVault()
         }
-        await sessionModel.start()
-        await settingsModel.loadStatus(for: sessionModel.activeAccount)
+        await retryPreflightAndStart()
+    }
+
+    func retryPreflightAndStart() async {
+        switch MacCoreAgentPreflight.ensureRegistered() {
+        case .issue(let issue):
+            preflightIssue = issue
+            return
+        case .ready:
+            preflightIssue = nil
+        }
+
+        if !hasStartedSession {
+            hasStartedSession = true
+            await sessionModel.start()
+            await settingsModel.loadStatus(for: sessionModel.activeAccount)
+        } else if case .loading = sessionModel.phase {
+            await sessionModel.refreshAccounts()
+            await settingsModel.loadStatus(for: sessionModel.activeAccount)
+        }
+    }
+
+    /// Handles custom `openvault://` deep links, including `openvault://ssh-approval/<requestID>`
+    /// opened by `OpenVaultCore.app` when master-password fallback is needed for an SSH sign request.
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "openvault" else { return }
+        let host = url.host?.lowercased() ?? ""
+        guard host == "ssh-approval" else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.retryPreflightAndStart()
+            guard self.preflightIssue == nil else { return }
+            await self.core.connectForSSHApprovalWake()
+        }
     }
 
     func unlockViewModel(for account: AccountInfo) -> UnlockViewModel {

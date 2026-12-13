@@ -1,5 +1,4 @@
 import AppKit
-import LocalAuthentication
 import Observation
 import SwiftUI
 import VaultCoreAPI
@@ -488,7 +487,7 @@ private struct SSHApprovalPanelView: View {
                                     if request.isVaultLocked {
                                         revealPasswordInput(initialCharacter: nil)
                                     } else {
-                                        triggerSystemAuthenticationFallback()
+                                        startBiometricApproval()
                                     }
                                 }
                                 .accessibilityAddTraits(.isButton)
@@ -497,7 +496,7 @@ private struct SSHApprovalPanelView: View {
                                     if request.isVaultLocked {
                                         revealPasswordInput(initialCharacter: nil)
                                     } else {
-                                        triggerSystemAuthenticationFallback()
+                                        startBiometricApproval()
                                     }
                                 }
                         }
@@ -558,9 +557,16 @@ private struct SSHApprovalPanelView: View {
             if !request.peer.isCodeSigned {
                 selectedDuration = .once
             }
-            // Option A non-overlapping flow: let the user inspect peer, host, and key details first
-            // before explicitly initiating the system Touch ID modal (tap Touch ID or press Return).
-            isPanelFocused = true
+            // When Core wakes UI for a locked-vault SSH request (biometrics disabled or user
+            // selected master-password fallback), present the password box immediately.
+            if request.isVaultLocked {
+                showPasswordField = true
+                Task { @MainActor in
+                    isPasswordFocused = true
+                }
+            } else {
+                isPanelFocused = true
+            }
         }
         .onChange(of: timeoutSignal.didTimeOut) { _, timedOut in
             if timedOut {
@@ -905,6 +911,13 @@ private struct SSHApprovalPanelView: View {
             return
         }
 
+        // For unlocked vaults, OpenVaultCore.app (never UI) evaluates hardware Touch ID
+        // immediately after this panel returns the user's chosen approval duration.
+        if !request.isVaultLocked {
+            completeApproval()
+            return
+        }
+
         authTask?.cancel()
 
         let reason = localizedString(
@@ -914,13 +927,13 @@ private struct SSHApprovalPanelView: View {
         authTask = Task { @MainActor in
             phase = .verifying
             do {
-                if request.isVaultLocked, let onUnlockWithBiometrics {
-                    // H-8: Keep the approval deadline active during authentication; only cancel
-                    // `activeTimeoutTask` inside `completeApproval()` once auth succeeds.
-                    try await onUnlockWithBiometrics(request.accountID, reason, nil)
-                } else {
-                    try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
+                guard let onUnlockWithBiometrics else {
+                    phase = .waiting
+                    revealPasswordInput(initialCharacter: nil)
+                    return
                 }
+                // Core evaluates Touch ID and unwraps UserKey via Secure Enclave inside OpenVaultCore.app.
+                try await onUnlockWithBiometrics(request.accountID, reason, nil)
                 guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
                 guard Date() < deadline else {
                     dismissWithAnimation { onDeny() }
@@ -932,57 +945,10 @@ private struct SSHApprovalPanelView: View {
                 switch coreError {
                 case .biometricCanceled:
                     phase = .waiting
-                case .biometricFallbackToPassword:
+                case .biometricFallbackToPassword, .biometricUnavailable:
                     phase = .waiting
-                    if request.isVaultLocked {
-                        revealPasswordInput(initialCharacter: nil)
-                    }
-                case .biometricUnavailable:
-                    phase = .waiting
-                    if request.isVaultLocked {
-                        revealPasswordInput(initialCharacter: nil)
-                    } else {
-                        triggerSystemAuthenticationFallback()
-                    }
+                    revealPasswordInput(initialCharacter: nil)
                 default:
-                    failCount &+= 1
-                    phase = .failed
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                failCount &+= 1
-                phase = .failed
-            }
-        }
-    }
-
-    private func triggerSystemAuthenticationFallback() {
-        guard phase != .approved, !isClosing else { return }
-        guard !isWithinApprovalCooldown else { return }
-        guard Date() < deadline else {
-            dismissWithAnimation { onDeny() }
-            return
-        }
-        authTask?.cancel()
-        let reason = localizedString(
-            "Approve SSH signing for \(request.peer.displayName) using \"\(request.itemName)\""
-        )
-
-        authTask = Task { @MainActor in
-            phase = .verifying
-            do {
-                try await MacBiometricAuth.evaluateForSSHApproval(reason: reason)
-                guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
-                guard Date() < deadline else {
-                    dismissWithAnimation { onDeny() }
-                    return
-                }
-                completeApproval()
-            } catch let coreError as VaultCoreError {
-                guard !Task.isCancelled else { return }
-                if coreError == .biometricCanceled {
-                    phase = .waiting
-                } else {
                     failCount &+= 1
                     phase = .failed
                 }

@@ -1,198 +1,293 @@
-import AppKit
 import Darwin
+import Dispatch
 import Foundation
 import os
 import VaultCoreAPI
 import VaultProtocol
 
-/// Tracks the currently connected `OpenVaultCore.xpc` signer connection and wakes
-/// `OpenVault.app` on demand whenever an SSH `SIGN_REQUEST` arrives while Core is idle.
-final class SSHBridgeSignerHub: NSObject, NSXPCListenerDelegate, OpenVaultSSHBridgeXPCProtocol, @unchecked Sendable {
+// MARK: - Direct Mach XPC Client to OpenVaultCore (`core-ssh`)
+
+/// Lightweight `CoreRPCClientTransport` connecting `OpenVaultSSHBridge` directly to
+/// `OpenVaultCore.app`'s isolated `core-ssh` Mach service (`launchd` on-demand activation).
+final class SSHBridgeCoreClient: CoreRPCClientTransport, @unchecked Sendable {
     private final class SendableConnBox: @unchecked Sendable {
         let id = UUID()
         let connection: NSXPCConnection
         init(_ connection: NSXPCConnection) { self.connection = connection }
     }
 
+    private final class TransportBridge: CoreRPCClientTransport, @unchecked Sendable {
+        weak var owner: SSHBridgeCoreClient?
+
+        func send(
+            requestData: Data,
+            metadata: CoreRPCMethodMetadata,
+            schemaVersion: UInt16,
+            schemaDigest: UInt64,
+            biometricRequestID: UUID?
+        ) async throws -> Data {
+            guard let owner else {
+                throw VaultCoreError.storage("SSHBridgeCoreClient was deallocated.")
+            }
+            return try await owner.send(
+                requestData: requestData,
+                metadata: metadata,
+                schemaVersion: schemaVersion,
+                schemaDigest: schemaDigest,
+                biometricRequestID: biometricRequestID
+            )
+        }
+    }
+
     private struct State: Sendable {
         var activeConnection: SendableConnBox?
-        var waiters: [UUID: CheckedContinuation<SendableConnBox?, Never>] = [:]
+        var inFlightCount: Int = 0
     }
 
+    private let coreSSHMachService: String
+    private let codeSigningRequirement: String
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "SignerHub")
-    private let hostBundleID: String
-    private let coreBundleID: String
-    private let teamID: String
-    var onReloadIdentities: (@Sendable () -> Void)?
+    private let rpcClient: CoreSSHServiceRPCClient
+    private let logger = Logger(
+        subsystem: "dev.moooyo.openvault.ssh-bridge",
+        category: "CoreSSHClient"
+    )
 
-    init(hostBundleID: String, coreBundleID: String, teamID: String) {
-        self.hostBundleID = hostBundleID
-        self.coreBundleID = coreBundleID
-        self.teamID = teamID
-        super.init()
+    init(
+        coreSSHMachService: String,
+        coreBundleID: String,
+        teamID: String
+    ) {
+        self.coreSSHMachService = coreSSHMachService
+        self.codeSigningRequirement = "anchor apple generic and identifier \"\(coreBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+        let bridge = TransportBridge()
+        self.rpcClient = CoreSSHServiceRPCClient(transport: bridge)
+        bridge.owner = self
     }
 
-    // MARK: - NSXPCListenerDelegate
-
-    func listener(
-        _ listener: NSXPCListener,
-        shouldAcceptNewConnection newConnection: NSXPCConnection
-    ) -> Bool {
-        _ = listener
-        guard newConnection.effectiveUserIdentifier == Darwin.geteuid() else {
-            logger.error("Rejected SSHBridge Mach connection from mismatched UID.")
-            return false
+    deinit {
+        let existing = state.withLock { s -> SendableConnBox? in
+            let box = s.activeConnection
+            s.activeConnection = nil
+            return box
         }
+        existing?.connection.invalidate()
+    }
 
-        // Enforce strict code-signing verification: only OpenVaultCore.xpc from our Team ID may register.
-        guard !coreBundleID.isEmpty,
-              !coreBundleID.contains("$("),
-              teamID.count == 10,
-              teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
-            logger.error("Rejected SSHBridge Mach connection: invalid code-signing metadata.")
-            return false
-        }
-        let requirement = "anchor apple generic and identifier \"\(coreBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
-        newConnection.setCodeSigningRequirement(requirement)
-
-        newConnection.exportedInterface = NSXPCInterface(with: OpenVaultSSHBridgeXPCProtocol.self)
-        newConnection.exportedObject = self
-        newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultSSHBridgeHostCallbackXPCProtocol.self)
-
-        let box = SendableConnBox(newConnection)
-        let boxID = box.id
-        newConnection.invalidationHandler = { [weak self] in
-            guard let self else { return }
-            self.state.withLock { s in
-                if s.activeConnection?.id == boxID {
-                    s.activeConnection = nil
-                }
+    /// Relays an OpenSSH `SIGN_REQUEST` directly to `OpenVaultCore.app` over `core-ssh`.
+    /// `launchd` automatically spawns `OpenVaultCore.app` on demand if it is not running.
+    func signSSHRequest(_ request: SSHBridgeSignRequest) async -> SSHBridgeSignResponse {
+        let requestID = request.requestID
+        return await withTaskCancellationHandler {
+            do {
+                return try await rpcClient.signSSHRequest(request)
+            } catch let coreError as VaultCoreError {
+                return .denied(LogRedaction.redact(coreError.localizedDescription))
+            } catch {
+                return .denied(LogRedaction.redact(error.localizedDescription))
             }
+        } onCancel: { [weak self] in
+            self?.sendOutOfBandCancel(requestID: requestID)
         }
-        newConnection.interruptionHandler = { [weak self] in
-            guard let self else { return }
-            self.state.withLock { s in
-                if s.activeConnection?.id == boxID {
-                    s.activeConnection = nil
-                }
-            }
-        }
-
-        state.withLock { s in
-            s.activeConnection = box
-            let pending = s.waiters
-            s.waiters.removeAll()
-            for continuation in pending.values {
-                continuation.resume(returning: box)
-            }
-        }
-
-        newConnection.resume()
-        return true
     }
 
-    // MARK: - OpenVaultSSHBridgeXPCProtocol
+    // MARK: - CoreRPCClientTransport
 
-    func registerHostSigner(_ reply: @escaping @Sendable (Bool) -> Void) {
-        reply(true)
-    }
+    func send(
+        requestData: Data,
+        metadata: CoreRPCMethodMetadata,
+        schemaVersion: UInt16,
+        schemaDigest: UInt64,
+        biometricRequestID: UUID?
+    ) async throws -> Data {
+        _ = metadata
+        _ = schemaVersion
+        _ = schemaDigest
+        _ = biometricRequestID
 
-    func ping(_ reply: @escaping @Sendable (Bool) -> Void) {
-        reply(true)
-    }
+        let box = acquireConnection()
+        defer { releaseConnectionIfIdle(boxID: box.id) }
 
-    func reloadIdentities(_ reply: @escaping @Sendable (Bool) -> Void) {
-        onReloadIdentities?()
-        reply(true)
-    }
-
-    // MARK: - Signing Relay + On-Demand Host Wakeup
-
-    func relaySignRequest(_ request: SSHBridgeSignRequest) async -> SSHBridgeSignResponse {
-        guard let requestData = try? XPCWireCodec.encode(request) else {
-            return .denied("Failed to encode SSH sign request.")
-        }
-
-        let box: SendableConnBox?
-        if let existing = state.withLock({ $0.activeConnection }) {
-            box = existing
-        } else {
-            wakeHostAppForSigning()
-            box = await waitForSignerConnection(timeout: .seconds(15))
-        }
-
-        guard let box else {
-            return .denied("OpenVault signing core did not respond in time.")
-        }
-
-        return await withCheckedContinuation { continuation in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             let done = OSAllocatedUnfairLock(initialState: false)
-            let finish: @Sendable (SSHBridgeSignResponse) -> Void = { response in
+            let resumeOnce: @Sendable (Result<Data, Error>) -> Void = { result in
                 let shouldResume = done.withLock { already -> Bool in
                     if already { return false }
                     already = true
                     return true
                 }
                 if shouldResume {
-                    continuation.resume(returning: response)
+                    continuation.resume(with: result)
                 }
             }
 
-            guard let proxy = box.connection.remoteObjectProxyWithErrorHandler({ _ in
-                finish(.denied("Lost XPC connection to OpenVaultCore."))
-            }) as? OpenVaultSSHBridgeHostCallbackXPCProtocol else {
-                finish(.denied("Unable to obtain signer proxy."))
+            guard let proxy = box.connection.remoteObjectProxyWithErrorHandler({ [weak self] error in
+                self?.invalidateConnection(boxID: box.id)
+                resumeOnce(
+                    .failure(
+                        VaultCoreError.storage(
+                            "core-ssh transport error: \(LogRedaction.redact(error.localizedDescription))"
+                        )
+                    )
+                )
+            }) as? OpenVaultCoreSSHXPCProtocol else {
+                invalidateConnection(boxID: box.id)
+                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain core-ssh XPC proxy.")))
                 return
             }
 
-            proxy.performSSHSign(requestData) { responseData in
-                if let decoded = try? XPCWireCodec.decode(SSHBridgeSignResponse.self, from: responseData) {
-                    finish(decoded)
-                } else {
-                    finish(.denied("Malformed sign response."))
+            proxy.invokeSSH(requestData) { responseData, errorMessage in
+                if let errorMessage {
+                    resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
+                    return
                 }
+                guard let responseData else {
+                    resumeOnce(.failure(VaultCoreError.storage("Empty core-ssh XPC response.")))
+                    return
+                }
+                resumeOnce(.success(responseData))
             }
         }
     }
 
-    private func wakeHostAppForSigning() {
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleID) else {
-            logger.error("Unable to locate OpenVault host app bundle (\(self.hostBundleID, privacy: .public)) for SSH sign wake.")
+    private func sendOutOfBandCancel(requestID: UUID) {
+        let box = state.withLock { $0.activeConnection }
+        guard let proxy = box?.connection.remoteObjectProxyWithErrorHandler({ _ in })
+            as? OpenVaultCoreSSHXPCProtocol else {
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.arguments = ["--ssh-sign-wake"]
-        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
-            if let error {
-                self.logger.error("Failed to wake OpenVault for SSH sign: \(error.localizedDescription, privacy: .public)")
+        proxy.cancelSSHRequest(requestID.uuidString)
+    }
+
+    private func acquireConnection() -> SendableConnBox {
+        state.withLock { s in
+            s.inFlightCount += 1
+            if let existing = s.activeConnection {
+                return existing
             }
+
+            let connection = NSXPCConnection(machServiceName: coreSSHMachService, options: [])
+            connection.setCodeSigningRequirement(codeSigningRequirement)
+            connection.remoteObjectInterface = NSXPCInterface(with: OpenVaultCoreSSHXPCProtocol.self)
+
+            let box = SendableConnBox(connection)
+            let boxID = box.id
+
+            connection.interruptionHandler = { [weak self] in
+                self?.logger.notice("core-ssh Mach connection interrupted (Core exited or restarted).")
+                self?.invalidateConnection(boxID: boxID)
+            }
+            connection.invalidationHandler = { [weak self] in
+                self?.state.withLock { inner in
+                    if inner.activeConnection?.id == boxID {
+                        inner.activeConnection = nil
+                    }
+                }
+            }
+
+            s.activeConnection = box
+            connection.resume()
+            return box
         }
     }
 
-    private func waitForSignerConnection(timeout: Duration) async -> SendableConnBox? {
-        let waiterID = UUID()
-        return await withCheckedContinuation { continuation in
-            let alreadyConnected: SendableConnBox? = state.withLock { s in
-                if let existing = s.activeConnection {
-                    return existing
-                }
-                s.waiters[waiterID] = continuation
+    private func releaseConnectionIfIdle(boxID: UUID) {
+        let toInvalidate: SendableConnBox? = state.withLock { s in
+            s.inFlightCount = max(0, s.inFlightCount - 1)
+            guard s.inFlightCount == 0, s.activeConnection?.id == boxID else {
                 return nil
             }
-            if let alreadyConnected {
-                continuation.resume(returning: alreadyConnected)
-                return
-            }
+            let current = s.activeConnection
+            s.activeConnection = nil
+            return current
+        }
+        toInvalidate?.connection.invalidate()
+    }
 
-            Task.detached { [weak self] in
-                try? await Task.sleep(for: timeout)
-                guard let self else { return }
-                let timedOut = self.state.withLock { $0.waiters.removeValue(forKey: waiterID) }
-                timedOut?.resume(returning: nil)
+    private func invalidateConnection(boxID: UUID) {
+        let toInvalidate: SendableConnBox? = state.withLock { s in
+            guard s.activeConnection?.id == boxID else { return nil }
+            let current = s.activeConnection
+            s.activeConnection = nil
+            return current
+        }
+        toInvalidate?.connection.invalidate()
+    }
+}
+
+// MARK: - DispatchSource Watcher on <AppGroup>/ssh/
+
+/// Watches `<AppGroup>/ssh/` via `DispatchSource.makeFileSystemObjectSource` so atomic
+/// replacements of `identities.bin` by `OpenVaultCore.app` automatically reconcile the
+/// `~/.bitwarden-ssh-agent.sock` compatibility symlink with zero reverse IPC.
+final class SSHIdentitiesDirectoryWatcher: @unchecked Sendable {
+    private let directoryURL: URL
+    private let onChange: @Sendable () -> Void
+    private let queue = DispatchQueue(label: "dev.moooyo.openvault.ssh-bridge.dirwatch", qos: .utility)
+    private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "DirWatcher")
+    private var source: DispatchSourceFileSystemObject?
+
+    init(directoryURL: URL, onChange: @escaping @Sendable () -> Void) {
+        self.directoryURL = directoryURL
+        self.onChange = onChange
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            self?.installWatcherLocked()
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            source?.cancel()
+            source = nil
+        }
+    }
+
+    private func installWatcherLocked() {
+        source?.cancel()
+        source = nil
+
+        do {
+            try FileManager.default.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+            )
+        } catch {
+            logger.error("Unable to ensure SSH identities directory exists: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+
+        let fd = Darwin.open(directoryURL.path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else {
+            logger.error("Unable to open SSH identities directory for DispatchSource watch (errno=\(errno, privacy: .public)).")
+            return
+        }
+
+        let fsSource = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .extend, .attrib],
+            queue: queue
+        )
+        fsSource.setEventHandler { [weak self, weak fsSource] in
+            guard let self else { return }
+            let flags = fsSource?.data ?? []
+            self.onChange()
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self.installWatcherLocked()
             }
         }
+        fsSource.setCancelHandler {
+            _ = Darwin.close(fd)
+        }
+        source = fsSource
+        fsSource.resume()
     }
 }
 
@@ -205,23 +300,45 @@ private func resolveRealUserHomeDirectory() -> URL {
     return FileManager.default.homeDirectoryForCurrentUser
 }
 
+private func validatedInfoString(_ key: String) -> String? {
+    guard let raw = Bundle.main.object(forInfoDictionaryKey: key) as? String else {
+        return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          !trimmed.contains("$("),
+          !trimmed.contains("${"),
+          !trimmed.contains("__"),
+          !trimmed.contains("\""),
+          !trimmed.contains("'"),
+          !trimmed.contains("\\") else {
+        return nil
+    }
+    return trimmed
+}
+
 private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "Main")
 
-guard let appGroupID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
+guard let appGroupID = validatedInfoString("OpenVaultAppGroupID"),
       let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
     logger.fault("OpenVaultSSHBridge: Shared App Group container unavailable.")
     Darwin._exit(1)
 }
 
-let hostBundleID = (Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String) ?? "dev.moooyo.openvault"
-let coreBundleID = (Bundle.main.object(forInfoDictionaryKey: "OpenVaultCoreBundleID") as? String) ?? "dev.moooyo.openvault.core"
-let teamID = (Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String) ?? ""
-let machServiceName = (Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeMachService") as? String)
-    ?? "dev.moooyo.openvault.ssh-bridge"
+guard let coreBundleID = validatedInfoString("OpenVaultCoreBundleID"),
+      let teamID = validatedInfoString("OpenVaultDevelopmentTeam"),
+      teamID.count == 10,
+      teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+      let coreSSHMachService = validatedInfoString("OpenVaultCoreSSHMachService") else {
+    logger.fault("OpenVaultSSHBridge: missing or invalid code-signing / core-ssh Mach service metadata.")
+    Darwin._exit(1)
+}
 
-let identitiesURL = groupURL
-    .appendingPathComponent("ssh", isDirectory: true)
-    .appendingPathComponent(SSHPublicIdentitySnapshotStore.fileName, isDirectory: false)
+let sshDirectoryURL = groupURL.appendingPathComponent("ssh", isDirectory: true)
+let identitiesURL = sshDirectoryURL.appendingPathComponent(
+    SSHPublicIdentitySnapshotStore.fileName,
+    isDirectory: false
+)
 
 let groupSocketPath = groupURL.appendingPathComponent("ssh-agent.sock", isDirectory: false).path
 let socketPath = groupSocketPath.utf8.count <= 103
@@ -231,20 +348,22 @@ let compatPath = resolveRealUserHomeDirectory()
     .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
     .path
 
-let hub = SSHBridgeSignerHub(
-    hostBundleID: hostBundleID,
+let coreClient = SSHBridgeCoreClient(
+    coreSSHMachService: coreSSHMachService,
     coreBundleID: coreBundleID,
     teamID: teamID
 )
+
 let bridgeListener = SSHBridgeListener(
     socketPath: socketPath,
     compatSymlinkPath: compatPath,
     identitiesFileURL: identitiesURL,
     signRelay: { request in
-        await hub.relaySignRequest(request)
+        await coreClient.signSSHRequest(request)
     }
 )
-hub.onReloadIdentities = { [weak bridgeListener] in
+
+let directoryWatcher = SSHIdentitiesDirectoryWatcher(directoryURL: sshDirectoryURL) { [weak bridgeListener] in
     bridgeListener?.reconcileCompatSymlink()
 }
 
@@ -255,8 +374,8 @@ do {
     Darwin._exit(1)
 }
 
-let xpcListener = NSXPCListener(machServiceName: machServiceName)
-xpcListener.delegate = hub
-xpcListener.resume()
+directoryWatcher.start()
 
-dispatchMain()
+withExtendedLifetime((coreClient, bridgeListener, directoryWatcher)) {
+    dispatchMain()
+}

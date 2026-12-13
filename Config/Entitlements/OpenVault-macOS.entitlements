@@ -6,5 +6,9 @@
 	<true/>
 	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
+	<key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ui</string>
+	</array>
 </dict>
 </plist>
