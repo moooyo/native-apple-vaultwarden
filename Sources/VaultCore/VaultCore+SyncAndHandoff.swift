@@ -37,6 +37,7 @@ extension VaultContainer {
 
         if !outcome.skippedUnchanged {
             invalidateSummaryCache(accountID: accountID)
+            await publishAutoFillSnapshotBestEffort(accountID: accountID)
             if sshAgentEnabled, await keyring.isUnlocked(accountID: accountID) {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
             }

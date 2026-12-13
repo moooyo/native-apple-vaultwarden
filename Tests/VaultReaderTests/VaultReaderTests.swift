@@ -8,7 +8,6 @@ import VaultKeyring
 import VaultProtocol
 import VaultReader
 import VaultSecurityBridge
-import VaultStorage
 
 @Suite("VaultReader L1 AutoFill Facade Tests")
 struct VaultReaderTests {
@@ -42,7 +41,7 @@ struct VaultReaderTests {
         let unlockedAccount = try await fixture.reader.unlockWithBiometrics(reason: "AutoFill test")
         #expect(unlockedAccount == fixture.accountID)
         #expect(await fixture.reader.isUnlocked == true)
-        #expect(await fixture.readerDB.mode == .readOnly)
+        #expect(await fixture.snapshotStore.hasSnapshot(accountID: fixture.accountID) == true)
 
         // Fill works while lease is valid.
         let filled = try await fixture.reader.fillPassword(cipherID: "cipher-1")
@@ -117,8 +116,8 @@ struct VaultReaderTests {
         defer { blindKey.erase() }
 
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
-        var cipherRows: [CipherRow] = []
-        var blindEntriesByCipher: [(String, [BlindIndexEntry])] = []
+        var cipherRows: [AutoFillSnapshotCipher] = []
+        var blindEntriesByCipher: [(String, [AutoFillSnapshotBlindEntry])] = []
         cipherRows.reserveCapacity(totalCount)
         blindEntriesByCipher.reserveCapacity(totalCount)
 
@@ -144,12 +143,11 @@ struct VaultReaderTests {
             )
             // Make item #1,499 the OLDEST revisionDate so naive top-200 queries would always miss it.
             let revDate = baseDate.addingTimeInterval(TimeInterval(totalCount - index))
-            let row = CipherRow(
+            let row = AutoFillSnapshotCipher(
                 id: cipherID,
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 revisionDate: BitwardenJSON.formatISO8601Date(revDate),
-                creationDate: BitwardenJSON.formatISO8601Date(revDate),
                 encName: encName.stringValue,
                 encBlob: try payload.encodedJSON()
             )
@@ -159,11 +157,13 @@ struct VaultReaderTests {
             blindEntriesByCipher.append((
                 cipherID,
                 [
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: cipherID,
                         scope: .domain,
                         tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
                     ),
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: cipherID,
                         scope: .etldPlusOne,
                         tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
                     ),
@@ -171,15 +171,16 @@ struct VaultReaderTests {
             ))
         }
 
-        // Bulk-insert in a single SQLCipher transaction for fast test execution.
-        try await fixture.writerDB.upsertCiphers(cipherRows)
+        // Bulk-publish into a single paged `.ovsnap` snapshot.
+        try await fixture.snapshotBuilder.upsertCiphers(cipherRows, republishNow: false)
         for (cipherID, entries) in blindEntriesByCipher {
-            try await fixture.writerDB.replaceBlindIndexes(
-                accountID: fixture.accountID,
+            try await fixture.snapshotBuilder.replaceBlindIndexes(
                 cipherID: cipherID,
-                entries: entries
+                entries: entries,
+                republishNow: false
             )
         }
+        try await fixture.snapshotBuilder.republish()
 
         _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Discover 1500 items")
@@ -246,28 +247,27 @@ struct VaultReaderTests {
         )
 
         let nowStr = BitwardenJSON.formatISO8601Date(Date())
-        try await fixture.writerDB.upsertCiphers([
-            CipherRow(
+        try await fixture.snapshotBuilder.upsertCiphers([
+            AutoFillSnapshotCipher(
                 id: "cipher-poison",
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: encName.stringValue,
                 encBlob: try payload.encodedJSON()
             ),
-        ])
+        ], republishNow: false)
 
         let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
-        try await fixture.writerDB.replaceBlindIndexes(
-            accountID: fixture.accountID,
+        try await fixture.snapshotBuilder.replaceBlindIndexes(
             cipherID: "cipher-poison",
             entries: [
-                BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: "domain", value: "poison.test")),
-                BlindIndexEntry(scope: .etldPlusOne, tokenHash: blindKey.token(scope: "etldPlusOne", value: "poison.test")),
-                BlindIndexEntry(scope: .rpID, tokenHash: blindKey.token(scope: "rpID", value: "poison.test")),
-            ]
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .domain, tokenHash: blindKey.token(scope: "domain", value: "poison.test")),
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .etldPlusOne, tokenHash: blindKey.token(scope: "etldPlusOne", value: "poison.test")),
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .rpID, tokenHash: blindKey.token(scope: "rpID", value: "poison.test")),
+            ],
+            republishNow: true
         )
 
         _ = try await fixture.publishLease()
@@ -484,8 +484,8 @@ struct VaultReaderTests {
         #expect(attestedData.credentialId == registered.credentialID)
         #expect(attestedData.cosePublicKey.algorithm == .edDSA)
 
-        // Confirm main-app DB does NOT contain the passkey yet (un-drained).
-        let dbRows = try await fixture.readerDB.ciphers(accountID: fixture.accountID)
+        // Confirm immutable snapshot does NOT contain the passkey yet (un-drained in inbox).
+        let dbRows = await fixture.snapshotBuilder.allCiphers()
         #expect(dbRows.isEmpty)
 
         // 1. Immediately visible in domain-filtered discovery (.passkey).
@@ -606,25 +606,24 @@ struct VaultReaderTests {
         let sharedPassword = try SymmetricCrypto.encrypt("pw-1500", using: fixture.userKey)
 
         // Bulk insert 1,499 dummy logins first.
-        var rows: [CipherRow] = []
+        var rows: [AutoFillSnapshotCipher] = []
         rows.reserveCapacity(totalCount - 1)
         for index in 0..<(totalCount - 1) {
             let encName = try SymmetricCrypto.encrypt("Dummy \(index)", using: fixture.userKey)
             let payload = CipherPayload(login: LoginModel(password: sharedPassword))
             let revDate = baseDate.addingTimeInterval(TimeInterval(totalCount - index))
             rows.append(
-                CipherRow(
+                AutoFillSnapshotCipher(
                     id: String(format: "bulk-%04d", index),
                     accountID: fixture.accountID,
                     type: CipherType.login.rawValue,
                     revisionDate: BitwardenJSON.formatISO8601Date(revDate),
-                    creationDate: BitwardenJSON.formatISO8601Date(revDate),
                     encName: encName.stringValue,
                     encBlob: try payload.encodedJSON()
                 )
             )
         }
-        try await fixture.writerDB.upsertCiphers(rows)
+        try await fixture.snapshotBuilder.upsertCiphers(rows, republishNow: false)
 
         // Insert item #1,499 (the oldest item in the 1,500-item DB) with a passkey.
         let item1499CredID = Data("cred-id-item-1499-exact-bytes".utf8)
@@ -719,21 +718,11 @@ struct VaultReaderTests {
         }
 
         let orgID = "org-engineering"
-        try await fixture.writerDB.upsertAccount(
-            AccountRow(
-                id: fixture.accountID,
-                email: "alice@example.com",
-                encPrivateKey: encPrivateKey.stringValue
-            )
-        )
-        try await fixture.writerDB.upsertOrganizations([
-            OrganizationRow(
+        try await fixture.snapshotBuilder.setEncPrivateKey(encPrivateKey.stringValue)
+        try await fixture.snapshotBuilder.upsertOrganizations([
+            AutoFillSnapshotOrganization(
                 id: orgID,
-                accountID: fixture.accountID,
-                name: "Engineering",
-                encOrgKey: encOrgKey.stringValue,
-                status: 2,
-                enabled: true
+                encOrgKey: encOrgKey.stringValue
             ),
         ])
 
@@ -781,12 +770,11 @@ struct VaultReaderTests {
             password: "pw2",
             uris: [PlaintextUri(uri: "https://exact.example.net", match: .never)]
         )
-        try await fixture.writerDB.recordUse(of: "cipher-host-only", accountID: fixture.accountID, context: "autofill")
+        try await fixture.snapshotBuilder.recordUse(of: "cipher-host-only")
 
-        // Construct VaultReader via databaseURL convenience init (opens .readOnly internally).
-        let urlReader = try VaultReader(
-            databaseURL: fixture.dbURL,
-            passphrase: fixture.passphrase,
+        // Construct a fresh VaultReader over the same immutable snapshot store (zero SQLCipher).
+        let urlReader = VaultReader(
+            snapshotStore: fixture.snapshotStore,
             keychain: fixture.keychain,
             lease: fixture.lease,
             eventInbox: fixture.eventInbox
@@ -933,7 +921,7 @@ struct VaultReaderTests {
             totp: "JBSWY3DPEHPK3PXP",
             uris: [PlaintextUri(uri: "https://example.com/login", match: .domain)]
         )
-        try await fixture.writerDB.recordUse(of: "cipher-mobile-otp", accountID: fixture.accountID, context: "autofill")
+        try await fixture.snapshotBuilder.recordUse(of: "cipher-mobile-otp")
 
         _ = try await fixture.publishLease()
         _ = try await fixture.reader.unlockWithBiometrics(reason: "Unlock for OTP list")
@@ -1122,41 +1110,37 @@ struct VaultReaderTests {
             )
         )
 
-        try await fixture.writerDB.upsertCiphers([
-            CipherRow(
+        try await fixture.snapshotBuilder.upsertCiphers([
+            AutoFillSnapshotCipher(
                 id: "card-poison",
                 accountID: fixture.accountID,
                 type: CipherType.card.rawValue,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Poisoned Card", using: fixture.userKey).stringValue,
                 encBlob: try cardPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "card-real",
                 accountID: fixture.accountID,
                 type: CipherType.card.rawValue,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Corporate Card", using: fixture.userKey).stringValue,
                 encBlob: try readableCardPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "login-restricted",
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 viewPassword: false,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Restricted Corp Login", using: fixture.userKey).stringValue,
                 encBlob: try restrictedLoginPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "ssh-never-insert",
                 accountID: fixture.accountID,
                 type: CipherType.sshKey.rawValue,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Prod SSH Key", using: fixture.userKey).stringValue,
                 encBlob: try sshPayload.encodedJSON()
             ),
@@ -1279,58 +1263,54 @@ struct VaultReaderTests {
             )
         )
 
-        try await fixture.writerDB.upsertCiphers([
-            CipherRow(
+        try await fixture.snapshotBuilder.upsertCiphers([
+            AutoFillSnapshotCipher(
                 id: "login-reprompt",
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 reprompt: 1,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Reprompt Bank", using: fixture.userKey).stringValue,
                 encBlob: try repromptPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "card-no-view-pw",
                 accountID: fixture.accountID,
                 type: CipherType.card.rawValue,
                 viewPassword: false,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Org Restricted Card", using: fixture.userKey).stringValue,
                 encBlob: try restrictedCardPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "login-no-view-pw-totp",
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 edit: false,
                 viewPassword: false,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Org Restricted TOTP", using: fixture.userKey).stringValue,
                 encBlob: try restrictedTotpPayload.encodedJSON()
             ),
-            CipherRow(
+            AutoFillSnapshotCipher(
                 id: "login-pk-only",
                 accountID: fixture.accountID,
                 type: CipherType.login.rawValue,
                 revisionDate: nowStr,
-                creationDate: nowStr,
                 encName: try SymmetricCrypto.encrypt("Passkey Only Login", using: fixture.userKey).stringValue,
                 encBlob: try pkOnlyPayload.encodedJSON()
             ),
-        ])
+        ], republishNow: false)
 
         let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
-        try await fixture.writerDB.replaceBlindIndexes(
-            accountID: fixture.accountID,
+        try await fixture.snapshotBuilder.replaceBlindIndexes(
             cipherID: "login-pk-only",
             entries: [
-                BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
-                BlindIndexEntry(scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
-            ]
+                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
+                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
+            ],
+            republishNow: true
         )
 
         _ = try await fixture.publishLease()

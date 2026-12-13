@@ -5,7 +5,6 @@ import VaultGenerators
 import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
-import VaultStorage
 
 extension VaultReader {
     // MARK: - WebAuthn Passkey Assertion & Registration
@@ -347,10 +346,9 @@ extension VaultReader {
             return nil
         }
 
-        let resolvedCipherID = (try? await database.resolveCipherID(cipherID, accountID: accountID)) ?? cipherID
-        guard let targetRow = try? await database.cipher(id: resolvedCipherID, accountID: accountID),
-              targetRow.deletedDate == nil,
-              targetRow.archivedDate == nil,
+        let snapshot = try requireSnapshot()
+        let resolvedCipherID = snapshot.resolveCipherID(cipherID)
+        guard let targetRow = try? snapshot.cipher(id: resolvedCipherID),
               targetRow.type == CipherType.login.rawValue,
               targetRow.edit,
               targetRow.reprompt == 0 else {
@@ -402,11 +400,9 @@ extension VaultReader {
             scope: .rpID,
             values: queriedRPIDs
         )
-        let matchingRows = (try? await database.ciphersMatchingBlindTokens(
-            accountID: accountID,
+        let matchingRows = (try? snapshot.ciphersMatchingBlindTokens(
             scope: .rpID,
-            tokenHashes: rpTokens,
-            scopeFilter: .active
+            tokenHashes: rpTokens
         )) ?? []
 
         for row in matchingRows where row.type == CipherType.login.rawValue {
@@ -448,8 +444,9 @@ extension VaultReader {
         accountID: String,
         normalizedRPID: String,
         credentialID: Data?
-    ) async throws -> [CipherRow] {
-        var rows: [CipherRow] = []
+    ) async throws -> [AutoFillSnapshotCipher] {
+        let snapshot = try requireSnapshot()
+        var rows: [AutoFillSnapshotCipher] = []
         var seenIDs = Set<String>()
 
         if let credentialID, !credentialID.isEmpty {
@@ -458,13 +455,11 @@ extension VaultReader {
                 scope: .credentialID,
                 values: Self.credentialIDBlindIndexRepresentations(credentialID)
             )
-            let credMatches: [CipherRow]
+            let credMatches: [AutoFillSnapshotCipher]
             do {
-                credMatches = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                credMatches = try snapshot.ciphersMatchingBlindTokens(
                     scope: .credentialID,
-                    tokenHashes: credTokens,
-                    scopeFilter: .active
+                    tokenHashes: credTokens
                 )
             } catch {
                 throw Self.mapStorageError(error)
@@ -482,13 +477,11 @@ extension VaultReader {
                 scope: .rpID,
                 values: [normalizedRPID]
             )
-            let rpMatches: [CipherRow]
+            let rpMatches: [AutoFillSnapshotCipher]
             do {
-                rpMatches = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                rpMatches = try snapshot.ciphersMatchingBlindTokens(
                     scope: .rpID,
-                    tokenHashes: rpTokens,
-                    scopeFilter: .active
+                    tokenHashes: rpTokens
                 )
             } catch {
                 throw Self.mapStorageError(error)
@@ -506,7 +499,8 @@ extension VaultReader {
         normalizedRPID: String,
         accountID: String
     ) async throws {
-        // 1. Complete O(1) .credentialID blind-index check across ALL active vault items.
+        let snapshot = try requireSnapshot()
+        // 1. Complete O(log N) .credentialID blind-index check across ALL active vault items.
         var candidateValues: [String] = []
         candidateValues.reserveCapacity(excludedSet.count * 2)
         for credID in excludedSet {
@@ -519,13 +513,11 @@ extension VaultReader {
             values: candidateValues
         )
 
-        let matchedRows: [CipherRow]
+        let matchedRows: [AutoFillSnapshotCipher]
         do {
-            matchedRows = try await database.ciphersMatchingBlindTokens(
-                accountID: accountID,
+            matchedRows = try snapshot.ciphersMatchingBlindTokens(
                 scope: .credentialID,
-                tokenHashes: tokens,
-                scopeFilter: .active
+                tokenHashes: tokens
             )
         } catch {
             throw Self.mapStorageError(error)
@@ -621,16 +613,15 @@ extension VaultReader {
     }
 
     func recentCipherRanks(accountID: String) async -> [String: Int] {
-        guard let ids = try? await database.recentItemIDs(
-            accountID: accountID,
-            limit: Self.recentLookupLimit
-        ) else {
+        _ = accountID
+        guard let snapshot = try? requireSnapshot() else {
             return [:]
         }
+        let ids = snapshot.metadata.recentCipherIDs.prefix(Self.recentLookupLimit)
         var ranks: [String: Int] = [:]
         ranks.reserveCapacity(ids.count)
         for (index, id) in ids.enumerated() {
-            ranks[id] = index
+            ranks[snapshot.resolveCipherID(id)] = index
         }
         return ranks
     }

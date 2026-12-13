@@ -6,7 +6,6 @@ import VaultKeyring
 import VaultProtocol
 import VaultReader
 import VaultSecurityBridge
-import VaultStorage
 
 /// Thread-safe in-memory `KeychainItemStore` for isolated `VaultReader` integration tests.
 final class TestKeychainItemStore: KeychainItemStore, @unchecked Sendable {
@@ -150,18 +149,107 @@ final class TestClock: @unchecked Sendable {
     }
 }
 
-/// End-to-end test environment wiring a real SQLCipher DB (writer handle for fixture setup
-/// and strict `.readOnly` handle inside `VaultReader`), real `VaultKeyring`, real `VaultFido2`,
-/// in-memory `KeychainBridge`, `LockFreeAutoFillLease`, and temp-directory `PasskeyRegistrationHandoff`.
+/// Mutable in-memory fixture builder that publishes immutable `.ovsnap` snapshots to `snapshotStore`
+/// whenever tests insert ciphers, blind indexes, organizations, or recent-use records.
+actor SnapshotFixtureBuilder {
+    let accountID: String
+    let snapshotStore: AutoFillSnapshotStore
+    private let snapshotKey: ErasableBuffer
+    private var encPrivateKey: String?
+    private var organizations: [String: AutoFillSnapshotOrganization] = [:]
+    private var ciphers: [String: AutoFillSnapshotCipher] = [:]
+    private var blindEntriesByCipher: [String: [AutoFillSnapshotBlindEntry]] = [:]
+    private var recentCipherIDs: [String] = []
+    private var idAliases: [String: String] = [:]
+
+    init(
+        accountID: String,
+        userKey: SymmetricCryptoKey,
+        snapshotStore: AutoFillSnapshotStore
+    ) throws {
+        self.accountID = accountID
+        self.snapshotStore = snapshotStore
+        let derived = try userKey.deriveScopedKey(info: VaultKeyring.autoFillSnapshotHKDFInfo)
+        defer { derived.erase() }
+        let buf = ErasableBuffer(count: 32)
+        try derived.withLiveCombinedBytes { bytes in
+            buf.withUnsafeMutableBytes { $0.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32))) }
+        }
+        self.snapshotKey = buf
+    }
+
+    deinit {
+        snapshotKey.erase()
+    }
+
+    func setEncPrivateKey(_ value: String?) async throws {
+        encPrivateKey = value
+        try await republish()
+    }
+
+    func upsertOrganizations(_ orgs: [AutoFillSnapshotOrganization]) async throws {
+        for org in orgs {
+            organizations[org.id] = org
+        }
+        try await republish()
+    }
+
+    func upsertCiphers(_ rows: [AutoFillSnapshotCipher], republishNow: Bool = true) async throws {
+        for row in rows {
+            ciphers[row.id] = row
+        }
+        if republishNow {
+            try await republish()
+        }
+    }
+
+    func replaceBlindIndexes(
+        cipherID: String,
+        entries: [AutoFillSnapshotBlindEntry],
+        republishNow: Bool = true
+    ) async throws {
+        blindEntriesByCipher[cipherID] = entries
+        if republishNow {
+            try await republish()
+        }
+    }
+
+    func recordUse(of cipherID: String) async throws {
+        recentCipherIDs.removeAll { $0 == cipherID }
+        recentCipherIDs.insert(cipherID, at: 0)
+        try await republish()
+    }
+
+    func allCiphers() -> [AutoFillSnapshotCipher] {
+        Array(ciphers.values)
+    }
+
+    func republish() async throws {
+        let flatBlinds = blindEntriesByCipher.values.flatMap { $0 }
+        let input = AutoFillSnapshotBuildInput(
+            accountID: accountID,
+            encPrivateKey: encPrivateKey,
+            organizations: Array(organizations.values),
+            recentCipherIDs: recentCipherIDs,
+            idAliases: idAliases,
+            ciphers: Array(ciphers.values),
+            blindEntries: flatBlinds
+        )
+        _ = try await snapshotStore.publish(input, snapshotKey: snapshotKey)
+    }
+}
+
+/// End-to-end zero-SQLCipher test environment wiring an immutable `.ovsnap` `AutoFillSnapshotStore`,
+/// real `VaultKeyring`, real `VaultFido2`, in-memory `KeychainBridge`, `LockFreeAutoFillLease`,
+/// and temp-directory `AutoFillEventInbox`.
 struct VaultReaderTestFixture {
     let tempDir: URL
-    let dbURL: URL
+    let snapshotsDir: URL
     let handoffDir: URL
-    let passphrase: Data
     let accountID: String
     let userKey: SymmetricCryptoKey
-    let writerDB: VaultDatabase
-    let readerDB: VaultDatabase
+    let snapshotStore: AutoFillSnapshotStore
+    let snapshotBuilder: SnapshotFixtureBuilder
     let keyring: VaultKeyring
     let itemStore: TestKeychainItemStore
     let seStore: TestSecureEnclaveKeyStore
@@ -176,23 +264,18 @@ struct VaultReaderTestFixture {
             .appendingPathComponent("VaultReaderTests-\(UUID().uuidString.lowercased())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let dbURL = dir.appendingPathComponent("vault.sqlite")
+        let snapshotsDir = dir.appendingPathComponent("snapshots", isDirectory: true)
         let inboxDir = dir.appendingPathComponent("inbox", isDirectory: true)
-        let passphrase = try SecureRandom.bytes(32)
         let userKey = try SymmetricCryptoKey.random()
 
-        // Create and migrate DB via .readWrite handle (simulating main app / XPC core).
-        let writerDB = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
-        try await writerDB.upsertAccount(
-            AccountRow(
-                id: accountID,
-                email: "alice@example.com",
-                serverURL: "https://vault.example.com"
-            )
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
+        let snapshotBuilder = try SnapshotFixtureBuilder(
+            accountID: accountID,
+            userKey: userKey,
+            snapshotStore: snapshotStore
         )
-
-        // Open a strict .readOnly handle for VaultReader (simulating AutoFill extension).
-        let readerDB = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readOnly)
+        // Publish initial empty snapshot so unlock succeeds before items are added.
+        try await snapshotBuilder.republish()
 
         let itemStore = TestKeychainItemStore()
         let seStore = TestSecureEnclaveKeyStore()
@@ -218,7 +301,7 @@ struct VaultReaderTestFixture {
         )
         let keyring = VaultKeyring()
         let reader = VaultReader(
-            database: readerDB,
+            snapshotStore: snapshotStore,
             keyring: keyring,
             keychain: keychain,
             lease: lease,
@@ -226,13 +309,12 @@ struct VaultReaderTestFixture {
         )
 
         self.tempDir = dir
-        self.dbURL = dbURL
+        self.snapshotsDir = snapshotsDir
         self.handoffDir = inboxDir
-        self.passphrase = passphrase
         self.accountID = accountID
         self.userKey = userKey
-        self.writerDB = writerDB
-        self.readerDB = readerDB
+        self.snapshotStore = snapshotStore
+        self.snapshotBuilder = snapshotBuilder
         self.keyring = keyring
         self.itemStore = itemStore
         self.seStore = seStore
@@ -245,8 +327,6 @@ struct VaultReaderTestFixture {
 
     func cleanup() async {
         await reader.lock()
-        try? await readerDB.suspendAndClose()
-        try? await writerDB.suspendAndClose()
         userKey.erase()
         try? FileManager.default.removeItem(at: tempDir)
     }
@@ -322,26 +402,29 @@ struct VaultReaderTestFixture {
         )
         let encBlob = try payload.encodedJSON()
 
-        let row = CipherRow(
+        // Trashed or archived ciphers are strictly excluded from immutable `.ovsnap` snapshots.
+        guard deletedDate == nil, archivedDate == nil else {
+            return
+        }
+
+        let row = AutoFillSnapshotCipher(
             id: id,
             accountID: accountID,
             type: CipherType.login.rawValue,
             organizationID: organizationID,
             reprompt: reprompt,
             revisionDate: BitwardenJSON.formatISO8601Date(revisionDate),
-            creationDate: BitwardenJSON.formatISO8601Date(revisionDate),
-            deletedDate: deletedDate.map(BitwardenJSON.formatISO8601Date),
-            archivedDate: archivedDate.map(BitwardenJSON.formatISO8601Date),
             encName: encName.stringValue,
             encBlob: encBlob
         )
-        try await writerDB.upsertCiphers([row])
+        try await snapshotBuilder.upsertCiphers([row], republishNow: false)
 
-        var entries: [BlindIndexEntry] = []
+        var entries: [AutoFillSnapshotBlindEntry] = []
         for uriEntry in uris where uriEntry.match != .never {
             if uriEntry.match == .regex, !uriEntry.uri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 entries.append(
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: id,
                         scope: .regexURI,
                         tokenHash: blindKey.token(
                             scope: BlindIndexScope.regexURI.rawValue,
@@ -352,13 +435,15 @@ struct VaultReaderTestFixture {
             }
             if let norm = BlindIndex.normalizeDomain(uriEntry.uri) {
                 entries.append(
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: id,
                         scope: .domain,
                         tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
                     )
                 )
                 entries.append(
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: id,
                         scope: .etldPlusOne,
                         tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
                     )
@@ -368,7 +453,8 @@ struct VaultReaderTestFixture {
         for pk in passkeys {
             if let rpID = pk.rpID, let normRP = BlindIndex.normalizeRPID(rpID) {
                 entries.append(
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: id,
                         scope: .rpID,
                         tokenHash: blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: normRP)
                     )
@@ -376,14 +462,15 @@ struct VaultReaderTestFixture {
             }
             if let credID = pk.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines), !credID.isEmpty {
                 entries.append(
-                    BlindIndexEntry(
+                    AutoFillSnapshotBlindEntry(
+                        cipherID: id,
                         scope: .credentialID,
                         tokenHash: blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: credID)
                     )
                 )
             }
         }
-        try await writerDB.replaceBlindIndexes(accountID: accountID, cipherID: id, entries: entries)
+        try await snapshotBuilder.replaceBlindIndexes(cipherID: id, entries: entries, republishNow: true)
     }
 
     /// Generates a real FIDO2 `PlaintextPasskey` backed by a freshly generated `CredentialKey`.

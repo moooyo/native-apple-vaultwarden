@@ -19,6 +19,7 @@ public actor VaultKeyring {
     public static let passkeyHandoffHKDFInfo = "OpenVault.PasskeyHandoff.v1"
     public static let passwordSaveHandoffHKDFInfo = "OpenVault.PasswordSaveHandoff.v1"
     public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
+    public static let autoFillSnapshotHKDFInfo = "OpenVault.AutoFillSnapshot.v1"
 
     private struct AccountKeyContext {
         let userKey: SymmetricCryptoKey
@@ -405,6 +406,22 @@ public actor VaultKeyring {
     ) throws -> Data {
         let context = try requireContext(for: accountID)
         return try Self.decryptData(envelope, using: context.handoffKey(for: purpose))
+    }
+
+    /// Derives a dedicated 32-byte HKDF-SHA256 encryption key from `accountID`'s `UserKey`
+    /// for encrypting and decrypting immutable `.ovsnap` AutoFill snapshots.
+    /// Caller MUST erase the returned buffer when done.
+    public func deriveAutoFillSnapshotKey(accountID: String) throws -> ErasableBuffer {
+        let context = try requireContext(for: accountID)
+        let derived = try context.userKey.deriveScopedKey(info: Self.autoFillSnapshotHKDFInfo)
+        defer { derived.erase() }
+        let buffer = ErasableBuffer(count: 32)
+        try derived.withLiveCombinedBytes { bytes in
+            buffer.withUnsafeMutableBytes { dest in
+                dest.copyMemory(from: UnsafeRawBufferPointer(rebasing: bytes.prefix(32)))
+            }
+        }
+        return buffer
     }
 
     // MARK: - Blind Indexing

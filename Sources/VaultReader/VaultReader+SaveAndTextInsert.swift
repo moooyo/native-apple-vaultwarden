@@ -5,7 +5,6 @@ import VaultGenerators
 import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
-import VaultStorage
 
 extension VaultReader {
     // MARK: - iOS Save Password Handoff (`SupportsSavePasswordCredentials`)
@@ -91,9 +90,10 @@ extension VaultReader {
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let loweredQuery = trimmedQuery.lowercased()
 
-        let activeRows: [CipherRow]
+        let snapshot = try requireSnapshot()
+        let activeRows: [AutoFillSnapshotCipher]
         do {
-            activeRows = try await database.ciphers(accountID: accountID, scope: .active)
+            activeRows = try snapshot.allActiveCiphers()
         } catch {
             throw Self.mapStorageError(error)
         }
@@ -163,18 +163,16 @@ extension VaultReader {
         let session = try await requireActiveSession()
         let accountID = session.accountID
 
-        let resolvedID: String
-        let row: CipherRow?
+        let snapshot = try requireSnapshot()
+        let resolvedID = snapshot.resolveCipherID(cipherID)
+        let row: AutoFillSnapshotCipher?
         do {
-            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
-            row = try await database.cipher(id: resolvedID, accountID: accountID)
+            row = try snapshot.cipher(id: resolvedID)
         } catch {
             throw Self.mapStorageError(error)
         }
 
         guard let row,
-              row.deletedDate == nil,
-              row.archivedDate == nil,
               row.reprompt == 0,
               Self.textInsertableCategory(for: row.type) != nil else {
             throw VaultReaderError.notFound
@@ -315,7 +313,7 @@ extension VaultReader {
     }
 
     private func extractTextInsertableSummary(
-        row: CipherRow,
+        row: AutoFillSnapshotCipher,
         accountID: String,
         recentlyUsed: Bool
     ) async -> TextInsertableItemSummary? {
@@ -1163,7 +1161,7 @@ extension VaultReader {
         return value
     }
 
-    static func makeCipherRecordInput(from row: CipherRow) -> CipherRecordInput? {
+    static func makeCipherRecordInput(from row: AutoFillSnapshotCipher) -> CipherRecordInput? {
         guard let type = CipherType(rawValue: row.type),
               let rawName = row.encName,
               let encName = try? EncString(parsing: rawName) else {
@@ -1184,16 +1182,16 @@ extension VaultReader {
             id: row.id,
             accountID: row.accountID,
             type: type,
-            folderID: row.folderID,
+            folderID: nil,
             organizationID: row.organizationID,
-            favorite: row.favorite,
+            favorite: false,
             reprompt: row.reprompt,
             edit: row.edit,
             viewPassword: row.viewPassword,
             revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? Date(timeIntervalSince1970: 0),
-            creationDate: BitwardenJSON.parseISO8601Date(row.creationDate),
-            deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
-            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date),
+            creationDate: nil,
+            deletedDate: nil,
+            archivedDate: nil,
             encName: encName,
             encNotes: encNotes,
             encBlob: row.encBlob,

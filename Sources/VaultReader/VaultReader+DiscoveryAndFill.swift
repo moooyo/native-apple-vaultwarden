@@ -5,7 +5,6 @@ import VaultGenerators
 import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
-import VaultStorage
 
 extension VaultReader {
     // MARK: - O(1) Blind-Indexed Discovery & Manual Picker Search
@@ -88,34 +87,29 @@ extension VaultReader {
                 values: [BlindIndex.regexSentinelValue]
             )
 
-            let exactRows: [CipherRow]
-            let registrableRows: [CipherRow]
-            let regexRows: [CipherRow]
+            let snapshot = try requireSnapshot()
+            let exactRows: [AutoFillSnapshotCipher]
+            let registrableRows: [AutoFillSnapshotCipher]
+            let regexRows: [AutoFillSnapshotCipher]
             do {
-                exactRows = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                exactRows = try snapshot.ciphersMatchingBlindTokens(
                     scope: .domain,
-                    tokenHashes: domainTokens,
-                    scopeFilter: .active
+                    tokenHashes: domainTokens
                 )
-                registrableRows = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                registrableRows = try snapshot.ciphersMatchingBlindTokens(
                     scope: .etldPlusOne,
-                    tokenHashes: etldTokens,
-                    scopeFilter: .active
+                    tokenHashes: etldTokens
                 )
-                regexRows = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                regexRows = try snapshot.ciphersMatchingBlindTokens(
                     scope: .regexURI,
-                    tokenHashes: regexTokens,
-                    scopeFilter: .active
+                    tokenHashes: regexTokens
                 )
             } catch {
                 throw Self.mapStorageError(error)
             }
 
             var seenRowIDs = Set<String>()
-            var matchedRows: [CipherRow] = []
+            var matchedRows: [AutoFillSnapshotCipher] = []
             matchedRows.reserveCapacity(exactRows.count + registrableRows.count + min(regexRows.count, 200))
             for row in exactRows where row.type == CipherType.login.rawValue {
                 if seenRowIDs.insert(row.id).inserted {
@@ -276,13 +270,12 @@ extension VaultReader {
                 values: [normalizedRPID]
             )
 
-            let passkeyRows: [CipherRow]
+            let snapshot = try requireSnapshot()
+            let passkeyRows: [AutoFillSnapshotCipher]
             do {
-                passkeyRows = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                passkeyRows = try snapshot.ciphersMatchingBlindTokens(
                     scope: .rpID,
-                    tokenHashes: rpTokens,
-                    scopeFilter: .active
+                    tokenHashes: rpTokens
                 )
             } catch {
                 throw Self.mapStorageError(error)
@@ -394,11 +387,12 @@ extension VaultReader {
         var ranked: [RankedCandidate] = []
         var seenDBPasskeyCredIDs = Set<Data>()
 
+        let snapshot = try requireSnapshot()
+
         if trimmedQuery.isEmpty {
-            let recentRows: [CipherRow]
+            let recentRows: [AutoFillSnapshotCipher]
             do {
-                recentRows = try await database.recentLoginCiphers(
-                    accountID: accountID,
+                recentRows = try snapshot.recentLoginCiphers(
                     limit: boundedLimit
                 )
             } catch {
@@ -452,7 +446,7 @@ extension VaultReader {
 
         // Prioritize O(1) blind-indexed matches when the query looks like a domain or RP ID.
         var evaluatedRowIDs = Set<String>()
-        var prioritizedRows: [CipherRow] = []
+        var prioritizedRows: [AutoFillSnapshotCipher] = []
 
         if let normalized = BlindIndex.normalizeDomain(trimmedQuery) {
             let domainTokens = try await computeBlindTokens(
@@ -477,23 +471,17 @@ extension VaultReader {
             }
 
             do {
-                let domainHits = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                let domainHits = try snapshot.ciphersMatchingBlindTokens(
                     scope: .domain,
-                    tokenHashes: domainTokens,
-                    scopeFilter: .active
+                    tokenHashes: domainTokens
                 )
-                let etldHits = try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                let etldHits = try snapshot.ciphersMatchingBlindTokens(
                     scope: .etldPlusOne,
-                    tokenHashes: etldTokens,
-                    scopeFilter: .active
+                    tokenHashes: etldTokens
                 )
-                let rpHits = rpTokens.isEmpty ? [] : try await database.ciphersMatchingBlindTokens(
-                    accountID: accountID,
+                let rpHits = rpTokens.isEmpty ? [] : try snapshot.ciphersMatchingBlindTokens(
                     scope: .rpID,
-                    tokenHashes: rpTokens,
-                    scopeFilter: .active
+                    tokenHashes: rpTokens
                 )
                 for row in domainHits + etldHits + rpHits where row.type == CipherType.login.rawValue {
                     if evaluatedRowIDs.insert(row.id).inserted {
@@ -524,9 +512,9 @@ extension VaultReader {
 
         // Scan remaining active login ciphers in bounded chunks so title/username searches
         // work across large vaults without exceeding extension memory bounds.
-        let allActiveRows: [CipherRow]
+        let allActiveRows: [AutoFillSnapshotCipher]
         do {
-            allActiveRows = try await database.ciphers(accountID: accountID, scope: .active)
+            allActiveRows = try snapshot.allActiveCiphers()
         } catch {
             throw Self.mapStorageError(error)
         }
@@ -807,7 +795,7 @@ extension VaultReader {
     /// descriptors) for a login cipher row. Strictly NEVER decrypts `password`, `totp`, `notes`,
     /// or FIDO2 `keyValue` private keys.
     func extractLoginDisplayMetadata(
-        row: CipherRow,
+        row: AutoFillSnapshotCipher,
         accountID: String
     ) async -> LoginDisplayMetadata? {
         guard row.type == CipherType.login.rawValue,
@@ -988,7 +976,7 @@ extension VaultReader {
 
     private func appendSearchCandidates(
         from metadata: LoginDisplayMetadata,
-        row: CipherRow,
+        row: AutoFillSnapshotCipher,
         accountID: String,
         recentRanks: [String: Int],
         isExactMatch: Bool,
@@ -1114,19 +1102,17 @@ extension VaultReader {
     func loadActiveLoginDetail(
         cipherID: String,
         accountID: String
-    ) async throws -> (CipherRow, PlaintextCipher) {
-        let resolvedID: String
-        let row: CipherRow?
+    ) async throws -> (AutoFillSnapshotCipher, PlaintextCipher) {
+        let snapshot = try requireSnapshot()
+        let resolvedID = snapshot.resolveCipherID(cipherID)
+        let row: AutoFillSnapshotCipher?
         do {
-            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
-            row = try await database.cipher(id: resolvedID, accountID: accountID)
+            row = try snapshot.cipher(id: resolvedID)
         } catch {
             throw Self.mapStorageError(error)
         }
 
         guard let row,
-              row.deletedDate == nil,
-              row.archivedDate == nil,
               row.type == CipherType.login.rawValue else {
             throw VaultReaderError.notFound
         }

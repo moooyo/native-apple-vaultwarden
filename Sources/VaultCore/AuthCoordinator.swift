@@ -671,6 +671,7 @@ extension VaultContainer {
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear()
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
+        await snapshotStore?.deleteSnapshot(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
@@ -835,6 +836,7 @@ extension VaultContainer {
 
         invalidateSummaryCache(accountID: accountRow.id)
         _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
+        await publishAutoFillSnapshotBestEffort(accountID: accountRow.id)
         if session.isActive {
             try? await publishAutoFillLeaseIfAvailable(
                 accountID: accountRow.id,

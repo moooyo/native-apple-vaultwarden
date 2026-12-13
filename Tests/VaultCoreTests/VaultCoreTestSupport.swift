@@ -1074,6 +1074,7 @@ struct VaultCoreTestHarness {
     let keyring: VaultKeyring
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
+    let snapshotStore: AutoFillSnapshotStore
     let eventInbox: AutoFillEventInbox
     let writeOnlyBox: AutoFillWriteOnlyBox
     let server: MockBitwardenServer
@@ -1115,6 +1116,8 @@ struct VaultCoreTestHarness {
             bootSessionID: { "test-boot-session-1" }
         )
 
+        let snapshotsDir = tempDir.appendingPathComponent("snapshots")
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
         let inboxDir = tempDir.appendingPathComponent("inbox")
         let writeOnlyBox = AutoFillWriteOnlyBox(keychain: keychainBridge)
         let eventInbox = AutoFillEventInbox(
@@ -1158,6 +1161,7 @@ struct VaultCoreTestHarness {
             keychain: keychainBridge,
             sessionTokenStore: sessionTokenStore,
             autoFillLease: lease,
+            snapshotStore: snapshotStore,
             eventInbox: eventInbox,
             writeOnlyBox: writeOnlyBox,
             configuration: config,
@@ -1172,6 +1176,7 @@ struct VaultCoreTestHarness {
         self.keyring = keyring
         self.keychain = keychainBridge
         self.autoFillLease = lease
+        self.snapshotStore = snapshotStore
         self.eventInbox = eventInbox
         self.writeOnlyBox = writeOnlyBox
         self.server = server

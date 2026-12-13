@@ -5,11 +5,11 @@ import VaultKeyring
 import VaultProtocol
 import VaultReader
 import VaultSecurityBridge
-import VaultStorage
 
-/// Composes the least-privilege, read-only AutoFill runtime inside the credential provider
-/// extension process. Opens SQLCipher strictly read-only, validates the lock-free Keychain
-/// lease, and never imports networking, sync, or the main app UI.
+/// Composes the least-privilege, zero-SQLCipher AutoFill runtime inside the credential provider
+/// extension process. Reads immutable `.ovsnap` paged binary snapshots encrypted under a
+/// `UserKey`-derived key, appends write-back events into `AutoFillEventInbox`, validates the
+/// lock-free Keychain lease, and never imports SQLCipher, VaultStorage, networking, or sync.
 actor AutoFillExtensionEnvironment {
     private var reader: VaultReader?
     private var inFlightUnlock: Task<VaultReader, Error>?
@@ -54,28 +54,15 @@ actor AutoFillExtensionEnvironment {
         if let reader { return reader }
 
         let groupURL = try sharedGroupURL()
-        let accessGroup = OpenVaultConstants.keychainAccessGroup
-        let service = OpenVaultConstants.keychainService
         let keychain = sharedKeychain()
-        let dbKeyProvider = DatabaseKeyProvider(
-            storage: .shared(accessGroup: accessGroup, service: service)
-        )
-        var passphrase: Data
-        do {
-            passphrase = try await dbKeyProvider.loadExisting()
-        } catch {
-            throw VaultReaderError.storageError("Vault database key unavailable.")
-        }
-        defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        let databaseURL = groupURL.appendingPathComponent("openvault.sqlite", isDirectory: false)
+        let snapshotsDir = groupURL.appendingPathComponent("snapshots", isDirectory: true)
         let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let lease = LockFreeAutoFillLease(keychain: keychain)
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
         let inbox = AutoFillEventInbox(directoryURL: inboxDir, keychain: keychain)
 
-        let created = try VaultReader(
-            databaseURL: databaseURL,
-            passphrase: passphrase,
+        let created = VaultReader(
+            snapshotStore: snapshotStore,
             keychain: keychain,
             lease: lease,
             eventInbox: inbox

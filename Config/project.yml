@@ -41,7 +41,6 @@ targetTemplates:
     dependencies:
       - {package: OpenVault, product: VaultReader}
       - {package: OpenVault, product: VaultSecurityBridge}
-      - {package: OpenVault, product: VaultStorage}
       - {package: OpenVault, product: VaultKeyring}
       - {package: OpenVault, product: VaultFido2}
       - {package: OpenVault, product: VaultGenerators}
@@ -88,13 +87,6 @@ targets:
     templates: [AutoFillExtensionBase]
     platform: macOS
     deploymentTarget: "26.0"
-    dependencies:
-      - framework: SQLCipher.framework
-        implicit: true
-        link: false
-        embed: true
-        codeSign: true
-        removeHeaders: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).autofill

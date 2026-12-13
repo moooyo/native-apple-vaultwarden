@@ -146,6 +146,36 @@ extension VaultDatabase {
         }
     }
 
+    /// Returns all blind-index entries for active ciphers belonging to `accountID`
+    /// so Core can compile an immutable AutoFill snapshot in a single read pass.
+    public func allActiveBlindIndexes(
+        accountID: String
+    ) throws -> [(cipherID: String, scope: BlindIndexScope, tokenHash: Data)] {
+        let sql = """
+        SELECT b.cipher_id, b.scope, b.token_hash
+        FROM cipher_blind_index AS b
+        INNER JOIN cipher AS c
+            ON c.account_id = b.account_id AND c.id = b.cipher_id
+        WHERE b.account_id = ?1
+          AND c.deleted_date IS NULL
+          AND c.archived_date IS NULL;
+        """
+        let stmt = try prepare(sql)
+        try stmt.bind(accountID, at: 1)
+        var results: [(cipherID: String, scope: BlindIndexScope, tokenHash: Data)] = []
+        while try stmt.step() == .row {
+            guard let cipherID = stmt.text(at: 0),
+                  let rawScope = stmt.text(at: 1),
+                  let scope = BlindIndexScope(rawValue: rawScope),
+                  let tokenHash = stmt.data(at: 2),
+                  tokenHash.count == 16 else {
+                continue
+            }
+            results.append((cipherID: cipherID, scope: scope, tokenHash: tokenHash))
+        }
+        return results
+    }
+
     private func deduplicatedTokens(_ tokens: [Data]) -> [Data] {
         var seen = Set<Data>()
         var result: [Data] = []

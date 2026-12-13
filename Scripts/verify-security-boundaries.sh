@@ -146,6 +146,30 @@ else:
     if "biometric_envelope" in v1_body:
         fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not define biometric_envelope")
 
+# 7b. Zero-SQLCipher AutoFill invariant: VaultReader and AutoFill targets must never link VaultStorage or SQLCipher.
+package_swift = (repo / "Package.swift").read_text(encoding="utf-8")
+vr_match = re.search(r'\.target\(\s*name:\s*"VaultReader".*?\n        \),', package_swift, re.S)
+if not vr_match:
+    fail("Package.swift: unable to locate VaultReader target")
+else:
+    vr_block = vr_match.group(0)
+    for forbidden in ("VaultStorage", "SQLCipher"):
+        if forbidden in vr_block:
+            fail(f"Package.swift: VaultReader must not depend on '{forbidden}'")
+
+af_match = re.search(r"  AutoFillExtensionBase:\n(.*?)(?=\ntargets:|\n  [A-Za-z0-9_-]+:|\Z)", project_spec, re.S)
+if not af_match:
+    fail("Config/project.yml: unable to locate AutoFillExtensionBase template")
+else:
+    af_block = af_match.group(1)
+    for forbidden in ("VaultStorage", "SQLCipher"):
+        if forbidden in af_block:
+            fail(f"Config/project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
+
+mac_af_match = re.search(r"  OpenVaultAutoFill-macOS:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
+if mac_af_match and "SQLCipher" in mac_af_match.group(1):
+    fail("Config/project.yml: OpenVaultAutoFill-macOS must not embed SQLCipher.framework")
+
 # 8. Optional live signed `.app` bundle entitlement verification.
 if app_bundle is not None:
     if not app_bundle.exists():
@@ -188,9 +212,12 @@ if app_bundle is not None:
                 af_start = af_xml.find(b"<?xml")
                 if af_start >= 0:
                     af_ent = plistlib.loads(af_xml[af_start:])
-                    for key in ("com.apple.security.network.client", "com.apple.security.network.server"):
-                        if key in af_ent:
-                            fail(f"{autofill_bundle}: live signed AutoFill extension carries forbidden entitlement '{key}'")
+                for key in ("com.apple.security.network.client", "com.apple.security.network.server"):
+                    if key in af_ent:
+                        fail(f"{autofill_bundle}: live signed AutoFill extension carries forbidden entitlement '{key}'")
+            embedded_sqlcipher = autofill_bundle / "Contents/Frameworks/SQLCipher.framework"
+            if embedded_sqlcipher.exists():
+                fail(f"{autofill_bundle}: AutoFill extension must not embed SQLCipher.framework")
 
 if failures:
     print("Security boundary verification FAILED:", file=sys.stderr)

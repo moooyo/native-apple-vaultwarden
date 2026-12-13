@@ -327,11 +327,13 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
 /// and coordinates clean teardown on `shutdownForLock`.
 actor CoreServiceCompositionRoot {
     private struct ProfileDependencies: Sendable {
-        let dataDirectory: URL
+        let privateDataDirectory: URL
+        let sharedGroupDirectory: URL
         let keychain: KeychainBridge
         let privateKeychain: KeychainBridge
         let databaseKeyProvider: DatabaseKeyProvider
         let identityPublisher: any CredentialIdentityPublishing
+        let snapshotStore: AutoFillSnapshotStore
         let eventInbox: AutoFillEventInbox
         let sshAgentSocketPath: String
         let sshAgentCompatSocketPath: String?
@@ -488,7 +490,7 @@ actor CoreServiceCompositionRoot {
         clientRegistry: XPCClientRegistry
     ) async throws -> VaultContainer {
         let profile = try makeProfileDependencies(clientRegistry: clientRegistry)
-        let databaseURL = profile.dataDirectory.appendingPathComponent(
+        let databaseURL = profile.privateDataDirectory.appendingPathComponent(
             "openvault.sqlite",
             isDirectory: false
         )
@@ -534,6 +536,7 @@ actor CoreServiceCompositionRoot {
             keychain: profile.keychain,
             sessionTokenStore: sessionTokenStore,
             autoFillLease: autoFillLease,
+            snapshotStore: profile.snapshotStore,
             eventInbox: profile.eventInbox,
             identityPublisher: profile.identityPublisher,
             sshApprovalPrompter: prompter,
@@ -556,6 +559,33 @@ actor CoreServiceCompositionRoot {
             )
         }
 
+        // Core-private SQLCipher database directory (never exposed in the shared App Group).
+        let appSupportURL: URL
+        do {
+            appSupportURL = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+        } catch {
+            throw VaultCoreError.storage(
+                "Core private Application Support directory unavailable: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+        let privateDataDirectory = appSupportURL.appendingPathComponent("OpenVaultCore", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: privateDataDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+            )
+        } catch {
+            throw VaultCoreError.storage(
+                "Unable to create Core private data directory: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+
         let accessGroup = OpenVaultConstants.keychainAccessGroup
         let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
         let service = OpenVaultConstants.keychainService
@@ -573,13 +603,13 @@ actor CoreServiceCompositionRoot {
                 service: service + ".core-session"
             )
         )
+        // SQLCipher master passphrase lives strictly in Core's private Keychain.
         let databaseKeyProvider = DatabaseKeyProvider(
-            storage: .shared(accessGroup: accessGroup, service: service)
+            storage: .shared(accessGroup: privateAccessGroup, service: service + ".core-db")
         )
-        let inboxDirectory = groupURL.appendingPathComponent(
-            "inbox",
-            isDirectory: true
-        )
+        let snapshotsDirectory = groupURL.appendingPathComponent("snapshots", isDirectory: true)
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+        let inboxDirectory = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let eventInbox = AutoFillEventInbox(
             directoryURL: inboxDirectory,
             keychain: keychain
@@ -593,11 +623,13 @@ actor CoreServiceCompositionRoot {
             : VaultContainerConfiguration.defaultSSHAgentSocketPath()
 
         return ProfileDependencies(
-            dataDirectory: groupURL,
+            privateDataDirectory: privateDataDirectory,
+            sharedGroupDirectory: groupURL,
             keychain: keychain,
             privateKeychain: privateKeychain,
             databaseKeyProvider: databaseKeyProvider,
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
+            snapshotStore: snapshotStore,
             eventInbox: eventInbox,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath

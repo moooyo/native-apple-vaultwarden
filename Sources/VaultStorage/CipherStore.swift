@@ -590,4 +590,24 @@ extension VaultDatabase {
         }
         throw VaultStorageError.stepFailed("Cipher ID alias chain exceeded maximum depth")
     }
+
+    /// Returns all `(localID -> serverID)` alias mappings for `accountID`.
+    public func allCipherIDAliases(accountID: String) throws -> [String: String] {
+        let stmt = try prepare("""
+        SELECT local_id, server_id
+        FROM entity_id_alias
+        WHERE account_id = ?1;
+        """)
+        try stmt.bind(accountID, at: 1)
+        var aliases: [String: String] = [:]
+        while try stmt.step() == .row {
+            if let localID = stmt.text(at: 0),
+               let serverID = stmt.text(at: 1),
+               !localID.isEmpty,
+               !serverID.isEmpty {
+                aliases[localID] = serverID
+            }
+        }
+        return aliases
+    }
 }

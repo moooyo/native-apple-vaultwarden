@@ -97,6 +97,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let keychain: KeychainBridge
     let sessionTokenStore: any SessionTokenStoring
     let autoFillLease: LockFreeAutoFillLease
+    let snapshotStore: AutoFillSnapshotStore?
     let eventInbox: AutoFillEventInbox?
     let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
@@ -158,6 +159,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         keychain: KeychainBridge,
         sessionTokenStore: (any SessionTokenStoring)? = nil,
         autoFillLease: LockFreeAutoFillLease? = nil,
+        snapshotStore: AutoFillSnapshotStore? = nil,
         eventInbox: AutoFillEventInbox? = nil,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
@@ -174,6 +176,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.keychain = keychain
         self.sessionTokenStore = sessionTokenStore ?? KeychainSessionTokenStore(keychain: keychain)
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
+        self.snapshotStore = snapshotStore
         self.eventInbox = eventInbox
         self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
         self.conditionalTicketStore = conditionalTicketStore

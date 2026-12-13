@@ -499,12 +499,9 @@ final class IOSCompositionRoot {
 
     private func performBootstrap() async {
         do {
-            let dataDirectory = try Self.resolveDataDirectory()
-            let dbURL = dataDirectory.appendingPathComponent(Self.databaseFileName, isDirectory: false)
-            let handoffDirectory = dataDirectory.appendingPathComponent(
-                Self.passkeyHandoffDirectoryName,
-                isDirectory: true
-            )
+            let privateDataDirectory = try Self.resolvePrivateDatabaseDirectory()
+            let sharedGroupDirectory = try Self.resolveSharedGroupDirectory()
+            let dbURL = privateDataDirectory.appendingPathComponent(Self.databaseFileName, isDirectory: false)
 
             let accessGroup = OpenVaultConstants.keychainAccessGroup
             let privateAccessGroup = OpenVaultConstants.privateKeychainAccessGroup
@@ -524,8 +521,9 @@ final class IOSCompositionRoot {
                 )
             )
             let sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
+            // SQLCipher master passphrase lives strictly in the host app's private Keychain.
             let keyProvider = DatabaseKeyProvider(
-                storage: .shared(accessGroup: accessGroup, service: service)
+                storage: .shared(accessGroup: privateAccessGroup, service: service + ".app-db")
             )
 
             var passphrase = try await keyProvider.loadOrCreate(for: dbURL)
@@ -539,7 +537,9 @@ final class IOSCompositionRoot {
 
             let keyring = VaultKeyring()
             let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
-            let inboxDirectory = dataDirectory.appendingPathComponent("inbox", isDirectory: true)
+            let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
+            let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+            let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
             let eventInbox = AutoFillEventInbox(
                 directoryURL: inboxDirectory,
                 keychain: keychain
@@ -560,6 +560,7 @@ final class IOSCompositionRoot {
                 keychain: keychain,
                 sessionTokenStore: sessionTokenStore,
                 autoFillLease: autoFillLease,
+                snapshotStore: snapshotStore,
                 eventInbox: eventInbox,
                 identityPublisher: identityPublisher,
                 configuration: configuration
@@ -648,14 +649,7 @@ final class IOSCompositionRoot {
         }
     }
 
-    private static func resolveDataDirectory() throws -> URL {
-        if let groupURL = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
-        ) {
-            return groupURL
-        }
-
-        // Fallback to Application Support for unsigned simulator runs without App Group provisioning.
+    private static func resolvePrivateDatabaseDirectory() throws -> URL {
         let appSupportURL = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -672,6 +666,15 @@ final class IOSCompositionRoot {
             ]
         )
         return directory
+    }
+
+    private static func resolveSharedGroupDirectory() throws -> URL {
+        if let groupURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
+        ) {
+            return groupURL
+        }
+        return try resolvePrivateDatabaseDirectory()
     }
 
     private static func persistentDeviceMetadata() -> DeviceMetadata {

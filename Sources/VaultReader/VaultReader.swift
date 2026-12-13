@@ -5,71 +5,49 @@ import VaultGenerators
 import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
-import VaultStorage
 
-/// Least-privilege, read-only AutoFill facade designed for the strict iOS/macOS
+/// Least-privilege, zero-SQLCipher AutoFill facade designed for the strict iOS/macOS
 /// AutoFill credential provider extension memory budget (<120 MB).
 ///
 /// Architectural guarantees:
-/// - Opens and queries `VaultDatabase` strictly read-only (never takes SQLite write locks).
+/// - Reads strictly immutable, AES-256-GCM paged `.ovsnap` snapshots (`O_RDONLY | O_NOFOLLOW`)
+///   encrypted under a `UserKey`-derived HKDF subkey — zero SQLCipher, zero POSIX locks,
+///   zero WAL/SHM, and zero shared database passphrase.
 /// - Validates `LockFreeAutoFillLease` on unlock (before and after biometrics) and before every
 ///   credential operation without any background timer or App Group `flock`.
-/// - Performs O(1) blind-indexed discovery across arbitrarily large vaults (zero 200-item cap).
+/// - Performs O(log N) zero-allocation binary search over sorted blind indexes across
+///   arbitrarily large vaults (zero 200-item cap) and decrypts only touched 64 KiB pages.
 /// - Decrypts only display metadata during listing and search; passwords, TOTP seeds, and FIDO2
 ///   private keys are decrypted strictly just-in-time for a single chosen credential.
-/// - Merges un-drained `PasskeyRegistrationHandoff` entries into discovery, search, direct
-///   assertion, and complete `excludeCredentials` checks.
+/// - Merges un-drained `AutoFillEventInbox` entries into discovery, search, direct assertion,
+///   monotonic `signCount`, password saves, and complete `excludeCredentials` checks.
 public actor VaultReader {
     static let searchBatchSize = 200
     static let maximumSearchLimit = 500
     static let recentLookupLimit = 100
 
-    let database: VaultDatabase
+    let snapshotStore: AutoFillSnapshotStore
     let keyring: VaultKeyring
     private let keychain: KeychainBridge
     let lease: LockFreeAutoFillLease
     let eventInbox: AutoFillEventInbox
 
     private var unlockedLease: AutoFillLeaseRecord?
+    private var activeSnapshot: AutoFillSnapshotReader?
 
-    /// Creates a `VaultReader` over an existing (ideally `.readOnly`) `VaultDatabase`.
+    /// Creates a `VaultReader` backed by an immutable `.ovsnap` `AutoFillSnapshotStore`.
     public init(
-        database: VaultDatabase,
+        snapshotStore: AutoFillSnapshotStore,
         keyring: VaultKeyring = VaultKeyring(),
         keychain: KeychainBridge,
         lease: LockFreeAutoFillLease,
         eventInbox: AutoFillEventInbox
     ) {
-        self.database = database
+        self.snapshotStore = snapshotStore
         self.keyring = keyring
         self.keychain = keychain
         self.lease = lease
         self.eventInbox = eventInbox
-    }
-
-    /// Opens the SQLCipher database at `databaseURL` strictly in `.readOnly` mode and
-    /// initializes a `VaultReader` around it.
-    public init(
-        databaseURL: URL,
-        passphrase: Data,
-        keyring: VaultKeyring = VaultKeyring(),
-        keychain: KeychainBridge,
-        lease: LockFreeAutoFillLease,
-        eventInbox: AutoFillEventInbox
-    ) throws {
-        let db: VaultDatabase
-        do {
-            db = try VaultDatabase(databaseURL: databaseURL, passphrase: passphrase, mode: .readOnly)
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-        self.init(
-            database: db,
-            keyring: keyring,
-            keychain: keychain,
-            lease: lease,
-            eventInbox: eventInbox
-        )
     }
 
     /// Account identifier of the currently unlocked session, if any.
@@ -80,7 +58,7 @@ public actor VaultReader {
     /// Returns `true` when an account session is unlocked in both `VaultReader` and `VaultKeyring`.
     public var isUnlocked: Bool {
         get async {
-            guard let activeLease = unlockedLease else { return false }
+            guard let activeLease = unlockedLease, activeSnapshot != nil else { return false }
             return await keyring.isUnlocked(accountID: activeLease.accountID)
         }
     }
@@ -89,10 +67,8 @@ public actor VaultReader {
 
     /// Validates the active cross-process AutoFill lease, unwraps the account's `UserKey` via
     /// biometrics, re-validates the lease to close cross-process account-switch/lock races,
-    /// unlocks `VaultKeyring`, and installs any enabled organization keys from the read-only DB.
-    ///
-    /// - Parameter reason: Localized biometric prompt reason shown to the user.
-    /// - Returns: The unlocked account identifier.
+    /// unlocks `VaultKeyring`, opens the immutable `.ovsnap` snapshot using the `UserKey`-derived
+    /// snapshot key, and installs any enabled organization keys from snapshot metadata.
     @discardableResult
     public func unlockWithBiometrics(reason: String) async throws -> String {
         let initialLease = try await validateLeaseOrFail(expectedAccountID: nil, expectedSessionID: nil)
@@ -117,15 +93,8 @@ public actor VaultReader {
             expectedSessionID: initialLease.sessionID
         )
 
-        let accountRow: AccountRow?
-        let organizationRows: [OrganizationRow]
-        do {
-            accountRow = try await database.account(id: confirmedLease.accountID)
-            organizationRows = try await database.organizations(accountID: confirmedLease.accountID)
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-
+        activeSnapshot?.close()
+        activeSnapshot = nil
         await keyring.lockAll()
         unlockedLease = nil
 
@@ -138,18 +107,36 @@ public actor VaultReader {
             throw VaultReaderError.invalidCredentialMaterial
         }
 
+        let snapshot: AutoFillSnapshotReader
+        do {
+            let snapshotKey = try await keyring.deriveAutoFillSnapshotKey(
+                accountID: confirmedLease.accountID
+            )
+            defer { snapshotKey.erase() }
+            snapshot = try await snapshotStore.openSnapshot(
+                accountID: confirmedLease.accountID,
+                snapshotKey: snapshotKey
+            )
+        } catch {
+            await keyring.lockAll()
+            throw Self.mapStorageError(error)
+        }
+
         await installOrganizationKeysBestEffort(
             accountID: confirmedLease.accountID,
-            accountRow: accountRow,
-            organizationRows: organizationRows
+            metadata: snapshot.metadata
         )
 
+        activeSnapshot = snapshot
         unlockedLease = confirmedLease
         return confirmedLease.accountID
     }
 
-    /// Immediately wipes all in-memory key material in `VaultKeyring` and clears active session state.
+    /// Immediately closes the snapshot file descriptor, erases cached pages & all in-memory
+    /// key material in `VaultKeyring`, and clears active session state.
     public func lock() async {
+        activeSnapshot?.close()
+        activeSnapshot = nil
         unlockedLease = nil
         await keyring.lockAll()
     }
@@ -179,11 +166,11 @@ public actor VaultReader {
     }
 
     func requireActiveSession() async throws -> AutoFillLeaseRecord {
-        guard let activeLease = unlockedLease else {
+        guard let activeLease = unlockedLease, activeSnapshot != nil else {
             throw VaultReaderError.locked
         }
         guard await keyring.isUnlocked(accountID: activeLease.accountID) else {
-            unlockedLease = nil
+            await lock()
             throw VaultReaderError.locked
         }
         return try await validateLeaseOrFail(
@@ -192,17 +179,23 @@ public actor VaultReader {
         )
     }
 
+    func requireSnapshot() throws -> AutoFillSnapshotReader {
+        guard let activeSnapshot else {
+            throw VaultReaderError.locked
+        }
+        return activeSnapshot
+    }
+
     private func installOrganizationKeysBestEffort(
         accountID: String,
-        accountRow: AccountRow?,
-        organizationRows: [OrganizationRow]
+        metadata: AutoFillSnapshotMetadata
     ) async {
-        let protectedPrivateKey: EncString? = accountRow?.encPrivateKey.flatMap {
+        let protectedPrivateKey: EncString? = metadata.encPrivateKey.flatMap {
             try? EncString(parsing: $0)
         }
         var protectedOrgKeys: [String: EncString] = [:]
-        for org in organizationRows where org.enabled {
-            if let rawKey = org.encOrgKey, let enc = try? EncString(parsing: rawKey) {
+        for org in metadata.organizations {
+            if let enc = try? EncString(parsing: org.encOrgKey) {
                 protectedOrgKeys[org.id] = enc
             }
         }
@@ -219,8 +212,6 @@ public actor VaultReader {
                 replaceExisting: true
             )
         } catch {
-            // Fall back to installing private key first and then each organization key individually
-            // so a single malformed organization key never blocks valid organizations.
             if let protectedPrivateKey {
                 try? await keyring.installOrganizationKeys(
                     accountID: accountID,

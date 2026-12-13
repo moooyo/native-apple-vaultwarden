@@ -115,7 +115,7 @@ let package = Package(
             dependencies: ["VaultSecurityBridge", "VaultCrypto", "VaultProtocol", "VaultKeyring"]
         ),
 
-        // AutoFill extension least-privilege read facade (strictly <120 MB link graph).
+        // AutoFill extension least-privilege read facade (zero SQLCipher / VaultStorage).
         .target(
             name: "VaultReader",
             dependencies: [
@@ -124,7 +124,6 @@ let package = Package(
                 "VaultFido2",
                 "VaultGenerators",
                 "VaultKeyring",
-                "VaultStorage",
                 "VaultSecurityBridge",
             ]
         ),
@@ -137,7 +136,6 @@ let package = Package(
                 "VaultFido2",
                 "VaultGenerators",
                 "VaultKeyring",
-                "VaultStorage",
                 "VaultSecurityBridge",
             ]
         ),

@@ -690,6 +690,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
+        await publishAutoFillSnapshotBestEffort(accountID: accountID)
     }
 
     // MARK: - Internal Helpers
@@ -927,9 +928,72 @@ extension VaultContainer {
                 changedCipherIDs: changedCipherIDs
             )
         }
+        await publishAutoFillSnapshotBestEffort(accountID: accountID)
         if sshAgentEnabled {
             await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
         }
         emit(.vaultChanged(accountID: accountID))
+    }
+
+    /// Compiles and atomically publishes an immutable `.ovsnap` AutoFill snapshot from the
+    /// private SQLCipher database whenever `accountID` is unlocked and `snapshotStore` is configured.
+    func publishAutoFillSnapshotBestEffort(accountID: String) async {
+        guard let snapshotStore,
+              await keyring.isUnlocked(accountID: accountID) else {
+            return
+        }
+        guard let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
+            return
+        }
+        defer { snapshotKey.erase() }
+
+        guard let accountRow = try? await database.account(id: accountID),
+              let orgRows = try? await database.organizations(accountID: accountID),
+              let activeRows = try? await database.ciphers(accountID: accountID, scope: .active),
+              let blindRows = try? await database.allActiveBlindIndexes(accountID: accountID) else {
+            return
+        }
+
+        let recentIDs = (try? await database.recentItemIDs(accountID: accountID, limit: 100)) ?? []
+        let aliases = (try? await database.allCipherIDAliases(accountID: accountID)) ?? [:]
+
+        let orgs = orgRows.compactMap { row -> AutoFillSnapshotOrganization? in
+            guard row.enabled, let encKey = row.encOrgKey, !encKey.isEmpty else { return nil }
+            return AutoFillSnapshotOrganization(id: row.id, encOrgKey: encKey)
+        }
+
+        let snapshotCiphers: [AutoFillSnapshotCipher] = activeRows.compactMap { row in
+            guard row.type != CipherType.sshKey.rawValue else { return nil }
+            return AutoFillSnapshotCipher(
+                id: row.id,
+                accountID: row.accountID,
+                type: row.type,
+                organizationID: row.organizationID,
+                reprompt: row.reprompt,
+                edit: row.edit,
+                viewPassword: row.viewPassword,
+                revisionDate: row.revisionDate,
+                encName: row.encName,
+                encNotes: row.encNotes,
+                encBlob: row.encBlob,
+                encCipherKey: row.encCipherKey
+            )
+        }
+
+        let snapshotBlinds = blindRows.map {
+            AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
+        }
+
+        let input = AutoFillSnapshotBuildInput(
+            accountID: accountID,
+            encPrivateKey: accountRow.encPrivateKey,
+            organizations: orgs,
+            recentCipherIDs: recentIDs,
+            idAliases: aliases,
+            ciphers: snapshotCiphers,
+            blindEntries: snapshotBlinds,
+            publishedAt: now()
+        )
+        _ = try? await snapshotStore.publish(input, snapshotKey: snapshotKey)
     }
 }

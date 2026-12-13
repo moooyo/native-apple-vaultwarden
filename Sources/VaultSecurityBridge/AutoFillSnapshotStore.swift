@@ -1,0 +1,1255 @@
+import CryptoKit
+import Darwin
+import Foundation
+import os
+import VaultCrypto
+import VaultKeyring
+import VaultProtocol
+
+// MARK: - Snapshot Domain Models (Zero SQLCipher / Zero VaultStorage)
+
+/// Enabled organization key record embedded in an immutable AutoFill snapshot.
+public struct AutoFillSnapshotOrganization: Codable, Sendable, Equatable {
+    public let id: String
+    public let encOrgKey: String
+
+    public init(id: String, encOrgKey: String) {
+        self.id = id
+        self.encOrgKey = encOrgKey
+    }
+}
+
+/// Minimal active cipher ciphertext record stored inside 64 KiB `.ovsnap` data pages.
+/// Strictly excludes trashed items, archived items, SSH keys, folders, attachments, and sends.
+public struct AutoFillSnapshotCipher: Codable, Sendable, Equatable {
+    public let id: String
+    public let accountID: String
+    public let type: Int
+    public let organizationID: String?
+    public let reprompt: Int
+    public let edit: Bool
+    public let viewPassword: Bool
+    public let revisionDate: String
+    public let encName: String?
+    public let encNotes: String?
+    public let encBlob: String?
+    public let encCipherKey: String?
+
+    public init(
+        id: String,
+        accountID: String,
+        type: Int,
+        organizationID: String? = nil,
+        reprompt: Int = 0,
+        edit: Bool = true,
+        viewPassword: Bool = true,
+        revisionDate: String,
+        encName: String? = nil,
+        encNotes: String? = nil,
+        encBlob: String? = nil,
+        encCipherKey: String? = nil
+    ) {
+        self.id = id
+        self.accountID = accountID
+        self.type = type
+        self.organizationID = organizationID
+        self.reprompt = reprompt
+        self.edit = edit
+        self.viewPassword = viewPassword
+        self.revisionDate = revisionDate
+        self.encName = encName
+        self.encNotes = encNotes
+        self.encBlob = encBlob
+        self.encCipherKey = encCipherKey
+    }
+}
+
+/// Blind-index token entry associated with an active cipher in an AutoFill snapshot.
+public struct AutoFillSnapshotBlindEntry: Sendable, Equatable, Hashable {
+    public let cipherID: String
+    public let scope: BlindIndexScope
+    public let tokenHash: Data
+
+    public init(cipherID: String, scope: BlindIndexScope, tokenHash: Data) {
+        self.cipherID = cipherID
+        self.scope = scope
+        self.tokenHash = tokenHash
+    }
+}
+
+/// Complete input assembled by the host Core process to atomically build and publish
+/// an immutable `.ovsnap` file for one account.
+public struct AutoFillSnapshotBuildInput: Sendable {
+    public let accountID: String
+    public let encPrivateKey: String?
+    public let organizations: [AutoFillSnapshotOrganization]
+    public let recentCipherIDs: [String]
+    public let idAliases: [String: String]
+    public let ciphers: [AutoFillSnapshotCipher]
+    public let blindEntries: [AutoFillSnapshotBlindEntry]
+    public let publishedAt: Date
+
+    public init(
+        accountID: String,
+        encPrivateKey: String? = nil,
+        organizations: [AutoFillSnapshotOrganization] = [],
+        recentCipherIDs: [String] = [],
+        idAliases: [String: String] = [:],
+        ciphers: [AutoFillSnapshotCipher] = [],
+        blindEntries: [AutoFillSnapshotBlindEntry] = [],
+        publishedAt: Date = Date()
+    ) {
+        self.accountID = accountID
+        self.encPrivateKey = encPrivateKey
+        self.organizations = organizations
+        self.recentCipherIDs = recentCipherIDs
+        self.idAliases = idAliases
+        self.ciphers = ciphers
+        self.blindEntries = blindEntries
+        self.publishedAt = publishedAt
+    }
+}
+
+/// Decrypted snapshot metadata section (`sectionID = 1`).
+public struct AutoFillSnapshotMetadata: Codable, Sendable, Equatable {
+    public let accountID: String
+    public let generation: UInt64
+    public let encPrivateKey: String?
+    public let organizations: [AutoFillSnapshotOrganization]
+    public let recentCipherIDs: [String]
+    public let idAliases: [String: String]
+    public let publishedAtEpochSeconds: Int64
+}
+
+// MARK: - `.ovsnap` Binary Format Constants & Helpers
+
+private enum OVSnapFormat {
+    static let magic: UInt32 = 0x4E53_564F // "OVSN" little-endian
+    static let magicBytes: [UInt8] = [0x4F, 0x56, 0x53, 0x4E]
+    static let version: UInt16 = 1
+    static let headerBytes = 64
+    static let blindEntryBytes = 21 // 1B scope + 16B tokenHash + 4B slot
+    static let slotDescriptorBytes = 16 // 4B pageIndex + 4B offset + 4B len + 1B type + 1B flags + 2B reserved
+    static let idHashEntryBytes = 20 // 16B sha256Prefix + 4B slot
+    static let pageTableEntryBytes = 16 // 8B fileOffset + 4B byteLength + 4B reserved
+    static let targetPageBytes = 64 * 1_024
+    static let maxHeaderSectionBytes = 32 * 1_024 * 1_024
+    static let maxPageBytes = 4 * 1_024 * 1_024
+
+    static let sectionMetadata: UInt8 = 1
+    static let sectionBlindIndex: UInt8 = 2
+    static let sectionDirectory: UInt8 = 3
+    static let sectionPageTable: UInt8 = 4
+    static let sectionDataPage: UInt8 = 5
+
+    static func accountTagBytes(for accountID: String) -> Data {
+        let digest = SHA256.hash(data: Data("OpenVault.AutoFillSnapshot.AccountTag.v1:\(accountID)".utf8))
+        return Data(digest.prefix(16))
+    }
+
+    static func accountTagHex(for accountID: String) -> String {
+        accountTagBytes(for: accountID).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func cipherIDHash16(_ cipherID: String) -> Data {
+        let digest = SHA256.hash(data: Data(cipherID.utf8))
+        return Data(digest.prefix(16))
+    }
+
+    static func scopeCode(_ scope: BlindIndexScope) -> UInt8 {
+        switch scope {
+        case .domain: 1
+        case .etldPlusOne: 2
+        case .rpID: 3
+        case .credentialID: 4
+        case .regexURI: 5
+        }
+    }
+
+    static func makeAAD(
+        accountTag: Data,
+        generation: UInt64,
+        sectionID: UInt8,
+        pageIndex: UInt32
+    ) -> Data {
+        var aad = Data()
+        aad.reserveCapacity(4 + 2 + 16 + 8 + 1 + 4)
+        aad.append(contentsOf: magicBytes)
+        appendLE(version, to: &aad)
+        aad.append(accountTag)
+        appendLE(generation, to: &aad)
+        aad.append(sectionID)
+        appendLE(pageIndex, to: &aad)
+        return aad
+    }
+
+    static func seal(
+        _ plaintext: Data,
+        key: ErasableBuffer,
+        aad: Data
+    ) throws -> Data {
+        try key.withLiveBytes { keyBytes in
+            guard keyBytes.count == 32 else { throw SecurityBridgeError.invalidUserKey }
+            let sealed = try AES.GCM.seal(
+                plaintext,
+                using: SymmetricKey(data: keyBytes),
+                authenticating: aad
+            )
+            guard let combined = sealed.combined else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            return combined
+        }
+    }
+
+    static func open(
+        _ combined: Data,
+        key: ErasableBuffer,
+        aad: Data
+    ) throws -> Data {
+        try key.withLiveBytes { keyBytes in
+            guard keyBytes.count == 32 else { throw SecurityBridgeError.invalidUserKey }
+            let box = try AES.GCM.SealedBox(combined: combined)
+            return try AES.GCM.open(
+                box,
+                using: SymmetricKey(data: keyBytes),
+                authenticating: aad
+            )
+        }
+    }
+
+    static func appendLE(_ v: UInt16, to data: inout Data) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    static func appendLE(_ v: UInt32, to data: inout Data) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    static func appendLE(_ v: UInt64, to data: inout Data) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    static func readUInt16(_ data: Data, at offset: Int) -> UInt16 {
+        data.withUnsafeBytes { raw in
+            let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+            return UInt16(p[0]) | (UInt16(p[1]) << 8)
+        }
+    }
+
+    static func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
+        data.withUnsafeBytes { raw in
+            let p = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+            return UInt32(p[0])
+                | (UInt32(p[1]) << 8)
+                | (UInt32(p[2]) << 16)
+                | (UInt32(p[3]) << 24)
+        }
+    }
+
+    static func readUInt64(_ data: Data, at offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32(data, at: offset))
+        let hi = UInt64(readUInt32(data, at: offset + 4))
+        return lo | (hi << 32)
+    }
+
+    static func isSymlink(_ url: URL) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+}
+
+// MARK: - Zero-Lock `.ovsnap` Reader
+
+/// Read-only, zero-lock paged reader for an immutable `.ovsnap` AutoFill snapshot.
+///
+/// Opens the file descriptor strictly `O_RDONLY | O_NOFOLLOW` (no POSIX locks, no WAL, no SHM),
+/// performs O(log N) zero-allocation binary search over the sorted blind-index array, and
+/// decrypts only the 64 KiB data page(s) touched by each query.
+public final class AutoFillSnapshotReader: @unchecked Sendable {
+    private struct SlotDescriptor {
+        let pageIndex: UInt32
+        let offsetInPage: UInt32
+        let byteLength: UInt32
+        let cipherType: UInt8
+        let flags: UInt8
+    }
+
+    private struct PageTableEntry {
+        let fileOffset: UInt64
+        let byteLength: UInt32
+    }
+
+    private struct MutableState {
+        var fd: Int32
+        var isClosed: Bool = false
+        var blindIndexBytes: Data
+        var idHashTableBytes: Data
+        var cachedPageOrder: [UInt32] = []
+        var cachedPages: [UInt32: Data] = [:]
+    }
+
+    public let metadata: AutoFillSnapshotMetadata
+    public let generation: UInt64
+    public let cipherCount: Int
+    public let pageCount: Int
+
+    private let accountTag: Data
+    private let snapshotKey: ErasableBuffer
+    private let slots: [SlotDescriptor]
+    private let pageTable: [PageTableEntry]
+    private let state: OSAllocatedUnfairLock<MutableState>
+
+    private static let maximumCachedPages = 2
+
+    public init(
+        fileURL: URL,
+        expectedAccountID: String,
+        snapshotKey: ErasableBuffer
+    ) throws {
+        guard !expectedAccountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        guard !OVSnapFormat.isSymlink(fileURL) else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw SecurityBridgeError.notFound
+        }
+
+        let keyCopy = snapshotKey.isolatedCopy()
+        do {
+            var st = stat()
+            guard Darwin.fstat(fd, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size >= Int64(OVSnapFormat.headerBytes) else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            let fileSize = UInt64(st.st_size)
+
+            let header = try Self.preadExact(fd: fd, offset: 0, length: OVSnapFormat.headerBytes)
+            guard OVSnapFormat.readUInt32(header, at: 0) == OVSnapFormat.magic,
+                  OVSnapFormat.readUInt16(header, at: 4) == OVSnapFormat.version else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            let generation = OVSnapFormat.readUInt64(header, at: 8)
+            let headerTag = header.subdata(in: 16..<32)
+            let expectedTag = OVSnapFormat.accountTagBytes(for: expectedAccountID)
+            guard headerTag == expectedTag else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            let metaOffset = UInt64(OVSnapFormat.readUInt32(header, at: 32))
+            let metaLen = Int(OVSnapFormat.readUInt32(header, at: 36))
+            let indexOffset = UInt64(OVSnapFormat.readUInt32(header, at: 40))
+            let indexLen = Int(OVSnapFormat.readUInt32(header, at: 44))
+            let dirOffset = UInt64(OVSnapFormat.readUInt32(header, at: 48))
+            let dirLen = Int(OVSnapFormat.readUInt32(header, at: 52))
+            let ptOffset = UInt64(OVSnapFormat.readUInt32(header, at: 56))
+            let ptLen = Int(OVSnapFormat.readUInt32(header, at: 60))
+
+            for (off, len) in [(metaOffset, metaLen), (indexOffset, indexLen), (dirOffset, dirLen), (ptOffset, ptLen)] {
+                guard len > 0,
+                      len <= OVSnapFormat.maxHeaderSectionBytes,
+                      off >= UInt64(OVSnapFormat.headerBytes),
+                      off + UInt64(len) <= fileSize else {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+            }
+
+            // Section 1: Metadata
+            let metaSealed = try Self.preadExact(fd: fd, offset: metaOffset, length: metaLen)
+            var metaPlain = try OVSnapFormat.open(
+                metaSealed,
+                key: keyCopy,
+                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionMetadata, pageIndex: 0)
+            )
+            defer { metaPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+            let decodedMeta = try JSONDecoder().decode(AutoFillSnapshotMetadata.self, from: metaPlain)
+            guard decodedMeta.accountID == expectedAccountID,
+                  decodedMeta.generation == generation else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            // Section 2: Sorted Blind-Index Array
+            let indexSealed = try Self.preadExact(fd: fd, offset: indexOffset, length: indexLen)
+            let indexPlain = try OVSnapFormat.open(
+                indexSealed,
+                key: keyCopy,
+                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionBlindIndex, pageIndex: 0)
+            )
+            guard indexPlain.count % OVSnapFormat.blindEntryBytes == 0 else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            // Section 3: Cipher Directory
+            let dirSealed = try Self.preadExact(fd: fd, offset: dirOffset, length: dirLen)
+            var dirPlain = try OVSnapFormat.open(
+                dirSealed,
+                key: keyCopy,
+                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionDirectory, pageIndex: 0)
+            )
+            defer { dirPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+            guard dirPlain.count >= 4 else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            let slotCount = Int(OVSnapFormat.readUInt32(dirPlain, at: 0))
+            let expectedDirLen = 4 + (slotCount * OVSnapFormat.slotDescriptorBytes) + (slotCount * OVSnapFormat.idHashEntryBytes)
+            guard dirPlain.count == expectedDirLen else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            var parsedSlots: [SlotDescriptor] = []
+            parsedSlots.reserveCapacity(slotCount)
+            var cursor = 4
+            for _ in 0..<slotCount {
+                let pageIndex = OVSnapFormat.readUInt32(dirPlain, at: cursor)
+                let offsetInPage = OVSnapFormat.readUInt32(dirPlain, at: cursor + 4)
+                let byteLength = OVSnapFormat.readUInt32(dirPlain, at: cursor + 8)
+                let cipherType = dirPlain[cursor + 12]
+                let flags = dirPlain[cursor + 13]
+                parsedSlots.append(SlotDescriptor(
+                    pageIndex: pageIndex,
+                    offsetInPage: offsetInPage,
+                    byteLength: byteLength,
+                    cipherType: cipherType,
+                    flags: flags
+                ))
+                cursor += OVSnapFormat.slotDescriptorBytes
+            }
+            let idHashTable = dirPlain.subdata(in: cursor..<dirPlain.count)
+
+            // Section 4: Page Table
+            let ptSealed = try Self.preadExact(fd: fd, offset: ptOffset, length: ptLen)
+            var ptPlain = try OVSnapFormat.open(
+                ptSealed,
+                key: keyCopy,
+                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionPageTable, pageIndex: 0)
+            )
+            defer { ptPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+            guard ptPlain.count >= 4 else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            let pageCount = Int(OVSnapFormat.readUInt32(ptPlain, at: 0))
+            guard ptPlain.count == 4 + (pageCount * OVSnapFormat.pageTableEntryBytes) else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
+            var parsedPages: [PageTableEntry] = []
+            parsedPages.reserveCapacity(pageCount)
+            var ptCursor = 4
+            for _ in 0..<pageCount {
+                let off = OVSnapFormat.readUInt64(ptPlain, at: ptCursor)
+                let len = OVSnapFormat.readUInt32(ptPlain, at: ptCursor + 8)
+                guard Int(len) > 0,
+                      Int(len) <= OVSnapFormat.maxPageBytes,
+                      off + UInt64(len) <= fileSize else {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+                parsedPages.append(PageTableEntry(fileOffset: off, byteLength: len))
+                ptCursor += OVSnapFormat.pageTableEntryBytes
+            }
+
+            self.metadata = decodedMeta
+            self.generation = generation
+            self.cipherCount = slotCount
+            self.pageCount = pageCount
+            self.accountTag = expectedTag
+            self.snapshotKey = keyCopy
+            self.slots = parsedSlots
+            self.pageTable = parsedPages
+            self.state = OSAllocatedUnfairLock(initialState: MutableState(
+                fd: fd,
+                blindIndexBytes: indexPlain,
+                idHashTableBytes: idHashTable
+            ))
+        } catch {
+            _ = Darwin.close(fd)
+            keyCopy.erase()
+            throw error
+        }
+    }
+
+    deinit {
+        close()
+    }
+
+    /// Closes the read-only file descriptor and erases all in-memory decrypted index/page buffers.
+    public func close() {
+        snapshotKey.erase()
+        state.withLock { s in
+            if !s.isClosed {
+                s.isClosed = true
+                if s.fd >= 0 {
+                    _ = Darwin.close(s.fd)
+                    s.fd = -1
+                }
+            }
+            s.blindIndexBytes.withUnsafeMutableBytes(SecureBytes.erase)
+            s.blindIndexBytes = Data()
+            s.idHashTableBytes.withUnsafeMutableBytes(SecureBytes.erase)
+            s.idHashTableBytes = Data()
+            for key in s.cachedPages.keys {
+                s.cachedPages[key]?.withUnsafeMutableBytes(SecureBytes.erase)
+            }
+            s.cachedPages.removeAll(keepingCapacity: false)
+            s.cachedPageOrder.removeAll(keepingCapacity: false)
+        }
+    }
+
+    // MARK: - Queries
+
+    /// Resolves an offline-created placeholder cipher ID through snapshot aliases (cycle-safe).
+    public func resolveCipherID(_ id: String) -> String {
+        var current = id
+        var visited = Set<String>()
+        for _ in 0..<8 {
+            guard visited.insert(current).inserted,
+                  let next = metadata.idAliases[current],
+                  !next.isEmpty else {
+                return current
+            }
+            current = next
+        }
+        return current
+    }
+
+    /// O(log N) direct lookup by `cipherID` (decrypts ONLY the single 64 KiB page containing the item).
+    public func cipher(id: String) throws -> AutoFillSnapshotCipher? {
+        let targetHash = OVSnapFormat.cipherIDHash16(id)
+        let candidateSlots = findSlots(forCipherIDHash16: targetHash)
+        for slotIndex in candidateSlots {
+            let cipher = try readCipher(atSlot: slotIndex)
+            if cipher.id == id {
+                return cipher
+            }
+        }
+        return nil
+    }
+
+    /// O(log N) blind-index lookup over the sorted 21-byte array, decrypting ONLY matched pages.
+    public func ciphersMatchingBlindTokens(
+        scope: BlindIndexScope,
+        tokenHashes: [Data]
+    ) throws -> [AutoFillSnapshotCipher] {
+        guard !tokenHashes.isEmpty, !slots.isEmpty else { return [] }
+        let code = OVSnapFormat.scopeCode(scope)
+        var matchedSlots = Set<UInt32>()
+
+        for token in tokenHashes where token.count == 16 {
+            let hits = findSlots(scopeCode: code, tokenHash: token)
+            matchedSlots.formUnion(hits)
+        }
+        guard !matchedSlots.isEmpty else { return [] }
+
+        // Group by pageIndex so each touched 64 KiB page is decrypted at most once.
+        let orderedSlots = matchedSlots.sorted { lhs, rhs in
+            let lSlot = slots[Int(lhs)]
+            let rSlot = slots[Int(rhs)]
+            if lSlot.pageIndex != rSlot.pageIndex {
+                return lSlot.pageIndex < rSlot.pageIndex
+            }
+            return lhs < rhs
+        }
+
+        var results: [AutoFillSnapshotCipher] = []
+        results.reserveCapacity(orderedSlots.count)
+        for slotIndex in orderedSlots {
+            results.append(try readCipher(atSlot: Int(slotIndex)))
+        }
+        results.sort { lhs, rhs in
+            if lhs.revisionDate != rhs.revisionDate {
+                return lhs.revisionDate > rhs.revisionDate
+            }
+            return lhs.id < rhs.id
+        }
+        return results
+    }
+
+    /// Returns active login ciphers ordered by `recentCipherIDs` first, then remaining active
+    /// logins sorted by `revisionDate DESC` up to `limit` (matching `VaultDatabase.recentLoginCiphers`).
+    public func recentLoginCiphers(limit: Int) throws -> [AutoFillSnapshotCipher] {
+        guard limit > 0 else { return [] }
+        var results: [AutoFillSnapshotCipher] = []
+        var seen = Set<String>()
+        results.reserveCapacity(min(limit, slots.count))
+
+        for rawID in metadata.recentCipherIDs {
+            if results.count >= limit { break }
+            let resolved = resolveCipherID(rawID)
+            if seen.insert(resolved).inserted,
+               let row = try cipher(id: resolved),
+               row.type == CipherType.login.rawValue {
+                results.append(row)
+            }
+        }
+
+        if results.count < limit {
+            var remaining: [AutoFillSnapshotCipher] = []
+            try forEachCipherPage { pageCiphers in
+                for row in pageCiphers where row.type == CipherType.login.rawValue && !seen.contains(row.id) {
+                    remaining.append(row)
+                }
+                return true
+            }
+            remaining.sort { lhs, rhs in
+                if lhs.revisionDate != rhs.revisionDate {
+                    return lhs.revisionDate > rhs.revisionDate
+                }
+                return lhs.id < rhs.id
+            }
+            for row in remaining {
+                if results.count >= limit { break }
+                results.append(row)
+            }
+        }
+        return results
+    }
+
+    /// Returns all active ciphers in the snapshot by streaming 64 KiB pages sequentially.
+    public func allActiveCiphers() throws -> [AutoFillSnapshotCipher] {
+        var all: [AutoFillSnapshotCipher] = []
+        all.reserveCapacity(slots.count)
+        try forEachCipherPage { pageCiphers in
+            all.append(contentsOf: pageCiphers)
+            return true
+        }
+        return all
+    }
+
+    /// Streams decoded 64 KiB pages sequentially without retaining earlier pages in memory.
+    /// Return `false` from `body` to stop early.
+    public func forEachCipherPage(
+        _ body: ([AutoFillSnapshotCipher]) throws -> Bool
+    ) throws {
+        guard !slots.isEmpty else { return }
+        let decoder = JSONDecoder()
+        for pageIndex in 0..<UInt32(pageCount) {
+            let pageBytes = try loadDecryptedPage(pageIndex: pageIndex)
+            var items: [AutoFillSnapshotCipher] = []
+            var offset = 0
+            while offset + 4 <= pageBytes.count {
+                let len = Int(OVSnapFormat.readUInt32(pageBytes, at: offset))
+                offset += 4
+                guard len > 0, offset + len <= pageBytes.count else {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+                let slice = pageBytes.subdata(in: offset..<(offset + len))
+                items.append(try decoder.decode(AutoFillSnapshotCipher.self, from: slice))
+                offset += len
+            }
+            let keepGoing = try body(items)
+            if !keepGoing {
+                break
+            }
+        }
+    }
+
+    // MARK: - Private Binary Search & Paged I/O
+
+    private func findSlots(scopeCode: UInt8, tokenHash: Data) -> [UInt32] {
+        state.withLock { s in
+            let data = s.blindIndexBytes
+            let count = data.count / OVSnapFormat.blindEntryBytes
+            guard count > 0 else { return [] }
+
+            return data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+                return tokenHash.withUnsafeBytes { tokRaw in
+                    guard let tokPtr = tokRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+
+                    func compareKey(at entryIndex: Int) -> Int {
+                        let entryPtr = base.advanced(by: entryIndex * OVSnapFormat.blindEntryBytes)
+                        let c = entryPtr[0]
+                        if c != scopeCode {
+                            return c < scopeCode ? -1 : 1
+                        }
+                        for i in 0..<16 {
+                            let a = entryPtr[1 + i]
+                            let b = tokPtr[i]
+                            if a != b {
+                                return a < b ? -1 : 1
+                            }
+                        }
+                        return 0
+                    }
+
+                    // Lower-bound binary search.
+                    var low = 0
+                    var high = count
+                    while low < high {
+                        let mid = low + ((high - low) >> 1)
+                        if compareKey(at: mid) < 0 {
+                            low = mid + 1
+                        } else {
+                            high = mid
+                        }
+                    }
+
+                    var matched: [UInt32] = []
+                    var idx = low
+                    while idx < count, compareKey(at: idx) == 0 {
+                        let entryPtr = base.advanced(by: idx * OVSnapFormat.blindEntryBytes)
+                        let slot = UInt32(entryPtr[17])
+                            | (UInt32(entryPtr[18]) << 8)
+                            | (UInt32(entryPtr[19]) << 16)
+                            | (UInt32(entryPtr[20]) << 24)
+                        if Int(slot) < slots.count {
+                            matched.append(slot)
+                        }
+                        idx += 1
+                    }
+                    return matched
+                }
+            }
+        }
+    }
+
+    private func findSlots(forCipherIDHash16 hash16: Data) -> [Int] {
+        state.withLock { s in
+            let data = s.idHashTableBytes
+            let count = data.count / OVSnapFormat.idHashEntryBytes
+            guard count > 0 else { return [] }
+
+            return data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+                return hash16.withUnsafeBytes { hRaw in
+                    guard let hPtr = hRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+
+                    func compareHash(at entryIndex: Int) -> Int {
+                        let ptr = base.advanced(by: entryIndex * OVSnapFormat.idHashEntryBytes)
+                        for i in 0..<16 {
+                            let a = ptr[i]
+                            let b = hPtr[i]
+                            if a != b {
+                                return a < b ? -1 : 1
+                            }
+                        }
+                        return 0
+                    }
+
+                    var low = 0
+                    var high = count
+                    while low < high {
+                        let mid = low + ((high - low) >> 1)
+                        if compareHash(at: mid) < 0 {
+                            low = mid + 1
+                        } else {
+                            high = mid
+                        }
+                    }
+
+                    var matched: [Int] = []
+                    var idx = low
+                    while idx < count, compareHash(at: idx) == 0 {
+                        let ptr = base.advanced(by: idx * OVSnapFormat.idHashEntryBytes)
+                        let slot = Int(
+                            UInt32(ptr[16])
+                                | (UInt32(ptr[17]) << 8)
+                                | (UInt32(ptr[18]) << 16)
+                                | (UInt32(ptr[19]) << 24)
+                        )
+                        if slot < slots.count {
+                            matched.append(slot)
+                        }
+                        idx += 1
+                    }
+                    return matched
+                }
+            }
+        }
+    }
+
+    private func readCipher(atSlot slotIndex: Int) throws -> AutoFillSnapshotCipher {
+        guard slotIndex >= 0, slotIndex < slots.count else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let slot = slots[slotIndex]
+        let pageBytes = try loadDecryptedPage(pageIndex: slot.pageIndex)
+        let start = Int(slot.offsetInPage)
+        let end = start + Int(slot.byteLength)
+        guard start >= 0, end <= pageBytes.count else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let slice = pageBytes.subdata(in: start..<end)
+        return try JSONDecoder().decode(AutoFillSnapshotCipher.self, from: slice)
+    }
+
+    private func loadDecryptedPage(pageIndex: UInt32) throws -> Data {
+        guard Int(pageIndex) < pageTable.count else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        let cachedOrFD: (cached: Data?, fd: Int32) = state.withLock { s in
+            if let hit = s.cachedPages[pageIndex] {
+                return (hit, -1)
+            }
+            return (nil, s.isClosed ? -1 : s.fd)
+        }
+        if let cached = cachedOrFD.cached {
+            return cached
+        }
+        guard cachedOrFD.fd >= 0 else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+
+        let entry = pageTable[Int(pageIndex)]
+        let sealed = try Self.preadExact(
+            fd: cachedOrFD.fd,
+            offset: entry.fileOffset,
+            length: Int(entry.byteLength)
+        )
+        let plain = try OVSnapFormat.open(
+            sealed,
+            key: snapshotKey,
+            aad: OVSnapFormat.makeAAD(
+                accountTag: accountTag,
+                generation: generation,
+                sectionID: OVSnapFormat.sectionDataPage,
+                pageIndex: pageIndex
+            )
+        )
+
+        state.withLock { s in
+            guard !s.isClosed else { return }
+            if s.cachedPages[pageIndex] == nil {
+                s.cachedPages[pageIndex] = plain
+                s.cachedPageOrder.append(pageIndex)
+                while s.cachedPageOrder.count > Self.maximumCachedPages {
+                    let evicted = s.cachedPageOrder.removeFirst()
+                    s.cachedPages[evicted]?.withUnsafeMutableBytes(SecureBytes.erase)
+                    s.cachedPages.removeValue(forKey: evicted)
+                }
+            }
+        }
+        return plain
+    }
+
+    private static func preadExact(fd: Int32, offset: UInt64, length: Int) throws -> Data {
+        guard length >= 0 else { throw SecurityBridgeError.invalidHandoffEnvelope }
+        if length == 0 { return Data() }
+        var buffer = Data(count: length)
+        try buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { throw SecurityBridgeError.storageUnavailable }
+            var totalRead = 0
+            while totalRead < length {
+                let n = Darwin.pread(
+                    fd,
+                    base.advanced(by: totalRead),
+                    length - totalRead,
+                    off_t(offset + UInt64(totalRead))
+                )
+                if n <= 0 {
+                    throw SecurityBridgeError.invalidHandoffEnvelope
+                }
+                totalRead += n
+            }
+        }
+        return buffer
+    }
+}
+
+// MARK: - Atomic Publisher & Store
+
+/// Manages atomic zero-lock publishing and reading of `.ovsnap` immutable AutoFill snapshots
+/// inside `<directoryURL>/<accountTag>/`.
+public actor AutoFillSnapshotStore {
+    private struct CurrentPointer: Codable, Sendable {
+        static let currentVersion = 1
+        let version: Int
+        let generation: UInt64
+        let filename: String
+    }
+
+    public static let fileExtension = "ovsnap"
+    private static let pointerFileName = "current"
+
+    public let directoryURL: URL
+
+    public init(directoryURL: URL) {
+        self.directoryURL = directoryURL
+    }
+
+    /// Atomically builds, encrypts, `fsync`s, and swaps the `current` pointer to a fresh
+    /// `.ovsnap` file for `input.accountID`, retaining the current + 1 previous generation
+    /// so in-flight readers complete cleanly with zero POSIX file locks.
+    @discardableResult
+    public func publish(
+        _ input: AutoFillSnapshotBuildInput,
+        snapshotKey: ErasableBuffer
+    ) throws -> UInt64 {
+        guard !input.accountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        let tagHex = OVSnapFormat.accountTagHex(for: input.accountID)
+        let tagBytes = OVSnapFormat.accountTagBytes(for: input.accountID)
+        let accountDir = try prepareAccountDirectory(accountTagHex: tagHex)
+
+        let existingPointer = readPointer(in: accountDir)
+        let nextGeneration = (existingPointer?.generation ?? 0) + 1
+
+        // Filter out SSH keys strictly (AutoFill never needs SSH private keys).
+        let eligibleCiphers = input.ciphers
+            .filter { $0.type != CipherType.sshKey.rawValue }
+            .sorted { $0.id < $1.id }
+
+        var slotByCipherID: [String: UInt32] = [:]
+        slotByCipherID.reserveCapacity(eligibleCiphers.count)
+        for (idx, cipher) in eligibleCiphers.enumerated() {
+            slotByCipherID[cipher.id] = UInt32(idx)
+        }
+
+        // Pack active ciphers into <= 64 KiB pages.
+        let encoder = JSONEncoder()
+        var pagesPlain: [Data] = []
+        var currentPage = Data()
+        currentPage.reserveCapacity(OVSnapFormat.targetPageBytes)
+        var slotDescriptors: [(pageIndex: UInt32, offset: UInt32, length: UInt32, type: UInt8, flags: UInt8)] = []
+        slotDescriptors.reserveCapacity(eligibleCiphers.count)
+
+        for cipher in eligibleCiphers {
+            let recordBytes = try encoder.encode(cipher)
+            let needed = 4 + recordBytes.count
+            if !currentPage.isEmpty && currentPage.count + needed > OVSnapFormat.targetPageBytes {
+                pagesPlain.append(currentPage)
+                currentPage = Data()
+                currentPage.reserveCapacity(OVSnapFormat.targetPageBytes)
+            }
+            let pageIndex = UInt32(pagesPlain.count)
+            OVSnapFormat.appendLE(UInt32(recordBytes.count), to: &currentPage)
+            let recordOffset = UInt32(currentPage.count)
+            currentPage.append(recordBytes)
+
+            var flags: UInt8 = 0
+            if cipher.reprompt != 0 { flags |= 0x01 }
+            if cipher.viewPassword { flags |= 0x02 }
+
+            slotDescriptors.append((
+                pageIndex: pageIndex,
+                offset: recordOffset,
+                length: UInt32(recordBytes.count),
+                type: UInt8(clamping: cipher.type),
+                flags: flags
+            ))
+        }
+        if !currentPage.isEmpty {
+            pagesPlain.append(currentPage)
+        }
+
+        // Section 1: Metadata
+        let meta = AutoFillSnapshotMetadata(
+            accountID: input.accountID,
+            generation: nextGeneration,
+            encPrivateKey: input.encPrivateKey,
+            organizations: input.organizations,
+            recentCipherIDs: Array(input.recentCipherIDs.prefix(100)),
+            idAliases: input.idAliases,
+            publishedAtEpochSeconds: Int64(input.publishedAt.timeIntervalSince1970)
+        )
+        var metaPlain = try encoder.encode(meta)
+        defer { metaPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+        let metaSealed = try OVSnapFormat.seal(
+            metaPlain,
+            key: snapshotKey,
+            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionMetadata, pageIndex: 0)
+        )
+
+        // Section 2: Sorted Blind-Index Array
+        var packedBlind: [(scopeCode: UInt8, tokenHash: Data, slot: UInt32)] = []
+        packedBlind.reserveCapacity(input.blindEntries.count)
+        var seenBlind = Set<AutoFillSnapshotBlindEntry>()
+        for entry in input.blindEntries where entry.tokenHash.count == 16 {
+            guard let slot = slotByCipherID[entry.cipherID],
+                  seenBlind.insert(entry).inserted else {
+                continue
+            }
+            packedBlind.append((OVSnapFormat.scopeCode(entry.scope), entry.tokenHash, slot))
+        }
+        packedBlind.sort { lhs, rhs in
+            if lhs.scopeCode != rhs.scopeCode { return lhs.scopeCode < rhs.scopeCode }
+            let cmp = lhs.tokenHash.lexicographicallyPrecedes(rhs.tokenHash)
+            if cmp { return true }
+            if rhs.tokenHash.lexicographicallyPrecedes(lhs.tokenHash) { return false }
+            return lhs.slot < rhs.slot
+        }
+        var indexPlain = Data()
+        indexPlain.reserveCapacity(packedBlind.count * OVSnapFormat.blindEntryBytes)
+        for item in packedBlind {
+            indexPlain.append(item.scopeCode)
+            indexPlain.append(item.tokenHash)
+            OVSnapFormat.appendLE(item.slot, to: &indexPlain)
+        }
+        defer { indexPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+        let indexSealed = try OVSnapFormat.seal(
+            indexPlain,
+            key: snapshotKey,
+            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionBlindIndex, pageIndex: 0)
+        )
+
+        // Section 3: Cipher Directory (slots + sorted cipherIDHash16 -> slot)
+        var dirPlain = Data()
+        dirPlain.reserveCapacity(
+            4 + (slotDescriptors.count * OVSnapFormat.slotDescriptorBytes)
+                + (eligibleCiphers.count * OVSnapFormat.idHashEntryBytes)
+        )
+        OVSnapFormat.appendLE(UInt32(slotDescriptors.count), to: &dirPlain)
+        for desc in slotDescriptors {
+            OVSnapFormat.appendLE(desc.pageIndex, to: &dirPlain)
+            OVSnapFormat.appendLE(desc.offset, to: &dirPlain)
+            OVSnapFormat.appendLE(desc.length, to: &dirPlain)
+            dirPlain.append(desc.type)
+            dirPlain.append(desc.flags)
+            OVSnapFormat.appendLE(UInt16(0), to: &dirPlain)
+        }
+        var idHashRows: [(hash16: Data, slot: UInt32)] = eligibleCiphers.enumerated().map { idx, c in
+            (OVSnapFormat.cipherIDHash16(c.id), UInt32(idx))
+        }
+        idHashRows.sort { lhs, rhs in
+            if lhs.hash16.lexicographicallyPrecedes(rhs.hash16) { return true }
+            if rhs.hash16.lexicographicallyPrecedes(lhs.hash16) { return false }
+            return lhs.slot < rhs.slot
+        }
+        for row in idHashRows {
+            dirPlain.append(row.hash16)
+            OVSnapFormat.appendLE(row.slot, to: &dirPlain)
+        }
+        defer { dirPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+        let dirSealed = try OVSnapFormat.seal(
+            dirPlain,
+            key: snapshotKey,
+            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionDirectory, pageIndex: 0)
+        )
+
+        // Encrypt Section 5 data pages first so we know exact page offsets & lengths.
+        var pagesSealed: [Data] = []
+        pagesSealed.reserveCapacity(pagesPlain.count)
+        for idx in pagesPlain.indices {
+            defer { pagesPlain[idx].withUnsafeMutableBytes(SecureBytes.erase) }
+            let sealed = try OVSnapFormat.seal(
+                pagesPlain[idx],
+                key: snapshotKey,
+                aad: OVSnapFormat.makeAAD(
+                    accountTag: tagBytes,
+                    generation: nextGeneration,
+                    sectionID: OVSnapFormat.sectionDataPage,
+                    pageIndex: UInt32(idx)
+                )
+            )
+            pagesSealed.append(sealed)
+        }
+
+        // Compute deterministic section offsets.
+        let metaOffset = UInt32(OVSnapFormat.headerBytes)
+        let indexOffset = metaOffset + UInt32(metaSealed.count)
+        let dirOffset = indexOffset + UInt32(indexSealed.count)
+        let ptOffset = dirOffset + UInt32(dirSealed.count)
+        // Page table ciphertext size = 12 (nonce) + plaintext + 16 (tag).
+        let ptPlainLen = 4 + (pagesSealed.count * OVSnapFormat.pageTableEntryBytes)
+        let ptSealedLen = 12 + ptPlainLen + 16
+        var pageCursor = UInt64(ptOffset) + UInt64(ptSealedLen)
+
+        var ptPlain = Data()
+        ptPlain.reserveCapacity(ptPlainLen)
+        OVSnapFormat.appendLE(UInt32(pagesSealed.count), to: &ptPlain)
+        for sealedPage in pagesSealed {
+            OVSnapFormat.appendLE(pageCursor, to: &ptPlain)
+            OVSnapFormat.appendLE(UInt32(sealedPage.count), to: &ptPlain)
+            OVSnapFormat.appendLE(UInt32(0), to: &ptPlain)
+            pageCursor += UInt64(sealedPage.count)
+        }
+        defer { ptPlain.withUnsafeMutableBytes(SecureBytes.erase) }
+        let ptSealed = try OVSnapFormat.seal(
+            ptPlain,
+            key: snapshotKey,
+            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionPageTable, pageIndex: 0)
+        )
+        precondition(ptSealed.count == ptSealedLen, "Unexpected AES-GCM overhead for page table")
+
+        // Assemble 64-byte header + sections + pages into the snapshot file.
+        var fileData = Data()
+        fileData.reserveCapacity(Int(pageCursor))
+        fileData.append(contentsOf: OVSnapFormat.magicBytes)
+        OVSnapFormat.appendLE(OVSnapFormat.version, to: &fileData)
+        OVSnapFormat.appendLE(UInt16(0), to: &fileData)
+        OVSnapFormat.appendLE(nextGeneration, to: &fileData)
+        fileData.append(tagBytes)
+        OVSnapFormat.appendLE(metaOffset, to: &fileData)
+        OVSnapFormat.appendLE(UInt32(metaSealed.count), to: &fileData)
+        OVSnapFormat.appendLE(indexOffset, to: &fileData)
+        OVSnapFormat.appendLE(UInt32(indexSealed.count), to: &fileData)
+        OVSnapFormat.appendLE(dirOffset, to: &fileData)
+        OVSnapFormat.appendLE(UInt32(dirSealed.count), to: &fileData)
+        OVSnapFormat.appendLE(ptOffset, to: &fileData)
+        OVSnapFormat.appendLE(UInt32(ptSealed.count), to: &fileData)
+        precondition(fileData.count == OVSnapFormat.headerBytes)
+
+        fileData.append(metaSealed)
+        fileData.append(indexSealed)
+        fileData.append(dirSealed)
+        fileData.append(ptSealed)
+        for sealedPage in pagesSealed {
+            fileData.append(sealedPage)
+        }
+
+        let filename = "snap-\(nextGeneration).\(Self.fileExtension)"
+        let snapshotURL = accountDir.appendingPathComponent(filename, isDirectory: false)
+        try writeAtomically(fileData, to: snapshotURL, in: accountDir)
+
+        let pointer = CurrentPointer(
+            version: CurrentPointer.currentVersion,
+            generation: nextGeneration,
+            filename: filename
+        )
+        let pointerBytes = try encoder.encode(pointer)
+        let pointerURL = accountDir.appendingPathComponent(Self.pointerFileName, isDirectory: false)
+        try writeAtomically(pointerBytes, to: pointerURL, in: accountDir)
+
+        // Retain current + 1 previous snapshot generation to protect any concurrent reader.
+        let keepNames = Set([filename, existingPointer?.filename].compactMap { $0 })
+        cleanupOldSnapshots(in: accountDir, keeping: keepNames)
+
+        return nextGeneration
+    }
+
+    /// Opens the latest immutable `.ovsnap` snapshot for `accountID` strictly `O_RDONLY`.
+    public func openSnapshot(
+        accountID: String,
+        snapshotKey: ErasableBuffer
+    ) throws -> AutoFillSnapshotReader {
+        guard !accountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let tagHex = OVSnapFormat.accountTagHex(for: accountID)
+        let accountDir = directoryURL.appendingPathComponent(tagHex, isDirectory: true)
+        guard !OVSnapFormat.isSymlink(accountDir),
+              let pointer = readPointer(in: accountDir),
+              !pointer.filename.contains("/"),
+              !pointer.filename.contains("..") else {
+            throw SecurityBridgeError.notFound
+        }
+        let fileURL = accountDir.appendingPathComponent(pointer.filename, isDirectory: false)
+        return try AutoFillSnapshotReader(
+            fileURL: fileURL,
+            expectedAccountID: accountID,
+            snapshotKey: snapshotKey
+        )
+    }
+
+    /// Returns `true` if a `current` snapshot pointer currently exists for `accountID`.
+    public func hasSnapshot(accountID: String) -> Bool {
+        guard !accountID.isEmpty else { return false }
+        let tagHex = OVSnapFormat.accountTagHex(for: accountID)
+        let accountDir = directoryURL.appendingPathComponent(tagHex, isDirectory: true)
+        return readPointer(in: accountDir) != nil
+    }
+
+    /// Removes all snapshot files and pointer for `accountID` (called on sign-out).
+    public func deleteSnapshot(accountID: String) {
+        guard !accountID.isEmpty else { return }
+        let tagHex = OVSnapFormat.accountTagHex(for: accountID)
+        let accountDir = directoryURL.appendingPathComponent(tagHex, isDirectory: true)
+        guard !OVSnapFormat.isSymlink(accountDir) else { return }
+        try? FileManager.default.removeItem(at: accountDir)
+    }
+
+    // MARK: - Private Filesystem Helpers
+
+    private func readPointer(in accountDir: URL) -> CurrentPointer? {
+        let pointerURL = accountDir.appendingPathComponent(Self.pointerFileName, isDirectory: false)
+        guard !OVSnapFormat.isSymlink(pointerURL),
+              let bytes = try? Data(contentsOf: pointerURL),
+              let pointer = try? JSONDecoder().decode(CurrentPointer.self, from: bytes),
+              pointer.version == CurrentPointer.currentVersion,
+              !pointer.filename.isEmpty else {
+            return nil
+        }
+        return pointer
+    }
+
+    private func prepareAccountDirectory(accountTagHex: String) throws -> URL {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: directoryURL.path), OVSnapFormat.isSymlink(directoryURL) {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        try fm.createDirectory(
+            at: directoryURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+        )
+        let accountDir = directoryURL.appendingPathComponent(accountTagHex, isDirectory: true)
+        if fm.fileExists(atPath: accountDir.path), OVSnapFormat.isSymlink(accountDir) {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        try fm.createDirectory(
+            at: accountDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
+        )
+        return accountDir
+    }
+
+    private func writeAtomically(_ bytes: Data, to targetURL: URL, in directory: URL) throws {
+        if OVSnapFormat.isSymlink(targetURL) {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        let tempURL = directory.appendingPathComponent(
+            ".\(targetURL.lastPathComponent).\(UUID().uuidString.lowercased()).tmp",
+            isDirectory: false
+        )
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        do {
+            try bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if count <= 0 {
+                        throw SecurityBridgeError.storageUnavailable
+                    }
+                    written += count
+                }
+            }
+            _ = Darwin.fsync(fd)
+            _ = Darwin.close(fd)
+        } catch {
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
+            throw error
+        }
+
+        if Darwin.rename(tempURL.path, targetURL.path) != 0 {
+            _ = Darwin.unlink(tempURL.path)
+            throw SecurityBridgeError.storageUnavailable
+        }
+    }
+
+    private func cleanupOldSnapshots(in accountDir: URL, keeping: Set<String>) {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: accountDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants]
+        ) else {
+            return
+        }
+        for item in items {
+            let name = item.lastPathComponent
+            if name == Self.pointerFileName || name.hasPrefix(".") || keeping.contains(name) {
+                continue
+            }
+            if item.pathExtension == Self.fileExtension {
+                _ = Darwin.unlink(item.path)
+            }
+        }
+    }
+}
