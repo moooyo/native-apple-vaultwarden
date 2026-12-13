@@ -134,7 +134,8 @@ struct AutoFillEventInboxTests {
         let accountDir = dir.appendingPathComponent(AutoFillEventInbox.accountTag(for: "acct-1"))
         let files = try FileManager.default.contentsOfDirectory(at: accountDir, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == AutoFillEventInbox.fileExtension }
-        #expect(files.count == 7)
+        // The two passkeySignCount events for the same (cipher-1, cred-1) coalesce into a single sc-*.ovevt file.
+        #expect(files.count == 6)
         for file in files {
             let raw = try Data(contentsOf: file)
             #expect(raw.range(of: Data("pkcs8-secret-bytes".utf8)) == nil)

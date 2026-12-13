@@ -63,3 +63,107 @@ public struct MonotonicSessionFence: Codable, Sendable, Equatable {
         return .valid
     }
 }
+
+/// Monotonic per-account anti-rollback watermark store for immutable `.ovsnap` AutoFill
+/// snapshots. Backed by shared Data Protection Keychain (`KeychainBridge`) in production
+/// or an in-memory map for isolated unit tests.
+///
+/// Guarantees that deleting the `<AppGroup>/snapshots/<accountTag>/current` pointer file
+/// or rewriting it to a prior `snap-<G>.ovsnap` file can never reset the generation counter
+/// or trick `AutoFillSnapshotStore.openSnapshot` into accepting a rolled-back snapshot.
+public actor SnapshotGenerationWatermarkStore {
+    private struct StoredWatermark: Codable, Sendable {
+        static let currentVersion = 1
+        let version: Int
+        let minimumGeneration: UInt64
+    }
+
+    private let keychain: KeychainBridge?
+    private var inMemoryWatermarks: [String: UInt64] = [:]
+
+    /// Creates a durable Keychain-backed watermark store shared across host Core and AutoFill.
+    public init(keychain: KeychainBridge) {
+        self.keychain = keychain
+    }
+
+    /// Creates an in-memory watermark store for unit tests and isolated fixtures.
+    public init() {
+        self.keychain = nil
+    }
+
+    /// Returns the highest published snapshot generation recorded for `accountID`, or `0` if none.
+    public func minimumGeneration(for accountID: String) async -> UInt64 {
+        guard !accountID.isEmpty else { return 0 }
+        let cached = inMemoryWatermarks[accountID] ?? 0
+        guard let keychain else { return cached }
+
+        let key = Self.keychainAccount(for: accountID)
+        if let raw = try? await keychain.getSecret(account: key),
+           let decoded = Self.decode(raw) {
+            let best = max(decoded.minimumGeneration, cached)
+            inMemoryWatermarks[accountID] = best
+            return best
+        }
+        return cached
+    }
+
+    /// Monotonically advances the minimum accepted snapshot generation for `accountID`
+    /// to `max(existing, generation)`.
+    public func advanceMinimumGeneration(_ generation: UInt64, for accountID: String) async throws {
+        guard !accountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        if let keychain {
+            let key = Self.keychainAccount(for: accountID)
+            let storedExisting: UInt64
+            do {
+                if let raw = try await keychain.getSecret(account: key),
+                   let decoded = Self.decode(raw) {
+                    storedExisting = decoded.minimumGeneration
+                } else {
+                    storedExisting = 0
+                }
+            } catch SecurityBridgeError.notFound {
+                storedExisting = 0
+            }
+
+            let existing = max(storedExisting, inMemoryWatermarks[accountID] ?? 0)
+            let target = max(existing, generation)
+            if target > storedExisting || (storedExisting == 0 && target > 0) {
+                let record = StoredWatermark(
+                    version: StoredWatermark.currentVersion,
+                    minimumGeneration: target
+                )
+                let encoded = try JSONEncoder().encode(record)
+                try await keychain.setSecret(encoded, account: key, biometryGated: false)
+            }
+            inMemoryWatermarks[accountID] = target
+            return
+        }
+
+        let existing = inMemoryWatermarks[accountID] ?? 0
+        inMemoryWatermarks[accountID] = max(existing, generation)
+    }
+
+    /// Clears the recorded anti-rollback watermark for `accountID` (called on sign-out / account removal).
+    public func clear(accountID: String) async {
+        guard !accountID.isEmpty else { return }
+        inMemoryWatermarks.removeValue(forKey: accountID)
+        if let keychain {
+            try? await keychain.removeSecret(account: Self.keychainAccount(for: accountID))
+        }
+    }
+
+    private static func keychainAccount(for accountID: String) -> String {
+        "openvault.autofill-snapshot.watermark|\(accountID)"
+    }
+
+    private static func decode(_ data: Data) -> StoredWatermark? {
+        guard let record = try? JSONDecoder().decode(StoredWatermark.self, from: data),
+              record.version == StoredWatermark.currentVersion else {
+            return nil
+        }
+        return record
+    }
+}

@@ -43,6 +43,8 @@ public struct SendDraft: Sendable, Equatable {
     public var fileName: String?
     public var fileLength: Int?
     public var password: String?
+    public var authType: Int?
+    public var emails: String?
     public var maxAccessCount: Int?
     public var expirationDate: Date?
     public var deletionDate: Date
@@ -58,6 +60,8 @@ public struct SendDraft: Sendable, Equatable {
         fileName: String? = nil,
         fileLength: Int? = nil,
         password: String? = nil,
+        authType: Int? = nil,
+        emails: String? = nil,
         maxAccessCount: Int? = nil,
         expirationDate: Date? = nil,
         deletionDate: Date,
@@ -72,6 +76,8 @@ public struct SendDraft: Sendable, Equatable {
         self.fileName = fileName
         self.fileLength = fileLength
         self.password = password
+        self.authType = authType
+        self.emails = emails
         self.maxAccessCount = maxAccessCount
         self.expirationDate = expirationDate
         self.deletionDate = deletionDate

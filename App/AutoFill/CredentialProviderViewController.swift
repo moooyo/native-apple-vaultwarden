@@ -23,25 +23,28 @@ typealias PlatformHostingController = NSHostingController
 final class CredentialProviderViewController: ASCredentialProviderViewController {
     private let environment = AutoFillExtensionEnvironment()
     private var activeTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
     private var currentServiceIdentifiers: [String] = []
     private var currentDomain: String = ""
     private var currentPasskeyRequest: ASPasskeyCredentialRequest?
     private var currentPasskeyRequestParameters: ASPasskeyCredentialRequestParameters?
     private var currentKindFilter: CredentialCandidateKind?
     private var currentCandidates: [CredentialCandidate] = []
-    private var hostingController: PlatformHostingController<AutoFillPickerView>?
+    private var hostingController: PlatformHostingController<AutoFillPickerContainerView>?
     #if os(iOS)
     private var auxiliaryHostingController: UIViewController?
     #endif
 
     deinit {
         activeTask?.cancel()
+        searchTask?.cancel()
     }
 
     #if canImport(UIKit)
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         activeTask?.cancel()
+        searchTask?.cancel()
         let env = environment
         Task { await env.lockAndReset() }
     }
@@ -55,6 +58,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     override func viewDidDisappear() {
         super.viewDidDisappear()
         activeTask?.cancel()
+        searchTask?.cancel()
         let env = environment
         Task { await env.lockAndReset() }
     }
@@ -466,8 +470,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             candidates: [],
             status: String(localized: "Unlocking OpenVault…"),
             statusKind: .busy,
-            activeSearchQuery: ""
+            activeSearchQuery: "",
+            onRetryUnlock: nil
         )
+        searchTask?.cancel()
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -477,20 +483,52 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     reason: String(localized: "Unlock OpenVault to browse saved credentials.")
                 )
                 let list = try await reader.candidates(forDomains: domains, kind: kind)
-                presentPicker(candidates: list, status: nil, statusKind: .info, activeSearchQuery: "")
+                guard !Task.isCancelled else { return }
+                presentPicker(
+                    candidates: list,
+                    status: nil,
+                    statusKind: .info,
+                    activeSearchQuery: "",
+                    onRetryUnlock: nil
+                )
             } catch {
-                presentPicker(candidates: [], status: error.localizedDescription, statusKind: .info, activeSearchQuery: "")
+                guard !Task.isCancelled else { return }
+                await environment.lockAndReset()
+                presentPicker(
+                    candidates: [],
+                    status: error.localizedDescription,
+                    statusKind: .info,
+                    activeSearchQuery: "",
+                    onRetryUnlock: { [weak self] in
+                        self?.retryPickerUnlock()
+                    }
+                )
             }
         }
     }
 
+    private func retryPickerUnlock() {
+        loadPickerCandidates(
+            domains: currentServiceIdentifiers,
+            kind: currentKindFilter ?? .password
+        )
+    }
+
     private func handleSearch(_ query: String) {
-        activeTask?.cancel()
-        activeTask = Task { [weak self] in
+        searchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchTask = Task { [weak self] in
             guard let self else { return }
+            if !trimmed.isEmpty {
+                do {
+                    try await Task.sleep(for: .milliseconds(120))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+            }
             do {
                 let reader = try await environment.makeReader()
-                let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
                 let list: [CredentialCandidate]
                 if trimmed.isEmpty {
                     list = try await reader.candidates(
@@ -521,14 +559,42 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                         list = allMatches
                     }
                 }
-                presentPicker(candidates: list, status: nil, statusKind: .info, activeSearchQuery: trimmed)
+                guard !Task.isCancelled else { return }
+                presentPicker(
+                    candidates: list,
+                    status: nil,
+                    statusKind: .info,
+                    activeSearchQuery: trimmed,
+                    onRetryUnlock: nil
+                )
+            } catch is CancellationError {
+                return
             } catch {
-                presentPicker(candidates: [], status: error.localizedDescription, statusKind: .info, activeSearchQuery: "")
+                guard !Task.isCancelled else { return }
+                let retryAction: (() -> Void)?
+                if let readerError = error as? VaultReaderError {
+                    switch readerError {
+                    case .locked, .biometricUnavailable, .leaseRevoked:
+                        retryAction = { [weak self] in self?.retryPickerUnlock() }
+                    default:
+                        retryAction = nil
+                    }
+                } else {
+                    retryAction = nil
+                }
+                presentPicker(
+                    candidates: [],
+                    status: error.localizedDescription,
+                    statusKind: .info,
+                    activeSearchQuery: "",
+                    onRetryUnlock: retryAction
+                )
             }
         }
     }
 
     private func handleSelection(_ candidate: CredentialCandidate) {
+        searchTask?.cancel()
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -645,10 +711,11 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         candidates: [CredentialCandidate],
         status: String?,
         statusKind: AutoFillStatusKind = .info,
-        activeSearchQuery: String = ""
+        activeSearchQuery: String = "",
+        onRetryUnlock: (() -> Void)? = nil
     ) {
         currentCandidates = candidates
-        let rootView = AutoFillPickerView(
+        let pickerView = AutoFillPickerView(
             requestingDomain: currentDomain,
             requestedKind: currentKindFilter,
             candidates: candidates,
@@ -665,6 +732,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     code: ASExtensionError.userCanceled.rawValue
                 ))
             }
+        )
+        let rootView = AutoFillPickerContainerView(
+            picker: pickerView,
+            onRetryUnlock: onRetryUnlock
         )
 
         if let hostingController {
@@ -796,13 +867,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
         pb.setData(Data(), forType: NSPasteboard.PasteboardType("com.apple.is-remote-clipboard"))
-        let expectedChangeCount = pb.changeCount
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-            let pasteboard = NSPasteboard.general
-            if pasteboard.changeCount == expectedChangeCount {
-                pasteboard.clearContents()
-            }
-        }
+        // Rely on `org.nspasteboard.TransientType` / `ConcealedType` / `com.apple.is-remote-clipboard`
+        // markers rather than an in-extension timer, because the OS tears down the AutoFill
+        // extension immediately after `completeRequest`.
         #endif
     }
 
@@ -1083,4 +1150,36 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         try? await store.saveCredentialIdentities([identity])
     }
     #endif
+}
+
+/// Hosts `AutoFillPickerView` and surfaces an interactive "Unlock Again" retry bar when
+/// biometric unlock fails or is canceled in picker mode so the user is never stranded.
+private struct AutoFillPickerContainerView: View {
+    let picker: AutoFillPickerView
+    let onRetryUnlock: (() -> Void)?
+
+    var body: some View {
+        picker
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let onRetryUnlock {
+                    VStack(spacing: 0) {
+                        Divider()
+                        Button(action: onRetryUnlock) {
+                            Label(
+                                String(localized: "Unlock Again"),
+                                systemImage: "lock.open.fill"
+                            )
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("autofill-unlock-again-button")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                    .background(.regularMaterial)
+                }
+            }
+    }
 }

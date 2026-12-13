@@ -655,34 +655,42 @@ struct Phase2IncrementalSyncAndOutboxTests {
     @Test("PushNotificationCoalescer collapses 1...8 cipher pushes into incremental sync and >8 or vault pushes into one full sync")
     func signalRBurstCoalescing() async throws {
         // Case 1: 1...8 cipher IDs (with duplicates) -> ONE incremental batch with deduplicated IDs.
+        let (smallStream, smallCont) = AsyncStream<CoalescedPushAction>.makeStream()
         let smallActions = OSAllocatedUnfairLock<[CoalescedPushAction]>(initialState: [])
         let smallCoalescer = PushNotificationCoalescer(
             debounceDuration: .milliseconds(40),
             maxIncrementalCipherCount: 8
         ) { action in
             smallActions.withLock { $0.append(action) }
+            smallCont.yield(action)
         }
 
         await smallCoalescer.enqueue(.syncCipherCreate(id: "c-1"))
         await smallCoalescer.enqueue(.syncCipherUpdate(id: "c-2"))
         await smallCoalescer.enqueue(.syncCipherUpdate(id: "c-1"))
-        try await Task.sleep(for: .milliseconds(90))
+        var smallIter = smallStream.makeAsyncIterator()
+        _ = await smallIter.next()
+        try await Task.sleep(for: .milliseconds(50))
 
         #expect(smallActions.withLock { $0 } == [.incrementalCiphers(["c-1", "c-2"])])
 
         // Case 2: > 8 distinct cipher IDs -> ONE collapsed full sync.
+        let (largeStream, largeCont) = AsyncStream<CoalescedPushAction>.makeStream()
         let largeActions = OSAllocatedUnfairLock<[CoalescedPushAction]>(initialState: [])
         let largeCoalescer = PushNotificationCoalescer(
             debounceDuration: .milliseconds(40),
             maxIncrementalCipherCount: 8
         ) { action in
             largeActions.withLock { $0.append(action) }
+            largeCont.yield(action)
         }
 
         for idx in 1...12 {
             await largeCoalescer.enqueue(.syncCipherUpdate(id: "c-\(idx)"))
         }
-        try await Task.sleep(for: .milliseconds(90))
+        var largeIter = largeStream.makeAsyncIterator()
+        _ = await largeIter.next()
+        try await Task.sleep(for: .milliseconds(50))
 
         #expect(largeActions.withLock { $0 } == [.fullSync])
 

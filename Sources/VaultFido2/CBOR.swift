@@ -1,6 +1,11 @@
 import Foundation
 
-/// A CBOR value supporting RFC 8949 core deterministic encoding and decoding.
+/// Alias for `CBOR` values used by tagged CBOR APIs.
+public typealias CBORValue = CBOR
+
+/// A CBOR value supporting RFC 8949 core deterministic encoding and decoding
+/// across major types 0...7 (integers, byte/text strings, arrays, maps,
+/// semantic tags, booleans, null, undefined, and IEEE 754 floats).
 public enum CBOR: Sendable, Equatable, Hashable {
     /// Major type 0: unsigned integer (`0 ... 2^64 - 1`).
     case unsigned(UInt64)
@@ -14,10 +19,16 @@ public enum CBOR: Sendable, Equatable, Hashable {
     case array([CBOR])
     /// Major type 5: map of CBOR key-value pairs.
     case map([CBOR: CBOR])
+    /// Major type 6: semantic tag wrapping a tagged CBOR value.
+    indirect case tagged(UInt64, CBOR)
     /// Major type 7 (simple values 20 and 21): boolean.
     case bool(Bool)
     /// Major type 7 (simple value 22): null.
     case null
+    /// Major type 7 (simple value 23): undefined.
+    case undefined
+    /// Major type 7 (additional info 25, 26, 27): IEEE 754 floating-point number (float16 / float32 / float64).
+    case float(Double)
 
     // MARK: - Convenience Constructors
 
@@ -32,6 +43,16 @@ public enum CBOR: Sendable, Equatable, Hashable {
             return .unsigned(UInt64(value))
         }
         return .negative(UInt64(bitPattern: ~value))
+    }
+
+    /// Creates a CBOR floating-point value from a 32-bit `Float`.
+    public static func float32(_ value: Float) -> CBOR {
+        .float(Double(value))
+    }
+
+    /// Creates a CBOR floating-point value from a 64-bit `Double`.
+    public static func float64(_ value: Double) -> CBOR {
+        .float(value)
     }
 
     // MARK: - Convenience Accessors
@@ -77,6 +98,24 @@ public enum CBOR: Sendable, Equatable, Hashable {
     public var isNull: Bool {
         if case .null = self { return true }
         return false
+    }
+
+    /// Returns `true` if this item is `.undefined`.
+    public var isUndefined: Bool {
+        if case .undefined = self { return true }
+        return false
+    }
+
+    /// Returns the `Double` value if this item is `.float`.
+    public var doubleValue: Double? {
+        guard case .float(let value) = self else { return nil }
+        return value
+    }
+
+    /// Returns `(tag, value)` if this item is `.tagged`.
+    public var taggedValue: (tag: UInt64, value: CBOR)? {
+        guard case .tagged(let tag, let value) = self else { return nil }
+        return (tag, value)
     }
 
     /// Returns the elements if this item is `.array`.
@@ -153,12 +192,109 @@ public enum CBOR: Sendable, Equatable, Hashable {
                 entry.value.encode(into: &output)
             }
 
+        case .tagged(let tag, let inner):
+            Self.encodeHead(majorType: 6, argument: tag, into: &output)
+            inner.encode(into: &output)
+
         case .bool(let value):
             output.append(value ? 0xF5 : 0xF4)
 
         case .null:
             output.append(0xF6)
+
+        case .undefined:
+            output.append(0xF7)
+
+        case .float(let value):
+            Self.encodeFloat(value, into: &output)
         }
+    }
+
+    private static func encodeFloat(_ value: Double, into output: inout Data) {
+        if let f16Bits = encodeFloat16Exact(value) {
+            output.append(0xF9)
+            var be = f16Bits.bigEndian
+            withUnsafeBytes(of: &be) { output.append(contentsOf: $0) }
+            return
+        }
+        let f32 = Float(value)
+        if Double(f32) == value && f32.sign == value.sign {
+            output.append(0xFA)
+            var be = f32.bitPattern.bigEndian
+            withUnsafeBytes(of: &be) { output.append(contentsOf: $0) }
+            return
+        }
+        output.append(0xFB)
+        var be = value.bitPattern.bigEndian
+        withUnsafeBytes(of: &be) { output.append(contentsOf: $0) }
+    }
+
+    /// Bit-exact IEEE 754 binary16 (float16) to binary64 (`Double`) conversion.
+    private static func decodeFloat16(_ bits: UInt16) -> Double {
+        let signBit = UInt64(bits >> 15) << 63
+        let exponent = UInt64((bits >> 10) & 0x1F)
+        let mantissa = UInt64(bits & 0x03FF)
+
+        if exponent == 0 {
+            if mantissa == 0 {
+                return Double(bitPattern: signBit)
+            }
+            var normalizedMantissa = mantissa
+            var exp = -14
+            while (normalizedMantissa & 0x0400) == 0 {
+                normalizedMantissa <<= 1
+                exp -= 1
+            }
+            let doubleExp = UInt64(exp + 1023) << 52
+            let doubleMant = (normalizedMantissa & 0x03FF) << 42
+            return Double(bitPattern: signBit | doubleExp | doubleMant)
+        }
+
+        if exponent == 0x1F {
+            if mantissa == 0 {
+                return Double(bitPattern: signBit | (0x7FF << 52))
+            }
+            return Double(bitPattern: signBit | (0x7FF << 52) | (mantissa << 42))
+        }
+
+        let doubleExp = (exponent + (1023 - 15)) << 52
+        let doubleMant = mantissa << 42
+        return Double(bitPattern: signBit | doubleExp | doubleMant)
+    }
+
+    /// Returns the exact IEEE 754 binary16 bit pattern if `value` is losslessly representable
+    /// in float16 (or canonical quiet NaN `0x7E00` per RFC 8949 Section 4.2.1).
+    private static func encodeFloat16Exact(_ value: Double) -> UInt16? {
+        if value.isNaN {
+            return 0x7E00
+        }
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 63) & 0x01) << 15
+        let exp = Int((bits >> 52) & 0x7FF)
+        let mant = bits & 0x000F_FFFF_FFFF_FFFF
+
+        if exp == 0x7FF {
+            // Infinity (NaN already handled above).
+            return sign | 0x7C00
+        }
+        if exp == 0 && mant == 0 {
+            return sign
+        }
+
+        let unbiased = exp - 1023
+        if unbiased >= -14 && unbiased <= 15 {
+            guard (mant & ((UInt64(1) << 42) - 1)) == 0 else { return nil }
+            let f16Exp = UInt16(unbiased + 15) << 10
+            let f16Mant = UInt16(mant >> 42)
+            return sign | f16Exp | f16Mant
+        }
+        if unbiased >= -24 && unbiased <= -15 {
+            let shift = (-14 - unbiased) + 42
+            let fullSignificand = (UInt64(1) << 52) | mant
+            guard (fullSignificand & ((UInt64(1) << shift) - 1)) == 0 else { return nil }
+            return sign | UInt16(fullSignificand >> shift)
+        }
+        return nil
     }
 
     private static func encodeHead(majorType: UInt8, argument: UInt64, into output: inout Data) {
@@ -293,6 +429,11 @@ public enum CBOR: Sendable, Equatable, Hashable {
                 }
                 return .map(entries)
 
+            case 6:
+                let tag = try readArgument(additionalInfo: additionalInfo)
+                let content = try decodeItem(depth: depth + 1)
+                return .tagged(tag, content)
+
             case 7:
                 switch additionalInfo {
                 case 20:
@@ -301,6 +442,47 @@ public enum CBOR: Sendable, Equatable, Hashable {
                     return .bool(true)
                 case 22:
                     return .null
+                case 23:
+                    return .undefined
+                case 25:
+                    let slice = try readSlice(count: 2)
+                    var bits: UInt16 = 0
+                    for byte in slice {
+                        bits = (bits << 8) | UInt16(byte)
+                    }
+                    let value = CBOR.decodeFloat16(bits)
+                    if strictCanonical && value.isNaN && bits != 0x7E00 {
+                        throw Fido2Error.cborNonCanonicalEncoding
+                    }
+                    return .float(value)
+                case 26:
+                    let slice = try readSlice(count: 4)
+                    var bits: UInt32 = 0
+                    for byte in slice {
+                        bits = (bits << 8) | UInt32(byte)
+                    }
+                    let value = Double(Float(bitPattern: bits))
+                    if strictCanonical && CBOR.encodeFloat16Exact(value) != nil {
+                        throw Fido2Error.cborNonCanonicalEncoding
+                    }
+                    return .float(value)
+                case 27:
+                    let slice = try readSlice(count: 8)
+                    var bits: UInt64 = 0
+                    for byte in slice {
+                        bits = (bits << 8) | UInt64(byte)
+                    }
+                    let value = Double(bitPattern: bits)
+                    if strictCanonical {
+                        if CBOR.encodeFloat16Exact(value) != nil {
+                            throw Fido2Error.cborNonCanonicalEncoding
+                        }
+                        let f32 = Float(value)
+                        if Double(f32) == value && f32.sign == value.sign {
+                            throw Fido2Error.cborNonCanonicalEncoding
+                        }
+                    }
+                    return .float(value)
                 default:
                     throw Fido2Error.cborUnsupportedAdditionalInfo(additionalInfo)
                 }

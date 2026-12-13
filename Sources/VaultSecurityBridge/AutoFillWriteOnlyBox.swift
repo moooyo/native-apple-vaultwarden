@@ -49,13 +49,20 @@ public actor AutoFillWriteOnlyBox {
         let x963PublicKey: Data
     }
 
-    private struct StoredPrivateKeyRecord: Codable, Sendable {
-        let version: Int
+    private struct StoredPrivateKeyEntry: Codable, Sendable, Equatable {
         let keyID: String
         let sealedPrivateKeyWire: String
     }
 
-    private static let recordVersion = 1
+    private struct StoredPrivateKeyRing: Codable, Sendable {
+        let version: Int
+        let activeKeyID: String
+        let entries: [StoredPrivateKeyEntry]
+    }
+
+    private static let publicRecordVersion = 1
+    private static let privateRingVersion = 2
+    private static let maximumRetainedPrivateKeys = 4
     private static let maximumPlaintextBytes = 32_768
     private static let maximumEnvelopeBytes = 49_152
 
@@ -69,6 +76,11 @@ public actor AutoFillWriteOnlyBox {
 
     /// Ensures `accountID` has a valid write-only P-256 keypair stored in shared Keychain.
     /// Idempotent when a matching, decryptable keypair is already provisioned.
+    ///
+    /// Transient Keychain errors are always propagated rather than silently overwriting an
+    /// existing keypair; a fresh keypair is only provisioned when Keychain reports the item
+    /// absent (`errSecItemNotFound`) or when an existing stored record is mismatched/undecryptable
+    /// under the current `UserKey`.
     @discardableResult
     public func ensureKeyPair(
         accountID: String,
@@ -78,50 +90,45 @@ public actor AutoFillWriteOnlyBox {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        if let existingKeyID = try await existingValidKeyID(accountID: accountID, keyring: keyring) {
-            return existingKeyID
+        let existingPublic = try await loadPublicKeyRecord(accountID: accountID)
+        let existingRing = try await loadPrivateKeyRing(accountID: accountID)
+
+        if let existingPublic,
+           let existingRing,
+           let activePrivate = existingRing.entries.first(where: { $0.keyID == existingPublic.keyID }),
+           try await isValidPair(
+               publicRecord: existingPublic,
+               privateEntry: activePrivate,
+               accountID: accountID,
+               keyring: keyring
+           ) {
+            return existingPublic.keyID
         }
 
-        let privateKey = P256.KeyAgreement.PrivateKey()
-        let publicKeyData = privateKey.publicKey.x963Representation
-        let keyID = Self.keyID(for: publicKeyData)
-
-        var rawPrivateBytes = Data(privateKey.rawRepresentation)
-        defer { rawPrivateBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        let sealedPrivate = try await keyring.sealPasskeyHandoff(
-            rawPrivateBytes,
+        return try await generateAndStoreKeyPair(
             accountID: accountID,
-            purpose: .writeOnlyBoxKey
+            keyring: keyring,
+            retaining: existingRing?.entries ?? []
         )
-        let privateRecord = StoredPrivateKeyRecord(
-            version: Self.recordVersion,
-            keyID: keyID,
-            sealedPrivateKeyWire: sealedPrivate.stringValue
-        )
-        let publicRecord = StoredPublicKeyRecord(
-            version: Self.recordVersion,
-            keyID: keyID,
-            x963PublicKey: publicKeyData
-        )
+    }
 
-        let encoder = JSONEncoder()
-        let privateData = try encoder.encode(privateRecord)
-        let publicData = try encoder.encode(publicRecord)
-
-        // Write the sealed private key before exposing the public key so an extension can never
-        // seal against a public key whose private half was not yet persisted.
-        try await keychain.setSecret(
-            privateData,
-            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: accountID),
-            biometryGated: false
+    /// Rotates `accountID` to a freshly generated P-256 keypair while retaining up to
+    /// 4 generations of sealed private keys so un-drained `.ovevt` files sealed under
+    /// prior `keyID`s continue opening cleanly without being quarantined.
+    @discardableResult
+    public func rotateKeyPair(
+        accountID: String,
+        keyring: VaultKeyring
+    ) async throws -> String {
+        guard !accountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let existingRing = try await loadPrivateKeyRing(accountID: accountID)
+        return try await generateAndStoreKeyPair(
+            accountID: accountID,
+            keyring: keyring,
+            retaining: existingRing?.entries ?? []
         )
-        try await keychain.setSecret(
-            publicData,
-            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID),
-            biometryGated: false
-        )
-        return keyID
     }
 
     /// Removes both the public and sealed private key records for `accountID` (called on sign-out).
@@ -139,6 +146,12 @@ public actor AutoFillWriteOnlyBox {
     public func hasPublicKey(accountID: String) async -> Bool {
         guard !accountID.isEmpty else { return false }
         return (try? await loadPublicKeyRecord(accountID: accountID)) != nil
+    }
+
+    /// Returns the retained private `keyID`s (newest/active first) currently stored for `accountID`.
+    public func retainedPrivateKeyIDs(accountID: String) async throws -> [String] {
+        guard !accountID.isEmpty else { return [] }
+        return try await loadPrivateKeyRing(accountID: accountID)?.entries.map(\.keyID) ?? []
     }
 
     // MARK: - Seal (Public Key Only, Zero UI / Zero Biometrics)
@@ -242,11 +255,11 @@ public actor AutoFillWriteOnlyBox {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        guard let privateRecord = try await loadPrivateKeyRecord(accountID: accountID) else {
+        guard let privateRing = try await loadPrivateKeyRing(accountID: accountID) else {
             throw SecurityBridgeError.notFound
         }
-        guard privateRecord.keyID == envelope.keyID,
-              let sealedPrivateEnc = try? EncString(parsing: privateRecord.sealedPrivateKeyWire) else {
+        guard let matchingPrivate = privateRing.entries.first(where: { $0.keyID == envelope.keyID }),
+              let sealedPrivateEnc = try? EncString(parsing: matchingPrivate.sealedPrivateKeyWire) else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
@@ -317,15 +330,78 @@ public actor AutoFillWriteOnlyBox {
 
     // MARK: - Private Helpers
 
-    private func existingValidKeyID(
+    private func generateAndStoreKeyPair(
+        accountID: String,
+        keyring: VaultKeyring,
+        retaining priorEntries: [StoredPrivateKeyEntry]
+    ) async throws -> String {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        let publicKeyData = privateKey.publicKey.x963Representation
+        let keyID = Self.keyID(for: publicKeyData)
+
+        var rawPrivateBytes = Data(privateKey.rawRepresentation)
+        defer { rawPrivateBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let sealedPrivate = try await keyring.sealPasskeyHandoff(
+            rawPrivateBytes,
+            accountID: accountID,
+            purpose: .writeOnlyBoxKey
+        )
+        let newEntry = StoredPrivateKeyEntry(
+            keyID: keyID,
+            sealedPrivateKeyWire: sealedPrivate.stringValue
+        )
+
+        var ringEntries: [StoredPrivateKeyEntry] = [newEntry]
+        var seenKeyIDs: Set<String> = [keyID]
+        for prior in priorEntries where !prior.keyID.isEmpty && !prior.sealedPrivateKeyWire.isEmpty {
+            if ringEntries.count >= Self.maximumRetainedPrivateKeys {
+                break
+            }
+            if seenKeyIDs.insert(prior.keyID).inserted {
+                ringEntries.append(prior)
+            }
+        }
+
+        let privateRing = StoredPrivateKeyRing(
+            version: Self.privateRingVersion,
+            activeKeyID: keyID,
+            entries: ringEntries
+        )
+        let publicRecord = StoredPublicKeyRecord(
+            version: Self.publicRecordVersion,
+            keyID: keyID,
+            x963PublicKey: publicKeyData
+        )
+
+        let encoder = JSONEncoder()
+        let privateData = try encoder.encode(privateRing)
+        let publicData = try encoder.encode(publicRecord)
+
+        // Write the sealed private key ring before exposing the new public key so an extension can
+        // never seal against a public key whose private half was not yet persisted.
+        try await keychain.setSecret(
+            privateData,
+            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: accountID),
+            biometryGated: false
+        )
+        try await keychain.setSecret(
+            publicData,
+            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID),
+            biometryGated: false
+        )
+        return keyID
+    }
+
+    private func isValidPair(
+        publicRecord: StoredPublicKeyRecord,
+        privateEntry: StoredPrivateKeyEntry,
         accountID: String,
         keyring: VaultKeyring
-    ) async throws -> String? {
-        guard let pubRecord = try await loadPublicKeyRecord(accountID: accountID),
-              let privRecord = try await loadPrivateKeyRecord(accountID: accountID),
-              pubRecord.keyID == privRecord.keyID,
-              let sealedPrivate = try? EncString(parsing: privRecord.sealedPrivateKeyWire) else {
-            return nil
+    ) async throws -> Bool {
+        guard publicRecord.keyID == privateEntry.keyID,
+              let sealedPrivate = try? EncString(parsing: privateEntry.sealedPrivateKeyWire) else {
+            return false
         }
 
         var rawPrivate: Data
@@ -338,26 +414,32 @@ public actor AutoFillWriteOnlyBox {
         } catch VaultKeyringError.locked {
             throw VaultKeyringError.locked
         } catch {
-            return nil
+            return false
         }
         defer { rawPrivate.withUnsafeMutableBytes(SecureBytes.erase) }
 
         guard let privateKey = try? P256.KeyAgreement.PrivateKey(rawRepresentation: rawPrivate),
-              privateKey.publicKey.x963Representation == pubRecord.x963PublicKey,
-              Self.keyID(for: pubRecord.x963PublicKey) == pubRecord.keyID else {
-            return nil
+              privateKey.publicKey.x963Representation == publicRecord.x963PublicKey,
+              Self.keyID(for: publicRecord.x963PublicKey) == publicRecord.keyID else {
+            return false
         }
-        return pubRecord.keyID
+        return true
     }
 
     private func loadPublicKeyRecord(accountID: String) async throws -> StoredPublicKeyRecord? {
-        guard let data = try await keychain.getSecret(
-            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID)
-        ) else {
+        let data: Data?
+        do {
+            data = try await keychain.getSecret(
+                account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID)
+            )
+        } catch SecurityBridgeError.notFound {
+            return nil
+        }
+        guard let data else {
             return nil
         }
         guard let record = try? JSONDecoder().decode(StoredPublicKeyRecord.self, from: data),
-              record.version == Self.recordVersion,
+              record.version == Self.publicRecordVersion,
               !record.keyID.isEmpty,
               !record.x963PublicKey.isEmpty else {
             return nil
@@ -365,19 +447,33 @@ public actor AutoFillWriteOnlyBox {
         return record
     }
 
-    private func loadPrivateKeyRecord(accountID: String) async throws -> StoredPrivateKeyRecord? {
-        guard let data = try await keychain.getSecret(
-            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: accountID)
-        ) else {
+    private func loadPrivateKeyRing(accountID: String) async throws -> StoredPrivateKeyRing? {
+        let data: Data?
+        do {
+            data = try await keychain.getSecret(
+                account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPrivateKey(accountID: accountID)
+            )
+        } catch SecurityBridgeError.notFound {
             return nil
         }
-        guard let record = try? JSONDecoder().decode(StoredPrivateKeyRecord.self, from: data),
-              record.version == Self.recordVersion,
-              !record.keyID.isEmpty,
-              !record.sealedPrivateKeyWire.isEmpty else {
+        guard let data else {
             return nil
         }
-        return record
+        guard let ring = try? JSONDecoder().decode(StoredPrivateKeyRing.self, from: data),
+              ring.version == Self.privateRingVersion,
+              !ring.activeKeyID.isEmpty,
+              !ring.entries.isEmpty else {
+            return nil
+        }
+        let validEntries = ring.entries.filter { !$0.keyID.isEmpty && !$0.sealedPrivateKeyWire.isEmpty }
+        guard !validEntries.isEmpty else {
+            return nil
+        }
+        return StoredPrivateKeyRing(
+            version: ring.version,
+            activeKeyID: ring.activeKeyID,
+            entries: Array(validEntries.prefix(Self.maximumRetainedPrivateKeys))
+        )
     }
 
     private static func keyID(for x963PublicKey: Data) -> String {

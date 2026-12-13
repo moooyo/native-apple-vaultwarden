@@ -11,6 +11,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(__ARM_NEON) || defined(__aarch64__)) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define OV_ARGON2_USE_NEON 1
+#include <arm_neon.h>
+#else
+#define OV_ARGON2_USE_NEON 0
+#endif
+
+#if !defined(OPENVAULT_ARGON2_PTHREADS)
+#if defined(__APPLE__) || defined(__unix__)
+#define OPENVAULT_ARGON2_PTHREADS 1
+#else
+#define OPENVAULT_ARGON2_PTHREADS 0
+#endif
+#endif
+
+#if OPENVAULT_ARGON2_PTHREADS
+#include <pthread.h>
+#endif
+
 #define OV_ARGON2_BLOCK_SIZE 1024U
 #define OV_ARGON2_QWORDS_IN_BLOCK 128U
 #define OV_ARGON2_ADDRESSES_IN_BLOCK 128U
@@ -19,6 +39,7 @@
 #define OV_ARGON2_SYNC_POINTS 4U
 #define OV_ARGON2_VERSION 0x13U
 #define OV_ARGON2_TYPE_ID 2U
+#define OV_ARGON2_MAX_THREADS 16U
 
 #define OV_BLAKE2B_BLOCKBYTES 128U
 #define OV_BLAKE2B_OUTBYTES 64U
@@ -290,6 +311,7 @@ typedef struct {
     ov_block block_tmp;
 } ov_fill_scratch;
 
+#if !OV_ARGON2_USE_NEON
 static inline uint64_t fbla_mka(uint64_t x, uint64_t y) {
     const uint64_t m = 0xFFFFFFFFULL;
     const uint64_t xy = (x & m) * (y & m);
@@ -319,6 +341,7 @@ static inline uint64_t fbla_mka(uint64_t x, uint64_t y) {
         ARGON2_GB(v2, v7, v8, v13);                                                    \
         ARGON2_GB(v3, v4, v9, v14);                                                    \
     } while (0)
+#endif
 
 static void load_block(ov_block *dst, const uint8_t src[OV_ARGON2_BLOCK_SIZE]) {
     for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
@@ -332,23 +355,181 @@ static void store_block(uint8_t dst[OV_ARGON2_BLOCK_SIZE], const ov_block *src) 
     }
 }
 
+static inline void copy_block(ov_block *dst, const ov_block *src) {
+#if OV_ARGON2_USE_NEON
+    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; i += 8) {
+        uint64x2_t v0 = vld1q_u64(&src->v[i + 0]);
+        uint64x2_t v1 = vld1q_u64(&src->v[i + 2]);
+        uint64x2_t v2 = vld1q_u64(&src->v[i + 4]);
+        uint64x2_t v3 = vld1q_u64(&src->v[i + 6]);
+        vst1q_u64(&dst->v[i + 0], v0);
+        vst1q_u64(&dst->v[i + 2], v1);
+        vst1q_u64(&dst->v[i + 4], v2);
+        vst1q_u64(&dst->v[i + 6], v3);
+    }
+#else
+    memcpy(dst->v, src->v, sizeof(dst->v));
+#endif
+}
+
+static inline void xor_block(ov_block *dst, const ov_block *src) {
+#if OV_ARGON2_USE_NEON
+    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; i += 8) {
+        uint64x2_t d0 = vld1q_u64(&dst->v[i + 0]);
+        uint64x2_t d1 = vld1q_u64(&dst->v[i + 2]);
+        uint64x2_t d2 = vld1q_u64(&dst->v[i + 4]);
+        uint64x2_t d3 = vld1q_u64(&dst->v[i + 6]);
+        uint64x2_t s0 = vld1q_u64(&src->v[i + 0]);
+        uint64x2_t s1 = vld1q_u64(&src->v[i + 2]);
+        uint64x2_t s2 = vld1q_u64(&src->v[i + 4]);
+        uint64x2_t s3 = vld1q_u64(&src->v[i + 6]);
+        vst1q_u64(&dst->v[i + 0], veorq_u64(d0, s0));
+        vst1q_u64(&dst->v[i + 2], veorq_u64(d1, s1));
+        vst1q_u64(&dst->v[i + 4], veorq_u64(d2, s2));
+        vst1q_u64(&dst->v[i + 6], veorq_u64(d3, s3));
+    }
+#else
+    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
+        dst->v[i] ^= src->v[i];
+    }
+#endif
+}
+
+static inline void xor_blocks(ov_block *dst, const ov_block *a, const ov_block *b) {
+#if OV_ARGON2_USE_NEON
+    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; i += 8) {
+        uint64x2_t a0 = vld1q_u64(&a->v[i + 0]);
+        uint64x2_t a1 = vld1q_u64(&a->v[i + 2]);
+        uint64x2_t a2 = vld1q_u64(&a->v[i + 4]);
+        uint64x2_t a3 = vld1q_u64(&a->v[i + 6]);
+        uint64x2_t b0 = vld1q_u64(&b->v[i + 0]);
+        uint64x2_t b1 = vld1q_u64(&b->v[i + 2]);
+        uint64x2_t b2 = vld1q_u64(&b->v[i + 4]);
+        uint64x2_t b3 = vld1q_u64(&b->v[i + 6]);
+        vst1q_u64(&dst->v[i + 0], veorq_u64(a0, b0));
+        vst1q_u64(&dst->v[i + 2], veorq_u64(a1, b1));
+        vst1q_u64(&dst->v[i + 4], veorq_u64(a2, b2));
+        vst1q_u64(&dst->v[i + 6], veorq_u64(a3, b3));
+    }
+#else
+    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
+        dst->v[i] = a->v[i] ^ b->v[i];
+    }
+#endif
+}
+
+#if OV_ARGON2_USE_NEON
+static inline uint64x2_t argon2_fbla_mka_neon(uint64x2_t a, uint64x2_t b) {
+    uint64x2_t prod = vmull_u32(vmovn_u64(a), vmovn_u64(b));
+    return vaddq_u64(vaddq_u64(a, b), vshlq_n_u64(prod, 1));
+}
+
+static inline uint64x2_t argon2_rotr32_neon(uint64x2_t x) {
+    return vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(x)));
+}
+
+static inline uint64x2_t argon2_rotr24_neon(uint64x2_t x) {
+    return vorrq_u64(vshrq_n_u64(x, 24), vshlq_n_u64(x, 40));
+}
+
+static inline uint64x2_t argon2_rotr16_neon(uint64x2_t x) {
+    return vorrq_u64(vshrq_n_u64(x, 16), vshlq_n_u64(x, 48));
+}
+
+static inline uint64x2_t argon2_rotr63_neon(uint64x2_t x) {
+    return vorrq_u64(vshrq_n_u64(x, 63), vshlq_n_u64(x, 1));
+}
+
+#define ARGON2_GB_NEON(a, b, c, d)                     \
+    do {                                               \
+        (a) = argon2_fbla_mka_neon((a), (b));          \
+        (d) = argon2_rotr32_neon(veorq_u64((d), (a))); \
+        (c) = argon2_fbla_mka_neon((c), (d));          \
+        (b) = argon2_rotr24_neon(veorq_u64((b), (c))); \
+        (a) = argon2_fbla_mka_neon((a), (b));          \
+        (d) = argon2_rotr16_neon(veorq_u64((d), (a))); \
+        (c) = argon2_fbla_mka_neon((c), (d));          \
+        (b) = argon2_rotr63_neon(veorq_u64((b), (c))); \
+    } while (0)
+
+#define ARGON2_P_NEON(r00, r01, r10, r11, r20, r21, r30, r31) \
+    do {                                                      \
+        ARGON2_GB_NEON((r00), (r10), (r20), (r30));           \
+        ARGON2_GB_NEON((r01), (r11), (r21), (r31));           \
+        uint64x2_t _t10 = vextq_u64((r10), (r11), 1);         \
+        uint64x2_t _t11 = vextq_u64((r11), (r10), 1);         \
+        uint64x2_t _t20 = (r21);                              \
+        uint64x2_t _t21 = (r20);                              \
+        uint64x2_t _t30 = vextq_u64((r31), (r30), 1);         \
+        uint64x2_t _t31 = vextq_u64((r30), (r31), 1);         \
+        ARGON2_GB_NEON((r00), _t10, _t20, _t30);              \
+        ARGON2_GB_NEON((r01), _t11, _t21, _t31);              \
+        (r10) = vextq_u64(_t11, _t10, 1);                     \
+        (r11) = vextq_u64(_t10, _t11, 1);                     \
+        (r20) = _t21;                                         \
+        (r21) = _t20;                                         \
+        (r30) = vextq_u64(_t30, _t31, 1);                     \
+        (r31) = vextq_u64(_t31, _t30, 1);                     \
+    } while (0)
+#endif
+
 static void fill_block(const ov_block *prev_block, const ov_block *ref_block,
                        ov_block *next_block, int with_xor, ov_fill_scratch *scratch) {
     ov_block *block_r = &scratch->block_r;
     ov_block *block_tmp = &scratch->block_tmp;
 
-    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
-        block_r->v[i] = ref_block->v[i] ^ prev_block->v[i];
-    }
-
-    *block_tmp = *block_r;
+    xor_blocks(block_r, ref_block, prev_block);
+    copy_block(block_tmp, block_r);
 
     if (with_xor) {
-        for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
-            block_tmp->v[i] ^= next_block->v[i];
-        }
+        xor_block(block_tmp, next_block);
     }
 
+#if OV_ARGON2_USE_NEON
+    /* Row-wise permutation P (8 rows of 16 uint64_t = 8 x uint64x2_t) */
+    for (size_t i = 0; i < 8; ++i) {
+        uint64_t *row = &block_r->v[16 * i];
+        uint64x2_t r00 = vld1q_u64(&row[0]);
+        uint64x2_t r01 = vld1q_u64(&row[2]);
+        uint64x2_t r10 = vld1q_u64(&row[4]);
+        uint64x2_t r11 = vld1q_u64(&row[6]);
+        uint64x2_t r20 = vld1q_u64(&row[8]);
+        uint64x2_t r21 = vld1q_u64(&row[10]);
+        uint64x2_t r30 = vld1q_u64(&row[12]);
+        uint64x2_t r31 = vld1q_u64(&row[14]);
+        ARGON2_P_NEON(r00, r01, r10, r11, r20, r21, r30, r31);
+        vst1q_u64(&row[0], r00);
+        vst1q_u64(&row[2], r01);
+        vst1q_u64(&row[4], r10);
+        vst1q_u64(&row[6], r11);
+        vst1q_u64(&row[8], r20);
+        vst1q_u64(&row[10], r21);
+        vst1q_u64(&row[12], r30);
+        vst1q_u64(&row[14], r31);
+    }
+
+    /* Column-wise permutation P (8 column pairs of 8 x uint64x2_t) */
+    for (size_t i = 0; i < 8; ++i) {
+        uint64_t *col = &block_r->v[2 * i];
+        uint64x2_t r00 = vld1q_u64(&col[0]);
+        uint64x2_t r01 = vld1q_u64(&col[16]);
+        uint64x2_t r10 = vld1q_u64(&col[32]);
+        uint64x2_t r11 = vld1q_u64(&col[48]);
+        uint64x2_t r20 = vld1q_u64(&col[64]);
+        uint64x2_t r21 = vld1q_u64(&col[80]);
+        uint64x2_t r30 = vld1q_u64(&col[96]);
+        uint64x2_t r31 = vld1q_u64(&col[112]);
+        ARGON2_P_NEON(r00, r01, r10, r11, r20, r21, r30, r31);
+        vst1q_u64(&col[0], r00);
+        vst1q_u64(&col[16], r01);
+        vst1q_u64(&col[32], r10);
+        vst1q_u64(&col[48], r11);
+        vst1q_u64(&col[64], r20);
+        vst1q_u64(&col[80], r21);
+        vst1q_u64(&col[96], r30);
+        vst1q_u64(&col[112], r31);
+    }
+#else
     /* Row-wise permutation P */
     for (size_t i = 0; i < 8; ++i) {
         ARGON2_P(
@@ -376,10 +557,9 @@ static void fill_block(const ov_block *prev_block, const ov_block *ref_block,
             block_r->v[2 * i + 112], block_r->v[2 * i + 113]
         );
     }
+#endif
 
-    for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
-        next_block->v[i] = block_tmp->v[i] ^ block_r->v[i];
-    }
+    xor_blocks(next_block, block_tmp, block_r);
 }
 
 static void next_addresses(ov_block *address_block, ov_block *input_block,
@@ -497,6 +677,195 @@ static void fill_segment(ov_block *memory, uint32_t memory_blocks, uint32_t pass
     }
 }
 
+#if OPENVAULT_ARGON2_PTHREADS
+typedef struct {
+    ov_block *memory;
+    uint32_t memory_blocks;
+    uint32_t t_cost;
+    uint32_t parallelism;
+    uint32_t lane_length;
+    uint32_t segment_length;
+    uint32_t thread_count;
+
+    pthread_mutex_t mutex;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    uint32_t current_pass;
+    uint32_t current_slice;
+    uint64_t generation;
+    uint32_t completed_workers;
+    int shutdown;
+} ov_argon2_pool;
+
+typedef struct {
+    ov_argon2_pool *pool;
+    uint32_t worker_id;
+} ov_argon2_worker_arg;
+
+static void *ov_argon2_worker_main(void *arg_ptr) {
+    ov_argon2_worker_arg *arg = (ov_argon2_worker_arg *)arg_ptr;
+    ov_argon2_pool *pool = arg->pool;
+    const uint32_t worker_id = arg->worker_id;
+    ov_fill_scratch scratch;
+    uint64_t seen_generation = 0ULL;
+
+    for (;;) {
+        pthread_mutex_lock(&pool->mutex);
+        while (!pool->shutdown && pool->generation == seen_generation) {
+            pthread_cond_wait(&pool->work_cv, &pool->mutex);
+        }
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->mutex);
+            break;
+        }
+        const uint32_t pass = pool->current_pass;
+        const uint32_t slice = pool->current_slice;
+        const uint32_t thread_count = pool->thread_count;
+        seen_generation = pool->generation;
+        pthread_mutex_unlock(&pool->mutex);
+
+        for (uint32_t lane = worker_id; lane < pool->parallelism; lane += thread_count) {
+            fill_segment(
+                pool->memory, pool->memory_blocks, pool->t_cost, pool->parallelism,
+                pool->lane_length, pool->segment_length, pass, lane, slice, &scratch
+            );
+        }
+
+        pthread_mutex_lock(&pool->mutex);
+        pool->completed_workers += 1U;
+        if (pool->completed_workers == thread_count - 1U) {
+            pthread_cond_signal(&pool->done_cv);
+        }
+        pthread_mutex_unlock(&pool->mutex);
+    }
+
+    ov_secure_zero(&scratch, sizeof(scratch));
+    return NULL;
+}
+#endif
+
+static void fill_memory_blocks_single_threaded(
+    ov_block *memory,
+    uint32_t memory_blocks,
+    uint32_t t_cost,
+    uint32_t parallelism,
+    uint32_t lane_length,
+    uint32_t segment_length
+) {
+    ov_fill_scratch scratch;
+    for (uint32_t pass = 0U; pass < t_cost; ++pass) {
+        for (uint32_t slice = 0U; slice < OV_ARGON2_SYNC_POINTS; ++slice) {
+            for (uint32_t lane = 0U; lane < parallelism; ++lane) {
+                fill_segment(
+                    memory, memory_blocks, t_cost, parallelism,
+                    lane_length, segment_length, pass, lane, slice, &scratch
+                );
+            }
+        }
+    }
+    ov_secure_zero(&scratch, sizeof(scratch));
+}
+
+static void fill_memory_blocks(
+    ov_block *memory,
+    uint32_t memory_blocks,
+    uint32_t t_cost,
+    uint32_t parallelism,
+    uint32_t lane_length,
+    uint32_t segment_length
+) {
+#if OPENVAULT_ARGON2_PTHREADS
+    if (parallelism > 1U) {
+        const uint32_t desired_threads =
+            (parallelism < OV_ARGON2_MAX_THREADS) ? parallelism : OV_ARGON2_MAX_THREADS;
+        const uint32_t desired_workers = desired_threads - 1U;
+
+        ov_argon2_pool pool;
+        memset(&pool, 0, sizeof(pool));
+        pool.memory = memory;
+        pool.memory_blocks = memory_blocks;
+        pool.t_cost = t_cost;
+        pool.parallelism = parallelism;
+        pool.lane_length = lane_length;
+        pool.segment_length = segment_length;
+        pool.thread_count = desired_threads;
+
+        if (pthread_mutex_init(&pool.mutex, NULL) == 0) {
+            if (pthread_cond_init(&pool.work_cv, NULL) == 0) {
+                if (pthread_cond_init(&pool.done_cv, NULL) == 0) {
+                    pthread_t threads[OV_ARGON2_MAX_THREADS - 1U];
+                    ov_argon2_worker_arg worker_args[OV_ARGON2_MAX_THREADS - 1U];
+                    uint32_t spawned_workers = 0U;
+
+                    for (uint32_t i = 0U; i < desired_workers; ++i) {
+                        worker_args[i].pool = &pool;
+                        worker_args[i].worker_id = i + 1U;
+                        if (pthread_create(&threads[i], NULL, ov_argon2_worker_main, &worker_args[i]) != 0) {
+                            break;
+                        }
+                        spawned_workers += 1U;
+                    }
+
+                    if (spawned_workers > 0U) {
+                        pthread_mutex_lock(&pool.mutex);
+                        pool.thread_count = spawned_workers + 1U;
+                        pthread_mutex_unlock(&pool.mutex);
+
+                        ov_fill_scratch main_scratch;
+                        for (uint32_t pass = 0U; pass < t_cost; ++pass) {
+                            for (uint32_t slice = 0U; slice < OV_ARGON2_SYNC_POINTS; ++slice) {
+                                pthread_mutex_lock(&pool.mutex);
+                                pool.current_pass = pass;
+                                pool.current_slice = slice;
+                                pool.completed_workers = 0U;
+                                pool.generation += 1ULL;
+                                pthread_cond_broadcast(&pool.work_cv);
+                                pthread_mutex_unlock(&pool.mutex);
+
+                                for (uint32_t lane = 0U; lane < parallelism; lane += pool.thread_count) {
+                                    fill_segment(
+                                        memory, memory_blocks, t_cost, parallelism,
+                                        lane_length, segment_length, pass, lane, slice, &main_scratch
+                                    );
+                                }
+
+                                pthread_mutex_lock(&pool.mutex);
+                                while (pool.completed_workers < spawned_workers) {
+                                    pthread_cond_wait(&pool.done_cv, &pool.mutex);
+                                }
+                                pthread_mutex_unlock(&pool.mutex);
+                            }
+                        }
+                        ov_secure_zero(&main_scratch, sizeof(main_scratch));
+
+                        pthread_mutex_lock(&pool.mutex);
+                        pool.shutdown = 1;
+                        pthread_cond_broadcast(&pool.work_cv);
+                        pthread_mutex_unlock(&pool.mutex);
+
+                        for (uint32_t i = 0U; i < spawned_workers; ++i) {
+                            (void)pthread_join(threads[i], NULL);
+                        }
+
+                        pthread_cond_destroy(&pool.done_cv);
+                        pthread_cond_destroy(&pool.work_cv);
+                        pthread_mutex_destroy(&pool.mutex);
+                        return;
+                    }
+
+                    pthread_cond_destroy(&pool.done_cv);
+                }
+                pthread_cond_destroy(&pool.work_cv);
+            }
+            pthread_mutex_destroy(&pool.mutex);
+        }
+    }
+#endif
+    fill_memory_blocks_single_threaded(
+        memory, memory_blocks, t_cost, parallelism, lane_length, segment_length
+    );
+}
+
 int ov_argon2id_hash_raw_ext(
     uint32_t t_cost,
     uint32_t m_cost_kib,
@@ -607,27 +976,17 @@ int ov_argon2id_hash_raw_ext(
     ov_secure_zero(blockhash, sizeof(blockhash));
     ov_secure_zero(blockhash_bytes, sizeof(blockhash_bytes));
 
-    /* Step 3: Fill remaining memory blocks over t_cost passes */
-    ov_fill_scratch scratch;
-    for (uint32_t pass = 0U; pass < t_cost; ++pass) {
-        for (uint32_t slice = 0U; slice < OV_ARGON2_SYNC_POINTS; ++slice) {
-            for (uint32_t lane = 0U; lane < parallelism; ++lane) {
-                fill_segment(
-                    memory, memory_blocks, t_cost, parallelism,
-                    lane_length, segment_length, pass, lane, slice, &scratch
-                );
-            }
-        }
-    }
-    ov_secure_zero(&scratch, sizeof(scratch));
+    /* Step 3: Fill remaining memory blocks over t_cost passes (multi-threaded when p > 1) */
+    fill_memory_blocks(
+        memory, memory_blocks, t_cost, parallelism, lane_length, segment_length
+    );
 
     /* Step 4: Finalize by XORing last column across all lanes */
-    ov_block final_block = memory[lane_length - 1U];
+    ov_block final_block;
+    copy_block(&final_block, &memory[lane_length - 1U]);
     for (uint32_t lane = 1U; lane < parallelism; ++lane) {
         const ov_block *last_in_lane = &memory[lane * lane_length + (lane_length - 1U)];
-        for (size_t i = 0; i < OV_ARGON2_QWORDS_IN_BLOCK; ++i) {
-            final_block.v[i] ^= last_in_lane->v[i];
-        }
+        xor_block(&final_block, last_in_lane);
     }
 
     store_block(blockhash_bytes, &final_block);

@@ -19,7 +19,7 @@ struct Fido2AuthenticatorTests {
             0xA3, 0xD8, 0x11, 0x11, 0x6F, 0x7E, 0x83, 0x49,
         ])
 
-        for algorithm in COSEAlgorithm.allCases {
+        for algorithm in COSEAlgorithm.supportedSigningAlgorithms {
             let credentialId = Data("cred-\(algorithm.rawValue)-id".utf8)
 
             // 1. Register credential.

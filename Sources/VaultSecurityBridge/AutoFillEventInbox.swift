@@ -400,10 +400,26 @@ public actor AutoFillEventInbox {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Deterministic coalesced file stem (`sc-<sha256Prefix16(cipherID + "|" + credentialID)>`)
+    /// used for `.passkeySignCount` events so repeated WebAuthn assertions overwrite a single
+    /// bounded file per credential instead of accumulating toward the 512-file inbox cap.
+    public static func signCountFileStem(cipherID: String, credentialID: Data) -> String {
+        var input = Data()
+        input.reserveCapacity(cipherID.utf8.count + 1 + credentialID.count)
+        input.append(contentsOf: cipherID.utf8)
+        input.append(0x7C) // '|'
+        input.append(credentialID)
+        let digest = SHA256.hash(data: input)
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return "sc-\(hex)"
+    }
+
     // MARK: - Append (Write-Only Public Key or Interactive Unlocked)
 
-    /// Appends `event` to `<directoryURL>/<accountTag>/<event.id>.ovevt` sealed under the
-    /// account's `AutoFillWriteOnlyBox` P-256 public key.
+    /// Appends `event` to `<directoryURL>/<accountTag>/<storageID>.ovevt` sealed under the
+    /// account's `AutoFillWriteOnlyBox` P-256 public key. `.passkeySignCount` events use a
+    /// deterministic `sc-<sha256Prefix16>.ovevt` filename so consecutive assertions atomically
+    /// replace any prior counter file for the same `(cipherID, credentialID)`.
     ///
     /// - Parameters:
     ///   - event: Typed AutoFill event to stage durably.
@@ -435,6 +451,33 @@ public actor AutoFillEventInbox {
             _ = try await writeOnlyBox.ensureKeyPair(accountID: event.accountID, keyring: keyring)
         }
 
+        let storageID: String
+        if case .passkeySignCount(let sc) = event {
+            storageID = Self.signCountFileStem(cipherID: sc.cipherID, credentialID: sc.credentialID)
+        } else {
+            storageID = event.id
+        }
+
+        let tag = Self.accountTag(for: event.accountID)
+        let accountDir = try prepareAccountDirectory(accountTag: tag)
+        let targetURL = accountDir.appendingPathComponent("\(storageID).\(Self.fileExtension)", isDirectory: false)
+
+        // When overwriting an existing deterministic signCount file with an unlocked keyring,
+        // preserve monotonicity so an out-of-order lower counter never regresses a higher one.
+        if case .passkeySignCount(let incoming) = event,
+           let keyring,
+           await keyring.isUnlocked(accountID: event.accountID),
+           let existingCount = await existingSignCount(
+               at: targetURL,
+               expectedID: storageID,
+               expectedTag: tag,
+               accountID: event.accountID,
+               keyring: keyring
+           ),
+           existingCount >= incoming.signCount {
+            return
+        }
+
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         var plaintext = try encoder.encode(
@@ -451,13 +494,12 @@ public actor AutoFillEventInbox {
             plaintext,
             accountID: event.accountID,
             purpose: purpose,
-            entryID: event.id
+            entryID: storageID
         )
 
-        let tag = Self.accountTag(for: event.accountID)
         let wire = WireFile(
             version: WireFile.currentVersion,
-            eventID: event.id,
+            eventID: storageID,
             accountTag: tag,
             kind: event.kindTag,
             sealedEnvelope: sealedEnvelope
@@ -467,8 +509,6 @@ public actor AutoFillEventInbox {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        let accountDir = try prepareAccountDirectory(accountTag: tag)
-        let targetURL = accountDir.appendingPathComponent("\(event.id).\(Self.fileExtension)", isDirectory: false)
         if !FileManager.default.fileExists(atPath: targetURL.path) {
             let existing = (try? FileManager.default.contentsOfDirectory(
                 at: accountDir,
@@ -598,10 +638,22 @@ public actor AutoFillEventInbox {
 
             guard let envelope = try? decoder.decode(PlaintextEnvelope.self, from: plaintext),
                   envelope.version == PlaintextEnvelope.currentVersion,
-                  envelope.event.id == expectedID,
                   envelope.event.accountID == accountID,
                   envelope.event.kindTag == wire.kind,
                   envelope.event.isValid else {
+                quarantineFile(url, accountDirectory: accountDir)
+                quarantinedCount += 1
+                continue
+            }
+
+            let idMatches: Bool
+            if case .passkeySignCount(let sc) = envelope.event {
+                idMatches = (sc.id == expectedID)
+                    || (Self.signCountFileStem(cipherID: sc.cipherID, credentialID: sc.credentialID) == expectedID)
+            } else {
+                idMatches = (envelope.event.id == expectedID)
+            }
+            guard idMatches else {
                 quarantineFile(url, accountDirectory: accountDir)
                 quarantinedCount += 1
                 continue
@@ -615,7 +667,7 @@ public actor AutoFillEventInbox {
                     cipherID: sc.cipherID,
                     credentialID: sc.credentialID
                 )
-                signCountEventIDsByKey[key, default: []].append(sc.id)
+                signCountEventIDsByKey[key, default: []].append(expectedID)
                 if let existing = signCountByKey[key] {
                     if sc.signCount > existing.signCount {
                         signCountByKey[key] = sc
@@ -720,6 +772,47 @@ public actor AutoFillEventInbox {
 
     // MARK: - Private Filesystem Helpers
 
+    private func existingSignCount(
+        at url: URL,
+        expectedID: String,
+        expectedTag: String,
+        accountID: String,
+        keyring: VaultKeyring
+    ) async -> UInt32? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              !Self.isSymlink(url),
+              let rawBytes = try? Data(contentsOf: url),
+              rawBytes.count <= Self.maximumWireBytes else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let wire = try? decoder.decode(WireFile.self, from: rawBytes),
+              wire.version == WireFile.currentVersion,
+              wire.eventID == expectedID,
+              wire.accountTag == expectedTag,
+              wire.kind == "passkey-sign-count" else {
+            return nil
+        }
+        guard var plaintext = try? await writeOnlyBox.open(
+            wire.sealedEnvelope,
+            accountID: accountID,
+            purpose: "inbox:\(wire.kind)",
+            entryID: wire.eventID,
+            keyring: keyring
+        ) else {
+            return nil
+        }
+        defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
+        guard let envelope = try? decoder.decode(PlaintextEnvelope.self, from: plaintext),
+              envelope.version == PlaintextEnvelope.currentVersion,
+              case .passkeySignCount(let existing) = envelope.event,
+              existing.accountID == accountID else {
+            return nil
+        }
+        return existing.signCount
+    }
+
     private func prepareAccountDirectory(accountTag: String) throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: directoryURL.path), Self.isSymlink(directoryURL) {
@@ -760,7 +853,11 @@ public actor AutoFillEventInbox {
                 var written = 0
                 while written < raw.count {
                     let count = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                    if count <= 0 {
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        throw SecurityBridgeError.storageUnavailable
+                    }
+                    if count == 0 {
                         throw SecurityBridgeError.storageUnavailable
                     }
                     written += count

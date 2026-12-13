@@ -25,6 +25,12 @@ public enum KDF {
     public static let argon2MemoryMiBBounds = 15...1024
     public static let argon2ParallelismBounds = 1...16
 
+    /// Default upper bound on Argon2id memory in KiB (1 GiB = 1,048,576 KiB).
+    public static let defaultMaximumMemoryKiB: Int = argon2MemoryMiBBounds.upperBound * 1024
+
+    /// Extension-safe upper bound on Argon2id memory in KiB (64 MiB) to avoid iOS/macOS AutoFill jetsam OOM.
+    public static let extensionSafeMaximumMemoryKiB: Int = 64 * 1024
+
     public static let defaultArgon2idParameters = KdfParameters.argon2id(
         iterations: 3,
         memoryMiB: 64,
@@ -40,7 +46,10 @@ public enum KDF {
         (minimumPBKDF2Iterations..<recommendedPBKDF2Iterations).contains(iterations)
     }
 
-    public static func validate(_ parameters: KdfParameters) throws {
+    public static func validate(
+        _ parameters: KdfParameters,
+        maximumMemoryKiB: Int = defaultMaximumMemoryKiB
+    ) throws {
         switch parameters {
         case .pbkdf2(let iterations):
             guard iterations >= minimumPBKDF2Iterations else {
@@ -56,8 +65,10 @@ public enum KDF {
                   parallelism >= argon2ParallelismBounds.lowerBound else {
                 throw CryptoError.insufficientKdfParameters
             }
+            let effectiveMaximumMemoryKiB = min(defaultMaximumMemoryKiB, maximumMemoryKiB)
             guard iterations <= argon2IterationsBounds.upperBound,
                   memoryMiB <= argon2MemoryMiBBounds.upperBound,
+                  memoryMiB * 1024 <= effectiveMaximumMemoryKiB,
                   parallelism <= argon2ParallelismBounds.upperBound else {
                 throw CryptoError.excessiveKdfParameters
             }
@@ -67,16 +78,20 @@ public enum KDF {
     /// Derives a 32-byte Bitwarden Master Key into a `SecretBox`.
     /// - PBKDF2-HMAC-SHA256: salt is UTF-8 of trimmed + lowercased email.
     /// - Argon2id: salt is SHA-256(UTF-8 of trimmed + lowercased email), m_cost = memoryMiB * 1024 KiB.
+    /// - `maximumMemoryKiB`: optional cap on Argon2id memory (AutoFill extensions can pass
+    ///   `extensionSafeMaximumMemoryKiB` to prevent jetsam OOM).
     public static func deriveMasterKey(
         password: String,
         email: String,
-        parameters: KdfParameters
+        parameters: KdfParameters,
+        maximumMemoryKiB: Int = defaultMaximumMemoryKiB
     ) throws -> SecretBox {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return try deriveKey(
             password: password,
             rawSalt: Data(normalizedEmail.utf8),
-            parameters: parameters
+            parameters: parameters,
+            maximumMemoryKiB: maximumMemoryKiB
         )
     }
 
@@ -85,9 +100,10 @@ public enum KDF {
     package static func deriveKey(
         password: String,
         rawSalt: Data,
-        parameters: KdfParameters
+        parameters: KdfParameters,
+        maximumMemoryKiB: Int = defaultMaximumMemoryKiB
     ) throws -> SecretBox {
-        try validate(parameters)
+        try validate(parameters, maximumMemoryKiB: maximumMemoryKiB)
 
         var passwordBytes = Array(password.utf8)
         defer {
@@ -162,7 +178,8 @@ public enum KDF {
                 )
             }
         }
-        return derived.withUnsafeBytes { Data($0).base64EncodedString() }
+        // Encode Base64 directly from the SecretBox buffer without allocating an unerased Data copy.
+        return derived.withUnsafeBytes { EncString.encodeBase64String($0) }
     }
 
     /// Low-level RFC 9106 Argon2id entry point (used for RFC 9106 Section 5.3 vector verification).

@@ -92,17 +92,10 @@ public enum SymmetricCrypto {
             hmac.update(data: encString.ciphertext)
             let digest = hmac.finalize()
 
-            var computedMac = InlineArray<32, UInt8>(repeating: 0)
-            digest.withUnsafeBytes { rawDigest in
-                let src = rawDigest.bindMemory(to: UInt8.self)
-                for i in 0..<32 {
-                    computedMac[i] = src[i]
+            let isValid = digest.withUnsafeBytes { computedRaw in
+                mac.withUnsafeBytes { providedRaw in
+                    SecureBytes.constantTimeEqual(providedRaw, computedRaw)
                 }
-            }
-
-            let isValid = mac.withUnsafeBytes { providedRaw in
-                let providedSpan = providedRaw.bindMemory(to: UInt8.self).span
-                return SecureBytes.constantTimeEqual(providedSpan, computedMac.span)
             }
             guard isValid else {
                 throw CryptoError.macMismatch
@@ -185,6 +178,13 @@ public enum SymmetricCrypto {
                 out.withUnsafeMutableBytes(SecureBytes.erase)
             }
             throw (op == .encrypt) ? CryptoError.encryptionFailed : CryptoError.decryptionFailed
+        }
+
+        if op == .decrypt && moved < outCapacity {
+            out.withUnsafeMutableBytes { outPtr in
+                let trailing = UnsafeMutableRawBufferPointer(rebasing: outPtr[moved..<outCapacity])
+                SecureBytes.erase(trailing)
+            }
         }
 
         out.removeSubrange(moved..<outCapacity)

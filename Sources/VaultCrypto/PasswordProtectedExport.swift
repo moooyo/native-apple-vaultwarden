@@ -30,7 +30,8 @@ public enum PasswordProtectedExport {
         let key = try deriveExportKey(password: password, salt: salt, kdf: kdf)
         defer { key.erase() }
 
-        let validation = Data(UUID().uuidString.lowercased().utf8)
+        var validation = Data(UUID().uuidString.lowercased().utf8)
+        defer { validation.withUnsafeMutableBytes(SecureBytes.erase) }
         let encryptedValidation = try SymmetricCrypto.encrypt(validation, using: key).stringValue
         let encryptedData = try SymmetricCrypto.encrypt(data, using: key).stringValue
 
@@ -120,12 +121,20 @@ public enum PasswordProtectedExport {
         let encryptedValidation = try authenticatedField(validation)
         let encryptedPayload = try authenticatedField(payload)
 
+        // Prevent field-substitution replay where the payload EncString is copied into encKeyValidation_DO_NOT_EDIT.
+        guard encryptedValidation != encryptedPayload else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+
         let key = try deriveExportKey(password: password, salt: salt, kdf: kdf)
         defer { key.erase() }
 
-        guard let check = try? SymmetricCrypto.decrypt(encryptedValidation, using: key),
-              let text = String(data: check, encoding: .utf8),
-              UUID(uuidString: text) != nil,
+        guard var check = try? SymmetricCrypto.decrypt(encryptedValidation, using: key) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        defer { check.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard !check.isEmpty,
               let result = try? SymmetricCrypto.decrypt(encryptedPayload, using: key) else {
             throw PasswordProtectedExportError.authenticationFailed
         }

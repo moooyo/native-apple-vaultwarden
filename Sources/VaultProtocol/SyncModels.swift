@@ -14,6 +14,8 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
     public let folderResults: [Failable<FolderResponse>]
     public let collectionResults: [Failable<CollectionResponse>]
     public let sendResults: [Failable<SendResponse>]
+    public let domains: DomainsResponse?
+    public let policies: [PolicyResponse]?
 
     public var ciphers: [CipherResponse] { cipherResults.compactMap(\.value) }
     public var droppedCipherErrors: [String] { cipherResults.compactMap(\.error) }
@@ -32,13 +34,17 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         ciphers: [CipherResponse] = [],
         folders: [FolderResponse] = [],
         collections: [CollectionResponse] = [],
-        sends: [SendResponse] = []
+        sends: [SendResponse] = [],
+        domains: DomainsResponse? = nil,
+        policies: [PolicyResponse]? = nil
     ) {
         self.profile = profile
         self.cipherResults = ciphers.map(Failable.init(value:))
         self.folderResults = folders.map(Failable.init(value:))
         self.collectionResults = collections.map(Failable.init(value:))
         self.sendResults = sends.map(Failable.init(value:))
+        self.domains = domains
+        self.policies = policies
     }
 
     public init(
@@ -46,13 +52,17 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         cipherResults: [Failable<CipherResponse>],
         folderResults: [Failable<FolderResponse>],
         collectionResults: [Failable<CollectionResponse>],
-        sendResults: [Failable<SendResponse>]
+        sendResults: [Failable<SendResponse>],
+        domains: DomainsResponse? = nil,
+        policies: [PolicyResponse]? = nil
     ) {
         self.profile = profile
         self.cipherResults = cipherResults
         self.folderResults = folderResults
         self.collectionResults = collectionResults
         self.sendResults = sendResults
+        self.domains = domains
+        self.policies = policies
     }
 
     enum CodingKeys: String, CodingKey {
@@ -61,6 +71,8 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         case folders
         case collections
         case sends
+        case domains
+        case policies
     }
 
     public init(from decoder: any Decoder) throws {
@@ -70,6 +82,153 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         self.folderResults = try container.decodeIfPresent([Failable<FolderResponse>].self, forKey: CodingKeys.folders) ?? []
         self.collectionResults = try container.decodeIfPresent([Failable<CollectionResponse>].self, forKey: CodingKeys.collections) ?? []
         self.sendResults = try container.decodeIfPresent([Failable<SendResponse>].self, forKey: CodingKeys.sends) ?? []
+        self.domains = try container.decodeIfPresent(DomainsResponse.self, forKey: CodingKeys.domains)
+        if let failablePolicies = try container.decodeIfPresent([Failable<PolicyResponse>].self, forKey: CodingKeys.policies) {
+            self.policies = failablePolicies.compactMap(\.value)
+        } else {
+            self.policies = nil
+        }
+    }
+}
+
+// MARK: - Equivalent Domains & Organization Policies
+
+/// Built-in global equivalent domain group returned inside `DomainsResponse`.
+public struct GlobalEquivalentDomain: Codable, Sendable, Equatable {
+    public let type: Int
+    public let domains: [String]
+    public let excluded: Bool
+
+    public init(type: Int, domains: [String] = [], excluded: Bool = false) {
+        self.type = type
+        self.domains = domains
+        self.excluded = excluded
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case domains
+        case excluded
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.type = try container.decode(Int.self, forKey: CodingKeys.type)
+        self.domains = try container.decodeIfPresent([String].self, forKey: CodingKeys.domains) ?? []
+        self.excluded = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.excluded) ?? false
+    }
+}
+
+/// Equivalent domain configuration returned inside `/api/sync`.
+public struct DomainsResponse: Codable, Sendable, Equatable {
+    public let equivalentDomains: [[String]]?
+    public let globalEquivalentDomains: [GlobalEquivalentDomain]?
+
+    public init(
+        equivalentDomains: [[String]]? = nil,
+        globalEquivalentDomains: [GlobalEquivalentDomain]? = nil
+    ) {
+        self.equivalentDomains = equivalentDomains
+        self.globalEquivalentDomains = globalEquivalentDomains
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case equivalentDomains
+        case globalEquivalentDomains
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.equivalentDomains = try container.decodeIfPresent([[String]].self, forKey: CodingKeys.equivalentDomains)
+        self.globalEquivalentDomains = try container.decodeIfPresent([GlobalEquivalentDomain].self, forKey: CodingKeys.globalEquivalentDomains)
+    }
+}
+
+/// Arbitrary JSON value carried inside `PolicyResponse.data`.
+public enum PolicyJSONValue: Codable, Sendable, Equatable, Hashable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case array([PolicyJSONValue])
+    case object([String: PolicyJSONValue])
+    case null
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let boolValue = try? container.decode(Bool.self) {
+            self = .bool(boolValue)
+        } else if let intValue = try? container.decode(Int.self) {
+            self = .int(intValue)
+        } else if let doubleValue = try? container.decode(Double.self) {
+            self = .double(doubleValue)
+        } else if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+        } else if let arrayValue = try? container.decode([PolicyJSONValue].self) {
+            self = .array(arrayValue)
+        } else if let objectValue = try? container.decode([String: PolicyJSONValue].self) {
+            self = .object(objectValue)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unsupported JSON value in PolicyResponse.data"
+            )
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try container.encode(v)
+        case .int(let v): try container.encode(v)
+        case .double(let v): try container.encode(v)
+        case .bool(let v): try container.encode(v)
+        case .array(let v): try container.encode(v)
+        case .object(let v): try container.encode(v)
+        case .null: try container.encodeNil()
+        }
+    }
+}
+
+/// Organization security policy returned inside `/api/sync`.
+public struct PolicyResponse: Codable, Sendable, Equatable {
+    public let id: String
+    public let organizationId: String
+    public let type: Int
+    public let data: [String: PolicyJSONValue]?
+    public let enabled: Bool
+
+    public init(
+        id: String,
+        organizationId: String,
+        type: Int,
+        data: [String: PolicyJSONValue]? = nil,
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.organizationId = organizationId
+        self.type = type
+        self.data = data
+        self.enabled = enabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case organizationId
+        case type
+        case data
+        case enabled
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.id = try container.decode(String.self, forKey: CodingKeys.id)
+        self.organizationId = try container.decode(String.self, forKey: CodingKeys.organizationId)
+        self.type = try container.decode(Int.self, forKey: CodingKeys.type)
+        self.data = try container.decodeIfPresent([String: PolicyJSONValue].self, forKey: CodingKeys.data)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.enabled) ?? false
     }
 }
 
@@ -86,6 +245,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
     public let securityStamp: String?
     public let emailVerified: Bool?
     public let twoFactorEnabled: Bool?
+    public let usesKeyConnector: Bool?
 
     public init(
         id: String,
@@ -96,7 +256,8 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         organizations: [ProfileOrganization] = [],
         securityStamp: String? = nil,
         emailVerified: Bool? = nil,
-        twoFactorEnabled: Bool? = nil
+        twoFactorEnabled: Bool? = nil,
+        usesKeyConnector: Bool? = nil
     ) {
         self.id = id
         self.email = email
@@ -107,6 +268,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.securityStamp = securityStamp
         self.emailVerified = emailVerified
         self.twoFactorEnabled = twoFactorEnabled
+        self.usesKeyConnector = usesKeyConnector
     }
 
     enum CodingKeys: String, CodingKey {
@@ -119,6 +281,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         case securityStamp
         case emailVerified
         case twoFactorEnabled
+        case usesKeyConnector
     }
 
     public init(from decoder: any Decoder) throws {
@@ -132,6 +295,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.securityStamp = try container.decodeIfPresent(String.self, forKey: CodingKeys.securityStamp)
         self.emailVerified = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.emailVerified)
         self.twoFactorEnabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.twoFactorEnabled)
+        self.usesKeyConnector = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usesKeyConnector)
     }
 }
 
@@ -146,6 +310,10 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
     public let enabled: Bool
     /// Optional organization role (0 = Owner, 1 = Admin, 2 = User, 3 = Manager, 4 = Custom).
     public let type: Int?
+    public let usesKeyConnector: Bool?
+    public let useSso: Bool?
+    public let usePolicies: Bool?
+    public let useTotp: Bool?
 
     public init(
         id: String,
@@ -153,7 +321,11 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
         key: EncString? = nil,
         status: Int = 2,
         enabled: Bool = true,
-        type: Int? = nil
+        type: Int? = nil,
+        usesKeyConnector: Bool? = nil,
+        useSso: Bool? = nil,
+        usePolicies: Bool? = nil,
+        useTotp: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -161,6 +333,10 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
         self.status = status
         self.enabled = enabled
         self.type = type
+        self.usesKeyConnector = usesKeyConnector
+        self.useSso = useSso
+        self.usePolicies = usePolicies
+        self.useTotp = useTotp
     }
 
     enum CodingKeys: String, CodingKey {
@@ -170,6 +346,10 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
         case status
         case enabled
         case type
+        case usesKeyConnector
+        case useSso
+        case usePolicies
+        case useTotp
     }
 
     public init(from decoder: any Decoder) throws {
@@ -180,6 +360,10 @@ public struct ProfileOrganization: Codable, Sendable, Equatable {
         self.status = try container.decodeIfPresent(Int.self, forKey: CodingKeys.status) ?? 2
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.enabled) ?? true
         self.type = try container.decodeIfPresent(Int.self, forKey: CodingKeys.type)
+        self.usesKeyConnector = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usesKeyConnector)
+        self.useSso = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.useSso)
+        self.usePolicies = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.usePolicies)
+        self.useTotp = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.useTotp)
     }
 }
 
@@ -327,6 +511,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
     public let file: SendFileModel?
     public let password: String?
     public let authType: Int?
+    public let emails: String?
     public let maxAccessCount: Int?
     public let accessCount: Int
     public let disabled: Bool
@@ -346,6 +531,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         file: SendFileModel? = nil,
         password: String? = nil,
         authType: Int? = nil,
+        emails: String? = nil,
         maxAccessCount: Int? = nil,
         accessCount: Int = 0,
         disabled: Bool = false,
@@ -364,6 +550,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         self.file = file
         self.password = password
         self.authType = authType
+        self.emails = emails
         self.maxAccessCount = maxAccessCount
         self.accessCount = accessCount
         self.disabled = disabled
@@ -384,6 +571,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         case file
         case password
         case authType
+        case emails
         case maxAccessCount
         case accessCount
         case disabled
@@ -405,6 +593,7 @@ public struct SendResponse: Codable, Sendable, Equatable {
         self.file = try container.decodeIfPresent(SendFileModel.self, forKey: CodingKeys.file)
         self.password = try container.decodeIfPresent(String.self, forKey: CodingKeys.password)
         self.authType = try container.decodeIfPresent(Int.self, forKey: CodingKeys.authType)
+        self.emails = try container.decodeIfPresent(String.self, forKey: CodingKeys.emails)
         self.maxAccessCount = try container.decodeIfPresent(Int.self, forKey: CodingKeys.maxAccessCount)
         self.accessCount = try container.decodeIfPresent(Int.self, forKey: CodingKeys.accessCount) ?? 0
         self.disabled = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.disabled) ?? false
@@ -469,6 +658,164 @@ public struct AttachmentUploadResponse: Codable, Sendable, Equatable {
 
 // MARK: - Auth & Metadata Responses
 
+/// Key Connector decryption metadata nested inside `UserDecryptionOptions`.
+public struct KeyConnectorOption: Codable, Sendable, Equatable {
+    public let keyConnectorUrl: String
+
+    public init(keyConnectorUrl: String) {
+        self.keyConnectorUrl = keyConnectorUrl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case keyConnectorUrl
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.keyConnectorUrl = try container.decode(String.self, forKey: CodingKeys.keyConnectorUrl)
+    }
+}
+
+/// Trusted-device decryption metadata nested inside `UserDecryptionOptions`.
+public struct TrustedDeviceOption: Codable, Sendable, Equatable {
+    public let hasAdminApproval: Bool?
+    public let hasLoginApprovingDevice: Bool?
+    public let hasManageResetPasswordPermission: Bool?
+    public let encryptedPrivateKey: EncString?
+    public let encryptedUserKey: EncString?
+
+    public init(
+        hasAdminApproval: Bool? = nil,
+        hasLoginApprovingDevice: Bool? = nil,
+        hasManageResetPasswordPermission: Bool? = nil,
+        encryptedPrivateKey: EncString? = nil,
+        encryptedUserKey: EncString? = nil
+    ) {
+        self.hasAdminApproval = hasAdminApproval
+        self.hasLoginApprovingDevice = hasLoginApprovingDevice
+        self.hasManageResetPasswordPermission = hasManageResetPasswordPermission
+        self.encryptedPrivateKey = encryptedPrivateKey
+        self.encryptedUserKey = encryptedUserKey
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hasAdminApproval
+        case hasLoginApprovingDevice
+        case hasManageResetPasswordPermission
+        case encryptedPrivateKey
+        case encryptedUserKey
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.hasAdminApproval = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasAdminApproval)
+        self.hasLoginApprovingDevice = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasLoginApprovingDevice)
+        self.hasManageResetPasswordPermission = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasManageResetPasswordPermission)
+        self.encryptedPrivateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.encryptedPrivateKey)
+        self.encryptedUserKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.encryptedUserKey)
+    }
+}
+
+/// KDF parameters nested inside `MasterPasswordUnlockOption`.
+public struct MasterPasswordUnlockKdf: Codable, Sendable, Equatable {
+    public let kdfType: Int?
+    public let iterations: Int?
+    public let memory: Int?
+    public let parallelism: Int?
+
+    public init(
+        kdfType: Int? = nil,
+        iterations: Int? = nil,
+        memory: Int? = nil,
+        parallelism: Int? = nil
+    ) {
+        self.kdfType = kdfType
+        self.iterations = iterations
+        self.memory = memory
+        self.parallelism = parallelism
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kdfType
+        case iterations
+        case memory
+        case parallelism
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.kdfType = try container.decodeIfPresent(Int.self, forKey: CodingKeys.kdfType)
+        self.iterations = try container.decodeIfPresent(Int.self, forKey: CodingKeys.iterations)
+        self.memory = try container.decodeIfPresent(Int.self, forKey: CodingKeys.memory)
+        self.parallelism = try container.decodeIfPresent(Int.self, forKey: CodingKeys.parallelism)
+    }
+}
+
+/// Master-password unlock metadata nested inside `UserDecryptionOptions`.
+public struct MasterPasswordUnlockOption: Codable, Sendable, Equatable {
+    public let kdf: MasterPasswordUnlockKdf?
+    public let masterKeyEncryptedUserKey: EncString?
+    public let salt: String?
+
+    public init(
+        kdf: MasterPasswordUnlockKdf? = nil,
+        masterKeyEncryptedUserKey: EncString? = nil,
+        salt: String? = nil
+    ) {
+        self.kdf = kdf
+        self.masterKeyEncryptedUserKey = masterKeyEncryptedUserKey
+        self.salt = salt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kdf
+        case masterKeyEncryptedUserKey
+        case salt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.kdf = try container.decodeIfPresent(MasterPasswordUnlockKdf.self, forKey: CodingKeys.kdf)
+        self.masterKeyEncryptedUserKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.masterKeyEncryptedUserKey)
+        self.salt = try container.decodeIfPresent(String.self, forKey: CodingKeys.salt)
+    }
+}
+
+/// User decryption options returned inside `/identity/connect/token`.
+public struct UserDecryptionOptions: Codable, Sendable, Equatable {
+    public let hasMasterPassword: Bool?
+    public let keyConnectorOption: KeyConnectorOption?
+    public let trustedDeviceOption: TrustedDeviceOption?
+    public let masterPasswordUnlock: MasterPasswordUnlockOption?
+
+    public init(
+        hasMasterPassword: Bool? = nil,
+        keyConnectorOption: KeyConnectorOption? = nil,
+        trustedDeviceOption: TrustedDeviceOption? = nil,
+        masterPasswordUnlock: MasterPasswordUnlockOption? = nil
+    ) {
+        self.hasMasterPassword = hasMasterPassword
+        self.keyConnectorOption = keyConnectorOption
+        self.trustedDeviceOption = trustedDeviceOption
+        self.masterPasswordUnlock = masterPasswordUnlock
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case hasMasterPassword
+        case keyConnectorOption
+        case trustedDeviceOption
+        case masterPasswordUnlock
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        self.hasMasterPassword = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.hasMasterPassword)
+        self.keyConnectorOption = try container.decodeIfPresent(KeyConnectorOption.self, forKey: CodingKeys.keyConnectorOption)
+        self.trustedDeviceOption = try container.decodeIfPresent(TrustedDeviceOption.self, forKey: CodingKeys.trustedDeviceOption)
+        self.masterPasswordUnlock = try container.decodeIfPresent(MasterPasswordUnlockOption.self, forKey: CodingKeys.masterPasswordUnlock)
+    }
+}
+
 /// `/identity/connect/token` response mixing OAuth snake_case keys with Bitwarden keys.
 public struct TokenResponse: Codable, Sendable, Equatable {
     public let accessToken: String
@@ -485,6 +832,7 @@ public struct TokenResponse: Codable, Sendable, Equatable {
     public let forcePasswordReset: Bool?
     public let resetMasterPassword: Bool?
     public let scope: String?
+    public let userDecryptionOptions: UserDecryptionOptions?
 
     public init(
         accessToken: String,
@@ -500,7 +848,8 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         kdfParallelism: Int? = nil,
         forcePasswordReset: Bool? = nil,
         resetMasterPassword: Bool? = nil,
-        scope: String? = nil
+        scope: String? = nil,
+        userDecryptionOptions: UserDecryptionOptions? = nil
     ) {
         self.accessToken = accessToken
         self.expiresIn = expiresIn
@@ -516,6 +865,7 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         self.forcePasswordReset = forcePasswordReset
         self.resetMasterPassword = resetMasterPassword
         self.scope = scope
+        self.userDecryptionOptions = userDecryptionOptions
     }
 
     enum CodingKeys: String, CodingKey {
@@ -533,6 +883,7 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         case forcePasswordReset
         case resetMasterPassword
         case scope
+        case userDecryptionOptions
     }
 
     public init(from decoder: any Decoder) throws {
@@ -551,6 +902,7 @@ public struct TokenResponse: Codable, Sendable, Equatable {
         self.forcePasswordReset = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.forcePasswordReset)
         self.resetMasterPassword = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.resetMasterPassword)
         self.scope = try container.decodeIfPresent(String.self, forKey: CodingKeys.scope)
+        self.userDecryptionOptions = try container.decodeIfPresent(UserDecryptionOptions.self, forKey: CodingKeys.userDecryptionOptions)
     }
 }
 

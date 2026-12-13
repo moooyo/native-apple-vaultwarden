@@ -580,6 +580,18 @@ extension VaultContainer {
     }
 
     public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
+        _ = try await permanentlyDeleteCipherInternal(
+            accountID: accountID,
+            cipherID: cipherID,
+            refreshAfterMutation: true
+        )
+    }
+
+    private func permanentlyDeleteCipherInternal(
+        accountID: String,
+        cipherID: String,
+        refreshAfterMutation: Bool
+    ) async throws -> String {
         try await requireUnlocked(accountID: accountID)
 
         let resolvedID: String
@@ -618,15 +630,19 @@ extension VaultContainer {
                         // Already deleted locally.
                     }
                 }
-                await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
-                return
+                if refreshAfterMutation {
+                    await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+                }
+                return resolvedID
             } catch let error as NetworkingError {
                 if case .httpStatus(404, _, _) = error {
                     try? await mutationCoordinator.run { [database] in
                         try? await database.deleteCipher(id: resolvedID, accountID: accountID)
                     }
-                    await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
-                    return
+                    if refreshAfterMutation {
+                        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+                    }
+                    return resolvedID
                 }
                 if !Self.shouldQueueOffline(error) {
                     throw VaultCoreError.mapNetworkingError(error)
@@ -654,7 +670,10 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+        if refreshAfterMutation {
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+        }
+        return resolvedID
     }
 
     public func emptyTrash(accountID: String) async throws -> Int {
@@ -667,12 +686,28 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        var deletedCount = 0
-        for row in trashedRows {
-            try await permanentlyDeleteCipher(accountID: accountID, cipherID: row.id)
-            deletedCount += 1
+        var deletedIDs: [String] = []
+        deletedIDs.reserveCapacity(trashedRows.count)
+        do {
+            for row in trashedRows {
+                let resolvedID = try await permanentlyDeleteCipherInternal(
+                    accountID: accountID,
+                    cipherID: row.id,
+                    refreshAfterMutation: false
+                )
+                deletedIDs.append(resolvedID)
+            }
+        } catch {
+            if !deletedIDs.isEmpty {
+                await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: deletedIDs)
+            }
+            throw error
         }
-        return deletedCount
+
+        if !deletedIDs.isEmpty {
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: deletedIDs)
+        }
+        return deletedIDs.count
     }
 
     public func recordUse(
@@ -690,7 +725,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        await publishAutoFillSnapshotBestEffort(accountID: accountID)
+        await publishAutoFillRecentsBestEffort(accountID: accountID)
     }
 
     // MARK: - Internal Helpers
@@ -937,9 +972,41 @@ extension VaultContainer {
         emit(.vaultChanged(accountID: accountID))
     }
 
-    /// Compiles and atomically publishes an immutable `.ovsnap` AutoFill snapshot from the
-    /// private SQLCipher database whenever `accountID` is unlocked and `snapshotStore` is configured.
+    /// Lightweight hot-path recents publisher writing ONLY `<AppGroup>/snapshots/<accountTag>/recents.ovrec`
+    /// so `recordUse` updates AutoFill recency immediately without rewriting full `.ovsnap` pages.
+    func publishAutoFillRecentsBestEffort(accountID: String) async {
+        guard let snapshotStore,
+              await keyring.isUnlocked(accountID: accountID) else {
+            return
+        }
+        guard let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
+            return
+        }
+        defer { snapshotKey.erase() }
+
+        let recentIDs = (try? await database.recentItemIDs(accountID: accountID, limit: 100)) ?? []
+        try? await snapshotStore.publishRecents(
+            accountID: accountID,
+            recentCipherIDs: recentIDs,
+            snapshotKey: snapshotKey
+        )
+    }
+
+    /// Single-flight coalesced full `.ovsnap` publisher per `(container, accountID)`.
+    /// Overlapping publish requests fold into at most one trailing rerun so burst mutations never
+    /// race or write redundant multi-page snapshots.
     func publishAutoFillSnapshotBestEffort(accountID: String) async {
+        guard snapshotStore != nil else { return }
+        let key = SnapshotPublishCoordinator.Key(
+            containerID: ObjectIdentifier(self),
+            accountID: accountID
+        )
+        await SnapshotPublishCoordinator.shared.coalesce(key: key) { [weak self] in
+            await self?.performAutoFillSnapshotPublish(accountID: accountID)
+        }
+    }
+
+    private func performAutoFillSnapshotPublish(accountID: String) async {
         guard let snapshotStore,
               await keyring.isUnlocked(accountID: accountID) else {
             return
@@ -997,5 +1064,52 @@ extension VaultContainer {
             publishedAt: now()
         )
         _ = try? await snapshotStore.publish(input, snapshotKey: snapshotKey)
+    }
+}
+
+/// Per-container, per-account single-flight coalescer for full `.ovsnap` snapshot publishes.
+private actor SnapshotPublishCoordinator {
+    struct Key: Hashable, Sendable {
+        let containerID: ObjectIdentifier
+        let accountID: String
+    }
+
+    private struct Slot {
+        var inFlight: Bool = false
+        var needsRerun: Bool = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    static let shared = SnapshotPublishCoordinator()
+    private var slots: [Key: Slot] = [:]
+
+    func coalesce(
+        key: Key,
+        publish: @Sendable () async -> Void
+    ) async {
+        if slots[key]?.inFlight == true {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                slots[key]?.needsRerun = true
+                slots[key]?.waiters.append(continuation)
+            }
+            return
+        }
+
+        slots[key] = Slot(inFlight: true, needsRerun: false, waiters: [])
+        while true {
+            await publish()
+            guard var current = slots[key] else { return }
+            if current.needsRerun {
+                current.needsRerun = false
+                slots[key] = current
+                continue
+            }
+            let waiters = current.waiters
+            slots.removeValue(forKey: key)
+            for waiter in waiters {
+                waiter.resume()
+            }
+            return
+        }
     }
 }

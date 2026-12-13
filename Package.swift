@@ -34,7 +34,10 @@ let package = Package(
         // MARK: - L0: Pure Cryptography, Generators, Protocol, FIDO2
         .target(
             name: "CArgon2",
-            publicHeadersPath: "include"
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("OPENVAULT_ARGON2_PTHREADS", to: "1"),
+            ]
         ),
         .target(
             name: "VaultCrypto",
@@ -43,7 +46,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VaultCryptoTests",
-            dependencies: ["VaultCrypto"],
+            dependencies: ["VaultCrypto", "VaultProtocol", "VaultFido2"],
             exclude: ["Fixtures"]
         ),
 

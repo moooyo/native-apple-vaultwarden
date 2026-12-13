@@ -101,11 +101,15 @@ public struct CredentialKey: Sendable {
                 kSecAttrKeySizeInBits: 2048,
             ]
             var cfError: Unmanaged<CFError>?
+            defer { cfError?.release() }
             guard let secKey = SecKeyCreateRandomKey(attributes as CFDictionary, &cfError) else {
                 throw Fido2Error.keyGenerationFailed
             }
             let box = try Self.makeRSABox(from: secKey)
             return CredentialKey(storage: .rs256(box))
+
+        case .es384, .es512, .ps256, .rs384, .rs512:
+            throw Fido2Error.keyGenerationFailed
         }
     }
 
@@ -182,12 +186,12 @@ public struct CredentialKey: Sendable {
                         throw Fido2Error.invalidKey
                     }
                     var cfError: Unmanaged<CFError>?
+                    defer { cfError?.release() }
                     guard let created = SecKeyCreateWithData(
                         cfKeyData,
                         attributes as CFDictionary,
                         &cfError
                     ) else {
-                        cfError?.release()
                         throw Fido2Error.invalidKey
                     }
                     return created
@@ -208,37 +212,58 @@ public struct CredentialKey: Sendable {
         self.storage = storage
     }
 
+    private static func copyMutableData(from cfData: CFData) -> Data {
+        let length = CFDataGetLength(cfData)
+        guard length > 0, let ptr = CFDataGetBytePtr(cfData) else {
+            return Data()
+        }
+        var copy = Data(count: length)
+        copy.withUnsafeMutableBytes { dest in
+            dest.copyMemory(from: UnsafeRawBufferPointer(start: ptr, count: length))
+        }
+        return copy
+    }
+
     private static func makeRSABox(from privateKey: SecKey) throws -> RSAPrivateKeyBox {
         guard SecKeyGetBlockSize(privateKey) >= COSEKey.minimumRSAModulusBytes else {
             throw Fido2Error.invalidKey
         }
-        var privExportError: Unmanaged<CFError>?
-        guard var pkcs1Private = SecKeyCopyExternalRepresentation(privateKey, &privExportError) as Data? else {
-            privExportError?.release()
-            throw Fido2Error.invalidKey
-        }
-        defer { pkcs1Private.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try autoreleasepool {
+            var privExportError: Unmanaged<CFError>?
+            defer { privExportError?.release() }
+            guard let pkcs1PrivateCF = SecKeyCopyExternalRepresentation(privateKey, &privExportError) else {
+                throw Fido2Error.invalidKey
+            }
+            // Copy raw bytes out of immutable CFData directly into a uniquely-owned mutable Data
+            // so SecureBytes.erase zeroes the actual buffer instead of triggering CoW.
+            var pkcs1Private = copyMutableData(from: pkcs1PrivateCF)
+            guard !pkcs1Private.isEmpty else {
+                throw Fido2Error.invalidKey
+            }
+            defer { pkcs1Private.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
-            throw Fido2Error.invalidKey
+            guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
+                throw Fido2Error.invalidKey
+            }
+            var pubExportError: Unmanaged<CFError>?
+            defer { pubExportError?.release() }
+            guard let pkcs1PublicCF = SecKeyCopyExternalRepresentation(publicKey, &pubExportError) else {
+                throw Fido2Error.invalidKey
+            }
+            let pkcs1Public = copyMutableData(from: pkcs1PublicCF)
+            let coseKey = try COSEKey.rs256(pkcs1PublicKey: pkcs1Public)
+            guard case .rs256(let modulus, _) = coseKey, modulus.count >= COSEKey.minimumRSAModulusBytes else {
+                throw Fido2Error.invalidKey
+            }
+            var pkcs8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
+            defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
+            return RSAPrivateKeyBox(
+                privateKey: privateKey,
+                publicKey: publicKey,
+                pkcs8Representation: pkcs8,
+                coseKey: coseKey
+            )
         }
-        var pubExportError: Unmanaged<CFError>?
-        guard let pkcs1Public = SecKeyCopyExternalRepresentation(publicKey, &pubExportError) as Data? else {
-            pubExportError?.release()
-            throw Fido2Error.invalidKey
-        }
-        let coseKey = try COSEKey.rs256(pkcs1PublicKey: pkcs1Public)
-        guard case .rs256(let modulus, _) = coseKey, modulus.count >= COSEKey.minimumRSAModulusBytes else {
-            throw Fido2Error.invalidKey
-        }
-        var pkcs8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
-        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
-        return RSAPrivateKeyBox(
-            privateKey: privateKey,
-            publicKey: publicKey,
-            pkcs8Representation: pkcs8,
-            coseKey: coseKey
-        )
     }
 
     // MARK: - Signing & Verification
@@ -265,15 +290,16 @@ public struct CredentialKey: Sendable {
 
         case .rs256(let box):
             var cfError: Unmanaged<CFError>?
-            guard let signature = SecKeyCreateSignature(
+            defer { cfError?.release() }
+            guard let signatureCF = SecKeyCreateSignature(
                 box.privateKey,
                 .rsaSignatureMessagePKCS1v15SHA256,
                 payload as CFData,
                 &cfError
-            ) as Data? else {
+            ) else {
                 throw Fido2Error.signingFailed
             }
-            return signature
+            return Self.copyMutableData(from: signatureCF)
         }
     }
 
@@ -291,6 +317,7 @@ public struct CredentialKey: Sendable {
 
         case .rs256(let box):
             var cfError: Unmanaged<CFError>?
+            defer { cfError?.release() }
             return SecKeyVerifySignature(
                 box.publicKey,
                 .rsaSignatureMessagePKCS1v15SHA256,

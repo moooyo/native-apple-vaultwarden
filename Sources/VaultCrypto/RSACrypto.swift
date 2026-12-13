@@ -35,19 +35,24 @@ public enum RSACrypto {
                 kSecAttrIsPermanent as String: false,
             ]
 
-            var error: Unmanaged<CFError>?
-            guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error),
+            var keyGenError: Unmanaged<CFError>?
+            defer { keyGenError?.release() }
+            guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &keyGenError),
                   let publicKey = SecKeyCopyPublicKey(privateKey) else {
                 throw CryptoError.rsaOperationFailed
             }
 
-            guard let publicPKCS1CF = SecKeyCopyExternalRepresentation(publicKey, &error) else {
+            var pubExportError: Unmanaged<CFError>?
+            defer { pubExportError?.release() }
+            guard let publicPKCS1CF = SecKeyCopyExternalRepresentation(publicKey, &pubExportError) else {
                 throw CryptoError.rsaOperationFailed
             }
-            let publicPKCS1 = publicPKCS1CF as Data
+            let publicPKCS1 = copyMutableData(from: publicPKCS1CF)
             let publicKeySPKI = wrapPKCS1PublicKeyInSPKI(publicPKCS1)
 
-            guard let privatePKCS1CF = SecKeyCopyExternalRepresentation(privateKey, &error) else {
+            var privExportError: Unmanaged<CFError>?
+            defer { privExportError?.release() }
+            guard let privatePKCS1CF = SecKeyCopyExternalRepresentation(privateKey, &privExportError) else {
                 throw CryptoError.rsaOperationFailed
             }
             let privateLength = CFDataGetLength(privatePKCS1CF)
@@ -63,6 +68,14 @@ public enum RSACrypto {
             throw CryptoError.rsaOperationFailed
         }
         return result
+    }
+
+    /// Encrypts `plaintext` with an RSA-2048 X.509 SPKI public key using OAEP-SHA256 (type 3).
+    public static func encryptOAEP256(
+        _ plaintext: Data,
+        publicKeySPKI: Data
+    ) throws -> EncString {
+        try encrypt(plaintext, publicKeySPKI: publicKeySPKI, type: .rsa2048_OaepSha256_B64)
     }
 
     /// Encrypts `plaintext` with an RSA-2048 X.509 SPKI public key using OAEP-SHA1 (type 4)
@@ -82,18 +95,21 @@ public enum RSACrypto {
                 kSecAttrKeySizeInBits as String: keySizeBits,
             ]
 
-            var error: Unmanaged<CFError>?
-            guard let secKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, attributes as CFDictionary, &error),
+            var keyError: Unmanaged<CFError>?
+            defer { keyError?.release() }
+            guard let secKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, attributes as CFDictionary, &keyError),
                   SecKeyGetBlockSize(secKey) == blockSizeBytes else {
                 throw CryptoError.invalidRSAKey
             }
             guard SecKeyIsAlgorithmSupported(secKey, .encrypt, algorithm) else {
                 throw CryptoError.rsaOperationFailed
             }
-            guard let encrypted = SecKeyCreateEncryptedData(secKey, algorithm, plaintext as CFData, &error) as Data? else {
+            var encError: Unmanaged<CFError>?
+            defer { encError?.release() }
+            guard let encryptedCF = SecKeyCreateEncryptedData(secKey, algorithm, plaintext as CFData, &encError) else {
                 throw CryptoError.rsaOperationFailed
             }
-            return encrypted
+            return copyMutableData(from: encryptedCF)
         }
 
         return EncString(type: type, iv: nil, ciphertext: ciphertext, mac: nil)
@@ -133,20 +149,37 @@ public enum RSACrypto {
                     kSecAttrKeySizeInBits as String: keySizeBits,
                 ]
 
-                var error: Unmanaged<CFError>?
-                guard let secKey = SecKeyCreateWithData(cfKeyData, attributes as CFDictionary, &error),
+                var keyError: Unmanaged<CFError>?
+                defer { keyError?.release() }
+                guard let secKey = SecKeyCreateWithData(cfKeyData, attributes as CFDictionary, &keyError),
                       SecKeyGetBlockSize(secKey) == blockSizeBytes else {
                     throw CryptoError.invalidRSAKey
                 }
                 guard SecKeyIsAlgorithmSupported(secKey, .decrypt, algorithm) else {
                     throw CryptoError.rsaOperationFailed
                 }
-                guard let plaintext = SecKeyCreateDecryptedData(secKey, algorithm, encString.ciphertext as CFData, &error) as Data? else {
+                var decError: Unmanaged<CFError>?
+                defer { decError?.release() }
+                guard let plaintextCF = SecKeyCreateDecryptedData(secKey, algorithm, encString.ciphertext as CFData, &decError) else {
                     throw CryptoError.rsaOperationFailed
                 }
-                return plaintext
+                return copyMutableData(from: plaintextCF)
             }
         }
+    }
+
+    /// Copies bytes out of an immutable `CFData` into a freshly allocated mutable `Data`
+    /// so callers can erase the returned buffer in place without triggering CoW.
+    private static func copyMutableData(from cfData: CFData) -> Data {
+        let length = CFDataGetLength(cfData)
+        guard length > 0, let ptr = CFDataGetBytePtr(cfData) else {
+            return Data()
+        }
+        var copy = Data(count: length)
+        copy.withUnsafeMutableBytes { dest in
+            dest.copyMemory(from: UnsafeRawBufferPointer(start: ptr, count: length))
+        }
+        return copy
     }
 
     /// Computes Bitwarden's 32-byte public-key fingerprint digest:
@@ -364,30 +397,56 @@ public enum RSACrypto {
         let seqRange = try readDERElement(in: pkcs8, at: &offset, expectedTag: 0x30)
         guard offset == pkcs8.count else { throw CryptoError.invalidRSAKey }
 
-        var inner = seqRange.lowerBound
-        let versionRange = try readDERElement(in: pkcs8, at: &inner, expectedTag: 0x02)
-        guard versionRange.count == 1, pkcs8[versionRange.lowerBound] == 0x00 else {
+        let seqBytes = UnsafeRawBufferPointer(rebasing: pkcs8[seqRange])
+        var inner = 0
+        let versionRange = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0x02)
+        guard versionRange.count == 1 else {
+            throw CryptoError.invalidRSAKey
+        }
+        let version = seqBytes[versionRange.lowerBound]
+        // Support RFC 5208 / RFC 5958 v1 (version == 0) and RFC 5958 v2 / OneAsymmetricKey (version == 1).
+        guard version == 0x00 || version == 0x01 else {
             throw CryptoError.invalidRSAKey
         }
 
-        guard inner + rsaAlgorithmIdentifier.count <= seqRange.upperBound else {
+        guard inner + rsaAlgorithmIdentifier.count <= seqBytes.count else {
             throw CryptoError.invalidRSAKey
         }
         for i in 0..<rsaAlgorithmIdentifier.count {
-            guard pkcs8[inner + i] == rsaAlgorithmIdentifier[i] else {
+            guard seqBytes[inner + i] == rsaAlgorithmIdentifier[i] else {
                 throw CryptoError.invalidRSAKey
             }
         }
         inner += rsaAlgorithmIdentifier.count
 
-        let octetRange = try readDERElement(in: pkcs8, at: &inner, expectedTag: 0x04)
-        guard inner == seqRange.upperBound,
-              !octetRange.isEmpty,
-              pkcs8[octetRange.lowerBound] == 0x30 else {
+        let octetRange = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0x04)
+        guard !octetRange.isEmpty,
+              seqBytes[octetRange.lowerBound] == 0x30 else {
             throw CryptoError.invalidRSAKey
         }
+
+        // Gracefully skip optional trailing RFC 5958 fields:
+        // [0] IMPLICIT Attributes (tag 0xA0) and [1] PublicKey (tag 0x81 / 0xA1, version == 1 only).
+        var sawAttributes = false
+        var sawPublicKey = false
+        while inner < seqBytes.count {
+            let tag = seqBytes[inner]
+            if tag == 0xA0 && !sawAttributes && !sawPublicKey {
+                _ = try readDERElement(in: seqBytes, at: &inner, expectedTag: 0xA0)
+                sawAttributes = true
+            } else if (tag == 0x81 || tag == 0xA1) && version == 0x01 && !sawPublicKey {
+                _ = try readDERElement(in: seqBytes, at: &inner, expectedTag: tag)
+                sawPublicKey = true
+            } else {
+                throw CryptoError.invalidRSAKey
+            }
+        }
+        guard inner == seqBytes.count else {
+            throw CryptoError.invalidRSAKey
+        }
+
         var box = SecretBox(count: octetRange.count)
-        let slice = UnsafeRawBufferPointer(rebasing: pkcs8[octetRange])
+        let slice = UnsafeRawBufferPointer(rebasing: seqBytes[octetRange])
         box.withUnsafeMutableBytes { dest in
             dest.copyMemory(from: slice)
         }

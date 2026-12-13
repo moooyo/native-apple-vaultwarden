@@ -129,7 +129,8 @@ public actor VaultKeyring {
     /// Unlocks `accountID` using a master password and KDF parameters (PBKDF2-SHA256 or Argon2id).
     ///
     /// Derives the master key, stretches it via HKDF-Expand (`"enc"` / `"mac"`), unwraps the
-    /// 64-byte user symmetric key, and optionally decrypts the RSA private key and organization keys.
+    /// 64-byte user symmetric key (or legacy 32-byte key when `allowLegacyUserKey` is `true`),
+    /// and optionally decrypts the RSA private key and organization keys.
     @discardableResult
     public func unlock(
         accountID: String,
@@ -138,7 +139,8 @@ public actor VaultKeyring {
         parameters: KdfParameters,
         protectedUserKey: EncString,
         protectedPrivateKey: EncString? = nil,
-        protectedOrgKeys: [String: EncString] = [:]
+        protectedOrgKeys: [String: EncString] = [:],
+        allowLegacyUserKey: Bool = false
     ) throws -> UInt64 {
         let masterKey: SecretBox
         do {
@@ -156,7 +158,15 @@ public actor VaultKeyring {
 
         var userKeyData: Data
         do {
-            userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+            if allowLegacyUserKey {
+                userKeyData = try Self.decryptProtectedUserKey(
+                    protectedUserKey,
+                    masterKey: masterKey,
+                    stretchedKey: stretchedKey
+                )
+            } else {
+                userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+            }
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
@@ -169,20 +179,54 @@ public actor VaultKeyring {
         }
         defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        guard userKeyData.count == 64 else {
-            throw VaultKeyringError.invalidUserKey
-        }
-
         let userKey: SymmetricCryptoKey
-        do {
-            userKey = try SymmetricCryptoKey(combined: userKeyData)
-        } catch {
+        if userKeyData.count == 64 {
+            do {
+                userKey = try SymmetricCryptoKey(combined: userKeyData)
+            } catch {
+                throw VaultKeyringError.invalidUserKey
+            }
+        } else if allowLegacyUserKey && userKeyData.count == 32 {
+            do {
+                userKey = try Self.expandLegacyKey32To64(userKeyData)
+            } catch {
+                throw VaultKeyringError.invalidUserKey
+            }
+        } else {
             throw VaultKeyringError.invalidUserKey
         }
 
         return try installContext(
             accountID: accountID,
             ownedUserKey: userKey,
+            protectedPrivateKey: protectedPrivateKey,
+            protectedOrgKeys: protectedOrgKeys
+        )
+    }
+
+    /// Unlocks `accountID` directly from a legacy 32-byte `UserKey`, expanding it into an
+    /// internal 64-byte `SymmetricCryptoKey` whose first 32 bytes preserve the exact legacy key
+    /// for `CipherEnvelope` types `0` and `1` without crashing on `count != 64`.
+    @discardableResult
+    public func unlock(
+        accountID: String,
+        legacyUserKey32: Data,
+        protectedPrivateKey: EncString? = nil,
+        protectedOrgKeys: [String: EncString] = [:]
+    ) throws -> UInt64 {
+        guard legacyUserKey32.count == 32,
+              !legacyUserKey32.allSatisfy({ $0 == 0 }) else {
+            throw VaultKeyringError.invalidUserKey
+        }
+        let expanded: SymmetricCryptoKey
+        do {
+            expanded = try Self.expandLegacyKey32To64(legacyUserKey32)
+        } catch {
+            throw VaultKeyringError.invalidUserKey
+        }
+        return try installContext(
+            accountID: accountID,
+            ownedUserKey: expanded,
             protectedPrivateKey: protectedPrivateKey,
             protectedOrgKeys: protectedOrgKeys
         )
@@ -391,12 +435,20 @@ public actor VaultKeyring {
         return try Self.wrapSymmetricKey(cipherKey, using: wrappingKey)
     }
 
-    public func decryptRSA(_ encString: EncString, accountID: String) throws -> Data {
+    public func decryptRSA(
+        _ encString: EncString,
+        accountID: String,
+        macKey: Data? = nil
+    ) throws -> Data {
         let context = try requireContext(for: accountID)
         guard let privateKeyBuffer = context.privateKeyPKCS8 else {
             throw VaultKeyringError.privateKeyUnavailable
         }
-        return try Self.decryptRSAWithBuffer(encString, privateKeyBuffer: privateKeyBuffer)
+        return try Self.decryptRSAWithBuffer(
+            encString,
+            privateKeyBuffer: privateKeyBuffer,
+            macKey: macKey
+        )
     }
 
     public func sealPasskeyHandoff(
@@ -436,7 +488,7 @@ public actor VaultKeyring {
     // MARK: - Blind Indexing
 
     /// Computes deduplicated 16-byte blind-index tokens for `values` under `scope`,
-    /// normalizing domains and RP IDs according to the requested scope.
+    /// normalizing domains, RP IDs, and passkey credential IDs according to the requested scope.
     public func blindTokens(
         accountID: String,
         scope: BlindIndexScope,
@@ -448,24 +500,23 @@ public actor VaultKeyring {
         tokens.reserveCapacity(values.count)
 
         for value in values {
-            guard let normalized = Self.normalizeBlindIndexValue(value, for: scope) else {
-                continue
-            }
-            let hash = try Self.blindIndexToken(
-                using: context.blindIndexKey,
-                scope: scope.rawValue,
-                value: normalized
-            )
-            if seen.insert(hash).inserted {
-                tokens.append(hash)
+            for normalized in Self.normalizeBlindIndexValues(value, for: scope) {
+                let hash = try Self.blindIndexToken(
+                    using: context.blindIndexKey,
+                    scope: scope.rawValue,
+                    value: normalized
+                )
+                if seen.insert(hash).inserted {
+                    tokens.append(hash)
+                }
             }
         }
         return tokens
     }
 
     /// Extracts and computes deduplicated blind-index entries from a login cipher payload:
-    /// - login URIs -> normalized host (`.domain`) and registrable eTLD+1 (`.etldPlusOne`)
-    /// - FIDO2 passkeys -> normalized `rpId` (`.rpID`) and `credentialId` (`.credentialID`)
+    /// - login URIs -> normalized host (`.domain`) and registrable eTLD+1 (`.etldPlusOne` for `.domain`/`.regex` web URIs only)
+    /// - FIDO2 passkeys -> normalized `rpId` (`.rpID`) and both raw + canonicalized `credentialId` (`.credentialID`)
     public func computeCipherBlindIndexes(
         accountID: String,
         payload: CipherPayload,
@@ -506,15 +557,23 @@ public actor VaultKeyring {
                     if !rawURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         try appendToken(scope: .regexURI, normalizedValue: BlindIndex.regexSentinelValue)
                     }
-                    if let normalized = BlindIndex.normalizeDomain(rawURI) {
+                    if let normalized = BlindIndex.normalizeURI(rawURI) {
                         try appendToken(scope: .domain, normalizedValue: normalized.host)
-                        try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                        if !Self.isMobileAppURI(rawURI) {
+                            try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                        }
                     }
                     continue
                 }
-                guard let normalized = BlindIndex.normalizeDomain(rawURI) else { continue }
+                guard let normalized = BlindIndex.normalizeURI(rawURI) else { continue }
                 try appendToken(scope: .domain, normalizedValue: normalized.host)
-                try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                // Emit `.etldPlusOne` only for `.domain` (or default `nil`) web URIs; strict
+                // `.host`/`.startsWith`/`.exact` match types and mobile app schemes never match
+                // sibling subdomains via eTLD+1.
+                let effectiveMatch = uriEntry.match ?? .domain
+                if effectiveMatch == .domain && !Self.isMobileAppURI(rawURI) {
+                    try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                }
             }
         }
 
@@ -528,9 +587,8 @@ public actor VaultKeyring {
                 }
                 if let encCredID = passkey.credentialId {
                     let rawCredID = try Self.decryptText(encCredID, using: effectiveKey)
-                    let trimmed = rawCredID.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        try appendToken(scope: .credentialID, normalizedValue: trimmed)
+                    for candidate in Self.normalizeBlindIndexValues(rawCredID, for: .credentialID) {
+                        try appendToken(scope: .credentialID, normalizedValue: candidate)
                     }
                 }
             }
@@ -1074,14 +1132,45 @@ public actor VaultKeyring {
         existingEncCipherKey: EncString? = nil,
         existingAttachments: [AttachmentModel]? = nil
     ) throws -> EncryptedCipherResult {
+        try encryptCipher(
+            accountID: accountID,
+            plaintext: plaintext,
+            generatePerItemKey: generatePerItemKey,
+            existingEncCipherKey: existingEncCipherKey,
+            existingAttachments: existingAttachments,
+            sourceOrganizationID: plaintext.organizationID
+        )
+    }
+
+    /// Encrypts a full `PlaintextCipher` with explicit cross-vault `sourceOrganizationID` re-keying.
+    ///
+    /// When `sourceOrganizationID != plaintext.organizationID` and `existingEncCipherKey` is supplied,
+    /// the existing per-item key is unwrapped using `sourceOrganizationID`'s key and re-wrapped using
+    /// `plaintext.organizationID`'s key so existing server-side attachments stay decryptable across
+    /// personal <-> organization and org <-> org moves.
+    public func encryptCipher(
+        accountID: String,
+        plaintext: PlaintextCipher,
+        generatePerItemKey: Bool = true,
+        existingEncCipherKey: EncString? = nil,
+        existingAttachments: [AttachmentModel]? = nil,
+        sourceOrganizationID: String?
+    ) throws -> EncryptedCipherResult {
         let context = try requireContext(for: accountID)
         let baseKey = try resolveBaseKey(in: context, organizationID: plaintext.organizationID)
 
         let itemKey: SymmetricCryptoKey?
         let encCipherKey: EncString?
         if let existingEncCipherKey {
-            itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
-            encCipherKey = existingEncCipherKey
+            if sourceOrganizationID != plaintext.organizationID {
+                let sourceBaseKey = try resolveBaseKey(in: context, organizationID: sourceOrganizationID)
+                let unwrapped = try Self.unwrapSymmetricKey(existingEncCipherKey, using: sourceBaseKey)
+                itemKey = unwrapped
+                encCipherKey = try Self.wrapSymmetricKey(unwrapped, using: baseKey)
+            } else {
+                itemKey = try Self.unwrapSymmetricKey(existingEncCipherKey, using: baseKey)
+                encCipherKey = existingEncCipherKey
+            }
         } else if generatePerItemKey && (existingAttachments?.isEmpty ?? true) {
             let generated: SymmetricCryptoKey
             do {
@@ -1357,6 +1446,8 @@ public actor VaultKeyring {
                 file: fileModel,
                 fileLength: draft.fileLength,
                 password: passwordHash,
+                authType: draft.authType,
+                emails: draft.emails,
                 maxAccessCount: draft.maxAccessCount,
                 expirationDate: draft.expirationDate,
                 deletionDate: draft.deletionDate,
@@ -1510,17 +1601,59 @@ public actor VaultKeyring {
     ) throws -> SymmetricCryptoKey {
         var rawOrgKey = try Self.decryptRSAWithBuffer(encOrgKey, privateKeyBuffer: privateKeyBuffer)
         defer { rawOrgKey.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard rawOrgKey.count == 64 else {
-            throw VaultKeyringError.decryptionFailed
-        }
-        do {
-            return try SymmetricCryptoKey(combined: rawOrgKey)
-        } catch {
+        if rawOrgKey.count == 64 {
+            do {
+                return try SymmetricCryptoKey(combined: rawOrgKey)
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        } else if rawOrgKey.count == 32 {
+            do {
+                return try Self.expandLegacyKey32To64(rawOrgKey)
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        } else {
             throw VaultKeyringError.decryptionFailed
         }
     }
 
     // MARK: - Static Crypto Primitives
+
+    private static func decryptProtectedUserKey(
+        _ protectedUserKey: EncString,
+        masterKey: borrowing SecretBox,
+        stretchedKey: SymmetricCryptoKey
+    ) throws -> Data {
+        switch protectedUserKey.type {
+        case .aesCbc256_B64:
+            // Legacy Bitwarden Type 0 user keys were encrypted with the raw 32-byte masterKey;
+            // fall back to stretchedKey's 32-byte encryption half if masterKey padding fails.
+            do {
+                return try CipherEnvelope.decrypt(protectedUserKey, usingRawKey: masterKey)
+            } catch CryptoError.decryptionFailed {
+                return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
+            }
+        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
+            return try CipherEnvelope.decrypt(protectedUserKey, using: stretchedKey)
+        default:
+            throw CryptoError.unsupportedEncStringType(protectedUserKey.type.rawValue)
+        }
+    }
+
+    /// Expands a legacy 32-byte Bitwarden key into a 64-byte `SymmetricCryptoKey` whose first
+    /// 32 bytes preserve the exact legacy key material (used directly by `CipherEnvelope` types
+    /// `0` and `1`) while the upper 32 bytes carry a deterministic HKDF-Expanded MAC key.
+    private static func expandLegacyKey32To64(_ raw32: Data) throws -> SymmetricCryptoKey {
+        guard raw32.count == 32 else {
+            throw CryptoError.invalidKeyLength
+        }
+        let prk = SecretBox(copying: raw32)
+        let derivedMacBox = KeyStretch.hkdfExpand(prk: prk, info: "mac", length: 32)
+        var macKey = derivedMacBox.withUnsafeBytes { Data($0) }
+        defer { macKey.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try SymmetricCryptoKey(encKey: raw32, macKey: macKey)
+    }
 
     private static func blindIndexToken(
         using key: BlindIndexKey,
@@ -1563,7 +1696,7 @@ public actor VaultKeyring {
 
     private static func decryptData(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
         do {
-            return try SymmetricCrypto.decrypt(encString, using: key)
+            return try CipherEnvelope.decrypt(encString, using: key)
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
@@ -1580,7 +1713,7 @@ public actor VaultKeyring {
 
     private static func decryptText(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String {
         do {
-            return try SymmetricCrypto.decryptString(encString, using: key)
+            return try CipherEnvelope.decryptString(encString, using: key)
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
@@ -1614,12 +1747,19 @@ public actor VaultKeyring {
     ) throws -> SymmetricCryptoKey {
         var raw = try decryptData(protectedKey, using: wrappingKey)
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        guard raw.count == 64 else {
-            throw VaultKeyringError.decryptionFailed
-        }
-        do {
-            return try SymmetricCryptoKey(combined: raw)
-        } catch {
+        if raw.count == 64 {
+            do {
+                return try SymmetricCryptoKey(combined: raw)
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        } else if raw.count == 32 {
+            do {
+                return try expandLegacyKey32To64(raw)
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        } else {
             throw VaultKeyringError.decryptionFailed
         }
     }
@@ -1644,10 +1784,12 @@ public actor VaultKeyring {
 
     private static func decryptRSAWithBuffer(
         _ encString: EncString,
-        privateKeyBuffer: ErasableBuffer
+        privateKeyBuffer: ErasableBuffer,
+        macKey: Data? = nil
     ) throws -> Data {
         switch encString.type {
-        case .rsa2048_OaepSha1_B64, .rsa2048_OaepSha256_B64:
+        case .rsa2048_OaepSha1_B64, .rsa2048_OaepSha256_B64,
+             .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
             break
         default:
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
@@ -1667,7 +1809,7 @@ public actor VaultKeyring {
         }
 
         do {
-            return try RSACrypto.decrypt(encString, privateKeyPKCS8: box)
+            return try CipherEnvelope.decryptRSA(encString, privateKeyPKCS8: box, macKey: macKey)
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
@@ -1682,23 +1824,62 @@ public actor VaultKeyring {
 
     // MARK: - Blind Index & Summary Helpers
 
-    private static func normalizeBlindIndexValue(
+    /// Canonicalizes a passkey `credentialId` (UUID, standard Base64, or Base64URL) into
+    /// unpadded Base64URL over its canonical raw bytes so differing encodings match in O(1).
+    public static func canonicalCredentialID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let decodedBytes: Data?
+        if trimmed.count == 36, trimmed.contains("-"), let uuid = UUID(uuidString: trimmed) {
+            decodedBytes = withUnsafeBytes(of: uuid.uuid) { Data($0) }
+        } else if let b64url = Base64URL.decode(trimmed) {
+            decodedBytes = b64url
+        } else if let b64 = Data(base64Encoded: trimmed) {
+            decodedBytes = b64
+        } else {
+            decodedBytes = nil
+        }
+
+        guard let bytes = decodedBytes, !bytes.isEmpty else { return nil }
+        return Base64URL.encode(bytes)
+    }
+
+    private static func isMobileAppURI(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("iosapp://") || lower.hasPrefix("androidapp://")
+    }
+
+    private static func normalizeBlindIndexValues(
         _ raw: String,
         for scope: BlindIndexScope
-    ) -> String? {
+    ) -> [String] {
         switch scope {
         case .domain:
-            return BlindIndex.normalizeDomain(raw)?.host
+            if let host = BlindIndex.normalizeURI(raw)?.host {
+                return [host]
+            }
+            return []
         case .etldPlusOne:
-            return BlindIndex.normalizeDomain(raw)?.registrableDomain
+            if let reg = BlindIndex.normalizeDomain(raw)?.registrableDomain {
+                return [reg]
+            }
+            return []
         case .rpID:
-            return BlindIndex.normalizeRPID(raw)
+            if let rpID = BlindIndex.normalizeRPID(raw) {
+                return [rpID]
+            }
+            return []
         case .credentialID:
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            guard !trimmed.isEmpty else { return [] }
+            if let canonical = canonicalCredentialID(trimmed), canonical != trimmed {
+                return [trimmed, canonical]
+            }
+            return [trimmed]
         case .regexURI:
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            return trimmed.isEmpty ? [] : [trimmed]
         }
     }
 

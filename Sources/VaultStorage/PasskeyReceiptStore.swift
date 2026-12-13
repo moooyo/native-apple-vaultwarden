@@ -233,6 +233,32 @@ extension VaultDatabase {
                     entityType: operation.entityType,
                     entityID: operation.entityID
                 )
+                if let existingOutboxID = try outboxRowsForEntity(
+                    accountID: accountID,
+                    entityType: operation.entityType,
+                    entityID: operation.entityID
+                ).first?.id {
+                    // Detach any already-completed prior receipt pointing at this coalesced row
+                    // so `UNIQUE(outbox_id)` allows linking the newly coalesced receipt cleanly.
+                    let detachCompleted = try prepareWrite("""
+                    UPDATE passkey_import_receipt
+                    SET outbox_id = NULL
+                    WHERE account_id = ?1 AND outbox_id = ?2 AND completed = 1;
+                    """)
+                    try detachCompleted.bind(accountID, at: 1)
+                    try detachCompleted.bind(existingOutboxID, at: 2)
+                    try detachCompleted.stepDone()
+
+                    let linkStmt = try prepareWrite("""
+                    UPDATE passkey_import_receipt
+                    SET outbox_id = ?1
+                    WHERE id = ?2 AND account_id = ?3;
+                    """)
+                    try linkStmt.bind(existingOutboxID, at: 1)
+                    try linkStmt.bind(receiptID, at: 2)
+                    try linkStmt.bind(accountID, at: 3)
+                    try linkStmt.stepDone()
+                }
                 return true
             }
         }

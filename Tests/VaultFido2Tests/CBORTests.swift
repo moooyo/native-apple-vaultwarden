@@ -171,15 +171,9 @@ struct CBORTests {
             _ = try CBOR.decode(Data([0x1C]))
         }
 
-        // Unsupported major type 6 (tag).
-        #expect(throws: Fido2Error.cborUnsupportedMajorType(6)) {
-            _ = try CBOR.decode(Data([0xC0, 0x60]))
-        }
-
-        // Unsupported simple value 23 (undefined).
-        #expect(throws: Fido2Error.cborUnsupportedAdditionalInfo(23)) {
-            _ = try CBOR.decode(Data([0xF7]))
-        }
+        // Major type 6 (tag) and simple value 23 (undefined) are supported in WebAuthn L3 extensions.
+        #expect(try CBOR.decode(Data([0xC0, 0x60])) == .tagged(0, .text("")))
+        #expect(try CBOR.decode(Data([0xF7])) == .undefined)
 
         // Invalid UTF-8 bytes in text string.
         #expect(throws: Fido2Error.cborInvalidUTF8) {

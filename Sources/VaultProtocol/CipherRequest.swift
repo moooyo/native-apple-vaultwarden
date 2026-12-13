@@ -212,6 +212,8 @@ public struct SendRequest: Codable, Sendable, Equatable {
     public var file: SendFileRequest?
     public var fileLength: Int?
     public var password: String?
+    public var authType: Int?
+    public var emails: String?
     public var maxAccessCount: Int?
     public var expirationDate: Date?
     public var deletionDate: Date
@@ -227,6 +229,8 @@ public struct SendRequest: Codable, Sendable, Equatable {
         file: SendFileRequest? = nil,
         fileLength: Int? = nil,
         password: String? = nil,
+        authType: Int? = nil,
+        emails: String? = nil,
         maxAccessCount: Int? = nil,
         expirationDate: Date? = nil,
         deletionDate: Date,
@@ -241,6 +245,8 @@ public struct SendRequest: Codable, Sendable, Equatable {
         self.file = file
         self.fileLength = fileLength
         self.password = password
+        self.authType = authType
+        self.emails = emails
         self.maxAccessCount = maxAccessCount
         self.expirationDate = expirationDate
         self.deletionDate = deletionDate
@@ -257,6 +263,8 @@ public struct SendRequest: Codable, Sendable, Equatable {
         case file
         case fileLength
         case password
+        case authType
+        case emails
         case maxAccessCount
         case expirationDate
         case deletionDate
@@ -274,6 +282,8 @@ public struct SendRequest: Codable, Sendable, Equatable {
         self.file = try container.decodeIfPresent(SendFileRequest.self, forKey: CodingKeys.file)
         self.fileLength = try container.decodeIfPresent(Int.self, forKey: CodingKeys.fileLength)
         self.password = try container.decodeIfPresent(String.self, forKey: CodingKeys.password)
+        self.authType = try container.decodeIfPresent(Int.self, forKey: CodingKeys.authType)
+        self.emails = try container.decodeIfPresent(String.self, forKey: CodingKeys.emails)
         self.maxAccessCount = try container.decodeIfPresent(Int.self, forKey: CodingKeys.maxAccessCount)
         self.expirationDate = try container.decodeIfPresent(Date.self, forKey: CodingKeys.expirationDate)
         self.deletionDate = try container.decode(Date.self, forKey: CodingKeys.deletionDate)

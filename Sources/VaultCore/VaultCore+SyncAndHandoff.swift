@@ -256,6 +256,22 @@ extension VaultContainer {
     }
 
     public func drainPasskeyHandoffs(accountID: String) async throws -> Int {
+        let gateKey = PerAccountDrainGate.Key(
+            containerID: ObjectIdentifier(self),
+            accountID: accountID
+        )
+        await PerAccountDrainGate.shared.acquire(key: gateKey)
+        do {
+            let drained = try await drainPasskeyHandoffsSerialized(accountID: accountID)
+            await PerAccountDrainGate.shared.release(key: gateKey)
+            return drained
+        } catch {
+            await PerAccountDrainGate.shared.release(key: gateKey)
+            throw error
+        }
+    }
+
+    private func drainPasskeyHandoffsSerialized(accountID: String) async throws -> Int {
         try await requireUnlocked(accountID: accountID)
 
         guard let inbox = eventInbox else { return 0 }
@@ -289,38 +305,38 @@ extension VaultContainer {
                 continue
             }
 
-                let keyAlgorithm: String
-                let keyCurve: String?
-                switch registration.algorithm {
-                case -7:
-                    keyAlgorithm = "ECDSA"
-                    keyCurve = "P-256"
-                case -8:
-                    keyAlgorithm = "EdDSA"
-                    keyCurve = "Ed25519"
-                case -257:
-                    keyAlgorithm = "RS256"
-                    keyCurve = nil
-                default:
-                    keyAlgorithm = String(registration.algorithm)
-                    keyCurve = nil
-                }
+            let keyAlgorithm: String
+            let keyCurve: String?
+            switch registration.algorithm {
+            case -7:
+                keyAlgorithm = "ECDSA"
+                keyCurve = "P-256"
+            case -8:
+                keyAlgorithm = "EdDSA"
+                keyCurve = "Ed25519"
+            case -257:
+                keyAlgorithm = "RSASSA-PKCS1-v1_5"
+                keyCurve = nil
+            default:
+                keyAlgorithm = String(registration.algorithm)
+                keyCurve = nil
+            }
 
-                let passkey = PlaintextPasskey(
-                    credentialID: registration.credentialIDBase64URL,
-                    keyType: "public-key",
-                    keyAlgorithm: keyAlgorithm,
-                    keyCurve: keyCurve,
-                    keyValue: registration.pkcs8PrivateKeyBase64URL,
-                    rpID: registration.rpId,
-                    rpName: registration.rpName,
-                    userHandle: registration.userHandleBase64URL,
-                    userName: registration.userName,
-                    userDisplayName: registration.userDisplayName,
-                    counter: "0",
-                    discoverable: "true",
-                    creationDate: registration.creationDate
-                )
+            let passkey = PlaintextPasskey(
+                credentialID: registration.credentialIDBase64URL,
+                keyType: "public-key",
+                keyAlgorithm: keyAlgorithm,
+                keyCurve: keyCurve,
+                keyValue: registration.pkcs8PrivateKeyBase64URL,
+                rpID: registration.rpId,
+                rpName: registration.rpName,
+                userHandle: registration.userHandle.base64EncodedString(),
+                userName: registration.userName,
+                userDisplayName: registration.userDisplayName,
+                counter: "0",
+                discoverable: "true",
+                creationDate: registration.creationDate
+            )
 
                 let existingRow: CipherRow?
                 if let targetCipherID = registration.cipherID, !targetCipherID.isEmpty {
@@ -493,13 +509,30 @@ extension VaultContainer {
             )
             let eventIDs = snapshot.signCountEventIDsByKey[key] ?? [update.id]
 
-            guard let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: update.cipherID) else {
+            let existingRow: CipherRow?
+            do {
+                let resolvedID = try await database.resolveCipherID(update.cipherID, accountID: accountID)
+                existingRow = try await database.cipher(id: resolvedID, accountID: accountID)
+            } catch {
+                // Transient DB/lock/suspended error: preserve event in inbox for next drain.
+                continue
+            }
+
+            guard let existingRow else {
+                // Target cipher genuinely does not exist (deleted) — safe to acknowledge.
                 await inbox.acknowledge(ids: eventIDs, accountID: accountID)
                 continue
             }
 
-            guard var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
-                  var login = detail.login else {
+            var detail: PlaintextCipher
+            do {
+                detail = try await decryptSingleRow(accountID: accountID, row: existingRow)
+            } catch {
+                // Preserve signCount event across transient keyring/lock failures.
+                continue
+            }
+            guard var login = detail.login else {
+                await inbox.acknowledge(ids: eventIDs, accountID: accountID)
                 continue
             }
 
@@ -546,6 +579,18 @@ extension VaultContainer {
         return drainedCount
     }
 
+    private enum PasswordSaveImportOutcome {
+        case imported
+        case alreadyImported
+        case transientFailure
+    }
+
+    private enum CredentialUpdateApplyOutcome {
+        case applied
+        case notFoundOrNoOp
+        case transientFailure
+    }
+
     private func drainPasswordSaveHandoffs(
         confirmed: [StagedPasswordSave],
         drafts: [StagedPasswordSave],
@@ -561,9 +606,43 @@ extension VaultContainer {
         var importedCount = 0
         var temporaryIdentitiesToRemove: [PublishedCredentialIdentity] = []
         for entry in entriesToImport {
-            let saved = await importStagedPasswordSave(entry, accountID: accountID)
-            if saved {
+            let entryReceiptID = "pw-save:\(entry.id)"
+            let sessionReceiptID = "pw-session:\(entry.sessionID):\(entry.state.rawValue)"
+
+            let alreadyRecorded: Bool
+            do {
+                let entryDone = try await database.isPasskeyImportCompleted(
+                    id: entryReceiptID,
+                    accountID: accountID
+                )
+                let sessionDone: Bool
+                if !entryDone && entry.state == .confirmed {
+                    sessionDone = try await database.isPasskeyImportCompleted(
+                        id: sessionReceiptID,
+                        accountID: accountID
+                    )
+                } else {
+                    sessionDone = false
+                }
+                alreadyRecorded = entryDone || sessionDone
+            } catch {
+                // Transient DB/suspended error: preserve event in inbox.
+                continue
+            }
+
+            if alreadyRecorded {
+                try? await inbox.acknowledge(id: entry.id, accountID: accountID)
+                continue
+            }
+
+            let outcome = await importStagedPasswordSave(entry, accountID: accountID)
+            switch outcome {
+            case .imported:
                 importedCount += 1
+                try? await database.completePasskeyImport(id: entryReceiptID, accountID: accountID)
+                if entry.state == .confirmed {
+                    try? await database.completePasskeyImport(id: sessionReceiptID, accountID: accountID)
+                }
                 if entry.state == .confirmed && entry.targetCipherID == nil {
                     let normalizedHost = BlindIndex.normalizeDomain(entry.serviceIdentifier)?.host
                         ?? entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -590,6 +669,17 @@ extension VaultContainer {
                     )
                 }
                 try? await inbox.acknowledge(id: entry.id, accountID: accountID)
+
+            case .alreadyImported:
+                try? await database.completePasskeyImport(id: entryReceiptID, accountID: accountID)
+                if entry.state == .confirmed {
+                    try? await database.completePasskeyImport(id: sessionReceiptID, accountID: accountID)
+                }
+                try? await inbox.acknowledge(id: entry.id, accountID: accountID)
+
+            case .transientFailure:
+                // Preserve staged password save in inbox for retry once DB/keyring recovers.
+                break
             }
         }
         if !temporaryIdentitiesToRemove.isEmpty {
@@ -601,43 +691,77 @@ extension VaultContainer {
     private func importStagedPasswordSave(
         _ entry: StagedPasswordSave,
         accountID: String
-    ) async -> Bool {
+    ) async -> PasswordSaveImportOutcome {
         let trimmedService = entry.serviceIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedHost = BlindIndex.normalizeDomain(trimmedService)?.host ?? trimmedService
         let trimmedUser = entry.username.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 1. Explicit targetCipherID update (preserves history of previous password).
-        if let targetID = entry.targetCipherID,
-           !targetID.isEmpty,
-           let existingRow = try? await loadResolvedCipherRow(accountID: accountID, cipherID: targetID),
-           existingRow.deletedDate == nil,
-           existingRow.archivedDate == nil,
-           existingRow.edit,
-           var detail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
-           detail.type == .login {
-            var login = detail.login ?? PlaintextLogin()
-            if let oldPassword = login.password, !oldPassword.isEmpty, oldPassword != entry.password {
-                var history = detail.passwordHistory
-                history.insert(
-                    PlaintextPasswordHistory(password: oldPassword, lastUsedDate: entry.updatedAt),
-                    at: 0
-                )
-                detail.passwordHistory = Array(history.prefix(5))
+        if let targetID = entry.targetCipherID, !targetID.isEmpty {
+            let existingRow: CipherRow?
+            do {
+                let resolved = try await database.resolveCipherID(targetID, accountID: accountID)
+                existingRow = try await database.cipher(id: resolved, accountID: accountID)
+            } catch {
+                return .transientFailure
             }
-            if !trimmedUser.isEmpty {
-                login.username = trimmedUser
+
+            if let existingRow,
+               existingRow.deletedDate == nil,
+               existingRow.archivedDate == nil,
+               existingRow.edit {
+                var detail: PlaintextCipher
+                do {
+                    detail = try await decryptSingleRow(accountID: accountID, row: existingRow)
+                } catch {
+                    return .transientFailure
+                }
+                if detail.type == .login {
+                    var login = detail.login ?? PlaintextLogin()
+                    if let oldPassword = login.password, !oldPassword.isEmpty, oldPassword != entry.password {
+                        var history = detail.passwordHistory
+                        history.insert(
+                            PlaintextPasswordHistory(password: oldPassword, lastUsedDate: entry.updatedAt),
+                            at: 0
+                        )
+                        detail.passwordHistory = Array(history.prefix(5))
+                    }
+                    if !trimmedUser.isEmpty {
+                        login.username = trimmedUser
+                    }
+                    login.password = entry.password
+                    login.passwordRevisionDate = entry.updatedAt
+                    detail.login = login
+                    if !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       detail.name.isEmpty {
+                        detail.name = entry.title
+                    }
+                    do {
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
+                        return .imported
+                    } catch {
+                        return .transientFailure
+                    }
+                }
             }
-            login.password = entry.password
-            login.passwordRevisionDate = entry.updatedAt
-            detail.login = login
-            if !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               detail.name.isEmpty {
-                detail.name = entry.title
-            }
-            return (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil
         }
 
-        // 2. Create a new login cipher (attaching normalized HTTPS URI).
+        // 2. Crash-replay guard for new login creation: avoid double-creating an identical active
+        // login for the same host, username, and password if a prior drain crashed before ack.
+        do {
+            if try await hasIdenticalActiveLogin(
+                accountID: accountID,
+                normalizedHost: normalizedHost,
+                username: trimmedUser,
+                password: entry.password
+            ) {
+                return .alreadyImported
+            }
+        } catch {
+            return .transientFailure
+        }
+
+        // 3. Create a new login cipher (attaching normalized HTTPS URI).
         let uriString = trimmedService.contains("://") ? trimmedService : "https://\(normalizedHost)"
         let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = PlaintextCipher(
@@ -650,7 +774,42 @@ extension VaultContainer {
                 passwordRevisionDate: entry.updatedAt
             )
         )
-        return (try? await createPlaintextCipher(accountID: accountID, draft: draft)) != nil
+        do {
+            _ = try await createPlaintextCipher(accountID: accountID, draft: draft)
+            return .imported
+        } catch {
+            return .transientFailure
+        }
+    }
+
+    private func hasIdenticalActiveLogin(
+        accountID: String,
+        normalizedHost: String,
+        username: String,
+        password: String
+    ) async throws -> Bool {
+        guard !normalizedHost.isEmpty else { return false }
+        let tokens = try await keyring.blindTokens(
+            accountID: accountID,
+            scope: .domain,
+            values: [normalizedHost]
+        )
+        guard !tokens.isEmpty else { return false }
+        let rows = try await database.ciphersMatchingBlindTokens(
+            accountID: accountID,
+            scope: .domain,
+            tokenHashes: tokens,
+            scopeFilter: .active
+        )
+        for row in rows where row.type == CipherType.login.rawValue {
+            let detail = try await decryptSingleRow(accountID: accountID, row: row)
+            guard let login = detail.login else { continue }
+            let existingUser = (login.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingUser == username && login.password == password {
+                return true
+            }
+        }
+        return false
     }
 
     private func drainCredentialUpdateReports(
@@ -660,11 +819,16 @@ extension VaultContainer {
     ) async -> Int {
         var appliedCount = 0
         for staged in updates {
-            let applied = await applyCredentialUpdateEvent(staged.event, accountID: accountID)
-            if applied {
+            switch await applyCredentialUpdateEvent(staged.event, accountID: accountID) {
+            case .applied:
                 appliedCount += 1
+                try? await inbox.acknowledge(id: staged.id, accountID: accountID)
+            case .notFoundOrNoOp:
+                try? await inbox.acknowledge(id: staged.id, accountID: accountID)
+            case .transientFailure:
+                // Never acknowledge when applying failed due to transient DB/lock/suspended errors.
+                break
             }
-            try? await inbox.acknowledge(id: staged.id, accountID: accountID)
         }
         return appliedCount
     }
@@ -672,21 +836,31 @@ extension VaultContainer {
     private func applyCredentialUpdateEvent(
         _ event: AutoFillCredentialUpdateEvent,
         accountID: String
-    ) async -> Bool {
+    ) async -> CredentialUpdateApplyOutcome {
         switch event {
         case .passkeyUserNameUpdated(let rpID, let userHandle, let newName, _):
             let trimmedNewName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedNewName.isEmpty,
                   let normalizedRPID = BlindIndex.normalizeRPID(rpID) else {
-                return false
+                return .notFoundOrNoOp
             }
-            let rows = await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            let rows: [CipherRow]
+            do {
+                rows = try await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            } catch {
+                return .transientFailure
+            }
             var mutated = false
+            var hadTransientFailure = false
             for row in rows {
-                guard var detail = try? await decryptSingleRow(accountID: accountID, row: row),
-                      var login = detail.login else {
+                var detail: PlaintextCipher
+                do {
+                    detail = try await decryptSingleRow(accountID: accountID, row: row)
+                } catch {
+                    hadTransientFailure = true
                     continue
                 }
+                guard var login = detail.login else { continue }
                 var rowChanged = false
                 for index in login.passkeys.indices {
                     guard let rawRP = login.passkeys[index].rpID,
@@ -706,26 +880,40 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
+                    do {
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
                         mutated = true
+                    } catch {
+                        hadTransientFailure = true
                     }
                 }
             }
-            return mutated
+            if hadTransientFailure { return .transientFailure }
+            return mutated ? .applied : .notFoundOrNoOp
 
         case .unknownPasskey(let rpID, let credentialID, let reportedAt):
             guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
                   !credentialID.isEmpty else {
-                return false
+                return .notFoundOrNoOp
             }
             let targetBase64URL = Base64URL.encode(credentialID)
-            let rows = await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            let rows: [CipherRow]
+            do {
+                rows = try await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            } catch {
+                return .transientFailure
+            }
             var mutated = false
+            var hadTransientFailure = false
             for row in rows {
-                guard var detail = try? await decryptSingleRow(accountID: accountID, row: row),
-                      var login = detail.login else {
+                var detail: PlaintextCipher
+                do {
+                    detail = try await decryptSingleRow(accountID: accountID, row: row)
+                } catch {
+                    hadTransientFailure = true
                     continue
                 }
+                guard var login = detail.login else { continue }
                 var rowChanged = false
                 for index in login.passkeys.indices {
                     guard let rawRP = login.passkeys[index].rpID,
@@ -751,26 +939,40 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
+                    do {
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
                         mutated = true
+                    } catch {
+                        hadTransientFailure = true
                     }
                 }
             }
-            return mutated
+            if hadTransientFailure { return .transientFailure }
+            return mutated ? .applied : .notFoundOrNoOp
 
         case .allAcceptedPasskeys(let rpID, let userHandle, let acceptedCredentialIDs, let reportedAt):
             guard let normalizedRPID = BlindIndex.normalizeRPID(rpID),
                   !userHandle.isEmpty else {
-                return false
+                return .notFoundOrNoOp
             }
             let acceptedSet = Set(acceptedCredentialIDs.filter { !$0.isEmpty })
-            let rows = await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            let rows: [CipherRow]
+            do {
+                rows = try await activeLoginRowsMatchingRPID(accountID: accountID, normalizedRPID: normalizedRPID)
+            } catch {
+                return .transientFailure
+            }
             var mutated = false
+            var hadTransientFailure = false
             for row in rows {
-                guard var detail = try? await decryptSingleRow(accountID: accountID, row: row),
-                      var login = detail.login else {
+                var detail: PlaintextCipher
+                do {
+                    detail = try await decryptSingleRow(accountID: accountID, row: row)
+                } catch {
+                    hadTransientFailure = true
                     continue
                 }
+                guard var login = detail.login else { continue }
                 var rowChanged = false
                 for index in login.passkeys.indices {
                     guard let rawRP = login.passkeys[index].rpID,
@@ -795,36 +997,41 @@ extension VaultContainer {
                 }
                 if rowChanged {
                     detail.login = login
-                    if (try? await updatePlaintextCipher(accountID: accountID, cipher: detail)) != nil {
+                    do {
+                        _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail)
                         mutated = true
+                    } catch {
+                        hadTransientFailure = true
                     }
                 }
             }
-            return mutated
+            if hadTransientFailure { return .transientFailure }
+            return mutated ? .applied : .notFoundOrNoOp
 
         case .unusedPassword:
             // Strictly non-destructive: never auto-delete a user's saved password based on an RP report.
-            return false
+            return .notFoundOrNoOp
         }
     }
 
     private func activeLoginRowsMatchingRPID(
         accountID: String,
         normalizedRPID: String
-    ) async -> [CipherRow] {
-        guard let tokens = try? await keyring.blindTokens(
+    ) async throws -> [CipherRow] {
+        let tokens = try await keyring.blindTokens(
             accountID: accountID,
             scope: .rpID,
             values: [normalizedRPID]
-        ), !tokens.isEmpty else {
+        )
+        guard !tokens.isEmpty else {
             return []
         }
-        let rows = (try? await database.ciphersMatchingBlindTokens(
+        let rows = try await database.ciphersMatchingBlindTokens(
             accountID: accountID,
             scope: .rpID,
             tokenHashes: tokens,
             scopeFilter: .active
-        )) ?? []
+        )
         return rows.filter { $0.type == CipherType.login.rawValue }
     }
 
@@ -1160,6 +1367,45 @@ extension VaultContainer {
             return try payload.encodedJSON()
         } catch {
             throw VaultCoreError.invalidInput("Failed to encode outbox folder payload.")
+        }
+    }
+}
+
+/// Per-container, per-account FIFO single-flight gate serializing overlapping
+/// `drainPasskeyHandoffs` invocations so concurrent drains never import duplicate
+/// staged password saves or race on inbox acknowledgements.
+private actor PerAccountDrainGate {
+    struct Key: Hashable, Sendable {
+        let containerID: ObjectIdentifier
+        let accountID: String
+    }
+
+    private struct Slot {
+        var active: Bool = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    static let shared = PerAccountDrainGate()
+    private var slots: [Key: Slot] = [:]
+
+    func acquire(key: Key) async {
+        if slots[key]?.active == true {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                slots[key]?.waiters.append(continuation)
+            }
+            return
+        }
+        slots[key] = Slot(active: true, waiters: [])
+    }
+
+    func release(key: Key) {
+        guard var slot = slots[key] else { return }
+        if !slot.waiters.isEmpty {
+            let next = slot.waiters.removeFirst()
+            slots[key] = slot
+            next.resume()
+        } else {
+            slots.removeValue(forKey: key)
         }
     }
 }

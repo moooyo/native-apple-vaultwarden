@@ -1501,10 +1501,10 @@ struct VaultReaderTests {
         let hostMatchingPort = try await fixture.reader.candidates(forDomain: "https://svc.host-test.org:8443/other", kind: .password)
         #expect(hostMatchingPort.map(\.cipherID) == ["cipher-host-port"])
 
-        // 5. ReDoS patterns (`(a+)+$`, backreferences, nested lookaround, >256 chars) are rejected safely
-        // even on inputs that would match and trigger backtracking if compiled.
+        // 5. Linear-time NFA evaluates `(a+)+$` without exponential backtracking and rejects
+        // unsupported backreferences, lookarounds, and oversized patterns.
         let redosProbe = try await fixture.reader.candidates(
-            forDomain: "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.redos-test.org/aaaaaa",
+            forDomain: "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.redos-test.org/aaaaaa!",
             kind: .password
         )
         #expect(redosProbe.isEmpty)

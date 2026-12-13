@@ -32,7 +32,45 @@ public struct EncString: Equatable, Hashable, Sendable {
         return table
     }()
 
+    /// Validates that `iv`, `ciphertext`, and `mac` satisfy the wire-format invariants of `type`.
+    public static func isValidComponents(
+        type: EncryptionType,
+        iv: Data?,
+        ciphertext: Data,
+        mac: Data?
+    ) -> Bool {
+        guard !ciphertext.isEmpty else { return false }
+        switch type {
+        case .aesCbc256_B64:
+            guard let iv, !iv.isEmpty, mac == nil else { return false }
+            return true
+        case .aesCbc128_HmacSha256_B64, .aesCbc256_HmacSha256_B64:
+            guard let iv, !iv.isEmpty, let mac, !mac.isEmpty else { return false }
+            return true
+        case .rsa2048_OaepSha256_B64, .rsa2048_OaepSha1_B64, .coseEncrypt0_B64:
+            return iv == nil && mac == nil
+        case .rsa2048_OaepSha256_HmacSha256_B64, .rsa2048_OaepSha1_HmacSha256_B64:
+            guard iv == nil, let mac, !mac.isEmpty else { return false }
+            return true
+        }
+    }
+
     public init(type: EncryptionType, iv: Data?, ciphertext: Data, mac: Data?) {
+        precondition(
+            Self.isValidComponents(type: type, iv: iv, ciphertext: ciphertext, mac: mac),
+            "EncString components violate wire format invariants for EncryptionType.\(type)"
+        )
+        self.type = type
+        self.iv = iv
+        self.ciphertext = ciphertext
+        self.mac = mac
+    }
+
+    /// Throwing initializer that validates component invariants for untrusted inputs.
+    public init(validating type: EncryptionType, iv: Data?, ciphertext: Data, mac: Data?) throws {
+        guard Self.isValidComponents(type: type, iv: iv, ciphertext: ciphertext, mac: mac) else {
+            throw CryptoError.invalidEncString
+        }
         self.type = type
         self.iv = iv
         self.ciphertext = ciphertext
@@ -216,7 +254,6 @@ public struct EncString: Equatable, Hashable, Sendable {
 
         var out = Data(count: decodedLength)
         let ok: Bool = out.withUnsafeMutableBytes { rawOut in
-            let dst = rawOut.bindMemory(to: UInt8.self)
             let fullGroups = (padding == 0) ? (count >> 2) : ((count >> 2) - 1)
             var i = 0
             var o = 0
@@ -228,9 +265,9 @@ public struct EncString: Equatable, Hashable, Sendable {
                 guard ((v0 | v1 | v2 | v3) & 0xC0) == 0 else {
                     return false
                 }
-                dst[o] = (v0 << 2) | (v1 >> 4)
-                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
-                dst[o + 2] = ((v2 & 0x03) << 6) | v3
+                rawOut[o] = (v0 << 2) | (v1 >> 4)
+                rawOut[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+                rawOut[o + 2] = ((v2 & 0x03) << 6) | v3
                 i += 4
                 o += 3
             }
@@ -242,15 +279,15 @@ public struct EncString: Equatable, Hashable, Sendable {
                 guard ((v0 | v1 | v2) & 0xC0) == 0, (v2 & 0x03) == 0 else {
                     return false
                 }
-                dst[o] = (v0 << 2) | (v1 >> 4)
-                dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+                rawOut[o] = (v0 << 2) | (v1 >> 4)
+                rawOut[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
             } else if padding == 2 {
                 let v0 = decodeBase64Sextet(last0)
                 let v1 = decodeBase64Sextet(last1)
                 guard ((v0 | v1) & 0xC0) == 0, (v1 & 0x0F) == 0 else {
                     return false
                 }
-                dst[o] = (v0 << 2) | (v1 >> 4)
+                rawOut[o] = (v0 << 2) | (v1 >> 4)
             }
 
             return true
@@ -268,45 +305,63 @@ public struct EncString: Equatable, Hashable, Sendable {
         return ((count + 2) / 3) * 4
     }
 
+    /// Encodes `raw` directly into a standard Base64 `String` without allocating an intermediate `Data` copy.
+    package static func encodeBase64String(_ raw: UnsafeRawBufferPointer) -> String {
+        guard !raw.isEmpty else { return "" }
+        let encodedLength = ((raw.count + 2) / 3) * 4
+        return String(unsafeUninitializedCapacity: encodedLength) { dst in
+            var offset = 0
+            encodeBase64Raw(raw, into: dst, at: &offset)
+            return offset
+        }
+    }
+
     private static func encodeBase64(
         _ data: Data?,
         into dst: UnsafeMutableBufferPointer<UInt8>,
         at offset: inout Int
     ) {
         guard let data, !data.isEmpty else { return }
-        let count = data.count
         data.withUnsafeBytes { raw in
-            let src = raw.bindMemory(to: UInt8.self)
-            var i = 0
-            while i + 2 < count {
-                let b0 = src[i]
-                let b1 = src[i + 1]
-                let b2 = src[i + 2]
-                dst[offset] = base64EncodeTable[Int(b0 >> 2)]
-                dst[offset + 1] = base64EncodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
-                dst[offset + 2] = base64EncodeTable[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
-                dst[offset + 3] = base64EncodeTable[Int(b2 & 0x3F)]
-                offset += 4
-                i += 3
-            }
+            encodeBase64Raw(raw, into: dst, at: &offset)
+        }
+    }
 
-            let remaining = count - i
-            if remaining == 1 {
-                let b0 = src[i]
-                dst[offset] = base64EncodeTable[Int(b0 >> 2)]
-                dst[offset + 1] = base64EncodeTable[Int((b0 & 0x03) << 4)]
-                dst[offset + 2] = 0x3D // '='
-                dst[offset + 3] = 0x3D // '='
-                offset += 4
-            } else if remaining == 2 {
-                let b0 = src[i]
-                let b1 = src[i + 1]
-                dst[offset] = base64EncodeTable[Int(b0 >> 2)]
-                dst[offset + 1] = base64EncodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
-                dst[offset + 2] = base64EncodeTable[Int((b1 & 0x0F) << 2)]
-                dst[offset + 3] = 0x3D // '='
-                offset += 4
-            }
+    private static func encodeBase64Raw(
+        _ raw: UnsafeRawBufferPointer,
+        into dst: UnsafeMutableBufferPointer<UInt8>,
+        at offset: inout Int
+    ) {
+        let count = raw.count
+        var i = 0
+        while i + 2 < count {
+            let b0 = raw[i]
+            let b1 = raw[i + 1]
+            let b2 = raw[i + 2]
+            dst[offset] = base64EncodeTable[Int(b0 >> 2)]
+            dst[offset + 1] = base64EncodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+            dst[offset + 2] = base64EncodeTable[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
+            dst[offset + 3] = base64EncodeTable[Int(b2 & 0x3F)]
+            offset += 4
+            i += 3
+        }
+
+        let remaining = count - i
+        if remaining == 1 {
+            let b0 = raw[i]
+            dst[offset] = base64EncodeTable[Int(b0 >> 2)]
+            dst[offset + 1] = base64EncodeTable[Int((b0 & 0x03) << 4)]
+            dst[offset + 2] = 0x3D // '='
+            dst[offset + 3] = 0x3D // '='
+            offset += 4
+        } else if remaining == 2 {
+            let b0 = raw[i]
+            let b1 = raw[i + 1]
+            dst[offset] = base64EncodeTable[Int(b0 >> 2)]
+            dst[offset + 1] = base64EncodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+            dst[offset + 2] = base64EncodeTable[Int((b1 & 0x0F) << 2)]
+            dst[offset + 3] = 0x3D // '='
+            offset += 4
         }
     }
 

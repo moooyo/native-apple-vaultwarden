@@ -1,6 +1,20 @@
+import CryptoKit
 import Foundation
 
 // MARK: - WebAuthn Extension Framing
+
+/// WebAuthn `prf` (`hmac-secret`) evaluation salt inputs (WebAuthn Level 3 Section 10.1).
+public struct PRFAssertionInput: Sendable, Equatable {
+    /// Primary PRF salt input.
+    public let first: Data
+    /// Optional secondary PRF salt input (for key rotation).
+    public let second: Data?
+
+    public init(first: Data, second: Data? = nil) {
+        self.first = first
+        self.second = second
+    }
+}
 
 /// WebAuthn `credProps` client extension output (WebAuthn Level 2/3 Section 10.4).
 public struct CredPropsOutput: Sendable, Equatable {
@@ -82,8 +96,15 @@ public struct RegistrationExtensionInputs: Sendable, Equatable {
     public let includeCredProps: Bool
     /// Value reported in `credProps.rk` when `includeCredProps` is `true`.
     public let discoverable: Bool
-    /// Optional `prf` client extension output to frame on the registration result.
+    /// Optional pre-computed `prf` client extension output to frame on the registration result.
     public let prf: PRFRegistrationOutput?
+    /// Optional `prf` salt inputs (`eval.first` / `eval.second`) to evaluate via real HMAC-SHA256
+    /// using the credential's HKDF-derived PRF secret during registration.
+    public let prfInput: PRFAssertionInput?
+    /// When `true` and neither `prf` nor `prfInput` is supplied, advertises `prf: { enabled: true }`.
+    public let prfEnabled: Bool
+    /// Optional dedicated PRF secret overriding deterministic HKDF derivation from the credential key.
+    public let prfSecret: Data?
     /// Optional authenticator-level CBOR extensions embedded in `authenticatorData` (sets `ED`).
     public let authenticatorExtensions: [CBOR: CBOR]?
 
@@ -91,11 +112,17 @@ public struct RegistrationExtensionInputs: Sendable, Equatable {
         includeCredProps: Bool = false,
         discoverable: Bool = true,
         prf: PRFRegistrationOutput? = nil,
+        prfInput: PRFAssertionInput? = nil,
+        prfEnabled: Bool = false,
+        prfSecret: Data? = nil,
         authenticatorExtensions: [CBOR: CBOR]? = nil
     ) {
         self.includeCredProps = includeCredProps
         self.discoverable = discoverable
         self.prf = prf
+        self.prfInput = prfInput
+        self.prfEnabled = prfEnabled
+        self.prfSecret = prfSecret
         self.authenticatorExtensions = authenticatorExtensions
     }
 }
@@ -129,16 +156,25 @@ public struct RegistrationExtensionOutputs: Sendable, Equatable {
 
 /// Optional extension inputs provided to a WebAuthn assertion ceremony.
 public struct AssertionExtensionInputs: Sendable, Equatable {
-    /// Optional `prf` client extension output to frame on the assertion result.
+    /// Optional pre-computed `prf` client extension output to frame on the assertion result.
     public let prf: PRFAssertionOutput?
+    /// Optional `prf` salt inputs (`eval.first` / `eval.second`) to evaluate via real HMAC-SHA256
+    /// using the credential's HKDF-derived PRF secret during assertion.
+    public let prfInput: PRFAssertionInput?
+    /// Optional dedicated PRF secret overriding deterministic HKDF derivation from the credential key.
+    public let prfSecret: Data?
     /// Optional authenticator-level CBOR extensions embedded in `authenticatorData` (sets `ED`).
     public let authenticatorExtensions: [CBOR: CBOR]?
 
     public init(
         prf: PRFAssertionOutput? = nil,
+        prfInput: PRFAssertionInput? = nil,
+        prfSecret: Data? = nil,
         authenticatorExtensions: [CBOR: CBOR]? = nil
     ) {
         self.prf = prf
+        self.prfInput = prfInput
+        self.prfSecret = prfSecret
         self.authenticatorExtensions = authenticatorExtensions
     }
 }
@@ -319,6 +355,59 @@ public struct AssertionResult: Sendable, Equatable {
 
 /// Stateless WebAuthn Level 3 software authenticator supporting ES256, EdDSA, and RS256.
 public enum Fido2Authenticator {
+    /// HKDF-SHA256 domain-separation info string for per-credential WebAuthn PRF secret derivation.
+    public static let prfHKDFInfo = "OpenVault.WebAuthn.PRF.v1"
+
+    /// Domain prefix prepended to each PRF salt per WebAuthn Level 3 (`"WebAuthn PRF\0" || salt`).
+    private static let prfSaltPrefix = Data("WebAuthn PRF\0".utf8)
+
+    /// Evaluates WebAuthn `prf` (`hmac-secret`) outputs for `input` using either a caller-supplied
+    /// `prfSecret` or a 32-byte secret deterministically derived via HKDF-SHA256 from
+    /// `credentialKey`'s raw PKCS#8 private key material with info `"OpenVault.WebAuthn.PRF.v1"`.
+    ///
+    /// Computes 32-byte `HMAC-SHA256(key: prfKey, data: "WebAuthn PRF\0" || salt)` for `input.first`
+    /// and (when supplied) `input.second`.
+    public static func evaluatePRF(
+        input: PRFAssertionInput,
+        credentialKey: CredentialKey,
+        prfSecret: Data? = nil
+    ) throws -> PRFValues {
+        let prfKey: SymmetricKey
+        if let prfSecret {
+            guard !prfSecret.isEmpty else {
+                throw Fido2Error.invalidKey
+            }
+            prfKey = SymmetricKey(data: prfSecret)
+        } else {
+            var rawPrivateKey = credentialKey.pkcs8Representation
+            defer {
+                rawPrivateKey.withUnsafeMutableBytes { buf in
+                    guard let base = buf.baseAddress, !buf.isEmpty else { return }
+                    _ = memset_s(base, buf.count, 0, buf.count)
+                }
+            }
+            guard !rawPrivateKey.isEmpty else {
+                throw Fido2Error.invalidKey
+            }
+            prfKey = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: rawPrivateKey),
+                info: Data(Self.prfHKDFInfo.utf8),
+                outputByteCount: 32
+            )
+        }
+
+        let firstOutput = computePRFOutput(key: prfKey, salt: input.first)
+        let secondOutput = input.second.map { computePRFOutput(key: prfKey, salt: $0) }
+        return PRFValues(first: firstOutput, second: secondOutput)
+    }
+
+    private static func computePRFOutput(key: SymmetricKey, salt: Data) -> Data {
+        var hmac = HMAC<SHA256>(key: key)
+        hmac.update(data: Self.prfSaltPrefix)
+        hmac.update(data: salt)
+        return Data(hmac.finalize())
+    }
+
     /// Computes the next signature counter according to WebAuthn Level 3 semantics:
     /// - If `storedSignCount == 0`, returns `0` (counter unsupported / synced passkey).
     /// - If `storedSignCount > 0`, returns `storedSignCount + 1`, throwing
@@ -392,7 +481,22 @@ public enum Fido2Authenticator {
             let credProps = extInputs.includeCredProps
                 ? CredPropsOutput(rk: extInputs.discoverable)
                 : nil
-            let framed = RegistrationExtensionOutputs(credProps: credProps, prf: extInputs.prf)
+            let prfOutput: PRFRegistrationOutput?
+            if let prfInput = extInputs.prfInput {
+                let evaluated = try evaluatePRF(
+                    input: prfInput,
+                    credentialKey: key,
+                    prfSecret: extInputs.prfSecret
+                )
+                prfOutput = PRFRegistrationOutput(enabled: true, results: evaluated)
+            } else if let precomputed = extInputs.prf {
+                prfOutput = precomputed
+            } else if extInputs.prfEnabled {
+                prfOutput = PRFRegistrationOutput(enabled: true, results: nil)
+            } else {
+                prfOutput = nil
+            }
+            let framed = RegistrationExtensionOutputs(credProps: credProps, prf: prfOutput)
             extensionOutputs = framed.isEmpty ? nil : framed
         } else {
             extensionOutputs = nil
@@ -449,7 +553,14 @@ public enum Fido2Authenticator {
         let signature = try request.credentialKey.sign(signedPayload)
 
         let extensionOutputs: AssertionExtensionOutputs?
-        if let prf = request.extensions?.prf {
+        if let prfInput = request.extensions?.prfInput {
+            let evaluated = try evaluatePRF(
+                input: prfInput,
+                credentialKey: request.credentialKey,
+                prfSecret: request.extensions?.prfSecret
+            )
+            extensionOutputs = AssertionExtensionOutputs(prf: PRFAssertionOutput(results: evaluated))
+        } else if let prf = request.extensions?.prf {
             extensionOutputs = AssertionExtensionOutputs(prf: prf)
         } else {
             extensionOutputs = nil

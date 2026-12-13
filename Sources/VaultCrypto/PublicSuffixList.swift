@@ -30,13 +30,49 @@ public enum PublicSuffixList {
             let nodeCount = Int(Self.readUInt32(data, at: 8))
             let poolLength = Int(Self.readUInt32(data, at: 12))
             let ruleCount = Int(Self.readUInt32(data, at: 16))
-            let expectedSize = PublicSuffixList.headerBytes + (nodeCount * PublicSuffixList.nodeBytes) + poolLength
-            guard nodeCount > 0, data.count == expectedSize else {
+            let (nodeTableBytes, mulOverflow) = nodeCount.multipliedReportingOverflow(by: PublicSuffixList.nodeBytes)
+            guard !mulOverflow else { return nil }
+            let (poolOffset, addOverflow1) = PublicSuffixList.headerBytes.addingReportingOverflow(nodeTableBytes)
+            guard !addOverflow1 else { return nil }
+            let (expectedSize, addOverflow2) = poolOffset.addingReportingOverflow(poolLength)
+            guard !addOverflow2, nodeCount > 0, data.count == expectedSize else {
                 return nil
             }
+
+            // Validate every trie node's child range and label-pool slice up front so runtime
+            // traversal can never perform out-of-bounds reads or cycle infinitely.
+            let isValid: Bool = data.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self).span
+                for nodeIndex in 0..<nodeCount {
+                    let off = PublicSuffixList.headerBytes + (nodeIndex * PublicSuffixList.nodeBytes)
+                    let word0 = Self.readUInt32(bytes, at: off)
+                    let word1 = Self.readUInt32(bytes, at: off + 4)
+
+                    let lblOff = Int(word0 & 0xFFFFF)
+                    let lblLen = Int((word0 >> 20) & 0x3F)
+                    let (lblEnd, lblOverflow) = lblOff.addingReportingOverflow(lblLen)
+                    guard !lblOverflow, lblEnd <= poolLength else {
+                        return false
+                    }
+
+                    let firstChild = Int(word1 & 0x3FFFF)
+                    let childCount = Int((word1 >> 18) & 0x3FFF)
+                    if childCount > 0 {
+                        let (childEnd, childOverflow) = firstChild.addingReportingOverflow(childCount)
+                        guard !childOverflow,
+                              firstChild > nodeIndex,
+                              childEnd <= nodeCount else {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            guard isValid else { return nil }
+
             self.storage = data
             self.nodeCount = nodeCount
-            self.poolOffset = PublicSuffixList.headerBytes + (nodeCount * PublicSuffixList.nodeBytes)
+            self.poolOffset = poolOffset
             self.poolLength = poolLength
             self.ruleCount = ruleCount
         }
@@ -287,42 +323,99 @@ public enum PublicSuffixList {
         sharedTrie?.ruleCount ?? 0
     }
 
-    /// Computes the public suffix label count for normalized lowercase ASCII/Punycode `labels`.
-    public static func publicSuffixLabelCount(for labels: [String]) -> Int {
-        guard !labels.isEmpty else { return 0 }
-        var matched = sharedTrie?.publicSuffixLabelCount(for: labels) ?? 1
+    /// Validates a compiled `psl.bin` trie image (header, size, every node's label-pool range,
+    /// and every node's child range). Returns `false` if any offset is out of bounds or cyclic.
+    public static func validateCompiledTrie(_ data: Data) -> Bool {
+        CompiledTrie(data: data) != nil
+    }
 
-        let maxCheck = min(labels.count, 4)
-        if maxCheck >= 2 {
-            for suffixLen in stride(from: maxCheck, through: 2, by: -1) where suffixLen > matched {
-                let candidate = labels.suffix(suffixLen).joined(separator: ".")
-                if supplementalMultiTenantSuffixes.contains(candidate) {
-                    matched = suffixLen
-                    break
+    /// Computes the public suffix label count for normalized lowercase ASCII/Punycode `labels`.
+    ///
+    /// Fails closed when `psl.bin` is unavailable or invalid (returning `labels.count` so distinct
+    /// subdomains are never silently collapsed). By default uses standard Mozilla PSL ICANN + PRIVATE
+    /// rules; pass `includeSupplementalMultiTenant: true` to opt into strict supplemental SaaS isolation.
+    public static func publicSuffixLabelCount(
+        for labels: [String],
+        includeSupplementalMultiTenant: Bool = false
+    ) -> Int {
+        guard !labels.isEmpty else { return 0 }
+        guard let trie = sharedTrie else {
+            // Fail closed: never degrade to matched = 1 when psl.bin fails validation.
+            return labels.count
+        }
+        return suffixLabelCount(
+            for: labels,
+            using: trie,
+            includeSupplementalMultiTenant: includeSupplementalMultiTenant
+        )
+    }
+
+    /// Evaluates `publicSuffixLabelCount` against a caller-supplied compiled `psl.bin` payload,
+    /// returning `nil` (fail closed) if the payload fails load-time bounds validation.
+    static func publicSuffixLabelCount(
+        for labels: [String],
+        trieData: Data,
+        includeSupplementalMultiTenant: Bool = false
+    ) -> Int? {
+        guard let trie = CompiledTrie(data: trieData) else { return nil }
+        guard !labels.isEmpty else { return 0 }
+        return suffixLabelCount(
+            for: labels,
+            using: trie,
+            includeSupplementalMultiTenant: includeSupplementalMultiTenant
+        )
+    }
+
+    private static func suffixLabelCount(
+        for labels: [String],
+        using trie: CompiledTrie,
+        includeSupplementalMultiTenant: Bool
+    ) -> Int {
+        var matched = trie.publicSuffixLabelCount(for: labels)
+
+        if includeSupplementalMultiTenant {
+            let maxCheck = min(labels.count, 4)
+            if maxCheck >= 2 {
+                for suffixLen in stride(from: maxCheck, through: 2, by: -1) where suffixLen > matched {
+                    let candidate = labels.suffix(suffixLen).joined(separator: ".")
+                    if supplementalMultiTenantSuffixes.contains(candidate) {
+                        matched = suffixLen
+                        break
+                    }
                 }
             }
         }
         return matched
     }
 
-    // MARK: - IDNA / RFC 3492 Punycode Normalization
+    // MARK: - IDNA / UTS #46 & RFC 3492 Punycode Normalization
 
-    /// Normalizes a hostname (possibly containing Unicode / IDN labels or ideographic dots)
-    /// into canonical lowercase ASCII / Punycode form (`xn--...`). Returns `nil` if any label
-    /// is empty or exceeds the 63-byte DNS label limit.
+    /// Normalizes a hostname (possibly containing fullwidth ASCII, Unicode / IDN labels, or
+    /// ideographic dots) into canonical lowercase ASCII / Punycode form (`xn--...`).
+    /// Returns `nil` if the total hostname exceeds 253 bytes, any label is empty or exceeds
+    /// 63 bytes, or the hostname contains spaces or ASCII control characters.
     public static func toASCIIHostname(_ rawHost: String) -> String? {
         guard !rawHost.isEmpty else { return nil }
 
-        // Map UTS #46 label separators (ideographic/fullwidth full stops) to ASCII '.'.
-        let mappedDots = rawHost.unicodeScalars.map { scalar -> UnicodeScalar in
+        // Map UTS #46 label separators (ideographic/fullwidth full stops) and fullwidth ASCII
+        // (U+FF01...U+FF5E) to canonical ASCII before NFC normalization and case-folding.
+        var mappedScalars = String.UnicodeScalarView()
+        mappedScalars.reserveCapacity(rawHost.unicodeScalars.count)
+        for scalar in rawHost.unicodeScalars {
             switch scalar.value {
             case 0x3002, 0xFF0E, 0xFF61:
-                return UnicodeScalar(0x2E)
+                mappedScalars.append(UnicodeScalar(0x2E))
+            case 0xFF01...0xFF5E:
+                if let ascii = UnicodeScalar(scalar.value - 0xFEE0) {
+                    mappedScalars.append(ascii)
+                } else {
+                    return nil
+                }
             default:
-                return scalar
+                mappedScalars.append(scalar)
             }
         }
-        var normalized = String(String.UnicodeScalarView(mappedDots))
+        var normalized = String(mappedScalars)
             .precomposedStringWithCanonicalMapping
             .lowercased()
 
@@ -331,9 +424,9 @@ public enum PublicSuffixList {
         }
         guard !normalized.isEmpty else { return nil }
 
-        // Fast path for pure ASCII hostnames.
+        // Fast path for pure ASCII hostnames with full DNS label and character validation.
         if normalized.utf8.allSatisfy({ $0 < 0x80 }) {
-            return normalized
+            return validateASCIIHostname(normalized) ? normalized : nil
         }
 
         let rawLabels = normalized.split(separator: ".", omittingEmptySubsequences: false)
@@ -343,6 +436,11 @@ public enum PublicSuffixList {
         for sub in rawLabels {
             let label = String(sub)
             guard !label.isEmpty else { return nil }
+            for scalar in label.unicodeScalars {
+                if scalar.value <= 0x20 || scalar.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    return nil
+                }
+            }
             let asciiLabel: String
             if label.utf8.allSatisfy({ $0 < 0x80 }) {
                 asciiLabel = label
@@ -350,13 +448,38 @@ public enum PublicSuffixList {
                 guard let encoded = encodePunycode(label) else { return nil }
                 asciiLabel = "xn--\(encoded)"
             }
-            guard asciiLabel.utf8.count <= 63 else { return nil }
+            guard asciiLabel.utf8.count >= 1, asciiLabel.utf8.count <= 63 else { return nil }
             asciiLabels.append(asciiLabel)
         }
 
         let joined = asciiLabels.joined(separator: ".")
         guard joined.utf8.count <= 253 else { return nil }
         return joined
+    }
+
+    private static func validateASCIIHostname(_ host: String) -> Bool {
+        let utf8 = host.utf8
+        guard !utf8.isEmpty, utf8.count <= 253 else { return false }
+
+        var currentLabelLength = 0
+        for byte in utf8 {
+            if byte == 0x2E { // '.'
+                guard currentLabelLength >= 1, currentLabelLength <= 63 else {
+                    return false
+                }
+                currentLabelLength = 0
+            } else {
+                // Reject spaces (0x20) and all ASCII control characters (0x00...0x1F, 0x7F).
+                guard byte > 0x20, byte < 0x7F else {
+                    return false
+                }
+                currentLabelLength += 1
+                if currentLabelLength > 63 {
+                    return false
+                }
+            }
+        }
+        return currentLabelLength >= 1 && currentLabelLength <= 63
     }
 
     /// RFC 3492 Punycode encoder for a single Unicode DNS label (without `xn--` prefix).

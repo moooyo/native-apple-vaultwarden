@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import VaultCrypto
 
 /// Cross-target constants shared by the main app, embedded XPC core service,
 /// and AutoFill credential provider extension.
@@ -222,7 +223,7 @@ public enum CredentialRecordIdentifier {
             serviceIdentifier: serviceIdentifier,
             user: user
         )
-        return "\(version).\(base64URL(tag)).\(base64URL(Data(cipherID.utf8)))"
+        return "\(version).\(Base64URL.encode(tag)).\(Base64URL.encode(Data(cipherID.utf8)))"
     }
 
     public static func decode(
@@ -241,8 +242,8 @@ public enum CredentialRecordIdentifier {
         let tagPart = String(parts[1])
         let cipherPart = String(parts[2])
 
-        guard let tag = decodeBase64URL(tagPart),
-              base64URL(tag) == tagPart else {
+        guard !tagPart.isEmpty,
+              let tag = Base64URL.decode(tagPart) else {
             return nil
         }
 
@@ -252,12 +253,17 @@ public enum CredentialRecordIdentifier {
             serviceIdentifier: expectedServiceIdentifier,
             user: expectedUser
         )
-        guard constantTimeEqual(tag, expectedTag) else {
+        let tagMatches = tag.withUnsafeBytes { lhs in
+            expectedTag.withUnsafeBytes { rhs in
+                SecureBytes.constantTimeEqual(lhs, rhs)
+            }
+        }
+        guard tagMatches else {
             return nil
         }
 
-        guard let cipherData = decodeBase64URL(cipherPart),
-              base64URL(cipherData) == cipherPart,
+        guard !cipherPart.isEmpty,
+              let cipherData = Base64URL.decode(cipherPart),
               let cipherID = String(data: cipherData, encoding: .utf8),
               !cipherID.isEmpty else {
             return nil
@@ -280,75 +286,50 @@ public enum CredentialRecordIdentifier {
         }
         return Data(hasher.finalize())
     }
-
-    private static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for (a, b) in zip(lhs, rhs) {
-            diff |= (a ^ b)
-        }
-        return diff == 0
-    }
-
-    private static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    private static func decodeBase64URL(_ value: String) -> Data? {
-        guard !value.isEmpty,
-              value.utf8.allSatisfy({ byte in
-                  (byte >= 65 && byte <= 90)
-                      || (byte >= 97 && byte <= 122)
-                      || (byte >= 48 && byte <= 57)
-                      || byte == 45 || byte == 95
-              }) else {
-            return nil
-        }
-        let remainder = value.utf8.count % 4
-        guard remainder != 1 else { return nil }
-        var base64 = value
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        if remainder != 0 {
-            base64 += String(repeating: "=", count: 4 - remainder)
-        }
-        return Data(base64Encoded: base64)
-    }
 }
 
 /// Conservative log redactor ensuring tokens, `EncString` values, JWTs, and raw key
 /// material are stripped before strings reach unified logging or diagnostics.
 public enum LogRedaction {
+    private struct CompiledRule: @unchecked Sendable {
+        let regex: NSRegularExpression
+        let template: String
+    }
+
     private static let placeholder = "<redacted>"
 
-    private static let patterns: [(pattern: String, template: String)] = [
-        // EncString wire format: "<type>.<base64...>" optionally followed by "|<base64...>" segments.
-        (#"\b[0-9]\.[A-Za-z0-9+/=]{12,}(?:\|[A-Za-z0-9+/=]+)*"#, placeholder),
-        // Bearer / Basic authorization tokens.
-        (#"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"#, placeholder),
-        // OAuth and 2FA query / form parameter secrets.
-        (#"(?i)\b(access_token|refresh_token|twoFactorToken)=[^&\s"'<>]+"#, "$1=\(placeholder)"),
-        // JWT-shaped tokens: three base64url segments separated by dots.
-        (#"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"#, placeholder),
-        // Long base64 / base64url / hex key material blobs.
-        (#"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}"#, placeholder),
-    ]
+    private static let compiledRules: [CompiledRule] = {
+        let definitions: [(pattern: String, template: String)] = [
+            // EncString wire format: "<type>.<base64...>" optionally followed by "|<base64...>" segments.
+            (#"\b[0-9]\.[A-Za-z0-9+/=]{12,}(?:\|[A-Za-z0-9+/=]+)*"#, placeholder),
+            // Bearer / Basic authorization tokens.
+            (#"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"#, placeholder),
+            // OAuth and 2FA query / form parameter secrets.
+            (#"(?i)\b(access_token|refresh_token|twoFactorToken)=[^&\s"'<>]+"#, "$1=\(placeholder)"),
+            // JWT-shaped tokens: three base64url segments separated by dots.
+            (#"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"#, placeholder),
+            // Long base64 / base64url / hex key material blobs.
+            (#"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}"#, placeholder),
+        ]
+        return definitions.compactMap { entry in
+            guard let regex = try? NSRegularExpression(pattern: entry.pattern) else {
+                return nil
+            }
+            return CompiledRule(regex: regex, template: entry.template)
+        }
+    }()
 
     /// Returns a log-safe copy of `input` with likely secrets replaced by `<redacted>`.
     public static func redact(_ input: String) -> String {
         var result = input
-        for entry in patterns {
-            result = redact(result, matching: entry.pattern, template: entry.template)
+        for rule in compiledRules {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = rule.regex.stringByReplacingMatches(
+                in: result,
+                range: range,
+                withTemplate: rule.template
+            )
         }
         return result
-    }
-
-    private static func redact(_ input: String, matching pattern: String, template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
-        let range = NSRange(input.startIndex..<input.endIndex, in: input)
-        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
     }
 }

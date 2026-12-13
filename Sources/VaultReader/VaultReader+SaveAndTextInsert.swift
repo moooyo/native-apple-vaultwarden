@@ -6,6 +6,93 @@ import VaultKeyring
 import VaultProtocol
 import VaultSecurityBridge
 
+/// Matches Bitwarden equivalent domains (e.g., `apple.com` <-> `icloud.com`) using normalized
+/// registrable domains / hosts in O(1) lookup time.
+public struct EquivalentDomainMatcher: Sendable, Equatable {
+    /// Normalized non-empty equivalent-domain groups.
+    public let groups: [Set<String>]
+    private let domainToGroupIndices: [String: [Int]]
+
+    public init(equivalentDomains: [[String]]) {
+        var normalizedGroups: [Set<String>] = []
+        var lookup: [String: [Int]] = [:]
+
+        for rawGroup in equivalentDomains {
+            var normalizedSet = Set<String>()
+            for raw in rawGroup {
+                if let norm = Self.normalizeKey(raw) {
+                    normalizedSet.insert(norm)
+                }
+            }
+            guard normalizedSet.count >= 2 else { continue }
+            let groupIndex = normalizedGroups.count
+            normalizedGroups.append(normalizedSet)
+            for domain in normalizedSet {
+                lookup[domain, default: []].append(groupIndex)
+            }
+        }
+
+        self.groups = normalizedGroups
+        self.domainToGroupIndices = lookup
+    }
+
+    /// Builds an `EquivalentDomainMatcher` by combining custom `equivalentDomains` with all
+    /// non-excluded `globalEquivalentDomains` from a `/api/sync` `DomainsResponse`.
+    public init(domainsResponse: DomainsResponse) {
+        var combined: [[String]] = []
+        if let custom = domainsResponse.equivalentDomains {
+            combined.append(contentsOf: custom)
+        }
+        if let globals = domainsResponse.globalEquivalentDomains {
+            for global in globals where !global.excluded {
+                combined.append(global.domains)
+            }
+        }
+        self.init(equivalentDomains: combined)
+    }
+
+    /// Returns all normalized domains equivalent to `domain` (always including normalized `domain` itself).
+    public func equivalentDomains(for domain: String) -> Set<String> {
+        guard let normalized = Self.normalizeKey(domain) else {
+            return []
+        }
+        var result: Set<String> = [normalized]
+        if let indices = domainToGroupIndices[normalized] {
+            for idx in indices {
+                result.formUnion(groups[idx])
+            }
+        }
+        return result
+    }
+
+    /// Returns `true` if `lhs` and `rhs` normalize to the same domain or belong to a shared
+    /// equivalent-domain group.
+    public func areEquivalent(_ lhs: String, _ rhs: String) -> Bool {
+        guard let normLHS = Self.normalizeKey(lhs),
+              let normRHS = Self.normalizeKey(rhs) else {
+            return false
+        }
+        if normLHS == normRHS {
+            return true
+        }
+        guard let indices = domainToGroupIndices[normLHS] else {
+            return false
+        }
+        for idx in indices where groups[idx].contains(normRHS) {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizeKey(_ raw: String) -> String? {
+        if let norm = BlindIndex.normalizeURI(raw) {
+            return norm.registrableDomain
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 extension VaultReader {
     // MARK: - iOS Save Password Handoff (`SupportsSavePasswordCredentials`)
 
@@ -579,6 +666,8 @@ extension VaultReader {
             switch alg {
             case .es256, .edDSA, .rs256:
                 return alg
+            case .es384, .es512, .ps256, .rs384, .rs512:
+                continue
             }
         }
         return nil
@@ -629,7 +718,8 @@ extension VaultReader {
     static func bestMatchingURI(
         in uris: [DecryptedURIMetadata],
         queryRaw: String,
-        queryNormalized: NormalizedDomain
+        queryNormalized: NormalizedDomain,
+        equivalentDomains: EquivalentDomainMatcher? = nil
     ) -> URIMatchResult? {
         let queryScheme = Self.explicitScheme(of: queryRaw)
         let queryHasScheme = queryScheme != nil
@@ -657,6 +747,10 @@ extension VaultReader {
                 }
                 if norm.registrableDomain == queryNormalized.registrableDomain, registrableMatch == nil {
                     registrableMatch = URIMatchResult(host: norm.host, isExactHost: false)
+                } else if let equivalentDomains,
+                          equivalentDomains.areEquivalent(norm.registrableDomain, queryNormalized.registrableDomain),
+                          registrableMatch == nil {
+                    registrableMatch = URIMatchResult(host: norm.host, isExactHost: false)
                 }
 
             case .host:
@@ -666,6 +760,10 @@ extension VaultReader {
                           queryPort == explicitEntryPort else {
                         continue
                     }
+                } else if Self.explicitNonDefaultPort(of: queryRaw) != nil {
+                    // Entry has no explicit non-default port (default or schemeless host),
+                    // so a query on an explicit non-default port (e.g. :8443) must not match.
+                    continue
                 } else if let entryPort = Self.effectivePort(of: entry.rawURI),
                           let queryPort = Self.effectivePort(of: queryRaw),
                           entryPort != queryPort {
@@ -677,13 +775,19 @@ extension VaultReader {
                 if queryHasScheme {
                     if let norm = entry.normalized,
                        norm.host == queryNormalized.host {
-                        let rawMatches = Self.matchesPrefixWithBoundary(queryRaw, prefix: entry.rawURI)
+                        let entryExplicitPort = Self.explicitNonDefaultPort(of: entry.rawURI)
+                        let queryExplicitPort = Self.explicitNonDefaultPort(of: queryRaw)
+                        if entryExplicitPort != queryExplicitPort {
+                            continue
+                        }
+                        let rawMatches = !entry.rawURI.isEmpty && queryRaw.hasPrefix(entry.rawURI)
                         let normalizedMatches: Bool = {
-                            guard let normQuery = Self.normalizedURLString(queryRaw),
+                            guard Self.explicitScheme(of: entry.rawURI) != nil,
+                                  let normQuery = Self.normalizedURLString(queryRaw),
                                   let normEntry = Self.normalizedURLString(entry.rawURI) else {
                                 return false
                             }
-                            return Self.matchesPrefixWithBoundary(normQuery, prefix: normEntry)
+                            return !normEntry.isEmpty && normQuery.hasPrefix(normEntry)
                         }()
                         if rawMatches || normalizedMatches {
                             return URIMatchResult(host: norm.host, isExactHost: true)
@@ -701,7 +805,9 @@ extension VaultReader {
                     if let norm = entry.normalized {
                         let rawMatches = (queryRaw == entry.rawURI)
                         let normalizedMatches: Bool = {
-                            guard let normQuery = Self.normalizedURLString(queryRaw),
+                            // Never synthesize "https://" onto a schemeless `.exact` entry.
+                            guard Self.explicitScheme(of: entry.rawURI) != nil,
+                                  let normQuery = Self.normalizedURLString(queryRaw),
                                   let normEntry = Self.normalizedURLString(entry.rawURI) else {
                                 return false
                             }
@@ -719,17 +825,15 @@ extension VaultReader {
                 }
 
             case .regex:
-                guard Self.isSafeRegexPattern(entry.rawURI),
-                      queryRaw.count <= 2048,
-                      let regex = try? NSRegularExpression(pattern: entry.rawURI) else {
+                guard queryRaw.count <= 2048,
+                      let regex = try? LinearRegex(pattern: entry.rawURI, caseInsensitive: true) else {
                     continue
                 }
                 let candidates: [String] = queryHasScheme
                     ? [queryRaw]
                     : [queryNormalized.host, "https://\(queryNormalized.host)"]
                 for target in candidates {
-                    let range = NSRange(target.startIndex..<target.endIndex, in: target)
-                    if regex.firstMatch(in: target, range: range) != nil {
+                    if regex.matches(target) {
                         let host = entry.normalized?.host ?? queryNormalized.host
                         return URIMatchResult(host: host, isExactHost: host == queryNormalized.host)
                     }
@@ -738,123 +842,6 @@ extension VaultReader {
         }
 
         return registrableMatch
-    }
-
-    /// Rejects regex patterns prone to catastrophic backtracking (ReDoS):
-    /// - empty or longer than 256 characters
-    /// - backreferences (`\1`..`\9`, `\k`)
-    /// - nested lookahead/lookbehind assertions
-    /// - nested quantifiers (a group containing `+`, `*`, or `{` followed immediately by `+`, `*`, `?`, or `{`)
-    static func isSafeRegexPattern(_ pattern: String) -> Bool {
-        guard !pattern.isEmpty, pattern.count <= 256 else {
-            return false
-        }
-
-        struct GroupFrame {
-            var containsQuantifier: Bool
-            let isLookaround: Bool
-        }
-
-        let chars = Array(pattern)
-        var index = 0
-        var inCharClass = false
-        var groupStack: [GroupFrame] = []
-        var lookaroundDepth = 0
-
-        while index < chars.count {
-            let ch = chars[index]
-
-            if ch == "\\" {
-                guard index + 1 < chars.count else {
-                    return false
-                }
-                let next = chars[index + 1]
-                if !inCharClass {
-                    if (next >= "1" && next <= "9") || next == "k" {
-                        return false
-                    }
-                }
-                index += 2
-                continue
-            }
-
-            if inCharClass {
-                if ch == "]" {
-                    inCharClass = false
-                }
-                index += 1
-                continue
-            }
-
-            if ch == "[" {
-                inCharClass = true
-                index += 1
-                if index < chars.count && chars[index] == "^" {
-                    index += 1
-                }
-                if index < chars.count && chars[index] == "]" {
-                    index += 1
-                }
-                continue
-            }
-
-            if ch == "(" {
-                let isLookahead = index + 2 < chars.count
-                    && chars[index + 1] == "?"
-                    && (chars[index + 2] == "=" || chars[index + 2] == "!")
-                let isLookbehind = index + 3 < chars.count
-                    && chars[index + 1] == "?"
-                    && chars[index + 2] == "<"
-                    && (chars[index + 3] == "=" || chars[index + 3] == "!")
-                let isLookaround = isLookahead || isLookbehind
-                if isLookaround {
-                    if lookaroundDepth > 0 {
-                        return false
-                    }
-                    lookaroundDepth += 1
-                }
-                groupStack.append(GroupFrame(containsQuantifier: false, isLookaround: isLookaround))
-                if groupStack.count > 16 {
-                    return false
-                }
-                index += 1
-                continue
-            }
-
-            if ch == ")" {
-                guard let closed = groupStack.popLast() else {
-                    return false
-                }
-                if closed.isLookaround {
-                    lookaroundDepth -= 1
-                }
-                let nextIsQuantifier = (index + 1 < chars.count)
-                    && (chars[index + 1] == "+"
-                        || chars[index + 1] == "*"
-                        || chars[index + 1] == "?"
-                        || chars[index + 1] == "{")
-                if closed.containsQuantifier && nextIsQuantifier {
-                    return false
-                }
-                if (closed.containsQuantifier || nextIsQuantifier), !groupStack.isEmpty {
-                    groupStack[groupStack.count - 1].containsQuantifier = true
-                }
-                index += 1
-                continue
-            }
-
-            if ch == "+" || ch == "*" || ch == "{" {
-                if !groupStack.isEmpty {
-                    groupStack[groupStack.count - 1].containsQuantifier = true
-                }
-                index += 1
-                continue
-            }
-
-            index += 1
-        }
-
-        return !inCharClass && groupStack.isEmpty
     }
 
     private static func explicitScheme(of rawURI: String) -> String? {
@@ -941,16 +928,6 @@ extension VaultReader {
         case "https": return 443
         default: return nil
         }
-    }
-
-    private static func matchesPrefixWithBoundary(_ query: String, prefix: String) -> Bool {
-        guard !prefix.isEmpty, query.hasPrefix(prefix) else { return false }
-        if query.count == prefix.count || prefix.hasSuffix("/") {
-            return true
-        }
-        let nextIndex = query.index(query.startIndex, offsetBy: prefix.count)
-        let nextChar = query[nextIndex]
-        return nextChar == "/" || nextChar == "?" || nextChar == "#"
     }
 
     static func liveLoginMatchesRecord(

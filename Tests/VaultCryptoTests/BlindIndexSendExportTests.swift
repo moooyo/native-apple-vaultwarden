@@ -178,10 +178,10 @@ struct BlindIndexSendExportTests {
             #expect(BlindIndex.isIPAddress(ipLiteral) == true)
             #expect(BlindIndex.normalizeRPID(ipLiteral) == nil)
         }
-        // Octal IPv4 must never collapse to a bogus registrable domain like "0.1".
+        // Octal IPv4 canonicalizes to dotted-decimal 127.0.0.1 and never collapses to a bogus domain like "0.1".
         #expect(
             BlindIndex.normalizeDomain("http://0177.0.0.1/login")
-                == NormalizedDomain(host: "0177.0.0.1", registrableDomain: "0177.0.0.1")
+                == NormalizedDomain(host: "127.0.0.1", registrableDomain: "127.0.0.1")
         )
         #expect(BlindIndex.isIPAddress("example.com") == false)
     }

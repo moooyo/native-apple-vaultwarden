@@ -161,11 +161,37 @@ public enum BlindIndex {
         "northeast", "northwest", "southeast", "southwest",
     ]
 
+    /// Dynamic DNS, developer tunnel, and legacy blogspot country suffixes not yet present in
+    /// upstream `psl.bin` that must always isolate distinct tenants without affecting first-party
+    /// SaaS domains (such as `squarespace.com`).
+    private static let ddnsAndTunnelSuffixes: Set<String> = [
+        "asuscomm.com",
+        "blogspot.co.uk", "blogspot.jp", "blogspot.de", "blogspot.fr",
+        "blogspot.ca", "blogspot.com.au", "blogspot.com.br", "blogspot.in",
+        "blogspot.it", "blogspot.nl", "blogspot.es", "blogspot.kr",
+        "blogspot.tw", "blogspot.hk", "blogspot.sg",
+        "devtunnels.ms",
+        "nip.io",
+        "sslip.io",
+    ]
+
     /// Extracts a normalized lowercase ASCII/Punycode host and registrable domain (eTLD+1)
     /// from a URL or hostname using the compiled Mozilla Public Suffix List.
-    public static func normalizeDomain(_ raw: String) -> NormalizedDomain? {
+    ///
+    /// Pass `includeAppSchemes: true` (or use `normalizeURI(_:)`) to also extract bundle/package
+    /// identifiers from `iosapp://` and `androidapp://` mobile app URIs.
+    /// Pass `includeSupplementalMultiTenant: true` to opt into strict supplemental SaaS isolation.
+    public static func normalizeDomain(
+        _ raw: String,
+        includeAppSchemes: Bool = false,
+        includeSupplementalMultiTenant: Bool = false
+    ) -> NormalizedDomain? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        if includeAppSchemes, let appIdentifier = extractMobileAppIdentifier(from: trimmed) {
+            return NormalizedDomain(host: appIdentifier, registrableDomain: appIdentifier)
+        }
 
         guard let host = extractNormalizedHost(from: trimmed) else { return nil }
 
@@ -176,15 +202,50 @@ public enum BlindIndex {
         let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
         guard labels.allSatisfy({ !$0.isEmpty }) else { return nil }
 
-        let registrable = registrableDomain(for: labels, host: host)
+        let registrable = registrableDomain(
+            for: labels,
+            host: host,
+            includeSupplementalMultiTenant: includeSupplementalMultiTenant
+        )
         return NormalizedDomain(host: host, registrableDomain: registrable)
     }
 
-    private static func registrableDomain(for labels: [String], host: String) -> String {
-        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(for: labels)
+    /// Normalizes a Bitwarden login URI including web (`http://`, `https://`, bare hostnames)
+    /// and mobile app schemes (`iosapp://`, `androidapp://`).
+    public static func normalizeURI(
+        _ raw: String,
+        includeSupplementalMultiTenant: Bool = false
+    ) -> NormalizedDomain? {
+        normalizeDomain(
+            raw,
+            includeAppSchemes: true,
+            includeSupplementalMultiTenant: includeSupplementalMultiTenant
+        )
+    }
+
+    private static func registrableDomain(
+        for labels: [String],
+        host: String,
+        includeSupplementalMultiTenant: Bool
+    ) -> String {
+        var matchedSuffixLength = PublicSuffixList.publicSuffixLabelCount(
+            for: labels,
+            includeSupplementalMultiTenant: includeSupplementalMultiTenant
+        )
 
         if let awsSuffixLength = regionalAWSPublicSuffixLength(for: labels) {
             matchedSuffixLength = max(matchedSuffixLength, awsSuffixLength)
+        }
+
+        let maxCheck = min(labels.count, 3)
+        if maxCheck >= 2 {
+            for suffixLen in stride(from: maxCheck, through: 2, by: -1) where suffixLen > matchedSuffixLength {
+                let candidate = labels.suffix(suffixLen).joined(separator: ".")
+                if ddnsAndTunnelSuffixes.contains(candidate) {
+                    matchedSuffixLength = suffixLen
+                    break
+                }
+            }
         }
 
         if labels.count <= matchedSuffixLength {
@@ -320,26 +381,60 @@ public enum BlindIndex {
         return candidate
     }
 
+    private static func extractMobileAppIdentifier(from input: String) -> String? {
+        guard let schemeEnd = input.range(of: "://") else { return nil }
+        let scheme = input[..<schemeEnd.lowerBound].lowercased()
+        guard scheme == "iosapp" || scheme == "androidapp" else { return nil }
+
+        let remainder = input[schemeEnd.upperBound...]
+        let identifierEnd = remainder.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? remainder.endIndex
+        var identifier = remainder[..<identifierEnd]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while identifier.hasSuffix(".") {
+            identifier.removeLast()
+        }
+        guard !identifier.isEmpty, identifier.utf8.count <= 253 else { return nil }
+
+        let segments = identifier.split(separator: ".", omittingEmptySubsequences: false)
+        guard !segments.isEmpty, segments.allSatisfy({ !$0.isEmpty }) else { return nil }
+        for scalar in identifier.unicodeScalars {
+            let valid = (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)      // 0-9
+                || scalar.value == 0x2E                                // '.'
+                || scalar.value == 0x2D                                // '-'
+                || scalar.value == 0x5F                                // '_'
+            if !valid { return nil }
+        }
+        return identifier
+    }
+
     private static func extractNormalizedHost(from input: String) -> String? {
+        let authorityEnd = input.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? input.endIndex
+        let schemeEnd = input.range(of: "://").flatMap { $0.lowerBound < authorityEnd ? $0 : nil }
+
         let withScheme: String
-        if input.contains("://") {
-            // Only treat HTTP/HTTPS URIs as web domains; reject mobile app schemes
-            // (`androidapp://`, `iosapp://`) and non-web schemes (`ssh://`, `file://`, etc.).
-            guard let schemeEnd = input.range(of: "://") else { return nil }
+        if let schemeEnd {
+            // Only treat HTTP/HTTPS URIs as web domains; mobile app schemes (`iosapp://`,
+            // `androidapp://`) are handled separately by `extractMobileAppIdentifier`.
             let scheme = input[..<schemeEnd.lowerBound].lowercased()
             guard scheme == "http" || scheme == "https" else {
                 return nil
             }
             withScheme = input
         } else {
-            // Reject non-hierarchical schemes like mailto:, tel:, javascript:, data:
-            if let colon = input.firstIndex(of: ":") {
-                let prefix = input[..<colon]
-                let afterColon = input[input.index(after: colon)...]
-                let isPort = afterColon.prefix(while: { $0.isNumber }).count > 0
+            // Inspect only the authority segment before any `/`, `?`, or `#` so colons inside
+            // paths/queries (e.g. `en.wikipedia.org/wiki/Special:UserLogin`) are preserved while
+            // non-hierarchical schemes (`mailto:`, `tel:`, `javascript:`, `data:`) are rejected.
+            let authority = input[..<authorityEnd]
+            if let colon = authority.firstIndex(of: ":") {
+                let prefix = authority[..<colon]
+                let afterColon = authority[authority.index(after: colon)...]
+                let isPort = !afterColon.isEmpty
+                    && afterColon.allSatisfy(\.isNumber)
                     && !prefix.isEmpty
                     && prefix.allSatisfy { $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" }
-                if !isPort && !input.hasPrefix("[") {
+                if !isPort && !authority.hasPrefix("[") {
                     return nil
                 }
             }
@@ -353,14 +448,67 @@ public enum BlindIndex {
         }
 
         host = host.lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            host = String(host.dropFirst().dropLast())
-            return host.isEmpty ? nil : host
+        if host.hasPrefix("[") || host.hasSuffix("]") {
+            guard host.hasPrefix("[") && host.hasSuffix("]") else { return nil }
+            let inner = String(host.dropFirst().dropLast())
+            guard !inner.isEmpty, isIPAddress(inner) else { return nil }
+            return canonicalizeIPAddress(inner) ?? inner
+        }
+        if let canonicalIP = canonicalizeIPAddress(host) {
+            return canonicalIP
         }
         if isIPAddress(host) {
             return host
         }
         return PublicSuffixList.toASCIIHostname(host)
+    }
+
+    /// Canonicalizes standard IPv4 and IPv6 literals via POSIX `inet_pton` + `inet_ntop`
+    /// so equivalent forms (such as `0:0:0:0:0:0:0:1` and `::1`) normalize identically.
+    public static func canonicalizeIPAddress(_ host: String) -> String? {
+        guard !host.isEmpty,
+              !host.utf8.contains(0),
+              !host.contains(where: \.isWhitespace) else {
+            return nil
+        }
+
+        if let ipv4 = host.withCString({ cString -> String? in
+            var addr4 = in_addr()
+            // Use `inet_aton` first so BSD/WHATWG octal, hex, and integer IPv4 literals
+            // (e.g. `0177.0.0.1`, `0x7f000001`, `2130706433`) canonicalize accurately to `127.0.0.1`
+            // rather than Darwin's `inet_pton` misinterpreting leading-zero octets as decimal.
+            guard inet_aton(cString, &addr4) != 0 || inet_pton(AF_INET, cString, &addr4) == 1 else {
+                return nil
+            }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr4, &buffer, socklen_t(buffer.count)) != nil else { return nil }
+            return String(cString: buffer)
+        }) {
+            return ipv4
+        }
+
+        let baseHost: String
+        let zoneSuffix: String
+        if let percentIndex = host.firstIndex(of: "%") {
+            baseHost = String(host[..<percentIndex])
+            zoneSuffix = String(host[percentIndex...])
+        } else {
+            baseHost = host
+            zoneSuffix = ""
+        }
+
+        if !baseHost.isEmpty,
+           let ipv6 = baseHost.withCString({ cString -> String? in
+               var addr6 = in6_addr()
+               guard inet_pton(AF_INET6, cString, &addr6) == 1 else { return nil }
+               var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+               guard inet_ntop(AF_INET6, &addr6, &buffer, socklen_t(buffer.count)) != nil else { return nil }
+               return String(cString: buffer).lowercased()
+           }) {
+            return ipv6 + zoneSuffix
+        }
+
+        return nil
     }
 
     static func isIPAddress(_ host: String) -> Bool {

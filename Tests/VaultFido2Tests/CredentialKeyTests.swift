@@ -11,7 +11,7 @@ struct CredentialKeyTests {
         let payload = Data("authenticatorData||clientDataHash-payload".utf8)
         let wrongPayload = Data("authenticatorData||tampered-payload".utf8)
 
-        for algorithm in COSEAlgorithm.allCases {
+        for algorithm in COSEAlgorithm.supportedSigningAlgorithms {
             let key = try CredentialKey.generate(algorithm: algorithm)
             #expect(key.algorithm == algorithm)
 
@@ -54,6 +54,8 @@ struct CredentialKeyTests {
             case .rs256:
                 // RSA-2048 signature is 256 bytes.
                 #expect(signature.count == 256)
+            case .es384, .es512, .ps256, .rs384, .rs512:
+                Issue.record("Unexpected unsupported signing algorithm \(algorithm)")
             }
         }
     }

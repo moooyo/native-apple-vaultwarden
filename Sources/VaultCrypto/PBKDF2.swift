@@ -37,15 +37,18 @@ public enum PBKDF2 {
         let status: Int32 = withNonNilPointer(password) { pwPtr, pwLen in
             withNonNilPointer(salt) { saltPtr, saltLen in
                 output.withUnsafeMutableBytes { outPtr in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        pwPtr.assumingMemoryBound(to: Int8.self), pwLen,
-                        saltPtr.assumingMemoryBound(to: UInt8.self), saltLen,
-                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
-                        rounds,
-                        outPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        keyLength
-                    )
+                    pwPtr.assumingMemoryBound(to: UInt8.self)
+                        .withMemoryRebound(to: Int8.self, capacity: max(1, pwLen)) { pwInt8Ptr in
+                            CCKeyDerivationPBKDF(
+                                CCPBKDFAlgorithm(kCCPBKDF2),
+                                pwInt8Ptr, pwLen,
+                                saltPtr.assumingMemoryBound(to: UInt8.self), saltLen,
+                                CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                                rounds,
+                                outPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                keyLength
+                            )
+                        }
                 }
             }
         }

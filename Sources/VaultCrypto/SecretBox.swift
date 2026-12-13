@@ -1,3 +1,6 @@
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 import Synchronization
 
@@ -29,11 +32,19 @@ public enum SecureBytes {
         _ rhs: UnsafeRawBufferPointer
     ) -> Bool {
         guard lhs.count == rhs.count else { return false }
+        guard !lhs.isEmpty else { return true }
+        #if canImport(Darwin)
+        guard let lhsPtr = lhs.baseAddress, let rhsPtr = rhs.baseAddress else {
+            return false
+        }
+        return timingsafe_bcmp(lhsPtr, rhsPtr, lhs.count) == 0
+        #else
         var diff: UInt8 = 0
         for i in 0..<lhs.count {
             diff |= lhs[i] ^ rhs[i]
         }
         return diff == 0
+        #endif
     }
 
     /// Constant-time equality comparison for equal-length `RawSpan`s.
@@ -53,12 +64,11 @@ public enum SecureBytes {
         _ lhs: Span<UInt8>,
         _ rhs: Span<UInt8>
     ) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for i in lhs.indices {
-            diff |= lhs[unchecked: i] ^ rhs[unchecked: i]
+        lhs.withUnsafeBytes { lhsBuf in
+            rhs.withUnsafeBytes { rhsBuf in
+                constantTimeEqual(lhsBuf, rhsBuf)
+            }
         }
-        return diff == 0
     }
 }
 
