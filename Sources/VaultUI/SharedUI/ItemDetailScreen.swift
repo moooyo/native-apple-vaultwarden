@@ -8,7 +8,8 @@ import VaultPrimitives
 /// - Passkeys display creation timestamp ("Created yyyy/M/d HH:mm").
 /// - On macOS: 56pt icon + 22pt bold title + orange pinned star (no subtitle), metadata inside
 ///   toolbar Item Info popover, hover-to-reveal single-line long passwords with 40pt trailing fade
-///   + 0.45s hover/focus `LargeTypePasswordPopover` (zero row resizing, §9.6 #12), and in-place editing!
+///   + 0.45s hover/focus `LargeTypePasswordPopover` (zero row resizing, §9.6 #12), and canonical
+///   `ItemEditSheet` editing with master-password reprompt verification.
 public struct ItemDetailScreen: View {
     @Environment(\.platformBridge) var platformBridge
     @Environment(\.scenePhase) private var scenePhase
@@ -35,19 +36,23 @@ public struct ItemDetailScreen: View {
     let onTrash: () -> Void
     private let onArchive: () -> Void
     private let onToggleFavorite: (() -> Void)?
-    let onSaveInPlace: ((CipherPatch) async throws -> Void)?
     private let onRestore: (() -> Void)?
     private let onDeletePermanently: (() -> Void)?
 
-    struct DraftURIEntry: Identifiable {
-        let id: UUID
-        var uri: String
-        var match: UriMatchType?
+    private enum PendingRepromptAction: Identifiable {
+        case reveal(SecretFieldKind)
+        case copy(SecretFieldKind)
+        case edit
 
-        init(id: UUID = UUID(), uri: String = "", match: UriMatchType? = nil) {
-            self.id = id
-            self.uri = uri
-            self.match = match
+        var id: String {
+            switch self {
+            case .reveal(let field):
+                return "reveal-\(field)"
+            case .copy(let field):
+                return "copy-\(field)"
+            case .edit:
+                return "edit"
+            }
         }
     }
 
@@ -56,51 +61,10 @@ public struct ItemDetailScreen: View {
     @State var copiedNoteTrigger = 0
     @State private var urlCopyTrigger = 0
     @State var showItemInfoPopover = false
+    @State private var isLoadingEditDraft = false
+    @State private var pendingRepromptAction: PendingRepromptAction?
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
-
-    // In-place draft editing state (§0, §5.4, §6.3, §7.4)
-    @State var isEditingInPlace = false
-    @State var isLoadingEditDraft = false
-    @State var activeEditDraft: CipherEditDraft?
-    @State var isSavingInPlace = false
-    @State var inPlaceError: String?
-    @State var draftName = ""
-    @State var draftUsername = ""
-    @State var draftPassword = ""
-    @State var draftTOTP = ""
-    @State var draftURIs: [DraftURIEntry] = []
-    @State var draftNotes = ""
-    @State var draftCardholder = ""
-    @State var draftCardBrand = ""
-    @State var draftCardNumber = ""
-    @State var draftCardExpMonth = ""
-    @State var draftCardExpYear = ""
-    @State var draftCardCode = ""
-    @State var draftIdentityTitle = ""
-    @State var draftIdentityFirstName = ""
-    @State var draftIdentityMiddleName = ""
-    @State var draftIdentityLastName = ""
-    @State var draftIdentityUsername = ""
-    @State var draftIdentityEmail = ""
-    @State var draftIdentityPhone = ""
-    @State var draftIdentityCompany = ""
-    @State var draftIdentityAddress1 = ""
-    @State var draftIdentityAddress2 = ""
-    @State var draftIdentityAddress3 = ""
-    @State var draftIdentityCity = ""
-    @State var draftIdentityState = ""
-    @State var draftIdentityPostalCode = ""
-    @State var draftIdentityCountry = ""
-    @State var draftIdentitySSN = ""
-    @State var draftIdentityPassport = ""
-    @State var draftIdentityLicense = ""
-    @State var draftSSHPublicKey = ""
-    @State var draftSSHPrivateKey = ""
-    @State var draftSSHFingerprint = ""
-    @State var draftFolderID: String?
-    @State var draftFavorite = false
-    @FocusState var isInPlaceTitleFocused: Bool
 
     public init(
         viewModel: ItemDetailViewModel,
@@ -116,7 +80,6 @@ public struct ItemDetailScreen: View {
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)? = nil,
-        onSaveInPlace: ((CipherPatch) async throws -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil
     ) {
@@ -133,7 +96,6 @@ public struct ItemDetailScreen: View {
         self.onTrash = onTrash
         self.onArchive = onArchive
         self.onToggleFavorite = onToggleFavorite
-        self.onSaveInPlace = onSaveInPlace
         self.onRestore = onRestore
         self.onDeletePermanently = onDeletePermanently
     }
@@ -149,14 +111,9 @@ public struct ItemDetailScreen: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let cipher = viewModel.cipher {
-                if isEditingInPlace {
-                    inPlaceEditScrollView(for: cipher)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
-                } else {
-                    detailScrollView(for: cipher)
-                        .environment(\.vaultDetailResetToken, cipher.id)
-                        .transition(.opacity)
-                }
+                detailScrollView(for: cipher)
+                    .environment(\.vaultDetailResetToken, cipher.id)
+                    .transition(.opacity)
             } else if let error = viewModel.errorMessage {
                 VStack(spacing: VaultTokens.Spacing.lg) {
                     ErrorBannerView(message: error) {
@@ -193,25 +150,31 @@ public struct ItemDetailScreen: View {
             }
         }
         .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
-        .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.28), value: isEditingInPlace)
         .vaultHaptic(.lightImpact, trigger: copiedNoteTrigger)
         .vaultHaptic(.lightImpact, trigger: urlCopyTrigger)
         .toolbar {
             detailToolbar
         }
+        .sheet(item: $pendingRepromptAction) { action in
+            RepromptPasswordSheet(
+                onVerify: { password in
+                    try await performRepromptAction(action, password: password)
+                },
+                onCancel: {
+                    pendingRepromptAction = nil
+                }
+            )
+        }
         .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
             showPasswordHistory = false
-            cancelInPlaceEdit()
+            pendingRepromptAction = nil
             showItemInfoPopover = false
             copiedNoteBadge = false
             dismissToast()
             await viewModel.load(accountID: accountID, cipherID: cipherID)
         }
         .onChange(of: contextResetToken) { _, _ in
-            // Switching sidebar category discards unsaved in-place edits (§7.4)
-            if isEditingInPlace {
-                cancelInPlaceEdit()
-            }
+            pendingRepromptAction = nil
             showItemInfoPopover = false
         }
         .onChange(of: editCommandTrigger) { _, newValue in
@@ -225,15 +188,13 @@ public struct ItemDetailScreen: View {
             showItemInfoPopover.toggle()
         }
         .onDisappear {
-            cancelInPlaceEdit()
+            pendingRepromptAction = nil
             toastTask?.cancel()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
-                if isEditingInPlace {
-                    cancelInPlaceEdit()
-                }
+                pendingRepromptAction = nil
                 viewModel.hideAllSecrets()
             }
         }
@@ -244,61 +205,107 @@ public struct ItemDetailScreen: View {
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
         if let cipher = viewModel.cipher {
-            if isEditingInPlace {
-                ToolbarItem(placement: .cancellationAction) {
+            #if os(macOS)
+            // Group 1: Edit text button in its own toolbar group (§1.1 #6 & §7.4)
+            if cipher.edit && cipher.deletedDate == nil {
+                ToolbarItem(placement: .primaryAction) {
                     Button {
-                        cancelInPlaceEdit()
+                        beginEditingFlow()
                     } label: {
-                        Text("Cancel", bundle: .module)
+                        Text("Edit", bundle: .module)
                     }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isSavingInPlace)
+                    .disabled(isLoadingEditDraft)
+                    .help(Text("Edit Item", bundle: .module))
                 }
 
-                ToolbarItem(placement: .confirmationAction) {
-                    let isSaveEnabled = !draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSavingInPlace
-                    let onAccent = VaultTokens.Colors.onAccentForeground(
-                        colorScheme: colorScheme,
-                        contrast: contrast
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+
+            // Group 2: Archive, Move to Trash, Item Info popover
+            ToolbarItemGroup(placement: .primaryAction) {
+                if cipher.deletedDate == nil {
+                    Button {
+                        onArchive()
+                    } label: {
+                        Label {
+                            Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module)
+                        } icon: {
+                            Image(systemName: "archivebox")
+                        }
+                    }
+                    .help(Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module))
+
+                    Button {
+                        onTrash()
+                    } label: {
+                        Label {
+                            Text("Move to Trash", bundle: .module)
+                        } icon: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                    .help(Text("Move to Trash", bundle: .module))
+                }
+
+                Button {
+                    showItemInfoPopover.toggle()
+                } label: {
+                    Label {
+                        Text("Item Info", bundle: .module)
+                    } icon: {
+                        Image(systemName: "info.circle")
+                    }
+                }
+                .help(Text("Item Info", bundle: .module))
+                .popover(isPresented: $showItemInfoPopover, arrowEdge: .bottom) {
+                    macItemInfoPopover(cipher: cipher)
+                }
+            }
+            #else
+            // iOS / iPadOS Toolbar: Edit standalone group, then Pin + More (§1.1 #6, §5.4, §6.3)
+            if cipher.edit && cipher.deletedDate == nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        beginEditingFlow()
+                    } label: {
+                        Text("Edit", bundle: .module)
+                    }
+                    .disabled(isLoadingEditDraft)
+                }
+
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if let onToggleFavorite, cipher.deletedDate == nil {
+                    Button(action: onToggleFavorite) {
+                        Image(systemName: cipher.favorite ? "star.fill" : "star")
+                            .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
+                    }
+                    .accessibilityLabel(
+                        cipher.favorite
+                            ? Text("Unpin", bundle: .module)
+                            : Text("Pin", bundle: .module)
                     )
-                    Button {
-                        saveInPlaceEdit(original: cipher)
-                    } label: {
-                        if isSavingInPlace {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(onAccent)
-                        } else {
-                            Text("Save", bundle: .module)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(isSaveEnabled ? onAccent : Color.secondary)
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!isSaveEnabled)
-                    .accessibilityLabel(Text("Save", bundle: .module))
-                }
-            } else {
-                #if os(macOS)
-                // Group 1: Edit text button in its own toolbar group (§1.1 #6 & §7.4)
-                if cipher.edit && cipher.deletedDate == nil {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            beginEditingFlow()
-                        } label: {
-                            Text("Edit", bundle: .module)
-                        }
-                        .disabled(isLoadingEditDraft)
-                        .help(Text("Edit Item", bundle: .module))
-                    }
-
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
                 }
 
-                // Group 2: Archive, Move to Trash, Item Info popover
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if cipher.deletedDate == nil {
+                if cipher.deletedDate == nil {
+                    Menu {
+                        if let firstURL = cipher.login?.uris.first?.uri, !firstURL.isEmpty {
+                            Button {
+                                platformBridge.copyPlaintext(firstURL)
+                                recordUse()
+                                urlCopyTrigger &+= 1
+                                showToast(VaultSharedStrings.localized("Copied URL", locale: locale))
+                            } label: {
+                                Label {
+                                    Text("Copy Website", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "link")
+                                }
+                            }
+                        }
+
                         Button {
                             onArchive()
                         } label: {
@@ -308,9 +315,8 @@ public struct ItemDetailScreen: View {
                                 Image(systemName: "archivebox")
                             }
                         }
-                        .help(Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module))
 
-                        Button {
+                        Button(role: .destructive) {
                             onTrash()
                         } label: {
                             Label {
@@ -319,98 +325,16 @@ public struct ItemDetailScreen: View {
                                 Image(systemName: "trash")
                             }
                         }
-                        .help(Text("Move to Trash", bundle: .module))
-                    }
-
-                    Button {
-                        showItemInfoPopover.toggle()
                     } label: {
                         Label {
-                            Text("Item Info", bundle: .module)
+                            Text("Item Actions", bundle: .module)
                         } icon: {
-                            Image(systemName: "info.circle")
-                        }
-                    }
-                    .help(Text("Item Info", bundle: .module))
-                    .popover(isPresented: $showItemInfoPopover, arrowEdge: .bottom) {
-                        macItemInfoPopover(cipher: cipher)
-                    }
-                }
-                #else
-                // iOS / iPadOS Toolbar: Edit standalone group, then Pin + More (§1.1 #6, §5.4, §6.3)
-                if cipher.edit && cipher.deletedDate == nil {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            beginEditingFlow()
-                        } label: {
-                            Text("Edit", bundle: .module)
-                        }
-                        .disabled(isLoadingEditDraft)
-                    }
-
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-                }
-
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if let onToggleFavorite, cipher.deletedDate == nil {
-                        Button(action: onToggleFavorite) {
-                            Image(systemName: cipher.favorite ? "star.fill" : "star")
-                                .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
-                        }
-                        .accessibilityLabel(
-                            cipher.favorite
-                                ? Text("Unpin", bundle: .module)
-                                : Text("Pin", bundle: .module)
-                        )
-                    }
-
-                    if cipher.deletedDate == nil {
-                        Menu {
-                            if let firstURL = cipher.login?.uris.first?.uri, !firstURL.isEmpty {
-                                Button {
-                                    platformBridge.copyPlaintext(firstURL)
-                                    recordUse()
-                                    urlCopyTrigger &+= 1
-                                    showToast(VaultSharedStrings.localized("Copied URL", locale: locale))
-                                } label: {
-                                    Label {
-                                        Text("Copy Website", bundle: .module)
-                                    } icon: {
-                                        Image(systemName: "link")
-                                    }
-                                }
-                            }
-
-                            Button {
-                                onArchive()
-                            } label: {
-                                Label {
-                                    Text(cipher.archivedDate == nil ? "Archive" : "Unarchive", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "archivebox")
-                                }
-                            }
-
-                            Button(role: .destructive) {
-                                onTrash()
-                            } label: {
-                                Label {
-                                    Text("Move to Trash", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "trash")
-                                }
-                            }
-                        } label: {
-                            Label {
-                                Text("Item Actions", bundle: .module)
-                            } icon: {
-                                Image(systemName: "ellipsis")
-                            }
+                            Image(systemName: "ellipsis")
                         }
                     }
                 }
-                #endif
             }
+            #endif
         }
     }
 
@@ -559,6 +483,14 @@ public struct ItemDetailScreen: View {
                         .foregroundStyle(VaultTokens.Colors.pinned)
                         .accessibilityLabel(Text("Pinned", bundle: .module))
                 }
+
+                if cipher.reprompt != 0 {
+                    StatusPillBadge(
+                        text: Text("Reprompt", bundle: .module),
+                        systemImage: "lock.fill",
+                        tint: .orange
+                    )
+                }
             }
 
             Spacer()
@@ -694,9 +626,33 @@ public struct ItemDetailScreen: View {
         #endif
     }
 
+    func beginEditingFlow() {
+        guard !isLoadingEditDraft else { return }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .edit
+            return
+        }
+        isLoadingEditDraft = true
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            defer { isLoadingEditDraft = false }
+            do {
+                let draft = try await viewModel.loadEditDraft()
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                onEdit(draft)
+            } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
     func toggleReveal(_ field: SecretFieldKind) {
         if viewModel.isRevealed(field) {
             viewModel.toggleReveal(field)
+        } else if viewModel.requiresReprompt {
+            pendingRepromptAction = .reveal(field)
         } else {
             Task {
                 do {
@@ -709,6 +665,15 @@ public struct ItemDetailScreen: View {
     }
 
     func copySecretField(_ field: SecretFieldKind) {
+        if let cached = viewModel.revealedValues[field] {
+            platformBridge.copySecret(cached, lifetime: clipboardLifetime)
+            recordUse()
+            return
+        }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .copy(field)
+            return
+        }
         Task {
             do {
                 let value = try await viewModel.fetchSecretForCopy(field)
@@ -717,6 +682,32 @@ public struct ItemDetailScreen: View {
             } catch {
                 showToast(error.localizedDescription)
             }
+        }
+    }
+
+    private func performRepromptAction(
+        _ action: PendingRepromptAction,
+        password: String
+    ) async throws {
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        switch action {
+        case .reveal(let field):
+            _ = try await viewModel.revealSecret(field, repromptPassword: password)
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+        case .copy(let field):
+            let value = try await viewModel.fetchSecretForCopy(field, repromptPassword: password)
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            platformBridge.copySecret(value, lifetime: clipboardLifetime)
+            recordUse()
+            pendingRepromptAction = nil
+            showToast(VaultSharedStrings.localized("Copied", locale: locale))
+        case .edit:
+            let draft = try await viewModel.loadEditDraft(repromptPassword: password)
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            onEdit(draft)
         }
     }
 
@@ -744,11 +735,6 @@ public struct ItemDetailScreen: View {
     private func dismissToast() {
         toastTask?.cancel()
         toastMessage = nil
-    }
-
-    func trimmedOrNil(_ value: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 
     func normalizedURL(from raw: String) -> URL? {

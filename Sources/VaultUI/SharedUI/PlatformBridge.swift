@@ -32,6 +32,13 @@ public protocol PlatformBridge: AnyObject, Sendable {
 
     /// Presents a file picker for Send file upload and returns a security-scoped URL.
     func pickSendFileURL() async throws -> URL?
+
+    /// Deletes a temporary Send staging file (or all tracked staged Send files when `url` is `nil`).
+    func cleanupStagedSendFile(at url: URL?)
+}
+
+public extension PlatformBridge {
+    func cleanupStagedSendFile(at url: URL?) {}
 }
 
 /// Default no-op bridge for previews and headless tests.

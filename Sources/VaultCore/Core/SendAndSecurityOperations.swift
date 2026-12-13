@@ -474,6 +474,14 @@ extension VaultContainer {
     ) async throws -> TransferImportSummary {
         try await requireUnlocked(accountID: accountID)
 
+        let accountKey: SymmetricCryptoKey?
+        if format == .bitwardenEncryptedJSON {
+            accountKey = try? await keyring.exportUserKeyForWrapping(accountID: accountID)
+        } else {
+            accountKey = nil
+        }
+        defer { accountKey?.erase() }
+
         let parsed: TransferImportResult
         do {
             parsed = try await computePool.run {
@@ -481,6 +489,7 @@ extension VaultContainer {
                     data,
                     format: format,
                     password: password,
+                    accountKey: accountKey,
                     destinationFolderID: destinationFolderID
                 )
             }

@@ -99,8 +99,8 @@ struct IOSSearchTab: View {
                     clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
                     folders: vaultListModel.folders,
                     reloadToken: detailReloadToken,
-                    onEdit: { cipher in
-                        editPresentation = .edit(cipher)
+                    onEdit: { cipher, repromptPassword in
+                        editPresentation = .edit(cipher, repromptPassword: repromptPassword)
                     },
                     onTrash: {
                         trashHapticTrigger &+= 1
@@ -127,11 +127,6 @@ struct IOSSearchTab: View {
                             try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
                             await searchModel.search(accountID: account.id)
                         }
-                    },
-                    onSaveInPlace: { updated in
-                        _ = try await core.patchCipher(accountID: account.id, patch: updated)
-                        await searchModel.search(accountID: account.id)
-                        await vaultListModel.load(accountID: account.id)
                     }
                 )
             }

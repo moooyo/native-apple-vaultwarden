@@ -1,0 +1,165 @@
+import SwiftUI
+import VaultCoreAPI
+import VaultPrimitives
+
+/// Modal master-password confirmation sheet for ciphers protected by `reprompt != 0`.
+///
+/// Clears the entered password immediately before asynchronous verification and on
+/// cancel, disappearance, or scene backgrounding so plaintext credentials never linger
+/// in observable view state.
+public struct RepromptPasswordSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.scenePhase) private var scenePhase
+
+    private let title: Text
+    private let message: Text
+    private let onVerify: (String) async throws -> Void
+    private let onCancel: () -> Void
+
+    @State private var password: String = ""
+    @State private var isVerifying: Bool = false
+    @State private var errorMessage: String?
+    @State private var failCount: Int = 0
+    @FocusState private var isPasswordFocused: Bool
+
+    public init(
+        title: Text? = nil,
+        message: Text? = nil,
+        onVerify: @escaping (String) async throws -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.title = title ?? Text("Master Password Required", bundle: .module)
+        self.message = message ?? Text("Enter your master password to continue.", bundle: .module)
+        self.onVerify = onVerify
+        self.onCancel = onCancel
+    }
+
+    public var body: some View {
+        NavigationStack {
+            Form {
+                if let errorMessage {
+                    Section {
+                        ErrorBannerView(message: errorMessage)
+                    }
+                }
+
+                Section {
+                    SecureField(
+                        text: $password,
+                        prompt: Text("Enter master password", bundle: .module)
+                    ) {
+                        Text("Master Password", bundle: .module)
+                    }
+                    .textContentType(.password)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.done)
+                    #endif
+                    .privacySensitive()
+                    .focused($isPasswordFocused)
+                    .disabled(isVerifying)
+                    .vaultShake(trigger: failCount)
+                    .onChange(of: password) { _, newValue in
+                        if !newValue.isEmpty {
+                            errorMessage = nil
+                        }
+                    }
+                    .onSubmit {
+                        submit()
+                    }
+                } header: {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                        Text("Master Password", bundle: .module)
+                    }
+                } footer: {
+                    message
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        password = ""
+                        onCancel()
+                    } label: {
+                        Text("Cancel", bundle: .module)
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isVerifying)
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    let isEnabled = !password.isEmpty && !isVerifying
+                    let onAccent = VaultTokens.Colors.onAccentForeground(
+                        colorScheme: colorScheme,
+                        contrast: contrast
+                    )
+                    Button {
+                        submit()
+                    } label: {
+                        if isVerifying {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(onAccent)
+                        } else {
+                            Text("Continue", bundle: .module)
+                                .fontWeight(.semibold)
+                                .foregroundStyle(isEnabled ? onAccent : Color.secondary)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isEnabled)
+                }
+            }
+            .onAppear {
+                Task { @MainActor in
+                    isPasswordFocused = true
+                }
+            }
+            .onDisappear {
+                password = ""
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase != .active {
+                    password = ""
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 420, height: 220)
+        #else
+        .presentationDetents([.medium])
+        .presentationSizing(.form)
+        #endif
+    }
+
+    private func submit() {
+        let entered = password
+        guard !entered.isEmpty, !isVerifying else { return }
+        // Clear observable password immediately before any suspension point.
+        password = ""
+        errorMessage = nil
+        isVerifying = true
+
+        Task {
+            defer { isVerifying = false }
+            do {
+                try await onVerify(entered)
+            } catch {
+                errorMessage = error.localizedDescription
+                failCount &+= 1
+                isPasswordFocused = true
+            }
+        }
+    }
+}

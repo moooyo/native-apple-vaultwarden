@@ -237,8 +237,8 @@ struct VaultCoreTests {
             _ = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
         }
 
-        // Wait briefly for event collector task to drain buffered events.
-        let events = await collectedEvents.waitForEvents(minimumCount: 5)
+        // Wait briefly for event collector task to drain buffered events including `.locked`.
+        let events = await collectedEvents.waitForEvents(matching: { $0.contains(.locked(accountID: info.id)) })
         #expect(events.contains(where: { if case .signedIn = $0 { return true }; return false }))
         #expect(events.contains(.unlocked(accountID: info.id)))
         #expect(events.contains(.locked(accountID: info.id)))
@@ -2169,9 +2169,13 @@ private final class EventCollector: @unchecked Sendable {
     }
 
     func waitForEvents(minimumCount: Int) async -> [VaultSessionEvent] {
-        for _ in 0..<50 {
+        await waitForEvents { $0.count >= minimumCount }
+    }
+
+    func waitForEvents(matching predicate: ([VaultSessionEvent]) -> Bool) async -> [VaultSessionEvent] {
+        for _ in 0..<100 {
             let current = snapshot()
-            if current.count >= minimumCount {
+            if predicate(current) {
                 return current
             }
             try? await Task.sleep(for: .milliseconds(10))

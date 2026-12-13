@@ -131,13 +131,13 @@ struct PasswordGeneratorTests {
         // 8 mixed alnum: 8 * log2(62) ~= 47.63 bits -> fair (2)
         #expect(PasswordGenerator.strengthLevel(for: "Abcd1234") == .fair)
 
-        // 12 mixed with symbols: 12 * log2(94) ~= 78.65 bits -> strong (3)
+        // 12 mixed with symbols: 12 * log2(70) ~= 73.55 bits -> strong (3)
         #expect(PasswordGenerator.strengthLevel(for: "Abcd1234!@#$") == .strong)
 
-        // 16 mixed with symbols: 16 * log2(94) ~= 104.87 bits -> veryStrong (4)
+        // 16 mixed with symbols: 16 * log2(70) ~= 98.07 bits -> veryStrong (4)
         let strongPassword = "Abcd1234!@#$Efgh"
         let strongEntropy = PasswordGenerator.entropyBits(for: strongPassword)
-        #expect(abs(strongEntropy - 16.0 * log2(94.0)) < 1e-9)
+        #expect(abs(strongEntropy - 16.0 * log2(70.0)) < 1e-9)
         #expect(PasswordGenerator.strengthLevel(for: strongPassword) == .veryStrong)
         #expect(PasswordGenerator.strengthLevel(for: strongPassword).rawValue == 4)
     }

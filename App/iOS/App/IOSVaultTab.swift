@@ -15,13 +15,13 @@ enum IOSVaultRoute: Hashable {
 
 enum IOSEditPresentation: Identifiable {
     case create(type: CipherType, folderID: String?)
-    case edit(CipherEditDraft)
+    case edit(CipherEditDraft, repromptPassword: String? = nil)
 
     var id: String {
         switch self {
         case .create(let type, let folderID):
             return "create-\(type.rawValue)-\(folderID ?? "none")"
-        case .edit(let draft):
+        case .edit(let draft, _):
             return "edit-\(draft.cipherID)"
         }
     }
@@ -37,6 +37,7 @@ struct IOSVaultTab: View {
     var forcedTitleKey: LocalizedStringKey? = nil
     var forcedVerbatimTitle: String? = nil
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
+    var pendingAuditCipherID: Binding<String?> = .constant(nil)
     var editCommandTrigger: Int = 0
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
@@ -111,8 +112,8 @@ struct IOSVaultTab: View {
                             folders: vaultListModel.folders,
                             reloadToken: detailReloadToken,
                             editCommandTrigger: editCommandTrigger,
-                            onEdit: { cipher in
-                                editPresentation = .edit(cipher)
+                            onEdit: { cipher, repromptPassword in
+                                editPresentation = .edit(cipher, repromptPassword: repromptPassword)
                             },
                             onTrash: {
                                 trashHapticTrigger &+= 1
@@ -132,10 +133,6 @@ struct IOSVaultTab: View {
                                 Task {
                                     try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: selectedID)
                                 }
-                            },
-                            onSaveInPlace: { updated in
-                                _ = try await core.patchCipher(accountID: account.id, patch: updated)
-                                await reloadVaultAndCounts()
                             }
                         )
                     } else {
@@ -200,6 +197,15 @@ struct IOSVaultTab: View {
             guard let scope = newScope, !usesPadSplitLayout else { return }
             navigationPath = [.hidden(scope)]
             pendingCompactHiddenRoute.wrappedValue = nil
+        }
+        .onChange(of: pendingAuditCipherID.wrappedValue, initial: true) { _, targetID in
+            guard let targetID else { return }
+            pendingAuditCipherID.wrappedValue = nil
+            vaultListModel.selectedCipherID = targetID
+            hasExplicitSelection = true
+            if !usesPadSplitLayout {
+                navigationPath = [.item(targetID)]
+            }
         }
         .onChange(of: navigationPath) { _, newPath in
             if case .item(let id) = newPath.last {
@@ -454,8 +460,8 @@ struct IOSVaultTab: View {
             folders: vaultListModel.folders,
             reloadToken: detailReloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: { cipher in
-                editPresentation = .edit(cipher)
+            onEdit: { cipher, repromptPassword in
+                editPresentation = .edit(cipher, repromptPassword: repromptPassword)
             },
             onTrash: {
                 trashHapticTrigger &+= 1
@@ -481,11 +487,6 @@ struct IOSVaultTab: View {
                 Task {
                     try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
                 }
-            },
-            onSaveInPlace: { updated in
-                _ = try await core.patchCipher(accountID: account.id, patch: updated)
-                detailReloadToken &+= 1
-                await reloadVaultAndCounts()
             }
         )
     }

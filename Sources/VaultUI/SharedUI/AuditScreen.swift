@@ -9,13 +9,16 @@ public struct AuditScreen: View {
 
     private let viewModel: AuditViewModel
     private let accountID: String
+    private let onSelectCipher: ((String) -> Void)?
 
     public init(
         viewModel: AuditViewModel,
-        accountID: String
+        accountID: String,
+        onSelectCipher: ((String) -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
+        self.onSelectCipher = onSelectCipher
     }
 
     public var body: some View {
@@ -260,34 +263,58 @@ public struct AuditScreen: View {
                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
                         : AnyLayout(HStackLayout())
 
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        headerLayout {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(finding.cipherName)
-                                    .font(VaultTokens.Typography.body.weight(.medium))
-                                if let username = finding.username, !username.isEmpty {
-                                    Text(username)
-                                        .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(.secondary)
+                    let rowContent = HStack(spacing: VaultTokens.Spacing.sm) {
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                            headerLayout {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(finding.cipherName)
+                                        .font(VaultTokens.Typography.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    if let username = finding.username, !username.isEmpty {
+                                        Text(username)
+                                            .font(VaultTokens.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if !isAccessibility {
+                                    Spacer()
+                                }
+                                StatusPillBadge(text: style.labelText, tint: style.color)
+                            }
+
+                            if !finding.reasons.isEmpty {
+                                HStack(spacing: VaultTokens.Spacing.xs) {
+                                    ForEach(finding.reasons, id: \.self) { reason in
+                                        reason.labelText
+                                            .font(VaultTokens.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
-                            if !isAccessibility {
-                                Spacer()
-                            }
-                            StatusPillBadge(text: style.labelText, tint: style.color)
                         }
 
-                        if !finding.reasons.isEmpty {
-                            HStack(spacing: VaultTokens.Spacing.xs) {
-                                ForEach(finding.reasons, id: \.self) { reason in
-                                    reason.labelText
-                                        .font(VaultTokens.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                        if onSelectCipher != nil {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                     }
-                    .accessibilityElement(children: .combine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+
+                    if let onSelectCipher {
+                        Button {
+                            onSelectCipher(finding.cipherID)
+                        } label: {
+                            rowContent
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        rowContent
+                            .accessibilityElement(children: .combine)
+                    }
                 }
             }
         }
@@ -312,11 +339,36 @@ public struct AuditScreen: View {
                             Spacer()
                         }
 
-                        Text(group.cipherNames.joined(separator: ", "))
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
+                        if let onSelectCipher, !group.cipherIDs.isEmpty {
+                            let entries = Array(zip(group.cipherIDs, group.cipherNames))
+                            VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                                ForEach(entries, id: \.0) { cipherID, cipherName in
+                                    Button {
+                                        onSelectCipher(cipherID)
+                                    } label: {
+                                        HStack(spacing: VaultTokens.Spacing.sm) {
+                                            Text(cipherName)
+                                                .font(VaultTokens.Typography.footnote.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                                .accessibilityHidden(true)
+                                        }
+                                        .padding(.vertical, 2)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else {
+                            Text(group.cipherNames.joined(separator: ", "))
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                                .accessibilityElement(children: .combine)
+                        }
                     }
-                    .accessibilityElement(children: .combine)
                 }
             }
         }
@@ -338,29 +390,53 @@ public struct AuditScreen: View {
                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: VaultTokens.Spacing.xs))
                         : AnyLayout(HStackLayout())
 
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                        headerLayout {
-                            Text(finding.cipherName)
-                                .font(VaultTokens.Typography.body.weight(.medium))
-                            if !isAccessibility {
-                                Spacer()
+                    let rowContent = HStack(spacing: VaultTokens.Spacing.sm) {
+                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                            headerLayout {
+                                Text(finding.cipherName)
+                                    .font(VaultTokens.Typography.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                if !isAccessibility {
+                                    Spacer()
+                                }
+                                if finding.missingTOTP {
+                                    StatusPillBadge(
+                                        text: Text("No 2FA", bundle: .module),
+                                        tint: VaultTokens.Colors.fair
+                                    )
+                                }
                             }
-                            if finding.missingTOTP {
-                                StatusPillBadge(
-                                    text: Text("No 2FA", bundle: .module),
-                                    tint: VaultTokens.Colors.fair
-                                )
+
+                            ForEach(finding.insecureHTTPURLs, id: \.self) { url in
+                                Text(url)
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(VaultTokens.Colors.fair)
+                                    .environment(\.layoutDirection, .leftToRight)
                             }
                         }
 
-                        ForEach(finding.insecureHTTPURLs, id: \.self) { url in
-                            Text(url)
-                                .font(VaultTokens.Typography.caption)
-                                .foregroundStyle(VaultTokens.Colors.fair)
-                                .environment(\.layoutDirection, .leftToRight)
+                        if onSelectCipher != nil {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                         }
                     }
-                    .accessibilityElement(children: .combine)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+
+                    if let onSelectCipher {
+                        Button {
+                            onSelectCipher(finding.cipherID)
+                        } label: {
+                            rowContent
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        rowContent
+                            .accessibilityElement(children: .combine)
+                    }
                 }
             }
         }

@@ -1,6 +1,51 @@
+import Observation
 import SwiftUI
 import UIKit
 import VaultUI
+
+/// Observes `UIScreen.capturedDidChangeNotification` across all connected scenes so the
+/// privacy shield activates immediately whenever screen recording, AirPlay, or mirroring begins.
+@MainActor
+@Observable
+final class IOSScreenCaptureMonitor {
+    private(set) var isScreenCaptured: Bool = IOSScreenCaptureMonitor.anyScreenCaptured()
+    private var captureObserver: (any NSObjectProtocol)?
+
+    init() {
+        captureObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.capturedDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refresh()
+            }
+        }
+    }
+
+    isolated deinit {
+        if let captureObserver {
+            NotificationCenter.default.removeObserver(captureObserver)
+        }
+    }
+
+    func refresh(changedScreen: UIScreen? = nil) {
+        if changedScreen?.isCaptured == true {
+            isScreenCaptured = true
+            return
+        }
+        isScreenCaptured = Self.anyScreenCaptured()
+    }
+
+    private static func anyScreenCaptured() -> Bool {
+        let sceneScreens = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen }
+        if !sceneScreens.isEmpty {
+            return sceneScreens.contains(where: \.isCaptured)
+        }
+        return false
+    }
+}
 
 /// Shared visual content rendered by both the fallback in-tree `IOSPrivacyShield`
 /// and the top-level `UIWindow` privacy overlay.
@@ -35,16 +80,24 @@ struct IOSPrivacyShield: View {
     let isVisible: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var captureMonitor = IOSScreenCaptureMonitor()
+
+    private var effectivelyVisible: Bool {
+        isVisible || captureMonitor.isScreenCaptured
+    }
 
     var body: some View {
         Group {
-            if isVisible {
+            if effectivelyVisible {
                 IOSPrivacyShieldContent()
                     .transition(.opacity)
             }
         }
+        .onAppear {
+            captureMonitor.refresh()
+        }
         .transaction { transaction in
-            if isVisible {
+            if effectivelyVisible {
                 transaction.animation = nil
             } else {
                 transaction.animation = VaultMotion.standard(reduceMotion: reduceMotion)

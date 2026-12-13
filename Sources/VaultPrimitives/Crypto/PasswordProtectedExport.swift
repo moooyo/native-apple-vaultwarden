@@ -141,6 +141,84 @@ public enum PasswordProtectedExport {
         return result
     }
 
+    // MARK: - Account-Encrypted Bitwarden JSON Helpers (`encrypted: true, passwordProtected: false`)
+
+    /// Returns `true` when `data` decodes as a Bitwarden account-encrypted JSON export
+    /// (`encrypted == true` and `passwordProtected != true`).
+    public static func isAccountEncryptedExport(_ data: Data) -> Bool {
+        guard data.count <= fileSizeLimit,
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else {
+            return false
+        }
+        return envelope.encrypted && envelope.passwordProtected != true
+    }
+
+    /// Validates a Bitwarden account-encrypted JSON export's `encKeyValidation_DO_NOT_EDIT`
+    /// token against the unlocked account's `UserKey`.
+    public static func validateAccountEncryptedExport(
+        _ data: Data,
+        accountKey: SymmetricCryptoKey
+    ) throws {
+        guard data.count <= fileSizeLimit else {
+            throw PasswordProtectedExportError.exceedsSizeLimit
+        }
+        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else {
+            throw PasswordProtectedExportError.invalidEnvelope
+        }
+        guard envelope.encrypted, envelope.passwordProtected != true else {
+            throw PasswordProtectedExportError.unsupportedFormat
+        }
+        guard let validation = envelope.validation,
+              validation.utf8.count <= 256 else {
+            throw PasswordProtectedExportError.invalidEnvelope
+        }
+
+        let encryptedValidation = try authenticatedField(validation)
+        guard var check = try? SymmetricCrypto.decrypt(encryptedValidation, using: accountKey) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        defer { check.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard !check.isEmpty else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+    }
+
+    /// Decrypts a single authenticated `EncString` field from an account-encrypted export.
+    public static func decryptAccountField(
+        _ encStringValue: String,
+        using key: SymmetricCryptoKey
+    ) throws -> String {
+        let field = try authenticatedField(encStringValue)
+        guard var plaintextBytes = try? SymmetricCrypto.decrypt(field, using: key) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        defer { plaintextBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard let text = String(data: plaintextBytes, encoding: .utf8) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        return text
+    }
+
+    /// Unwraps a per-item cipher key (`item.key`) encrypted with the account's `UserKey`.
+    public static func unwrapAccountCipherKey(
+        _ encKeyValue: String,
+        using accountKey: SymmetricCryptoKey
+    ) throws -> SymmetricCryptoKey {
+        let field = try authenticatedField(encKeyValue)
+        guard var keyBytes = try? SymmetricCrypto.decrypt(field, using: accountKey) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        defer { keyBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard keyBytes.count == 64,
+              let unwrapped = try? SymmetricCryptoKey(combined: keyBytes) else {
+            throw PasswordProtectedExportError.authenticationFailed
+        }
+        return unwrapped
+    }
+
     private static func validatePassword(_ password: String) throws {
         guard !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw PasswordProtectedExportError.emptyPassword

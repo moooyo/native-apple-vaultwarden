@@ -24,6 +24,7 @@ private final class SSHApprovalNSPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        sharingType = .none
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         isMovableByWindowBackground = true
@@ -63,6 +64,8 @@ final class MacSSHApprovalPresenter {
     private static let defaultTimeoutSeconds: TimeInterval = 30
 
     private var activePanel: NSPanel?
+    private var dwellingPanels: [NSPanel] = []
+    private var dwellingFallbackTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var activeTimeoutTask: Task<Void, Never>?
     private var activeRequestID: UUID?
     private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
@@ -147,10 +150,17 @@ final class MacSSHApprovalPresenter {
                 let resolve: @MainActor (XPCSSHApprovalDecisionDTO) -> Void = { [weak self] decision in
                     guard !hasResumed else { return }
                     hasResumed = true
-                    self?.tearDownActivePanel()
+                    if case .approved = decision {
+                        // Detach the panel so the approved checkmark dwells on screen while
+                        // SSH signing proceeds immediately without waiting for dismissal.
+                        self?.detachActivePanelForDwell()
+                    } else {
+                        self?.tearDownActivePanel()
+                    }
                     continuation.resume(returning: decision)
                 }
 
+                self.tearDownDwellingPanels()
                 self.activeRequestID = requestID
                 self.activeResolution = resolve
 
@@ -186,6 +196,10 @@ final class MacSSHApprovalPresenter {
                     },
                     onApprove: { duration in
                         resolve(.approved(duration: duration))
+                    },
+                    onDismissCompleted: { [weak self, weak panel] in
+                        guard let panel else { return }
+                        self?.closeDwellingPanel(panel)
                     },
                     onDeny: {
                         resolve(.denied)
@@ -223,6 +237,51 @@ final class MacSSHApprovalPresenter {
                 guard let self, self.activeRequestID == requestID else { return }
                 self.activeResolution?(.denied)
             }
+        }
+    }
+
+    private func detachActivePanelForDwell() {
+        activeTimeoutTask?.cancel()
+        activeTimeoutTask = nil
+        activeRequestID = nil
+        activeTimeoutTrigger = nil
+        activeResolution = nil
+
+        guard let panel = activePanel else { return }
+        activePanel = nil
+        dwellingPanels.append(panel)
+
+        let panelID = ObjectIdentifier(panel)
+        dwellingFallbackTasks[panelID]?.cancel()
+        dwellingFallbackTasks[panelID] = Task { @MainActor [weak self, weak panel] in
+            let fallbackDuration = VaultMotion.sshApprovalDwellDuration + .milliseconds(650)
+            try? await Task.sleep(for: fallbackDuration)
+            guard !Task.isCancelled, let self, let panel else { return }
+            self.closeDwellingPanel(panel)
+        }
+    }
+
+    private func closeDwellingPanel(_ panel: NSPanel) {
+        let panelID = ObjectIdentifier(panel)
+        dwellingFallbackTasks.removeValue(forKey: panelID)?.cancel()
+        dwellingPanels.removeAll { $0 === panel }
+        if activePanel === panel {
+            activePanel = nil
+        }
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    private func tearDownDwellingPanels() {
+        let panels = dwellingPanels
+        dwellingPanels.removeAll()
+        for task in dwellingFallbackTasks.values {
+            task.cancel()
+        }
+        dwellingFallbackTasks.removeAll()
+        for panel in panels {
+            panel.orderOut(nil)
+            panel.close()
         }
     }
 
@@ -368,6 +427,7 @@ private struct SSHApprovalPanelView: View {
     let onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
     let onApprovalCommitted: () -> Void
     let onApprove: (XPCSSHApprovalDurationDTO) -> Void
+    let onDismissCompleted: () -> Void
     let onDeny: () -> Void
 
     @State private var selectedDuration: SSHDurationChoice = SSHDurationChoice.defaultFromSettings()
@@ -1021,11 +1081,13 @@ private struct SSHApprovalPanelView: View {
         passwordDraft = ""
         let chosen = request.peer.isCodeSigned ? selectedDuration.dto : .once
         phase = .approved
-        // Deliver approval immediately so SSH handshake doesn't stall behind the dismissal animation.
+        // Deliver approval immediately so SSH handshake doesn't stall behind the dwell & dismissal animation.
         onApprove(chosen)
         Task { @MainActor in
             try? await Task.sleep(for: VaultMotion.sshApprovalDwellDuration)
-            dismissWithAnimation {}
+            dismissWithAnimation {
+                onDismissCompleted()
+            }
         }
     }
 

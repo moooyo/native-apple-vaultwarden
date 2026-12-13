@@ -71,23 +71,28 @@ public enum OnePasswordTransfer {
 
                 for item in vault.items ?? [] {
                     let state = item.state?.lowercased()
-                    if state == "archived" || state == "trashed" || state == "deleted" {
+                    if state == "trashed" || state == "deleted" {
                         skippedCount += 1
                         let title = TransferHelpers.nonEmptyTrimmed(item.overview?.title) ?? "Untitled"
                         warnings.append("Skipped \(state ?? "inactive") 1Password item '\(title)'.")
                         continue
                     }
 
-                    let cipher = mapItemToCipher(item, folderID: vaultID)
+                    let isArchived = (state == "archived")
+                    let cipher = mapItemToCipher(item, folderID: vaultID, isArchived: isArchived)
+                    if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
+                        skippedCount += 1
+                        warnings.append(
+                            "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
+                        )
+                        continue
+                    }
                     ciphers.append(cipher)
                 }
             }
         }
 
-        // Reject incomplete SSH keys before returning any items.
-        try TransferHelpers.validateSSHKeys(in: ciphers)
-
-        if ciphers.isEmpty && folders.isEmpty {
+        if ciphers.isEmpty && folders.isEmpty && skippedCount == 0 {
             throw TransferError.emptyImport
         }
 
@@ -109,13 +114,15 @@ public enum OnePasswordTransfer {
 
     private static func mapItemToCipher(
         _ item: OnePasswordItem,
-        folderID: String?
+        folderID: String?,
+        isArchived: Bool
     ) -> PlaintextCipher {
         let title = TransferHelpers.nonEmptyTrimmed(item.overview?.title) ?? "Untitled"
         let notes = TransferHelpers.nonEmpty(item.details?.notesPlain)
         let favorite = (item.favIndex ?? 0) > 0
         let creationDate = item.createdAt.map { Date(timeIntervalSince1970: $0) }
         let revisionDate = item.updatedAt.map { Date(timeIntervalSince1970: $0) }
+        let archivedDate: Date? = isArchived ? (revisionDate ?? creationDate ?? Date()) : nil
         let passwordHistory: [PlaintextPasswordHistory] = (item.details?.passwordHistory ?? []).compactMap { entry in
             guard let password = entry.value, !password.isEmpty else { return nil }
             let date = entry.time.map { Date(timeIntervalSince1970: $0) } ?? Date(timeIntervalSince1970: 0)
@@ -135,6 +142,7 @@ public enum OnePasswordTransfer {
                 favorite: favorite,
                 creationDate: creationDate,
                 revisionDate: revisionDate,
+                archivedDate: archivedDate,
                 passwordHistory: passwordHistory,
                 sectionFields: allSectionFields
             )
@@ -148,6 +156,7 @@ public enum OnePasswordTransfer {
                 favorite: favorite,
                 creationDate: creationDate,
                 revisionDate: revisionDate,
+                archivedDate: archivedDate,
                 passwordHistory: passwordHistory,
                 sectionFields: allSectionFields
             )
@@ -161,6 +170,7 @@ public enum OnePasswordTransfer {
                 favorite: favorite,
                 creationDate: creationDate,
                 revisionDate: revisionDate,
+                archivedDate: archivedDate,
                 sectionFields: allSectionFields
             )
 
@@ -173,6 +183,7 @@ public enum OnePasswordTransfer {
                 favorite: favorite,
                 creationDate: creationDate,
                 revisionDate: revisionDate,
+                archivedDate: archivedDate,
                 sectionFields: allSectionFields
             )
 
@@ -185,6 +196,7 @@ public enum OnePasswordTransfer {
                 favorite: favorite,
                 creationDate: creationDate,
                 revisionDate: revisionDate,
+                archivedDate: archivedDate,
                 sectionFields: allSectionFields
             )
 
@@ -203,7 +215,8 @@ public enum OnePasswordTransfer {
                 fields: customFields,
                 passwordHistory: passwordHistory,
                 revisionDate: revisionDate,
-                creationDate: creationDate
+                creationDate: creationDate,
+                archivedDate: archivedDate
             )
         }
     }
@@ -216,6 +229,7 @@ public enum OnePasswordTransfer {
         favorite: Bool,
         creationDate: Date?,
         revisionDate: Date?,
+        archivedDate: Date?,
         passwordHistory: [PlaintextPasswordHistory],
         sectionFields: [OnePasswordSectionField]
     ) -> PlaintextCipher {
@@ -262,7 +276,16 @@ public enum OnePasswordTransfer {
 
         let uris = collectLoginURIs(overview: item.overview)
         var totp: String?
+        var passkeys: [PlaintextPasskey] = []
         for field in sectionFields {
+            if let passkey = field.value?.passkey {
+                let mapped = mapPasskey(passkey, fallbackCreationDate: creationDate)
+                passkeys.append(mapped)
+                if username == nil {
+                    username = mapped.userName
+                }
+                continue
+            }
             if totp == nil, let totpValue = TransferHelpers.nonEmptyTrimmed(field.value?.totp) {
                 totp = totpValue
                 continue
@@ -283,12 +306,14 @@ public enum OnePasswordTransfer {
                 username: username,
                 password: password,
                 totp: totp,
-                uris: uris
+                uris: uris,
+                passkeys: passkeys
             ),
             fields: customFields,
             passwordHistory: passwordHistory,
             revisionDate: revisionDate,
-            creationDate: creationDate
+            creationDate: creationDate,
+            archivedDate: archivedDate
         )
     }
 
@@ -300,6 +325,7 @@ public enum OnePasswordTransfer {
         favorite: Bool,
         creationDate: Date?,
         revisionDate: Date?,
+        archivedDate: Date?,
         passwordHistory: [PlaintextPasswordHistory],
         sectionFields: [OnePasswordSectionField]
     ) -> PlaintextCipher {
@@ -311,8 +337,13 @@ public enum OnePasswordTransfer {
         }
         let uris = collectLoginURIs(overview: item.overview)
         var totp: String?
+        var passkeys: [PlaintextPasskey] = []
         var customFields: [PlaintextField] = []
         for field in sectionFields {
+            if let passkey = field.value?.passkey {
+                passkeys.append(mapPasskey(passkey, fallbackCreationDate: creationDate))
+                continue
+            }
             if totp == nil, let totpValue = TransferHelpers.nonEmptyTrimmed(field.value?.totp) {
                 totp = totpValue
                 continue
@@ -332,12 +363,14 @@ public enum OnePasswordTransfer {
             login: PlaintextLogin(
                 password: password,
                 totp: totp,
-                uris: uris
+                uris: uris,
+                passkeys: passkeys
             ),
             fields: customFields,
             passwordHistory: passwordHistory,
             revisionDate: revisionDate,
-            creationDate: creationDate
+            creationDate: creationDate,
+            archivedDate: archivedDate
         )
     }
 
@@ -349,6 +382,7 @@ public enum OnePasswordTransfer {
         favorite: Bool,
         creationDate: Date?,
         revisionDate: Date?,
+        archivedDate: Date?,
         sectionFields: [OnePasswordSectionField]
     ) -> PlaintextCipher {
         var card = PlaintextCard()
@@ -396,7 +430,8 @@ public enum OnePasswordTransfer {
             card: card,
             fields: customFields,
             revisionDate: revisionDate,
-            creationDate: creationDate
+            creationDate: creationDate,
+            archivedDate: archivedDate
         )
     }
 
@@ -408,6 +443,7 @@ public enum OnePasswordTransfer {
         favorite: Bool,
         creationDate: Date?,
         revisionDate: Date?,
+        archivedDate: Date?,
         sectionFields: [OnePasswordSectionField]
     ) -> PlaintextCipher {
         var identity = PlaintextIdentity()
@@ -470,7 +506,8 @@ public enum OnePasswordTransfer {
             identity: identity,
             fields: customFields,
             revisionDate: revisionDate,
-            creationDate: creationDate
+            creationDate: creationDate,
+            archivedDate: archivedDate
         )
     }
 
@@ -482,6 +519,7 @@ public enum OnePasswordTransfer {
         favorite: Bool,
         creationDate: Date?,
         revisionDate: Date?,
+        archivedDate: Date?,
         sectionFields: [OnePasswordSectionField]
     ) -> PlaintextCipher {
         var privateKey: String?
@@ -534,7 +572,29 @@ public enum OnePasswordTransfer {
             ),
             fields: customFields,
             revisionDate: revisionDate,
-            creationDate: creationDate
+            creationDate: creationDate,
+            archivedDate: archivedDate
+        )
+    }
+
+    private static func mapPasskey(
+        _ passkey: OnePasswordPasskeyValue,
+        fallbackCreationDate: Date?
+    ) -> PlaintextPasskey {
+        PlaintextPasskey(
+            credentialID: TransferHelpers.nonEmptyTrimmed(passkey.credentialID),
+            keyType: TransferHelpers.nonEmptyTrimmed(passkey.keyType) ?? "public-key",
+            keyAlgorithm: TransferHelpers.nonEmptyTrimmed(passkey.keyAlgorithm) ?? "ECDSA",
+            keyCurve: TransferHelpers.nonEmptyTrimmed(passkey.keyCurve) ?? "P-256",
+            keyValue: TransferHelpers.nonEmpty(passkey.keyValue),
+            rpID: TransferHelpers.nonEmptyTrimmed(passkey.rpID),
+            rpName: TransferHelpers.nonEmptyTrimmed(passkey.rpName),
+            userHandle: TransferHelpers.nonEmptyTrimmed(passkey.userHandle),
+            userName: TransferHelpers.nonEmpty(passkey.userName),
+            userDisplayName: TransferHelpers.nonEmpty(passkey.userDisplayName),
+            counter: TransferHelpers.nonEmptyTrimmed(passkey.counter) ?? "0",
+            discoverable: TransferHelpers.nonEmptyTrimmed(passkey.discoverable) ?? "true",
+            creationDate: passkey.creationDate ?? fallbackCreationDate
         )
     }
 
@@ -709,10 +769,11 @@ public enum OnePasswordTransfer {
         let emailString: String?
         let address: OnePasswordAddress?
         let sshKey: OnePasswordSSHKeyValue?
+        let passkey: OnePasswordPasskeyValue?
 
         enum CodingKeys: String, CodingKey {
             case string, concealed, totp, url, phone, reference, menu, gender
-            case creditCardNumber, creditCardType, monthYear, date, email, address, sshKey
+            case creditCardNumber, creditCardType, monthYear, date, email, address, sshKey, passkey
         }
 
         init(from decoder: any Decoder) throws {
@@ -731,6 +792,7 @@ public enum OnePasswordTransfer {
             self.date = try container.decodeIfPresent(Double.self, forKey: .date)
             self.address = try container.decodeIfPresent(OnePasswordAddress.self, forKey: .address)
             self.sshKey = try container.decodeIfPresent(OnePasswordSSHKeyValue.self, forKey: .sshKey)
+            self.passkey = try container.decodeIfPresent(OnePasswordPasskeyValue.self, forKey: .passkey)
 
             if let emailObj = try? container.decodeIfPresent(OnePasswordEmailObject.self, forKey: .email) {
                 self.emailString = emailObj.emailAddress
@@ -784,26 +846,128 @@ public enum OnePasswordTransfer {
         let publicKey: String?
         let fingerprint: String?
     }
+
+    private struct OnePasswordPasskeyValue: Decodable, Sendable {
+        let credentialID: String?
+        let keyType: String?
+        let keyAlgorithm: String?
+        let keyCurve: String?
+        let keyValue: String?
+        let rpID: String?
+        let rpName: String?
+        let userHandle: String?
+        let userName: String?
+        let userDisplayName: String?
+        let counter: String?
+        let discoverable: String?
+        let creationDate: Date?
+
+        enum CodingKeys: String, CodingKey {
+            case credentialId, credential_id
+            case keyType, key_type
+            case keyAlgorithm, key_algorithm
+            case keyCurve, key_curve
+            case key, keyValue, key_value, privateKey, private_key
+            case rpId, rp_id
+            case rpName, rp_name
+            case userHandle, user_handle
+            case userName, user_name
+            case userDisplayName, user_display_name
+            case counter, discoverable
+            case creationDate, creation_date
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.credentialID =
+                try c.decodeIfPresent(String.self, forKey: .credentialId)
+                ?? c.decodeIfPresent(String.self, forKey: .credential_id)
+            self.keyType =
+                try c.decodeIfPresent(String.self, forKey: .keyType)
+                ?? c.decodeIfPresent(String.self, forKey: .key_type)
+            self.keyAlgorithm =
+                try c.decodeIfPresent(String.self, forKey: .keyAlgorithm)
+                ?? c.decodeIfPresent(String.self, forKey: .key_algorithm)
+            self.keyCurve =
+                try c.decodeIfPresent(String.self, forKey: .keyCurve)
+                ?? c.decodeIfPresent(String.self, forKey: .key_curve)
+            var resolvedKeyValue: String?
+            for keyCandidate in [CodingKeys.key, .keyValue, .key_value, .privateKey, .private_key] {
+                if let decoded = try c.decodeIfPresent(String.self, forKey: keyCandidate) {
+                    resolvedKeyValue = decoded
+                    break
+                }
+            }
+            self.keyValue = resolvedKeyValue
+            self.rpID =
+                try c.decodeIfPresent(String.self, forKey: .rpId)
+                ?? c.decodeIfPresent(String.self, forKey: .rp_id)
+            self.rpName =
+                try c.decodeIfPresent(String.self, forKey: .rpName)
+                ?? c.decodeIfPresent(String.self, forKey: .rp_name)
+            self.userHandle =
+                try c.decodeIfPresent(String.self, forKey: .userHandle)
+                ?? c.decodeIfPresent(String.self, forKey: .user_handle)
+            self.userName =
+                try c.decodeIfPresent(String.self, forKey: .userName)
+                ?? c.decodeIfPresent(String.self, forKey: .user_name)
+            self.userDisplayName =
+                try c.decodeIfPresent(String.self, forKey: .userDisplayName)
+                ?? c.decodeIfPresent(String.self, forKey: .user_display_name)
+
+            if let str = try? c.decodeIfPresent(String.self, forKey: .counter) {
+                self.counter = str
+            } else if let intVal = try? c.decodeIfPresent(Int64.self, forKey: .counter) {
+                self.counter = String(intVal)
+            } else {
+                self.counter = nil
+            }
+
+            if let str = try? c.decodeIfPresent(String.self, forKey: .discoverable) {
+                self.discoverable = str
+            } else if let boolVal = try? c.decodeIfPresent(Bool.self, forKey: .discoverable) {
+                self.discoverable = boolVal ? "true" : "false"
+            } else {
+                self.discoverable = nil
+            }
+
+            if let ts = try? c.decodeIfPresent(Double.self, forKey: .creationDate) {
+                self.creationDate = Date(timeIntervalSince1970: ts)
+            } else if let ts = try? c.decodeIfPresent(Double.self, forKey: .creation_date) {
+                self.creationDate = Date(timeIntervalSince1970: ts)
+            } else if let iso = try? c.decodeIfPresent(String.self, forKey: .creationDate) {
+                self.creationDate = BitwardenJSON.parseISO8601Date(iso)
+            } else if let iso = try? c.decodeIfPresent(String.self, forKey: .creation_date) {
+                self.creationDate = BitwardenJSON.parseISO8601Date(iso)
+            } else {
+                self.creationDate = nil
+            }
+        }
+    }
 }
 
-// MARK: - Self-Contained ZIP Central-Directory Reader & IEEE 802.3 CRC32
+// MARK: - Self-Contained ZIP / ZIP64 Central-Directory Reader & IEEE 802.3 CRC32
 
 enum ZipArchiveReader {
     private static let eocdSignature: UInt32 = 0x0605_4B50
+    private static let zip64EOCDLocatorSignature: UInt32 = 0x0706_4B50
+    private static let zip64EOCDSignature: UInt32 = 0x0606_4B50
     private static let centralDirectorySignature: UInt32 = 0x0201_4B50
     private static let localFileHeaderSignature: UInt32 = 0x0403_4B50
+    private static let zip64ExtraFieldHeaderID: UInt16 = 0x0001
+    private static let maxCentralDirectoryEntries: UInt64 = 1_000_000
 
     struct CentralDirectoryEntry: Sendable {
         let name: String
         let generalPurposeFlags: UInt16
         let compressionMethod: UInt16
         let crc32: UInt32
-        let compressedSize: Int
-        let uncompressedSize: Int
-        let localHeaderOffset: Int
+        let compressedSize: UInt64
+        let uncompressedSize: UInt64
+        let localHeaderOffset: UInt64
     }
 
-    /// Extracts and verifies a single named entry from a ZIP archive via its Central Directory.
+    /// Extracts and verifies a single named entry from a ZIP or ZIP64 archive via its Central Directory.
     static func extractEntry(
         named targetName: String,
         from archive: Data,
@@ -818,9 +982,10 @@ enum ZipArchiveReader {
             throw TransferError.unsupportedArchive("Encrypted ZIP entries are not supported.")
         }
 
-        guard entry.uncompressedSize <= maxUncompressedBytes else {
+        guard entry.uncompressedSize <= UInt64(maxUncompressedBytes) else {
             throw TransferError.fileTooLarge
         }
+        let expectedUncompressedSize = Int(entry.uncompressedSize)
 
         let compressedSlice = try readCompressedPayload(for: entry, in: archive)
         let output: Data
@@ -840,7 +1005,7 @@ enum ZipArchiveReader {
         case 8:
             output = try inflateRawDeflate(
                 compressedSlice,
-                expectedUncompressedSize: entry.uncompressedSize,
+                expectedUncompressedSize: expectedUncompressedSize,
                 maxUncompressedBytes: maxUncompressedBytes
             )
 
@@ -850,9 +1015,9 @@ enum ZipArchiveReader {
             )
         }
 
-        guard output.count == entry.uncompressedSize else {
+        guard output.count == expectedUncompressedSize else {
             throw TransferError.unsupportedArchive(
-                "Decompressed size mismatch for '\(entry.name)' (expected \(entry.uncompressedSize), got \(output.count))."
+                "Decompressed size mismatch for '\(entry.name)' (expected \(expectedUncompressedSize), got \(output.count))."
             )
         }
 
@@ -875,25 +1040,91 @@ enum ZipArchiveReader {
         let diskNumber = readUInt16LE(archive, at: eocdOffset + 4)
         let cdStartDisk = readUInt16LE(archive, at: eocdOffset + 6)
         let diskEntries = readUInt16LE(archive, at: eocdOffset + 8)
-        let totalEntries = readUInt16LE(archive, at: eocdOffset + 10)
-        let cdSize = readUInt32LE(archive, at: eocdOffset + 12)
-        let cdOffset = readUInt32LE(archive, at: eocdOffset + 16)
+        let totalEntries16 = readUInt16LE(archive, at: eocdOffset + 10)
+        let cdSize32 = readUInt32LE(archive, at: eocdOffset + 12)
+        let cdOffset32 = readUInt32LE(archive, at: eocdOffset + 16)
 
-        guard diskNumber == 0 && cdStartDisk == 0 && diskEntries == totalEntries else {
-            throw TransferError.unsupportedArchive("Multi-disk ZIP archives are not supported.")
-        }
-        guard totalEntries != 0xFFFF && cdSize != 0xFFFF_FFFF && cdOffset != 0xFFFF_FFFF else {
-            throw TransferError.unsupportedArchive("ZIP64 archives are not supported.")
+        let hasZip64Sentinel = (diskNumber == 0xFFFF
+            || cdStartDisk == 0xFFFF
+            || diskEntries == 0xFFFF
+            || totalEntries16 == 0xFFFF
+            || cdSize32 == 0xFFFF_FFFF
+            || cdOffset32 == 0xFFFF_FFFF)
+
+        let hasZip64Locator = eocdOffset >= 20
+            && readUInt32LE(archive, at: eocdOffset - 20) == zip64EOCDLocatorSignature
+
+        let totalEntries: UInt64
+        let cdStart: Int
+        let cdLength: Int
+        let cdUpperBound: Int
+
+        if hasZip64Sentinel || hasZip64Locator {
+            guard hasZip64Locator else {
+                throw TransferError.unsupportedArchive("Missing ZIP64 End of Central Directory Locator.")
+            }
+            let locatorOffset = eocdOffset - 20
+            let zip64EOCDDisk = readUInt32LE(archive, at: locatorOffset + 4)
+            let zip64EOCDOffset64 = readUInt64LE(archive, at: locatorOffset + 8)
+            let totalDisks = readUInt32LE(archive, at: locatorOffset + 16)
+
+            guard zip64EOCDDisk == 0 && (totalDisks == 0 || totalDisks == 1) else {
+                throw TransferError.unsupportedArchive("Multi-disk ZIP64 archives are not supported.")
+            }
+            guard zip64EOCDOffset64 <= UInt64(locatorOffset),
+                  let zip64EOCDOffset = Int(exactly: zip64EOCDOffset64),
+                  zip64EOCDOffset >= 0,
+                  zip64EOCDOffset + 56 <= locatorOffset else {
+                throw TransferError.unsupportedArchive("ZIP64 End of Central Directory offset is out of bounds.")
+            }
+            guard readUInt32LE(archive, at: zip64EOCDOffset) == zip64EOCDSignature else {
+                throw TransferError.unsupportedArchive("Invalid ZIP64 End of Central Directory signature.")
+            }
+
+            let recordSize = readUInt64LE(archive, at: zip64EOCDOffset + 4)
+            guard recordSize >= 44,
+                  recordSize <= UInt64(locatorOffset - zip64EOCDOffset - 12) else {
+                throw TransferError.unsupportedArchive("Invalid ZIP64 End of Central Directory size.")
+            }
+
+            let diskNumber64 = readUInt32LE(archive, at: zip64EOCDOffset + 16)
+            let cdStartDisk64 = readUInt32LE(archive, at: zip64EOCDOffset + 20)
+            let diskEntries64 = readUInt64LE(archive, at: zip64EOCDOffset + 24)
+            let totalEntries64 = readUInt64LE(archive, at: zip64EOCDOffset + 32)
+            let cdSize64 = readUInt64LE(archive, at: zip64EOCDOffset + 40)
+            let cdOffset64 = readUInt64LE(archive, at: zip64EOCDOffset + 48)
+
+            guard diskNumber64 == 0 && cdStartDisk64 == 0 && diskEntries64 == totalEntries64 else {
+                throw TransferError.unsupportedArchive("Multi-disk ZIP64 archives are not supported.")
+            }
+            guard totalEntries64 <= maxCentralDirectoryEntries else {
+                throw TransferError.unsupportedArchive("ZIP64 archive exceeds maximum supported entry count.")
+            }
+            guard let start = Int(exactly: cdOffset64),
+                  let length = Int(exactly: cdSize64) else {
+                throw TransferError.unsupportedArchive("ZIP64 Central Directory bounds overflow.")
+            }
+
+            totalEntries = totalEntries64
+            cdStart = start
+            cdLength = length
+            cdUpperBound = zip64EOCDOffset
+        } else {
+            guard diskNumber == 0 && cdStartDisk == 0 && diskEntries == totalEntries16 else {
+                throw TransferError.unsupportedArchive("Multi-disk ZIP archives are not supported.")
+            }
+            totalEntries = UInt64(totalEntries16)
+            cdStart = Int(cdOffset32)
+            cdLength = Int(cdSize32)
+            cdUpperBound = eocdOffset
         }
 
-        let cdStart = Int(cdOffset)
-        let cdLength = Int(cdSize)
-        guard cdStart >= 0, cdLength >= 0, cdStart + cdLength <= eocdOffset else {
+        guard cdStart >= 0, cdLength >= 0, cdStart <= cdUpperBound, cdLength <= cdUpperBound - cdStart else {
             throw TransferError.unsupportedArchive("ZIP Central Directory bounds are invalid.")
         }
 
         var entries: [CentralDirectoryEntry] = []
-        entries.reserveCapacity(Int(totalEntries))
+        entries.reserveCapacity(min(Int(totalEntries), 4096))
         var cursor = cdStart
         let cdEnd = cdStart + cdLength
 
@@ -908,25 +1139,50 @@ enum ZipArchiveReader {
             let flags = readUInt16LE(archive, at: cursor + 8)
             let method = readUInt16LE(archive, at: cursor + 10)
             let crc = readUInt32LE(archive, at: cursor + 16)
-            let compSize = readUInt32LE(archive, at: cursor + 20)
-            let uncompSize = readUInt32LE(archive, at: cursor + 24)
+            let compSize32 = readUInt32LE(archive, at: cursor + 20)
+            let uncompSize32 = readUInt32LE(archive, at: cursor + 24)
             let nameLen = Int(readUInt16LE(archive, at: cursor + 28))
             let extraLen = Int(readUInt16LE(archive, at: cursor + 30))
             let commentLen = Int(readUInt16LE(archive, at: cursor + 32))
-            let localHeaderOffset = readUInt32LE(archive, at: cursor + 42)
-
-            guard compSize != 0xFFFF_FFFF && uncompSize != 0xFFFF_FFFF && localHeaderOffset != 0xFFFF_FFFF else {
-                throw TransferError.unsupportedArchive("ZIP64 entries are not supported.")
-            }
+            let diskNumberStart16 = readUInt16LE(archive, at: cursor + 34)
+            let localHeaderOffset32 = readUInt32LE(archive, at: cursor + 42)
 
             let nameStart = cursor + 46
-            let nextCursor = nameStart + nameLen + extraLen + commentLen
+            let extraStart = nameStart + nameLen
+            let nextCursor = extraStart + extraLen + commentLen
             guard nextCursor <= cdEnd else {
                 throw TransferError.unsupportedArchive("ZIP Central Directory entry extends past directory end.")
             }
 
+            var compSize = UInt64(compSize32)
+            var uncompSize = UInt64(uncompSize32)
+            var localHeaderOffset = UInt64(localHeaderOffset32)
+
+            let needsZip64Extra = (uncompSize32 == 0xFFFF_FFFF
+                || compSize32 == 0xFFFF_FFFF
+                || localHeaderOffset32 == 0xFFFF_FFFF
+                || diskNumberStart16 == 0xFFFF)
+
+            if needsZip64Extra {
+                let resolved = try parseZip64ExtraField(
+                    in: archive,
+                    extraStart: extraStart,
+                    extraLength: extraLen,
+                    needsUncompressedSize: uncompSize32 == 0xFFFF_FFFF,
+                    needsCompressedSize: compSize32 == 0xFFFF_FFFF,
+                    needsLocalHeaderOffset: localHeaderOffset32 == 0xFFFF_FFFF,
+                    needsDiskNumberStart: diskNumberStart16 == 0xFFFF
+                )
+                if let resolvedUncomp = resolved.uncompressedSize { uncompSize = resolvedUncomp }
+                if let resolvedComp = resolved.compressedSize { compSize = resolvedComp }
+                if let resolvedOffset = resolved.localHeaderOffset { localHeaderOffset = resolvedOffset }
+                if let resolvedDisk = resolved.diskNumberStart, resolvedDisk != 0 {
+                    throw TransferError.unsupportedArchive("Multi-disk ZIP64 entries are not supported.")
+                }
+            }
+
             let nameRange = archive.index(archive.startIndex, offsetBy: nameStart)
-                ..< archive.index(archive.startIndex, offsetBy: nameStart + nameLen)
+                ..< archive.index(archive.startIndex, offsetBy: extraStart)
             guard let name = String(data: archive[nameRange], encoding: .utf8) else {
                 throw TransferError.unsupportedArchive("ZIP entry name is not valid UTF-8.")
             }
@@ -937,15 +1193,84 @@ enum ZipArchiveReader {
                     generalPurposeFlags: flags,
                     compressionMethod: method,
                     crc32: crc,
-                    compressedSize: Int(compSize),
-                    uncompressedSize: Int(uncompSize),
-                    localHeaderOffset: Int(localHeaderOffset)
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    localHeaderOffset: localHeaderOffset
                 )
             )
             cursor = nextCursor
         }
 
         return entries
+    }
+
+    private struct Zip64ExtraValues {
+        var uncompressedSize: UInt64?
+        var compressedSize: UInt64?
+        var localHeaderOffset: UInt64?
+        var diskNumberStart: UInt32?
+    }
+
+    private static func parseZip64ExtraField(
+        in archive: Data,
+        extraStart: Int,
+        extraLength: Int,
+        needsUncompressedSize: Bool,
+        needsCompressedSize: Bool,
+        needsLocalHeaderOffset: Bool,
+        needsDiskNumberStart: Bool
+    ) throws -> Zip64ExtraValues {
+        var cursor = extraStart
+        let extraEnd = extraStart + extraLength
+
+        while cursor + 4 <= extraEnd {
+            let headerID = readUInt16LE(archive, at: cursor)
+            let dataSize = Int(readUInt16LE(archive, at: cursor + 2))
+            let fieldStart = cursor + 4
+            let fieldEnd = fieldStart + dataSize
+            guard fieldEnd <= extraEnd else {
+                throw TransferError.unsupportedArchive("Malformed ZIP64 extra field bounds.")
+            }
+
+            if headerID == zip64ExtraFieldHeaderID {
+                var pos = fieldStart
+                var values = Zip64ExtraValues()
+
+                if needsUncompressedSize {
+                    guard pos + 8 <= fieldEnd else {
+                        throw TransferError.unsupportedArchive("Truncated ZIP64 uncompressed size in extra field.")
+                    }
+                    values.uncompressedSize = readUInt64LE(archive, at: pos)
+                    pos += 8
+                }
+                if needsCompressedSize {
+                    guard pos + 8 <= fieldEnd else {
+                        throw TransferError.unsupportedArchive("Truncated ZIP64 compressed size in extra field.")
+                    }
+                    values.compressedSize = readUInt64LE(archive, at: pos)
+                    pos += 8
+                }
+                if needsLocalHeaderOffset {
+                    guard pos + 8 <= fieldEnd else {
+                        throw TransferError.unsupportedArchive("Truncated ZIP64 local header offset in extra field.")
+                    }
+                    values.localHeaderOffset = readUInt64LE(archive, at: pos)
+                    pos += 8
+                }
+                if needsDiskNumberStart {
+                    guard pos + 4 <= fieldEnd else {
+                        throw TransferError.unsupportedArchive("Truncated ZIP64 disk number in extra field.")
+                    }
+                    values.diskNumberStart = readUInt32LE(archive, at: pos)
+                }
+
+                return values
+            }
+
+            cursor = fieldEnd
+        }
+
+        throw TransferError.unsupportedArchive("Missing ZIP64 Extended Information extra field (0x0001).")
     }
 
     private static func findEOCDOffset(in archive: Data) throws -> Int {
@@ -971,8 +1296,10 @@ enum ZipArchiveReader {
         for entry: CentralDirectoryEntry,
         in archive: Data
     ) throws -> Data {
-        let lfhOffset = entry.localHeaderOffset
-        guard lfhOffset >= 0, lfhOffset + 30 <= archive.count else {
+        guard let lfhOffset = Int(exactly: entry.localHeaderOffset),
+              let compressedLength = Int(exactly: entry.compressedSize),
+              lfhOffset >= 0,
+              lfhOffset + 30 <= archive.count else {
             throw TransferError.unsupportedArchive("ZIP Local File Header offset is out of bounds.")
         }
         guard readUInt32LE(archive, at: lfhOffset) == localFileHeaderSignature else {
@@ -982,11 +1309,12 @@ enum ZipArchiveReader {
         let nameLen = Int(readUInt16LE(archive, at: lfhOffset + 26))
         let extraLen = Int(readUInt16LE(archive, at: lfhOffset + 28))
         let payloadStart = lfhOffset + 30 + nameLen + extraLen
-        let payloadEnd = payloadStart + entry.compressedSize
-
-        guard payloadStart >= lfhOffset + 30, payloadEnd <= archive.count else {
+        guard payloadStart >= lfhOffset + 30,
+              payloadStart <= archive.count,
+              compressedLength <= archive.count - payloadStart else {
             throw TransferError.unsupportedArchive("ZIP compressed payload extends past end of archive.")
         }
+        let payloadEnd = payloadStart + compressedLength
 
         let startIndex = archive.index(archive.startIndex, offsetBy: payloadStart)
         let endIndex = archive.index(archive.startIndex, offsetBy: payloadEnd)
@@ -1080,6 +1408,12 @@ enum ZipArchiveReader {
             | (UInt32(data[i1]) << 8)
             | (UInt32(data[i2]) << 16)
             | (UInt32(data[i3]) << 24)
+    }
+
+    private static func readUInt64LE(_ data: Data, at offset: Int) -> UInt64 {
+        let low = UInt64(readUInt32LE(data, at: offset))
+        let high = UInt64(readUInt32LE(data, at: offset + 4))
+        return low | (high << 32)
     }
 }
 

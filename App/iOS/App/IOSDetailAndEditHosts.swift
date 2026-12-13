@@ -30,11 +30,10 @@ struct IOSItemDetailHost: View {
     let folders: [FolderSummary]
     let reloadToken: Int
     let editCommandTrigger: Int
-    let onEdit: (CipherEditDraft) -> Void
+    let onEdit: (CipherEditDraft, String?) -> Void
     let onTrash: () -> Void
     let onArchive: () -> Void
     let onToggleFavorite: (() -> Void)?
-    let onSaveInPlace: ((CipherPatch) async throws -> Void)?
     let onRestore: (() -> Void)?
     let onDeletePermanently: (() -> Void)?
 
@@ -48,11 +47,10 @@ struct IOSItemDetailHost: View {
         folders: [FolderSummary],
         reloadToken: Int = 0,
         editCommandTrigger: Int = 0,
-        onEdit: @escaping (CipherEditDraft) -> Void,
+        onEdit: @escaping (CipherEditDraft, String?) -> Void,
         onTrash: @escaping () -> Void,
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)?,
-        onSaveInPlace: ((CipherPatch) async throws -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
         onDeletePermanently: (() -> Void)? = nil
     ) {
@@ -67,7 +65,6 @@ struct IOSItemDetailHost: View {
         self.onTrash = onTrash
         self.onArchive = onArchive
         self.onToggleFavorite = onToggleFavorite
-        self.onSaveInPlace = onSaveInPlace
         self.onRestore = onRestore
         self.onDeletePermanently = onDeletePermanently
     }
@@ -81,11 +78,12 @@ struct IOSItemDetailHost: View {
             folders: folders,
             reloadToken: reloadToken,
             editCommandTrigger: editCommandTrigger,
-            onEdit: onEdit,
+            onEdit: { draft in
+                onEdit(draft, viewModel.consumePendingEditRepromptPassword())
+            },
             onTrash: onTrash,
             onArchive: onArchive,
             onToggleFavorite: onToggleFavorite,
-            onSaveInPlace: onSaveInPlace,
             onRestore: onRestore,
             onDeletePermanently: onDeletePermanently
         )
@@ -115,8 +113,14 @@ struct IOSItemEditHost: View {
         switch presentation {
         case .create(let type, let folderID):
             _viewModel = State(initialValue: ItemEditViewModel(core: core, type: type, folderID: folderID))
-        case .edit(let cipher):
-            _viewModel = State(initialValue: ItemEditViewModel(core: core, existing: cipher))
+        case .edit(let cipher, let repromptPassword):
+            _viewModel = State(
+                initialValue: ItemEditViewModel(
+                    core: core,
+                    existing: cipher,
+                    repromptPassword: repromptPassword
+                )
+            )
         }
         self.accountID = accountID
         self.folders = folders
@@ -129,9 +133,18 @@ struct IOSItemEditHost: View {
             viewModel: viewModel,
             accountID: accountID,
             folders: folders,
-            onSaved: onSaved,
-            onCancel: onCancel
+            onSaved: { summary in
+                viewModel.clear()
+                onSaved(summary)
+            },
+            onCancel: {
+                viewModel.clear()
+                onCancel()
+            }
         )
+        .onDisappear {
+            viewModel.clear()
+        }
     }
 }
 

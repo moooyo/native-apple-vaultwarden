@@ -9,9 +9,9 @@ import VaultPrimitives
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) var platformBridge
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
+    #if os(iOS)
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
-    #if os(iOS)
     @Environment(\.openURL) var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -27,11 +27,13 @@ public struct SettingsScreen: View {
     let onCreateFolder: ((String) async -> Void)?
     let onRenameFolder: ((String, String) async -> Void)?
     let onDeleteFolder: ((String) async -> Void)?
+    let onSelectAuditCipher: ((String) -> Void)?
+    let onAddAccount: (() -> Void)?
 
     @State var showSignOutConfirmation = false
     @State var copiedSocketPath = false
-    @State private var selectedPadCategory: PadSettingsCategory? = .account
     #if os(iOS)
+    @State private var selectedPadCategory: PadSettingsCategory? = .account
     @State private var availableWidth: CGFloat = 0
     #endif
 
@@ -46,7 +48,9 @@ public struct SettingsScreen: View {
         itemCount: Int? = nil,
         onCreateFolder: ((String) async -> Void)? = nil,
         onRenameFolder: ((String, String) async -> Void)? = nil,
-        onDeleteFolder: ((String) async -> Void)? = nil
+        onDeleteFolder: ((String) async -> Void)? = nil,
+        onSelectAuditCipher: ((String) -> Void)? = nil,
+        onAddAccount: (() -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
@@ -59,8 +63,11 @@ public struct SettingsScreen: View {
         self.onCreateFolder = onCreateFolder
         self.onRenameFolder = onRenameFolder
         self.onDeleteFolder = onDeleteFolder
+        self.onSelectAuditCipher = onSelectAuditCipher
+        self.onAddAccount = onAddAccount
     }
 
+    #if os(iOS)
     private enum PadSettingsCategory: String, CaseIterable, Identifiable {
         case account
         case security
@@ -75,7 +82,6 @@ public struct SettingsScreen: View {
         var id: String { rawValue }
     }
 
-    #if os(iOS)
     private var usesPadSplitLayout: Bool {
         let minSplitWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 960 : 680
         let meetsWidth = availableWidth == 0
@@ -143,6 +149,7 @@ public struct SettingsScreen: View {
             }
 
             accountSection
+            accountsSwitcherSection
             customEndpointsSection(settingsModel: settingsModel)
             securitySection(settingsModel: settingsModel)
             autoFillSection
@@ -186,6 +193,7 @@ public struct SettingsScreen: View {
                             Section { ErrorBannerView(message: error) }
                         }
                         accountSection
+                        accountsSwitcherSection
                         customEndpointsSection(settingsModel: settingsModel)
                         sessionSection
                     }
@@ -226,7 +234,11 @@ public struct SettingsScreen: View {
                 case .syncStatus:
                     SyncStatusScreen(viewModel: syncModel, accountID: account.id)
                 case .passwordHealth:
-                    AuditScreen(viewModel: auditModel, accountID: account.id)
+                    AuditScreen(
+                        viewModel: auditModel,
+                        accountID: account.id,
+                        onSelectCipher: onSelectAuditCipher
+                    )
                 case .about:
                     Form {
                         aboutSection

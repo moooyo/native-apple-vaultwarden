@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import VaultCore
 import VaultUI
 import VaultPrimitives
@@ -236,6 +238,7 @@ private struct IOSRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sceneID = UUID()
     @State private var platformBridge: IOSPlatformBridge
+    @State private var screenCaptureMonitor = IOSScreenCaptureMonitor()
 
     init(root: IOSCompositionRoot) {
         self.root = root
@@ -243,7 +246,7 @@ private struct IOSRootView: View {
     }
 
     private var showPrivacyShield: Bool {
-        scenePhase != .active || !root.foregroundReady
+        scenePhase != .active || !root.foregroundReady || screenCaptureMonitor.isScreenCaptured
     }
 
     var body: some View {
@@ -258,8 +261,20 @@ private struct IOSRootView: View {
             IOSWindowPrivacyShieldOverlay(isVisible: showPrivacyShield)
                 .allowsHitTesting(false)
         )
+        .background(
+            IOSWindowActivityObserver {
+                root.recordUserActivity()
+            }
+            .allowsHitTesting(false)
+        )
         .environment(\.platformBridge, platformBridge)
+        .onAppear {
+            screenCaptureMonitor.refresh()
+        }
         .onChange(of: scenePhase, initial: true) { _, newPhase in
+            if newPhase == .active {
+                screenCaptureMonitor.refresh()
+            }
             root.updateScenePhase(newPhase, for: sceneID)
         }
         .onDisappear {
@@ -450,7 +465,7 @@ private struct IOSSessionRouterView: View {
 
             switch newPhase {
             case .unlocked(let account):
-                root.recordUserActivity()
+                root.recordUserActivity(force: true)
                 root.autoSyncIfNeeded(for: account, generation: sessionModel.contentGeneration)
                 Task {
                     await settingsModel.loadStatus(for: account)
@@ -566,5 +581,124 @@ private struct IOSUnlockHostView: View {
             isBiometricAutoTriggerPaused: isBiometricAutoTriggerPaused,
             onSignOut: onSignOut
         )
+    }
+}
+
+// MARK: - Non-Interfering Window Touch & Key Activity Monitor
+
+/// Installs a non-interfering `UITapGestureRecognizer` subclass on the hosting `UIWindow` so
+/// taps, scrolls, drag starts, and external keyboard presses anywhere in the window (including
+/// inside presented `.sheet` editors like `ItemEditSheet`) reset the foreground auto-lock timer.
+private struct IOSWindowActivityObserver: UIViewRepresentable {
+    let onActivity: @MainActor () -> Void
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onActivity: @MainActor () -> Void
+        weak var attachedWindow: UIWindow?
+        var recognizer: ActivityTapGestureRecognizer?
+
+        init(onActivity: @escaping @MainActor () -> Void) {
+            self.onActivity = onActivity
+        }
+
+        func attach(to window: UIWindow?) {
+            guard attachedWindow !== window else {
+                recognizer?.onActivity = onActivity
+                return
+            }
+            detach()
+            guard let window else { return }
+
+            let tap = ActivityTapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.requiresExclusiveTouchType = false
+            tap.delegate = self
+            tap.onActivity = onActivity
+            window.addGestureRecognizer(tap)
+
+            attachedWindow = window
+            recognizer = tap
+        }
+
+        @MainActor
+        func detach() {
+            if let recognizer, let attachedWindow {
+                attachedWindow.removeGestureRecognizer(recognizer)
+            }
+            recognizer?.onActivity = nil
+            recognizer = nil
+            attachedWindow = nil
+        }
+
+        @objc private func handleTap() {
+            onActivity()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldReceive touch: UITouch
+        ) -> Bool {
+            true
+        }
+    }
+
+    final class ActivityTapGestureRecognizer: UITapGestureRecognizer {
+        var onActivity: (@MainActor () -> Void)?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            onActivity?()
+            super.touchesBegan(touches, with: event)
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+            onActivity?()
+            super.pressesBegan(presses, with: event)
+        }
+    }
+
+    final class WindowAnchorView: UIView {
+        var onWindowChanged: ((UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChanged?(window)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onActivity: onActivity)
+    }
+
+    func makeUIView(context: Context) -> WindowAnchorView {
+        let view = WindowAnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onWindowChanged = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: WindowAnchorView, context: Context) {
+        context.coordinator.onActivity = onActivity
+        uiView.onWindowChanged = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        context.coordinator.attach(to: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: WindowAnchorView, coordinator: Coordinator) {
+        uiView.onWindowChanged = nil
+        coordinator.detach()
     }
 }

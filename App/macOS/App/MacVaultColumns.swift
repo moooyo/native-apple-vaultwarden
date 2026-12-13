@@ -260,7 +260,10 @@ struct MacVaultDetailColumnView: View {
         case .audit:
             AuditScreen(
                 viewModel: appState.auditModel,
-                accountID: account.id
+                accountID: account.id,
+                onSelectCipher: { cipherID in
+                    appState.navigateToCipher(id: cipherID)
+                }
             )
 
         case .sync:
@@ -283,7 +286,10 @@ struct MacVaultDetailColumnView: View {
                     infoCommandTrigger: appState.infoCommandTrigger,
                     contextResetToken: sidebarToken,
                     onEdit: { cipher in
-                        appState.beginEditing(cipher: cipher)
+                        appState.beginEditing(
+                            cipher: cipher,
+                            repromptPassword: appState.itemDetailModel.consumePendingEditRepromptPassword()
+                        )
                     },
                     onTrash: {
                         guard selectedSummary?.isTrashed != true else { return }
@@ -337,14 +343,6 @@ struct MacVaultDetailColumnView: View {
                                 appState.showResultToast(error.localizedDescription)
                             }
                         }
-                    },
-                    onSaveInPlace: { patch in
-                        _ = try await appState.core.patchCipher(
-                            accountID: account.id,
-                            patch: patch
-                        )
-                        await appState.vaultListModel.load(accountID: account.id)
-                        await appState.refreshRecentActiveSummaries(accountID: account.id)
                     },
                     onRestore: {
                         Task {

@@ -241,6 +241,8 @@ extension TransferImportFormat {
             return "Browser CSV"
         case .onePassword1PUX:
             return "1Password 1PUX"
+        case .credentialExchangeJSON:
+            return "Credential Exchange (CXF)"
         }
     }
 

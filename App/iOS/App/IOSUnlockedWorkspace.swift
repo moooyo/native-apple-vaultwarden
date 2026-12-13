@@ -41,7 +41,10 @@ struct IOSUnlockedWorkspace: View {
     @State private var selectedTab: IOSDestination = .vault
     @State private var preserveFiltersOnNextVaultSwitch: Bool = false
     @State private var pendingCompactHiddenRoute: VaultScope?
+    @State private var pendingAuditCipherID: String?
     @State private var isShowingSettings: Bool = false
+    @State private var isPresentingAddAccountSheet: Bool = false
+    @State private var addAccountLoginModel: LoginViewModel?
     @State private var codesEditPresentation: IOSEditPresentation?
     @State private var isCreatingSidebarFolder: Bool = false
     @State private var sidebarNewFolderName: String = ""
@@ -91,6 +94,7 @@ struct IOSUnlockedWorkspace: View {
                     vaultListModel: vaultListModel,
                     syncModel: syncModel,
                     pendingCompactHiddenRoute: $pendingCompactHiddenRoute,
+                    pendingAuditCipherID: $pendingAuditCipherID,
                     editCommandTrigger: editCommandTrigger,
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
@@ -131,6 +135,9 @@ struct IOSUnlockedWorkspace: View {
                     )
                     .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
                         await sendModel.load(accountID: account.id)
+                    }
+                    .onDisappear {
+                        platformBridge.cleanupStagedSendFile(at: nil)
                     }
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
@@ -377,6 +384,20 @@ struct IOSUnlockedWorkspace: View {
                     },
                     onDeleteFolder: { id in
                         try? await vaultListModel.deleteFolder(accountID: account.id, folderID: id)
+                    },
+                    onSelectAuditCipher: { cipherID in
+                        isShowingSettings = false
+                        selectedTab = .vault
+                        vaultListModel.applyFilters(
+                            scope: .active,
+                            typeFilter: nil,
+                            folderFilter: nil
+                        )
+                        pendingAuditCipherID = cipherID
+                    },
+                    onAddAccount: {
+                        addAccountLoginModel = LoginViewModel(core: core)
+                        isPresentingAddAccountSheet = true
                     }
                 )
                 .toolbar {
@@ -386,6 +407,37 @@ struct IOSUnlockedWorkspace: View {
                         }
                         .accessibilityIdentifier("settings-done-button")
                     }
+                }
+            }
+            .sheet(
+                isPresented: $isPresentingAddAccountSheet,
+                onDismiss: {
+                    addAccountLoginModel?.reset()
+                    addAccountLoginModel = nil
+                }
+            ) {
+                if let loginModel = addAccountLoginModel {
+                    NavigationStack {
+                        LoginScreen(
+                            viewModel: loginModel,
+                            onAuthenticated: {
+                                isPresentingAddAccountSheet = false
+                                isShowingSettings = false
+                                root.recordUserActivity(force: true)
+                                Task {
+                                    await sessionModel.refreshAccounts()
+                                }
+                            }
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Cancel") {
+                                    isPresentingAddAccountSheet = false
+                                }
+                            }
+                        }
+                    }
+                    .presentationSizing(.form)
                 }
             }
             .presentationSizing(.page)
@@ -466,7 +518,7 @@ struct IOSUnlockedWorkspace: View {
                     if let detail = try? await core.cipherDetail(accountID: account.id, cipherID: selected.id),
                        let username = detail.login?.username,
                        !username.isEmpty {
-                        platformBridge.copyPlaintext(username)
+                        platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_username")
                         commandCopyHapticTrigger &+= 1
                         showCommandToast(IOSLocalized.text("Copied username", locale: locale))

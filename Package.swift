@@ -165,5 +165,9 @@ let package = Package(
             name: "VaultViewModelsTests",
             dependencies: ["VaultUI", "VaultCoreAPI", "VaultPrimitives"]
         ),
+        .testTarget(
+            name: "VaultUITests",
+            dependencies: ["VaultUI", "VaultCoreAPI", "VaultPrimitives"]
+        ),
     ]
 )

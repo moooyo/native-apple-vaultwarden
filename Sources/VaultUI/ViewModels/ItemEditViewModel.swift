@@ -132,7 +132,14 @@ public final class ItemEditViewModel {
     private let core: any VaultCoreServicing
     private let originalLoginTOTP: String?
     private let preservedViewPassword: Bool
+    private let existingReprompt: Int
+    private var repromptPassword: String?
     private var generation: UInt64 = 0
+
+    /// Whether saving edits to this cipher requires a master-password reprompt that has not yet been provided.
+    public var requiresRepromptForSave: Bool {
+        isEditing && existingReprompt != 0 && (repromptPassword?.isEmpty ?? true)
+    }
 
     /// Creates a draft editor for a new cipher of `type`.
     public init(
@@ -150,12 +157,15 @@ public final class ItemEditViewModel {
         }
         self.originalLoginTOTP = nil
         self.preservedViewPassword = true
+        self.existingReprompt = 0
+        self.repromptPassword = nil
     }
 
     /// Creates an editor pre-populated with a redacted `CipherEditDraft` returned by Core.
     public init(
         core: any VaultCoreServicing,
-        existing: CipherEditDraft
+        existing: CipherEditDraft,
+        repromptPassword: String? = nil
     ) {
         self.core = core
         self.isEditing = true
@@ -221,6 +231,13 @@ public final class ItemEditViewModel {
         self.sshKeyFingerprint = existing.sshKey?.keyFingerprint ?? ""
 
         self.preservedViewPassword = existing.viewPassword
+        self.existingReprompt = existing.reprompt
+        self.repromptPassword = existing.reprompt != 0 ? repromptPassword : nil
+    }
+
+    /// Supplies a freshly entered master password for saving a reprompt-protected cipher.
+    public func setRepromptPassword(_ password: String?) {
+        repromptPassword = password
     }
 
     // MARK: - Collection Helpers
@@ -421,7 +438,8 @@ public final class ItemEditViewModel {
             favorite: favorite,
             reprompt: reprompt ? 1 : 0,
             notes: secretPatch(nonEmpty(notes)),
-            fields: fieldPatches
+            fields: fieldPatches,
+            repromptPassword: repromptPassword
         )
 
         switch type {
@@ -506,6 +524,7 @@ public final class ItemEditViewModel {
             guard generation == opGeneration else {
                 throw VaultCoreError.locked
             }
+            repromptPassword = nil
             return summary
         } catch {
             if generation == opGeneration {
@@ -518,6 +537,7 @@ public final class ItemEditViewModel {
     /// Purges all editable secret strings and advances `generation` to fence in-flight saves.
     public func clear() {
         generation &+= 1
+        repromptPassword = nil
         name = ""
         notes = ""
         folderID = nil

@@ -20,10 +20,17 @@ public final class ItemDetailViewModel {
     public private(set) var revealedValues: [SecretFieldKind: String] = [:]
     public private(set) var currentTOTP: TOTPCodeSnapshot?
 
+    /// Whether the currently loaded cipher requires master-password reprompt verification
+    /// before revealing secrets or opening the item editor.
+    public var requiresReprompt: Bool {
+        (cipher?.reprompt ?? 0) != 0
+    }
+
     private let core: any VaultCoreServicing
     private var loadRequestID: UInt64 = 0
     private var lastTOTPRefreshedAt: Date?
     private var lastTOTPRefreshedCipherID: String?
+    private var pendingEditRepromptPassword: String?
 
     public init(core: any VaultCoreServicing) {
         self.core = core
@@ -106,6 +113,7 @@ public final class ItemDetailViewModel {
     public func hideAllSecrets() {
         revealedFields.removeAll()
         revealedValues.removeAll()
+        pendingEditRepromptPassword = nil
     }
 
     /// Fetches a single secret field JIT via `core.revealSecret(...)`, marking it revealed.
@@ -183,16 +191,14 @@ public final class ItemDetailViewModel {
         guard currentRequestID == loadRequestID else {
             throw VaultCoreError.locked
         }
+        pendingEditRepromptPassword = draft.reprompt != 0 ? repromptPassword : nil
         return draft
     }
 
-    /// Applies a `CipherPatch` to the currently loaded cipher (used by macOS in-place editing).
-    @discardableResult
-    public func applyPatch(_ patch: CipherPatch) async throws -> CipherSummary {
-        guard let accountID else {
-            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
-        }
-        return try await core.patchCipher(accountID: accountID, patch: patch)
+    /// Consumes and clears the verified reprompt password captured when opening the edit draft.
+    public func consumePendingEditRepromptPassword() -> String? {
+        defer { pendingEditRepromptPassword = nil }
+        return pendingEditRepromptPassword
     }
 
     /// Refreshes the live TOTP snapshot for the currently loaded login cipher at `date`.

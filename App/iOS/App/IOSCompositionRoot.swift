@@ -39,11 +39,13 @@ final class IOSCompositionRoot {
 
     private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     private let clock = ContinuousClock()
+    private static let activityThrottle: Duration = .seconds(1)
     let clipboard = IOSClipboard()
 
     private var databaseKeyProvider: DatabaseKeyProvider?
     private var databaseURL: URL?
     private var backgroundEnteredAt: ContinuousClock.Instant?
+    private var lastActivityRecordedAt: ContinuousClock.Instant?
     private var isDatabaseSuspended: Bool = false
     private var pendingScreenLockEnforcement: Bool = false
     /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
@@ -54,24 +56,44 @@ final class IOSCompositionRoot {
     private var autoSyncTask: Task<Void, Never>?
     private var foregroundTimeoutTask: Task<Void, Never>?
     private var lastAutoSyncedGeneration: UUID?
-    private var protectedDataObserver: (any NSObjectProtocol)?
+    private var notificationObservers: [any NSObjectProtocol] = []
 
     init() {
         Self.cleanupTemporaryStagingDirectories()
-        protectedDataObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.handleProtectedDataWillBecomeUnavailable()
-            }
-        }
+        notificationObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.protectedDataWillBecomeUnavailableNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleProtectedDataWillBecomeUnavailable()
+                }
+            },
+            NotificationCenter.default.addObserver(
+                forName: UITextField.textDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordUserActivity()
+                }
+            },
+            NotificationCenter.default.addObserver(
+                forName: UITextView.textDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordUserActivity()
+                }
+            },
+        ]
     }
 
     isolated deinit {
         foregroundTimeoutTask?.cancel()
-        if let observer = protectedDataObserver {
+        for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -317,6 +339,7 @@ final class IOSCompositionRoot {
             if expired {
                 await enforceTimeoutAction(for: account.id, settingsModel: settingsModel, sessionModel: sessionModel)
             } else {
+                lastActivityRecordedAt = now
                 settingsModel.recordActivity(for: account.id, at: now)
                 rescheduleForegroundTimeoutWatchdog()
             }
@@ -342,6 +365,7 @@ final class IOSCompositionRoot {
         clipboard.clearIfOwned()
         foregroundTimeoutTask?.cancel()
         foregroundTimeoutTask = nil
+        lastActivityRecordedAt = nil
         autoSyncTask?.cancel()
         autoSyncTask = nil
         lastAutoSyncedGeneration = nil
@@ -403,14 +427,21 @@ final class IOSCompositionRoot {
     }
 
     /// Records monotonic user activity for the currently unlocked account and reschedules
-    /// the foreground auto-lock watchdog.
-    func recordUserActivity() {
+    /// the foreground auto-lock watchdog (throttled to avoid timer churn during continuous input).
+    func recordUserActivity(force: Bool = false) {
         guard let sessionModel,
               let settingsModel,
               case .unlocked(let account) = sessionModel.phase else {
             return
         }
-        settingsModel.recordActivity(for: account.id, at: clock.now)
+        let now = clock.now
+        if !force,
+           let last = lastActivityRecordedAt,
+           last.duration(to: now) < Self.activityThrottle {
+            return
+        }
+        lastActivityRecordedAt = now
+        settingsModel.recordActivity(for: account.id, at: now)
         rescheduleForegroundTimeoutWatchdog()
     }
 
@@ -577,6 +608,7 @@ final class IOSCompositionRoot {
                 self?.clearUnlockedViewModels()
             }
             settings.onAutoLockPolicyChanged = { [weak self] _ in
+                self?.lastActivityRecordedAt = nil
                 self?.rescheduleForegroundTimeoutWatchdog()
             }
             self.sessionModel = session

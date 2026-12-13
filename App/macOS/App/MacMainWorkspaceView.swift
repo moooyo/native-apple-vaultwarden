@@ -126,12 +126,12 @@ struct MacMainWorkspaceView: View {
         .overlay(alignment: .bottom) {
             MacWorkspaceToastOverlay(appState: appState, account: account)
         }
-        // New Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
+        // New / Edit Item Sheet: Fixed height 614pt per §7.5 & §9.6 #6
         .sheet(item: Binding(
             get: { appState.activeEditModel.map(EditSheetToken.init) },
             set: { token in
                 if token == nil {
-                    appState.activeEditModel = nil
+                    appState.dismissEditSheet()
                 }
             }
         )) { token in
@@ -140,7 +140,7 @@ struct MacMainWorkspaceView: View {
                 accountID: account.id,
                 folders: appState.vaultListModel.folders,
                 onSaved: { savedSummary in
-                    appState.activeEditModel = nil
+                    appState.dismissEditSheet()
                     appState.vaultListModel.selectedCipherID = savedSummary.id
                     if appState.sidebarSelection?.isWorkspaceOnly == true {
                         appState.sidebarSelection = .allItems
@@ -155,9 +155,12 @@ struct MacMainWorkspaceView: View {
                     }
                 },
                 onCancel: {
-                    appState.activeEditModel = nil
+                    appState.dismissEditSheet()
                 }
             )
+            .onDisappear {
+                token.viewModel.clear()
+            }
             .frame(width: 560, height: 614)
         }
         // Dedicated Import / Export modal sheet (§7.10)
@@ -482,6 +485,20 @@ private struct MacSidebarColumnView: View {
 
                     Label("Generator", systemImage: "wand.and.stars")
                         .tag(MacSidebarDestination.generator)
+
+                    let pendingOutboxCount = appState.syncModel.pendingOutbox.count
+                    Label {
+                        Text("Sync Status")
+                    } icon: {
+                        Image(
+                            systemName: appState.syncModel.hasOutboxIssues
+                                ? "exclamationmark.triangle.fill"
+                                : "arrow.triangle.2.circlepath"
+                        )
+                        .foregroundStyle(appState.syncModel.hasOutboxIssues ? VaultTokens.Colors.weak : Color.secondary)
+                    }
+                    .badge(pendingOutboxCount > 0 ? pendingOutboxCount : 0)
+                    .tag(MacSidebarDestination.sync)
                 }
 
                 Section("Hidden Items") {

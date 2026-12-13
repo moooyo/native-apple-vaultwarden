@@ -1,8 +1,8 @@
 import Foundation
 import VaultPrimitives
 
-/// Importer and exporter for Bitwarden unencrypted JSON and password-protected
-/// encrypted JSON (supporting both PBKDF2-SHA256 and Argon2id envelopes).
+/// Importer and exporter for Bitwarden unencrypted JSON, password-protected
+/// encrypted JSON (PBKDF2-SHA256 / Argon2id), and account-encrypted JSON (`UserKey`).
 public enum BitwardenJSONTransfer {
     // MARK: - Import
 
@@ -70,13 +70,17 @@ public enum BitwardenJSONTransfer {
 
             let cipherName = TransferHelpers.nonEmptyTrimmed(rawItem.name) ?? "Untitled"
             let cipher = mapItemToCipher(rawItem, type: cipherType, name: cipherName)
+            if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
+                skippedCount += 1
+                warnings.append(
+                    "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
+                )
+                continue
+            }
             ciphers.append(cipher)
         }
 
-        // Validate all SSH keys before returning any items.
-        try TransferHelpers.validateSSHKeys(in: ciphers)
-
-        if ciphers.isEmpty && folders.isEmpty {
+        if ciphers.isEmpty && folders.isEmpty && skippedCount == 0 {
             throw TransferError.emptyImport
         }
 
@@ -94,22 +98,44 @@ public enum BitwardenJSONTransfer {
         )
     }
 
-    /// Decrypts and imports a Bitwarden password-protected encrypted JSON export
-    /// (supports both PBKDF2-SHA256 and Argon2id KDF envelopes).
+    /// Decrypts and imports a Bitwarden encrypted JSON export:
+    /// - Password-protected exports (`encrypted: true, passwordProtected: true`) using `password`
+    ///   (supports both PBKDF2-SHA256 and Argon2id KDF envelopes).
+    /// - Account-encrypted exports (`encrypted: true, passwordProtected: false` or omitted)
+    ///   using the account's `SymmetricCryptoKey` (`UserKey`).
     public static func importEncrypted(
         _ data: Data,
         password: String?,
+        accountKey: SymmetricCryptoKey? = nil,
         destinationFolderID: String? = nil
     ) throws -> TransferImportResult {
         guard data.count <= TransferLimits.maxPayloadBytes else {
             throw TransferError.fileTooLarge
         }
+
+        let cleaned = TransferHelpers.strippingUTF8BOM(data)
+        guard !cleaned.isEmpty else {
+            throw TransferError.emptyImport
+        }
+
+        if PasswordProtectedExport.isAccountEncryptedExport(cleaned) {
+            guard let accountKey else {
+                throw TransferError.invalidFormat(
+                    "Account-encrypted Bitwarden JSON exports require the unlocked account encryption key."
+                )
+            }
+            return try importAccountEncrypted(
+                cleaned,
+                accountKey: accountKey,
+                destinationFolderID: destinationFolderID
+            )
+        }
+
         guard let password,
               !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw TransferError.passwordRequired
         }
 
-        let cleaned = TransferHelpers.strippingUTF8BOM(data)
         let decryptedPayload: Data
         do {
             decryptedPayload = try PasswordProtectedExport.decrypt(cleaned, password: password)
@@ -120,6 +146,145 @@ public enum BitwardenJSONTransfer {
         }
 
         return try importUnencrypted(decryptedPayload, destinationFolderID: destinationFolderID)
+    }
+
+    /// Decrypts and imports a Bitwarden account-encrypted JSON export
+    /// (`encrypted: true, passwordProtected: false` or omitted) using the account's `UserKey`.
+    public static func importAccountEncrypted(
+        _ data: Data,
+        accountKey: SymmetricCryptoKey,
+        destinationFolderID: String? = nil
+    ) throws -> TransferImportResult {
+        guard data.count <= TransferLimits.maxPayloadBytes else {
+            throw TransferError.fileTooLarge
+        }
+
+        let cleaned = TransferHelpers.strippingUTF8BOM(data)
+        guard !cleaned.isEmpty else {
+            throw TransferError.emptyImport
+        }
+
+        do {
+            try PasswordProtectedExport.validateAccountEncryptedExport(cleaned, accountKey: accountKey)
+        } catch let error as PasswordProtectedExportError {
+            throw mapExportCryptoError(error)
+        } catch {
+            throw TransferError.decryptionFailed
+        }
+
+        let decoder = BitwardenJSON.decoder()
+        let document: ExportDocument
+        do {
+            document = try decoder.decode(ExportDocument.self, from: cleaned)
+        } catch {
+            throw TransferError.invalidFormat(
+                "Unable to decode Bitwarden account-encrypted JSON: \(error.localizedDescription)"
+            )
+        }
+
+        guard document.items != nil || document.folders != nil else {
+            throw TransferError.invalidFormat("Bitwarden account-encrypted JSON is missing both 'items' and 'folders'.")
+        }
+
+        var warnings: [String] = []
+        var skippedCount = 0
+
+        var folders: [PlaintextFolder] = []
+        var seenFolderIDs: Set<String> = []
+        for (index, rawFolder) in (document.folders ?? []).enumerated() {
+            guard let encryptedName = TransferHelpers.nonEmptyTrimmed(rawFolder.name) else {
+                skippedCount += 1
+                warnings.append("Skipped encrypted folder at index \(index) with missing name.")
+                continue
+            }
+            let decryptedName: String
+            do {
+                decryptedName = try PasswordProtectedExport.decryptAccountField(encryptedName, using: accountKey)
+            } catch {
+                skippedCount += 1
+                warnings.append("Skipped folder at index \(index) that could not be decrypted with the account key.")
+                continue
+            }
+            guard let name = TransferHelpers.nonEmptyTrimmed(decryptedName) else {
+                skippedCount += 1
+                warnings.append("Skipped folder at index \(index) with empty decrypted name.")
+                continue
+            }
+            let folderID = TransferHelpers.nonEmptyTrimmed(rawFolder.id) ?? UUID().uuidString.lowercased()
+            if seenFolderIDs.insert(folderID).inserted {
+                folders.append(PlaintextFolder(id: folderID, name: name))
+            }
+        }
+
+        var ciphers: [PlaintextCipher] = []
+        for (index, itemResult) in (document.items ?? []).enumerated() {
+            guard let rawItem = itemResult.value else {
+                skippedCount += 1
+                warnings.append("Skipped malformed item at index \(index).")
+                continue
+            }
+            guard let cipherType = CipherType(rawValue: rawItem.type) else {
+                skippedCount += 1
+                warnings.append("Skipped encrypted item at index \(index) with unsupported type \(rawItem.type).")
+                continue
+            }
+
+            let perItemKey: SymmetricCryptoKey?
+            if let wrappedKey = TransferHelpers.nonEmptyTrimmed(rawItem.key) {
+                do {
+                    perItemKey = try PasswordProtectedExport.unwrapAccountCipherKey(wrappedKey, using: accountKey)
+                } catch {
+                    skippedCount += 1
+                    warnings.append("Skipped encrypted item at index \(index) because its per-item key could not be unwrapped.")
+                    continue
+                }
+            } else {
+                perItemKey = nil
+            }
+            defer { perItemKey?.erase() }
+
+            let activeKey = perItemKey ?? accountKey
+            let decryptedItem: ExportItem
+            do {
+                decryptedItem = try decryptExportItem(rawItem, using: activeKey)
+            } catch {
+                skippedCount += 1
+                if TransferHelpers.nonEmptyTrimmed(rawItem.organizationId) != nil {
+                    warnings.append("Skipped organization-encrypted item at index \(index) (account key cannot decrypt organization ciphers).")
+                } else {
+                    warnings.append("Skipped encrypted item at index \(index) because one or more fields failed authentication.")
+                }
+                continue
+            }
+
+            let cipherName = TransferHelpers.nonEmptyTrimmed(decryptedItem.name) ?? "Untitled"
+            let cipher = mapItemToCipher(decryptedItem, type: cipherType, name: cipherName)
+            if cipher.type == .sshKey && !(cipher.sshKey?.isComplete ?? false) {
+                skippedCount += 1
+                warnings.append(
+                    "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
+                )
+                continue
+            }
+            ciphers.append(cipher)
+        }
+
+        if ciphers.isEmpty && folders.isEmpty && skippedCount == 0 {
+            throw TransferError.emptyImport
+        }
+
+        TransferHelpers.applyDestinationFolder(
+            destinationFolderID,
+            folders: &folders,
+            ciphers: &ciphers
+        )
+
+        return TransferImportResult(
+            folders: folders,
+            ciphers: ciphers,
+            skippedCount: skippedCount,
+            warnings: warnings
+        )
     }
 
     // MARK: - Export
@@ -329,6 +494,7 @@ public enum BitwardenJSONTransfer {
             name: cipher.name,
             notes: cipher.notes,
             favorite: cipher.favorite,
+            key: nil,
             fields: fields,
             login: login,
             secureNote: secureNote,
@@ -478,6 +644,139 @@ public enum BitwardenJSONTransfer {
         )
     }
 
+    private static func decryptOptionalField(
+        _ value: String?,
+        using key: SymmetricCryptoKey
+    ) throws -> String? {
+        guard let value else { return nil }
+        if value.isEmpty { return "" }
+        return try PasswordProtectedExport.decryptAccountField(value, using: key)
+    }
+
+    private static func decryptExportItem(
+        _ item: ExportItem,
+        using key: SymmetricCryptoKey
+    ) throws -> ExportItem {
+        let name = try decryptOptionalField(item.name, using: key)
+        let notes = try decryptOptionalField(item.notes, using: key)
+
+        let fields: [ExportField]? = try item.fields?.map { field in
+            ExportField(
+                name: try decryptOptionalField(field.name, using: key),
+                value: try decryptOptionalField(field.value, using: key),
+                type: field.type,
+                linkedId: field.linkedId
+            )
+        }
+
+        let passwordHistory: [ExportPasswordHistory]? = try item.passwordHistory?.map { entry in
+            ExportPasswordHistory(
+                password: try decryptOptionalField(entry.password, using: key),
+                lastUsedDate: entry.lastUsedDate
+            )
+        }
+
+        let login: ExportLogin? = try item.login.map { src in
+            let uris: [ExportUri]? = try src.uris?.map { uri in
+                ExportUri(
+                    match: uri.match,
+                    uri: try decryptOptionalField(uri.uri, using: key)
+                )
+            }
+            let fido2: [ExportFido2Credential]? = try src.fido2Credentials?.map { cred in
+                ExportFido2Credential(
+                    credentialId: try decryptOptionalField(cred.credentialId, using: key),
+                    keyType: try decryptOptionalField(cred.keyType, using: key),
+                    keyAlgorithm: try decryptOptionalField(cred.keyAlgorithm, using: key),
+                    keyCurve: try decryptOptionalField(cred.keyCurve, using: key),
+                    keyValue: try decryptOptionalField(cred.keyValue, using: key),
+                    rpId: try decryptOptionalField(cred.rpId, using: key),
+                    rpName: try decryptOptionalField(cred.rpName, using: key),
+                    userHandle: try decryptOptionalField(cred.userHandle, using: key),
+                    userName: try decryptOptionalField(cred.userName, using: key),
+                    userDisplayName: try decryptOptionalField(cred.userDisplayName, using: key),
+                    counter: try decryptOptionalField(cred.counter, using: key),
+                    discoverable: try decryptOptionalField(cred.discoverable, using: key),
+                    creationDate: cred.creationDate
+                )
+            }
+            return ExportLogin(
+                fido2Credentials: fido2,
+                uris: uris,
+                username: try decryptOptionalField(src.username, using: key),
+                password: try decryptOptionalField(src.password, using: key),
+                totp: try decryptOptionalField(src.totp, using: key),
+                passwordRevisionDate: src.passwordRevisionDate
+            )
+        }
+
+        let card: ExportCard? = try item.card.map { src in
+            ExportCard(
+                cardholderName: try decryptOptionalField(src.cardholderName, using: key),
+                brand: try decryptOptionalField(src.brand, using: key),
+                number: try decryptOptionalField(src.number, using: key),
+                expMonth: try decryptOptionalField(src.expMonth, using: key),
+                expYear: try decryptOptionalField(src.expYear, using: key),
+                code: try decryptOptionalField(src.code, using: key)
+            )
+        }
+
+        let identity: ExportIdentity? = try item.identity.map { src in
+            ExportIdentity(
+                title: try decryptOptionalField(src.title, using: key),
+                firstName: try decryptOptionalField(src.firstName, using: key),
+                middleName: try decryptOptionalField(src.middleName, using: key),
+                lastName: try decryptOptionalField(src.lastName, using: key),
+                address1: try decryptOptionalField(src.address1, using: key),
+                address2: try decryptOptionalField(src.address2, using: key),
+                address3: try decryptOptionalField(src.address3, using: key),
+                city: try decryptOptionalField(src.city, using: key),
+                state: try decryptOptionalField(src.state, using: key),
+                postalCode: try decryptOptionalField(src.postalCode, using: key),
+                country: try decryptOptionalField(src.country, using: key),
+                company: try decryptOptionalField(src.company, using: key),
+                email: try decryptOptionalField(src.email, using: key),
+                phone: try decryptOptionalField(src.phone, using: key),
+                ssn: try decryptOptionalField(src.ssn, using: key),
+                username: try decryptOptionalField(src.username, using: key),
+                passportNumber: try decryptOptionalField(src.passportNumber, using: key),
+                licenseNumber: try decryptOptionalField(src.licenseNumber, using: key)
+            )
+        }
+
+        let sshKey: ExportSshKey? = try item.sshKey.map { src in
+            ExportSshKey(
+                privateKey: try decryptOptionalField(src.privateKey, using: key),
+                publicKey: try decryptOptionalField(src.publicKey, using: key),
+                keyFingerprint: try decryptOptionalField(src.keyFingerprint, using: key)
+            )
+        }
+
+        return ExportItem(
+            id: item.id,
+            organizationId: item.organizationId,
+            folderId: item.folderId,
+            type: item.type,
+            reprompt: item.reprompt,
+            name: name,
+            notes: notes,
+            favorite: item.favorite,
+            key: nil,
+            fields: fields,
+            login: login,
+            secureNote: item.secureNote,
+            card: card,
+            identity: identity,
+            sshKey: sshKey,
+            passwordHistory: passwordHistory,
+            collectionIds: item.collectionIds,
+            creationDate: item.creationDate,
+            revisionDate: item.revisionDate,
+            deletedDate: item.deletedDate,
+            archivedDate: item.archivedDate
+        )
+    }
+
     private static func mapExportCryptoError(_ error: PasswordProtectedExportError) -> TransferError {
         switch error {
         case .emptyPassword:
@@ -533,6 +832,7 @@ public enum BitwardenJSONTransfer {
         let name: String?
         let notes: String?
         let favorite: Bool?
+        let key: String?
         let fields: [ExportField]?
         let login: ExportLogin?
         let secureNote: ExportSecureNote?

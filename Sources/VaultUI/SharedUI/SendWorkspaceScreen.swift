@@ -166,7 +166,12 @@ public struct SendWorkspaceScreen: View {
                 isPresentingCreateSheet = true
             }
         }
-        .sheet(isPresented: $isPresentingCreateSheet) {
+        .sheet(
+            isPresented: $isPresentingCreateSheet,
+            onDismiss: {
+                platformBridge.cleanupStagedSendFile(at: nil)
+            }
+        ) {
             SendEditorSheet(
                 viewModel: viewModel,
                 accountID: accountID,

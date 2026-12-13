@@ -8,19 +8,20 @@ public enum TransferEngine {
 
     /// Imports raw transfer data in the requested format.
     ///
-    /// Enforces the 32 MB size guard up front and validates SSH key completeness before
-    /// returning any ciphers.
+    /// Enforces the 32 MB size guard up front and isolates any incomplete SSH key items
+    /// with per-item warnings rather than aborting the entire vault import.
     public static func importData(
         _ data: Data,
         format: TransferImportFormat,
         password: String? = nil,
+        accountKey: SymmetricCryptoKey? = nil,
         destinationFolderID: String? = nil
     ) throws -> TransferImportResult {
         guard data.count <= maxFileSizeBytes else {
             throw TransferError.fileTooLarge
         }
 
-        let result: TransferImportResult
+        var result: TransferImportResult
         switch format {
         case .bitwardenJSON:
             result = try BitwardenJSONTransfer.importUnencrypted(
@@ -31,6 +32,7 @@ public enum TransferEngine {
             result = try BitwardenJSONTransfer.importEncrypted(
                 data,
                 password: password,
+                accountKey: accountKey,
                 destinationFolderID: destinationFolderID
             )
         case .bitwardenCSV:
@@ -53,9 +55,18 @@ public enum TransferEngine {
                 data,
                 destinationFolderID: destinationFolderID
             )
+        case .credentialExchangeJSON:
+            result = try CXFTransfer.importCXF(
+                data,
+                destinationFolderID: destinationFolderID
+            )
         }
 
-        try TransferHelpers.validateSSHKeys(in: result.ciphers)
+        TransferHelpers.isolateIncompleteSSHKeys(
+            in: &result.ciphers,
+            skippedCount: &result.skippedCount,
+            warnings: &result.warnings
+        )
         return result
     }
 

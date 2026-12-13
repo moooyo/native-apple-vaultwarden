@@ -39,7 +39,7 @@ struct OpenVaultMacApp: App {
     @State private var appState = MacAppState()
 
     var body: some Scene {
-        WindowGroup("OpenVault", id: "main") {
+        Window("OpenVault", id: "main") {
             MacRootSceneView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
@@ -56,7 +56,7 @@ struct OpenVaultMacApp: App {
         }
 
         Settings {
-            MacSettingsSceneView(appState: appState)
+            MacSettingsHostView(appState: appState)
                 .environment(\.platformBridge, appState.platformBridge)
                 .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
         }
@@ -145,6 +145,11 @@ private struct OpenVaultCommands: Commands {
 
             Button("Vault Audit") {
                 appState.sidebarSelection = .audit
+            }
+            .disabled(!appState.sessionModel.phase.isUnlocked)
+
+            Button("Sync Status") {
+                appState.sidebarSelection = .sync
             }
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
@@ -516,6 +521,7 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
         let view = WindowAttachObserverView()
         let coordinator = context.coordinator
         view.onWindowAttached = { [weak coordinator] window in
+            window.sharingType = .none
             coordinator?.apply(mode: coordinator?.pendingMode ?? .loading, to: window, allowAnimation: false)
         }
         coordinator.pendingMode = mode
@@ -525,6 +531,7 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
     func updateNSView(_ nsView: WindowAttachObserverView, context: Context) {
         context.coordinator.pendingMode = mode
         if let window = nsView.window {
+            window.sharingType = .none
             context.coordinator.apply(mode: mode, to: window, allowAnimation: true)
         }
     }
@@ -642,6 +649,131 @@ private struct MacRootWindowChromeController: NSViewRepresentable {
             adjusted.origin.y = min(max(adjusted.origin.y, visible.minY), visible.maxY - adjusted.size.height)
             return adjusted
         }
+    }
+}
+
+/// Hosts the canonical shared `SettingsScreen` inside the macOS `Settings` scene,
+/// with a minimal signed-out fallback and an Add Account sheet for multi-account sign-in.
+private struct MacSettingsHostView: View {
+    @Environment(\.openWindow) private var openWindow
+    @Bindable var appState: MacAppState
+    @State private var addAccountLoginModel: LoginViewModel?
+
+    var body: some View {
+        Group {
+            if let account = appState.sessionModel.activeAccount {
+                NavigationStack {
+                    SettingsScreen(
+                        settingsModel: appState.settingsModel,
+                        syncModel: appState.syncModel,
+                        auditModel: appState.auditModel,
+                        transferModel: appState.transferModel,
+                        sessionModel: appState.sessionModel,
+                        account: account,
+                        folders: appState.vaultListModel.folders,
+                        itemCount: appState.vaultListModel.totalActiveCount,
+                        onCreateFolder: { name in
+                            _ = try? await appState.vaultListModel.createFolder(accountID: account.id, name: name)
+                        },
+                        onRenameFolder: { id, name in
+                            _ = try? await appState.vaultListModel.renameFolder(
+                                accountID: account.id,
+                                folderID: id,
+                                name: name
+                            )
+                        },
+                        onDeleteFolder: { id in
+                            try? await appState.vaultListModel.deleteFolder(accountID: account.id, folderID: id)
+                        },
+                        onSelectAuditCipher: { cipherID in
+                            appState.navigateToCipher(id: cipherID)
+                            NSApp.activate(ignoringOtherApps: true)
+                            openWindow(id: "main")
+                        },
+                        onAddAccount: {
+                            addAccountLoginModel = LoginViewModel(core: appState.core)
+                            appState.isPresentingAddAccountSheet = true
+                        }
+                    )
+                }
+                .frame(width: 680, height: 560)
+                .sheet(
+                    isPresented: $appState.isPresentingAddAccountSheet,
+                    onDismiss: {
+                        addAccountLoginModel?.reset()
+                        addAccountLoginModel = nil
+                    }
+                ) {
+                    if let loginModel = addAccountLoginModel {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Spacer()
+                                Button("Cancel") {
+                                    appState.isPresentingAddAccountSheet = false
+                                }
+                                .keyboardShortcut(.cancelAction)
+                            }
+                            .padding(.top, 12)
+                            .padding(.horizontal, 16)
+
+                            LoginScreen(
+                                viewModel: loginModel,
+                                onAuthenticated: {
+                                    appState.isPresentingAddAccountSheet = false
+                                    Task {
+                                        await appState.sessionModel.refreshAccounts()
+                                    }
+                                }
+                            )
+                        }
+                        .frame(width: 560, height: 540)
+                    }
+                }
+            } else {
+                signedOutSettingsForm
+                    .frame(width: 560, height: 320)
+            }
+        }
+        .background(
+            MacSettingsWindowConfigurator()
+                .allowsHitTesting(false)
+        )
+    }
+
+    private var signedOutSettingsForm: some View {
+        @Bindable var settings = appState.settingsModel
+        return Form {
+            Section {
+                TextField(
+                    "Identity URL",
+                    text: $settings.customIdentityURL,
+                    prompt: Text("Identity URL (Optional)")
+                )
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+
+                TextField(
+                    "API URL",
+                    text: $settings.customAPIURL,
+                    prompt: Text("API URL (Optional)")
+                )
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+            } header: {
+                Text("Custom Server Endpoints")
+            } footer: {
+                Text("Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.")
+            }
+
+            Section("Display") {
+                Picker("Language", selection: $settings.language) {
+                    Text("System").tag(AppLanguage.system)
+                    Text("English").tag(AppLanguage.english)
+                    Text("简体中文").tag(AppLanguage.simplifiedChinese)
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 

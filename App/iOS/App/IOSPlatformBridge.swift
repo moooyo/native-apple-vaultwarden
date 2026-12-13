@@ -27,6 +27,7 @@ final class IOSPlatformBridge: PlatformBridge {
 
     private let clipboard: IOSClipboard
     private var activePickerSession: DocumentPickerSession?
+    private var trackedStagedSendFileURLs: Set<URL> = []
 
     init(
         clipboard: IOSClipboard = IOSClipboard()
@@ -159,14 +160,34 @@ final class IOSPlatformBridge: PlatformBridge {
             return nil
         }
 
-        return try Self.stageSecurityScopedSendFile(from: sourceURL)
+        let stagedURL = try Self.stageSecurityScopedSendFile(from: sourceURL)
+        trackedStagedSendFileURLs.insert(stagedURL.standardizedFileURL)
+        return stagedURL
     }
 
-    /// Cancels any active document picker/exporter session (e.g. on lock or sign-out).
+    /// Deletes a staged Send file (and its per-upload UUID directory under `tmp/openvault-send-staging/`),
+    /// or cleans up all staged Send files tracked by this bridge when `url` is `nil`.
+    func cleanupStagedSendFile(at url: URL?) {
+        if let url {
+            let standardized = url.standardizedFileURL
+            trackedStagedSendFileURLs.remove(standardized)
+            Self.removeStagedSendFile(at: standardized)
+        } else {
+            let urls = trackedStagedSendFileURLs
+            trackedStagedSendFileURLs.removeAll()
+            for stagedURL in urls {
+                Self.removeStagedSendFile(at: stagedURL)
+            }
+        }
+    }
+
+    /// Cancels any active document picker/exporter session and purges staged Send files
+    /// (e.g. on lock, sign-out, or scene teardown).
     func cancelPendingDocumentOperations() {
         let current = activePickerSession
         activePickerSession = nil
         current?.cancelAndDismiss()
+        cleanupStagedSendFile(at: nil)
     }
 
     // MARK: - Private Helpers
@@ -248,6 +269,20 @@ final class IOSPlatformBridge: PlatformBridge {
             ofItemAtPath: destinationURL.path
         )
         return destinationURL
+    }
+
+    private static func removeStagedSendFile(at fileURL: URL) {
+        let stagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-send-staging", isDirectory: true)
+            .standardizedFileURL
+        let standardized = fileURL.standardizedFileURL
+        guard standardized.path.hasPrefix(stagingRoot.path + "/") else { return }
+        let parentDir = standardized.deletingLastPathComponent()
+        if parentDir.deletingLastPathComponent() == stagingRoot {
+            try? FileManager.default.removeItem(at: parentDir)
+        } else {
+            try? FileManager.default.removeItem(at: standardized)
+        }
     }
 }
 

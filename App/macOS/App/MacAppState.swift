@@ -51,7 +51,7 @@ enum MacSidebarDestination: Hashable {
         case .audit:
             return "Audit"
         case .sync:
-            return "Sync"
+            return "Sync Status"
         case .archive:
             return "Archive"
         case .trash:
@@ -150,6 +150,7 @@ final class MacAppState {
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
     var transferSheetMode: MacTransferSheetMode?
+    var isPresentingAddAccountSheet: Bool = false
     var isPresentingNewFolderAlert: Bool = false
     var newFolderName: String = ""
     var renamingFolder: FolderSummary?
@@ -362,8 +363,10 @@ final class MacAppState {
         autoSyncTask?.cancel()
         autoSyncTask = nil
         lastAutoSyncedGeneration = nil
+        activeEditModel?.clear()
         activeEditModel = nil
         transferSheetMode = nil
+        isPresentingAddAccountSheet = false
         isPresentingNewFolderAlert = false
         renamingFolder = nil
         deletingFolder = nil
@@ -541,6 +544,7 @@ final class MacAppState {
             defaultFolderID = nil
         }
 
+        activeEditModel?.clear()
         activeEditModel = ItemEditViewModel(
             core: core,
             type: defaultType,
@@ -548,8 +552,31 @@ final class MacAppState {
         )
     }
 
-    func beginEditing(cipher: CipherEditDraft) {
-        activeEditModel = ItemEditViewModel(core: core, existing: cipher)
+    func beginEditing(cipher: CipherEditDraft, repromptPassword: String? = nil) {
+        activeEditModel?.clear()
+        activeEditModel = ItemEditViewModel(
+            core: core,
+            existing: cipher,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    func dismissEditSheet() {
+        activeEditModel?.clear()
+        activeEditModel = nil
+    }
+
+    func navigateToCipher(id cipherID: String) {
+        guard case .unlocked(let account) = sessionModel.phase else { return }
+        sidebarSelection = .allItems
+        vaultListModel.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil)
+        vaultListModel.selectedCipherID = cipherID
+        Task {
+            if !vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
+                await vaultListModel.load(accountID: account.id)
+            }
+            vaultListModel.selectedCipherID = cipherID
+        }
     }
 
     func focusSearch() {
@@ -591,7 +618,7 @@ final class MacAppState {
         Task {
             if let detail = try? await core.cipherDetail(accountID: account.id, cipherID: cipherID),
                let username = detail.login?.username, !username.isEmpty {
-                platformBridge.copyPlaintext(username)
+                platformBridge.copySecret(username, lifetime: settingsModel.clipboardLifetime.timeInterval)
                 try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.username")
                 showResultToast(localized("Copied username"))
             }

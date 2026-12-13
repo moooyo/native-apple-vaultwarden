@@ -34,6 +34,32 @@ public enum LoginURIInspector {
         insecureHTTPURI(from: rawURI) != nil
     }
 
+    /// Returns the trimmed URI when it uses `https://` to a non-localhost host,
+    /// or `nil` otherwise.
+    public static func httpsURI(from rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" else {
+            return nil
+        }
+
+        guard let rawHost = components.host, !rawHost.isEmpty else {
+            return nil
+        }
+
+        let normalizedHost = normalizeHost(rawHost)
+        guard !normalizedHost.isEmpty else { return nil }
+
+        if isLoopbackHost(normalizedHost) {
+            return nil
+        }
+
+        return trimmed
+    }
+
     private static func normalizeHost(_ host: String) -> String {
         var normalized = host.lowercased()
         if normalized.hasPrefix("[") && normalized.hasSuffix("]") && normalized.count >= 2 {

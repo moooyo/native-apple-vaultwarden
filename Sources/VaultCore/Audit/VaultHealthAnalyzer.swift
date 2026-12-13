@@ -23,7 +23,8 @@ public enum VaultHealthAnalyzer {
     public static func analyze(
         accountID: String,
         database: VaultDatabase,
-        keyring: VaultKeyring
+        keyring: VaultKeyring,
+        referenceDate: Date = Date()
     ) async throws -> VaultHealthReport {
         guard await keyring.isUnlocked(accountID: accountID) else {
             throw VaultKeyringError.locked
@@ -38,6 +39,8 @@ public enum VaultHealthAnalyzer {
         var legacyUserKeyedCount = 0
         var weakFindings: [WeakPasswordFinding] = []
         var insecureURLFindings: [UnprotectedLoginFinding] = []
+        var missingTwoFactorItems: [MissingTwoFactorFinding] = []
+        var expiringCardItems: [ExpiringCardFinding] = []
         var passwordDigestGroups: [Data: [ReusedCipherEntry]] = [:]
 
         for row in activeRows {
@@ -47,7 +50,8 @@ public enum VaultHealthAnalyzer {
                 legacyUserKeyedCount += 1
             }
 
-            guard CipherType(rawValue: row.type) == .login else {
+            let cipherType = CipherType(rawValue: row.type)
+            guard cipherType == .login || cipherType == .card else {
                 continue
             }
 
@@ -65,7 +69,7 @@ public enum VaultHealthAnalyzer {
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
                 } catch VaultKeyringError.organizationKeyUnavailable {
-                    // Skip unreadable organization logins whose key is not installed.
+                    // Skip unreadable organization items whose key is not installed.
                     continue
                 } catch {
                     continue
@@ -96,6 +100,60 @@ public enum VaultHealthAnalyzer {
                 cipherName = ""
             }
 
+            if cipherType == .card {
+                guard let encBlob = row.encBlob, !encBlob.isEmpty,
+                      let payload = try? CipherPayload.decode(from: encBlob),
+                      let card = payload.card else {
+                    continue
+                }
+
+                // Decrypt only expiration metadata and optional brand; never decrypt PAN or CVV.
+                let rawMonth = try await decryptOptionalString(
+                    card.expMonth,
+                    accountID: accountID,
+                    organizationID: organizationID,
+                    cipherKey: itemKey,
+                    keyring: keyring
+                )
+                let rawYear = try await decryptOptionalString(
+                    card.expYear,
+                    accountID: accountID,
+                    organizationID: organizationID,
+                    cipherKey: itemKey,
+                    keyring: keyring
+                )
+                guard let (expMonth, expYear) = parseCardExpiration(month: rawMonth, year: rawYear),
+                      let expiryStatus = evaluateCardExpiration(
+                          expMonth: expMonth,
+                          expYear: expYear,
+                          referenceDate: referenceDate
+                      ),
+                      expiryStatus.isExpired || expiryStatus.daysUntilExpiration <= 60 else {
+                    continue
+                }
+
+                let brand = try await decryptOptionalString(
+                    card.brand,
+                    accountID: accountID,
+                    organizationID: organizationID,
+                    cipherKey: itemKey,
+                    keyring: keyring
+                )
+
+                expiringCardItems.append(
+                    ExpiringCardFinding(
+                        cipherID: row.id,
+                        cipherName: cipherName,
+                        brand: brand,
+                        expMonth: expMonth,
+                        expYear: expYear,
+                        isExpired: expiryStatus.isExpired,
+                        daysUntilExpiration: expiryStatus.daysUntilExpiration
+                    )
+                )
+                continue
+            }
+
             scannedLoginCount += 1
 
             guard let encBlob = row.encBlob, !encBlob.isEmpty,
@@ -104,32 +162,24 @@ public enum VaultHealthAnalyzer {
                 continue
             }
 
-            let username: String?
-            if let encUsername = login.username {
-                do {
-                    let decryptedUsername = try await keyring.decryptString(
-                        encUsername,
-                        accountID: accountID,
-                        organizationID: organizationID,
-                        cipherKey: itemKey
-                    )
-                    username = decryptedUsername.isEmpty ? nil : decryptedUsername
-                } catch VaultKeyringError.locked {
-                    throw VaultKeyringError.locked
-                } catch {
-                    username = nil
-                }
-            } else {
-                username = nil
-            }
+            let username: String? = try await decryptOptionalString(
+                login.username,
+                accountID: accountID,
+                organizationID: organizationID,
+                cipherKey: itemKey,
+                keyring: keyring
+            )
 
-            // Presence check only: never decrypt TOTP seeds during health audits.
+            // Presence checks only: never decrypt TOTP seeds or passkey keys during health audits.
             let missingTOTP = (login.totp == nil)
+            let hasPasskeys = !(login.fido2Credentials?.isEmpty ?? true)
 
-            // Inspect login URIs for cleartext non-localhost http:// endpoints.
+            // Inspect login URIs for cleartext http:// and HTTPS endpoints.
             var insecureHTTPURLs: [String] = []
+            var httpsURLs: [String] = []
             if let uris = login.uris, !uris.isEmpty {
-                var seenURLs = Set<String>()
+                var seenInsecureURLs = Set<String>()
+                var seenHTTPSURLs = Set<String>()
                 for uriEntry in uris {
                     guard let encURI = uriEntry.uri else { continue }
                     let rawURI: String
@@ -147,8 +197,12 @@ public enum VaultHealthAnalyzer {
                     }
 
                     if let flagged = LoginURIInspector.insecureHTTPURI(from: rawURI),
-                       seenURLs.insert(flagged).inserted {
+                       seenInsecureURLs.insert(flagged).inserted {
                         insecureHTTPURLs.append(flagged)
+                    }
+                    if let secureURI = LoginURIInspector.httpsURI(from: rawURI),
+                       seenHTTPSURLs.insert(secureURI).inserted {
+                        httpsURLs.append(secureURI)
                     }
                 }
             }
@@ -160,6 +214,17 @@ public enum VaultHealthAnalyzer {
                         cipherName: cipherName,
                         missingTOTP: missingTOTP,
                         insecureHTTPURLs: insecureHTTPURLs
+                    )
+                )
+            }
+
+            if missingTOTP && !hasPasskeys && !httpsURLs.isEmpty {
+                missingTwoFactorItems.append(
+                    MissingTwoFactorFinding(
+                        cipherID: row.id,
+                        cipherName: cipherName,
+                        username: username,
+                        httpsURLs: httpsURLs
                     )
                 )
             }
@@ -269,6 +334,25 @@ public enum VaultHealthAnalyzer {
             return lhs.cipherID < rhs.cipherID
         }
 
+        missingTwoFactorItems.sort { lhs, rhs in
+            let nameOrder = lhs.cipherName.localizedCaseInsensitiveCompare(rhs.cipherName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.cipherID < rhs.cipherID
+        }
+
+        expiringCardItems.sort { lhs, rhs in
+            if lhs.daysUntilExpiration != rhs.daysUntilExpiration {
+                return lhs.daysUntilExpiration < rhs.daysUntilExpiration
+            }
+            let nameOrder = lhs.cipherName.localizedCaseInsensitiveCompare(rhs.cipherName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.cipherID < rhs.cipherID
+        }
+
         return VaultHealthReport(
             accountID: accountID,
             scannedLoginCount: scannedLoginCount,
@@ -276,8 +360,76 @@ public enum VaultHealthAnalyzer {
             reusedGroups: reusedGroups,
             insecureURLFindings: insecureURLFindings,
             legacyUserKeyedCount: legacyUserKeyedCount,
-            generatedAt: Date()
+            generatedAt: referenceDate,
+            missingTwoFactorItems: missingTwoFactorItems,
+            expiringCardItems: expiringCardItems
         )
+    }
+
+    private static func decryptOptionalString(
+        _ encrypted: EncString?,
+        accountID: String,
+        organizationID: String?,
+        cipherKey: SymmetricCryptoKey?,
+        keyring: VaultKeyring
+    ) async throws -> String? {
+        guard let encrypted else { return nil }
+        do {
+            let decrypted = try await keyring.decryptString(
+                encrypted,
+                accountID: accountID,
+                organizationID: organizationID,
+                cipherKey: cipherKey
+            )
+            let trimmed = decrypted.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } catch VaultKeyringError.locked {
+            throw VaultKeyringError.locked
+        } catch {
+            return nil
+        }
+    }
+
+    private static func parseCardExpiration(month: String?, year: String?) -> (Int, Int)? {
+        guard let monthStr = month?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let yearStr = year?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let parsedMonth = Int(monthStr),
+              (1...12).contains(parsedMonth),
+              let rawYear = Int(yearStr) else {
+            return nil
+        }
+        let parsedYear: Int
+        if (0...99).contains(rawYear) {
+            parsedYear = 2000 + rawYear
+        } else if (1900...2200).contains(rawYear) {
+            parsedYear = rawYear
+        } else {
+            return nil
+        }
+        return (parsedMonth, parsedYear)
+    }
+
+    private static func evaluateCardExpiration(
+        expMonth: Int,
+        expYear: Int,
+        referenceDate: Date
+    ) -> (isExpired: Bool, daysUntilExpiration: Int)? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+
+        var expStartComponents = DateComponents()
+        expStartComponents.year = expYear
+        expStartComponents.month = expMonth
+        expStartComponents.day = 1
+        guard let monthStart = calendar.date(from: expStartComponents),
+              let firstDayOfNextMonth = calendar.date(byAdding: .month, value: 1, to: monthStart) else {
+            return nil
+        }
+
+        let referenceDayStart = calendar.startOfDay(for: referenceDate)
+        let days = calendar.dateComponents([.day], from: referenceDayStart, to: firstDayOfNextMonth).day ?? 0
+        let isExpired = referenceDate >= firstDayOfNextMonth
+        return (isExpired: isExpired, daysUntilExpiration: days)
     }
 
     private static func makeEphemeralSaltBuffer() throws -> ErasableBuffer {

@@ -65,7 +65,8 @@ public enum PasswordGenerator: Sendable {
     private static let digitsAll: [Character] = Array("0123456789")
     private static let digitsUnambiguous: [Character] = Array("23456789")
 
-    private static let symbolsAll: [Character] = Array("!@#$%^&*")
+    /// Symbols used by the generator (`8` characters).
+    public static let symbolCharacters: [Character] = Array("!@#$%^&*")
 
     /// Generates a uniformly shuffled password meeting all enabled character sets and minimums.
     public static func generate(
@@ -88,7 +89,7 @@ public enum PasswordGenerator: Sendable {
         let digitsPool = options.includeDigits
             ? (options.avoidAmbiguous ? digitsUnambiguous : digitsAll)
             : []
-        let symbolsPool = options.includeSymbols ? symbolsAll : []
+        let symbolsPool = options.includeSymbols ? symbolCharacters : []
 
         var combinedPool: [Character] = []
         combinedPool.reserveCapacity(
@@ -103,11 +104,45 @@ public enum PasswordGenerator: Sendable {
             throw PasswordGeneratorError.noCharacterSetsSelected
         }
 
-        let requiredDigits = options.includeDigits ? options.minDigits : 0
-        let requiredSymbols = options.includeSymbols ? options.minSymbols : 0
-        guard requiredDigits <= options.length,
-              requiredSymbols <= options.length - requiredDigits else {
+        let requestedDigits = options.includeDigits ? options.minDigits : 0
+        let requestedSymbols = options.includeSymbols ? options.minSymbols : 0
+        guard requestedDigits <= options.length,
+              requestedSymbols <= options.length - requestedDigits else {
             throw PasswordGeneratorError.invalidMinimumCount
+        }
+
+        // Reserve slots for enabled letter categories when length can accommodate all enabled
+        // categories so `minDigits + minSymbols == length` does not silently drop letters.
+        let requiredLowercase = lowercasePool.isEmpty ? 0 : 1
+        let requiredUppercase = uppercasePool.isEmpty ? 0 : 1
+        let requiredLetters = requiredLowercase + requiredUppercase
+        let requiredCategories =
+            requiredLetters
+            + (requestedDigits > 0 ? 1 : 0)
+            + (requestedSymbols > 0 ? 1 : 0)
+
+        var requiredDigits = requestedDigits
+        var requiredSymbols = requestedSymbols
+        if options.length >= requiredCategories, requiredLetters > 0 {
+            let nonLetterBudget = max(0, options.length - requiredLetters)
+            var overflow = (requiredDigits + requiredSymbols) - nonLetterBudget
+            let minDigitsFloor = (requestedDigits > 0 && !digitsPool.isEmpty) ? 1 : 0
+            let minSymbolsFloor = (requestedSymbols > 0 && !symbolsPool.isEmpty) ? 1 : 0
+
+            while overflow > 0 {
+                let canTrimDigits = requiredDigits > minDigitsFloor
+                let canTrimSymbols = requiredSymbols > minSymbolsFloor
+                if !canTrimDigits && !canTrimSymbols {
+                    break
+                }
+                if canTrimDigits && (!canTrimSymbols || requiredDigits >= requiredSymbols) {
+                    requiredDigits -= 1
+                    overflow -= 1
+                } else if canTrimSymbols {
+                    requiredSymbols -= 1
+                    overflow -= 1
+                }
+            }
         }
 
         var result: [Character] = []
@@ -143,6 +178,9 @@ public enum PasswordGenerator: Sendable {
     }
 
     /// Estimates pool-based Shannon entropy in bits for `password`.
+    ///
+    /// Uses `symbolCharacters.count` (`8`) for ASCII symbols so entropy accurately reflects
+    /// the generator's actual symbol alphabet rather than an inflated 32-symbol pool.
     public static func entropyBits(for password: String) -> Double {
         guard !password.isEmpty else {
             return 0.0
@@ -170,10 +208,10 @@ public enum PasswordGenerator: Sendable {
         }
 
         var poolSize = 0
-        if hasLowercase { poolSize += 26 }
-        if hasUppercase { poolSize += 26 }
-        if hasDigits { poolSize += 10 }
-        if hasASCIISymbols { poolSize += 32 }
+        if hasLowercase { poolSize += lowercaseAll.count }
+        if hasUppercase { poolSize += uppercaseAll.count }
+        if hasDigits { poolSize += digitsAll.count }
+        if hasASCIISymbols { poolSize += symbolCharacters.count }
         if hasNonASCII { poolSize += 64 }
 
         guard poolSize > 0 else {
@@ -187,16 +225,17 @@ public enum PasswordGenerator: Sendable {
         strengthLevel(forEntropyBits: entropyBits(for: password))
     }
 
-    /// Maps an entropy estimate in bits to a 5-tier strength level (`0...4`).
+    /// Maps an entropy estimate in bits to a 5-tier strength level (`0...4`),
+    /// unified with `PasswordStrengthEvaluator` thresholds (`28 / 40 / 55 / 75`).
     public static func strengthLevel(forEntropyBits bits: Double) -> PasswordStrengthLevel {
         switch bits {
         case ..<28.0:
             return .veryWeak
-        case 28.0..<45.0:
+        case 28.0..<40.0:
             return .weak
-        case 45.0..<60.0:
+        case 40.0..<55.0:
             return .fair
-        case 60.0..<80.0:
+        case 55.0..<75.0:
             return .strong
         default:
             return .veryStrong

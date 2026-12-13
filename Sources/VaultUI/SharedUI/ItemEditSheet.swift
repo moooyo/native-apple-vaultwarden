@@ -24,6 +24,7 @@ public struct ItemEditSheet: View {
     @State private var showCardCode = false
     @State private var hasEditedName = false
     @State private var hasAttemptedSave = false
+    @State private var isPresentingRepromptForSave = false
     @FocusState private var isNameFieldFocused: Bool
 
     public init(
@@ -149,7 +150,26 @@ public struct ItemEditSheet: View {
                 if newPhase != .active {
                     showLoginPassword = false
                     showCardCode = false
+                    isPresentingRepromptForSave = false
                 }
+            }
+            .sheet(isPresented: $isPresentingRepromptForSave) {
+                RepromptPasswordSheet(
+                    onVerify: { password in
+                        viewModel.setRepromptPassword(password)
+                        do {
+                            let summary = try await viewModel.save(accountID: accountID)
+                            isPresentingRepromptForSave = false
+                            onSaved(summary)
+                        } catch {
+                            viewModel.setRepromptPassword(nil)
+                            throw error
+                        }
+                    },
+                    onCancel: {
+                        isPresentingRepromptForSave = false
+                    }
+                )
             }
             .onChange(of: viewModel.type) { _, newType in
                 if !viewModel.isEditing && newType == .login {
@@ -520,7 +540,9 @@ public struct ItemEditSheet: View {
             }
             .font(VaultTokens.Typography.monospacedSecret)
             .privacySensitive()
+            .autocorrectionDisabled()
             #if os(iOS)
+            .textInputAutocapitalization(.never)
             .keyboardType(.numberPad)
             #endif
 
@@ -530,6 +552,7 @@ public struct ItemEditSheet: View {
             ) {
                 Text("Expiration Month", bundle: .module)
             }
+            .autocorrectionDisabled()
             #if os(iOS)
             .keyboardType(.numberPad)
             #endif
@@ -540,6 +563,7 @@ public struct ItemEditSheet: View {
             ) {
                 Text("Expiration Year", bundle: .module)
             }
+            .autocorrectionDisabled()
             #if os(iOS)
             .keyboardType(.numberPad)
             #endif
@@ -564,6 +588,10 @@ public struct ItemEditSheet: View {
                 }
                 .font(VaultTokens.Typography.monospacedSecret)
                 .privacySensitive()
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
                 .disabled(!viewModel.canViewPassword)
 
                 if viewModel.canViewPassword {
@@ -642,15 +670,30 @@ public struct ItemEditSheet: View {
             SecureField(text: $viewModel.identitySSN, prompt: Text("Social Security Number", bundle: .module)) {
                 Text("Social Security Number", bundle: .module)
             }
+            .font(VaultTokens.Typography.monospacedSecret)
             .privacySensitive()
-            TextField(text: $viewModel.identityPassportNumber, prompt: Text("Passport number", bundle: .module)) {
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            SecureField(text: $viewModel.identityPassportNumber, prompt: Text("Passport number", bundle: .module)) {
                 Text("Passport Number", bundle: .module)
             }
+            .font(VaultTokens.Typography.monospacedSecret)
             .privacySensitive()
-            TextField(text: $viewModel.identityLicenseNumber, prompt: Text("License number", bundle: .module)) {
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            SecureField(text: $viewModel.identityLicenseNumber, prompt: Text("License number", bundle: .module)) {
                 Text("License Number", bundle: .module)
             }
+            .font(VaultTokens.Typography.monospacedSecret)
             .privacySensitive()
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
         } header: {
             Text("Contact & Identification", bundle: .module)
         }
@@ -753,6 +796,7 @@ public struct ItemEditSheet: View {
         Section {
             TextEditor(text: $viewModel.notes)
                 .privacySensitive()
+                .autocorrectionDisabled()
                 .frame(minHeight: viewModel.type == .secureNote ? 220 : 96)
                 .accessibilityLabel(Text("Notes", bundle: .module))
         } header: {
@@ -820,6 +864,10 @@ public struct ItemEditSheet: View {
                         }
                         .font(VaultTokens.Typography.monospacedSecret)
                         .privacySensitive()
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
                     case .text, .linked:
                         TextField(
                             text: $field.value,
@@ -863,6 +911,10 @@ public struct ItemEditSheet: View {
 
     private func saveItem() {
         guard viewModel.isValid, !viewModel.isSaving else { return }
+        if viewModel.requiresRepromptForSave {
+            isPresentingRepromptForSave = true
+            return
+        }
         Task {
             if let summary = try? await viewModel.save(accountID: accountID) {
                 onSaved(summary)

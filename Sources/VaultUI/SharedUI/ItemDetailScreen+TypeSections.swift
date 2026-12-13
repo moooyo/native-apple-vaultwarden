@@ -778,3 +778,100 @@ extension ItemDetailScreen {
         }
     }
 }
+
+/// Live TOTP row driven by epoch-aligned `TimelineView` so countdowns stay clock-synchronized
+/// with `CodesScreen` (§0, §5.8, §9.4).
+struct DetailLiveTOTPRow: View {
+    let viewModel: ItemDetailViewModel
+    var useCircularCountdown: Bool = false
+    let onCopy: (String) -> Void
+
+    #if os(macOS)
+    @State private var isHovering = false
+    @FocusState private var isRowFocused: Bool
+    #endif
+
+    private func synchronizedRemaining(period: Int, at date: Date) -> TimeInterval {
+        let periodSeconds = TimeInterval(max(1, period))
+        let elapsed = date.timeIntervalSince1970.truncatingRemainder(dividingBy: periodSeconds)
+        let normalizedElapsed = elapsed < 0 ? elapsed + periodSeconds : elapsed
+        let remaining = periodSeconds - normalizedElapsed
+        return max(0.01, min(periodSeconds, remaining))
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
+            let period = Int64(max(1, viewModel.currentTOTP?.period ?? 30))
+            let stepBucket = Int64(floor(context.date.timeIntervalSince1970)) / period
+            Group {
+                #if os(macOS)
+                let isHighlighted = isHovering || isRowFocused
+                HStack(alignment: .center, spacing: VaultTokens.Spacing.md) {
+                    Text("Verification Code", bundle: .module)
+                        .font(VaultTokens.Typography.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 88, alignment: .leading)
+                        .accessibilityHidden(true)
+
+                    if let snapshot = viewModel.currentTOTP {
+                        VerificationCodeField(
+                            code: snapshot.code,
+                            secondsRemaining: synchronizedRemaining(period: snapshot.period, at: context.date),
+                            period: TimeInterval(snapshot.period),
+                            onCopy: { onCopy(snapshot.code) }
+                        )
+                    } else {
+                        Text("Generating verification code…", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(minHeight: 38)
+                .background(
+                    isHighlighted ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .focusable()
+                .focused($isRowFocused)
+                .onHover { hovering in
+                    isHovering = hovering
+                }
+                .onKeyPress(.return) {
+                    if let snapshot = viewModel.currentTOTP {
+                        onCopy(snapshot.code)
+                        return .handled
+                    }
+                    return .ignored
+                }
+                #else
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    Text("Verification Code", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    if let snapshot = viewModel.currentTOTP {
+                        VerificationCodeField(
+                            code: snapshot.code,
+                            secondsRemaining: synchronizedRemaining(period: snapshot.period, at: context.date),
+                            period: TimeInterval(snapshot.period),
+                            useCircularCountdown: useCircularCountdown,
+                            onCopy: { onCopy(snapshot.code) }
+                        )
+                    } else {
+                        Text("Generating verification code…", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                #endif
+            }
+            .task(id: "\(viewModel.cipherID ?? "")::\(stepBucket)") {
+                await viewModel.refreshTOTPIfNeeded(at: context.date)
+            }
+        }
+    }
+}

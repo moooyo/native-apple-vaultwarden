@@ -330,7 +330,8 @@ struct SendEditorSheet: View {
                 }
             }
             .onDisappear {
-                cleanupStagedSendFile(selectedFileURL)
+                platformBridge.cleanupStagedSendFile(at: selectedFileURL)
+                cleanupStagedSendFileFallback(selectedFileURL)
             }
         }
     }
@@ -341,7 +342,8 @@ struct SendEditorSheet: View {
             do {
                 if let url = try await platformBridge.pickSendFileURL() {
                     if selectedFileURL != url {
-                        cleanupStagedSendFile(selectedFileURL)
+                        platformBridge.cleanupStagedSendFile(at: selectedFileURL)
+                        cleanupStagedSendFileFallback(selectedFileURL)
                     }
                     selectedFileURL = url
                     if !hasManuallyEditedName {
@@ -354,7 +356,7 @@ struct SendEditorSheet: View {
         }
     }
 
-    private func cleanupStagedSendFile(_ fileURL: URL?) {
+    private func cleanupStagedSendFileFallback(_ fileURL: URL?) {
         guard let fileURL else { return }
         let stagingRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-send-staging", isDirectory: true)
@@ -372,6 +374,7 @@ struct SendEditorSheet: View {
 
     private func submit() {
         let trimmedNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stagedFileURL = existing == nil ? selectedFileURL : nil
         let draft = SendDraftInput(
             type: sendType,
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -388,6 +391,15 @@ struct SendEditorSheet: View {
         )
 
         Task {
+            defer {
+                if let stagedFileURL {
+                    platformBridge.cleanupStagedSendFile(at: stagedFileURL)
+                    cleanupStagedSendFileFallback(stagedFileURL)
+                    if selectedFileURL == stagedFileURL {
+                        selectedFileURL = nil
+                    }
+                }
+            }
             do {
                 if let existing {
                     _ = try await viewModel.updateSend(
@@ -399,7 +411,7 @@ struct SendEditorSheet: View {
                     let created = try await viewModel.createSend(
                         accountID: accountID,
                         draft: draft,
-                        fileURL: selectedFileURL
+                        fileURL: stagedFileURL
                     )
                     if let shareLink = viewModel.shareURL(for: created, serverBaseURL: serverBaseURL) {
                         platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)

@@ -1,3 +1,6 @@
+#if os(macOS)
+import AppKit
+#endif
 import SwiftUI
 import VaultCoreAPI
 import VaultPrimitives
@@ -87,6 +90,18 @@ extension SettingsScreen {
                 .accessibilityLabel(Text("Sync Now", bundle: .module))
             }
 
+            LabeledContent {
+                Text(
+                    account.kdfType == .argon2id
+                        ? "Argon2id"
+                        : "PBKDF2-SHA256 (\(account.kdfIterations))"
+                )
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            } label: {
+                Text("Key Derivation", bundle: .module)
+            }
+
             if account.isKdfBelowRecommendation {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -108,6 +123,74 @@ extension SettingsScreen {
             }
         } header: {
             Text("Account", bundle: .module)
+        }
+    }
+
+    // MARK: - Multi-Account Switcher Section
+
+    @ViewBuilder
+    var accountsSwitcherSection: some View {
+        let accounts = sessionModel.accounts
+        if !accounts.isEmpty || onAddAccount != nil {
+            Section {
+                ForEach(accounts) { candidate in
+                    let isActive = candidate.id == account.id
+                    Button {
+                        guard !isActive else { return }
+                        Task {
+                            await sessionModel.switchAccount(candidate.id)
+                        }
+                    } label: {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            AccountInitialsAvatar(email: candidate.email, size: 30)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(candidate.email)
+                                    .font(VaultTokens.Typography.subheadline.weight(isActive ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(displayHost(candidate.serverURL))
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .environment(\.layoutDirection, .leftToRight)
+                            }
+
+                            Spacer(minLength: VaultTokens.Spacing.xs)
+
+                            if isActive {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                                    .accessibilityLabel(Text("Active Account", bundle: .module))
+                            } else {
+                                StatusPillBadge(
+                                    text: candidate.isUnlocked
+                                        ? Text("Unlocked", bundle: .module)
+                                        : Text("Locked", bundle: .module),
+                                    tint: candidate.isUnlocked ? VaultTokens.Colors.strong : .secondary
+                                )
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isActive)
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
+                }
+
+                if let onAddAccount {
+                    Button(action: onAddAccount) {
+                        Label {
+                            Text("Add Account", bundle: .module)
+                        } icon: {
+                            Image(systemName: "person.badge.plus")
+                        }
+                    }
+                }
+            } header: {
+                Text("Accounts", bundle: .module)
+            }
         }
     }
 
@@ -213,6 +296,12 @@ extension SettingsScreen {
                 Text("Timeout Action", bundle: .module)
             }
 
+            #if os(macOS)
+            Toggle(isOn: $settingsModel.lockOnSleepOrScreenLock) {
+                Text("Lock Immediately on Sleep or Screen Lock", bundle: .module)
+            }
+            #endif
+
             Picker(selection: $settingsModel.clipboardLifetime) {
                 ForEach(ClipboardLifetime.allCases, id: \.self) { lifetime in
                     lifetime.labelText.tag(lifetime)
@@ -292,6 +381,18 @@ extension SettingsScreen {
                     Text("Passwords & Passkeys AutoFill", bundle: .module)
                 }
             }
+            #elseif os(macOS)
+            Button {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Passwords-Settings.extension"),
+                   NSWorkspace.shared.open(url) {
+                    return
+                }
+                if let fallback = URL(string: "x-apple.systempreferences:") {
+                    NSWorkspace.shared.open(fallback)
+                }
+            } label: {
+                Text("Open System Settings…", bundle: .module)
+            }
             #endif
         } header: {
             Text("AutoFill", bundle: .module)
@@ -309,6 +410,7 @@ extension SettingsScreen {
 
     @ViewBuilder
     func sshAgentSection(settingsModel: SettingsViewModel) -> some View {
+        @Bindable var settingsModel = settingsModel
         let status = settingsModel.sshAgentStatus
 
         Section {
@@ -325,6 +427,14 @@ extension SettingsScreen {
                 Text("Enable SSH Agent", bundle: .module)
             }
             .disabled(settingsModel.isUpdatingSSHAgent)
+
+            Picker(selection: $settingsModel.sshApprovalPolicy) {
+                Text("Ask every time", bundle: .module).tag(SSHApprovalPolicy.askEveryTime)
+                Text("Cache for 15 minutes", bundle: .module).tag(SSHApprovalPolicy.cache15Minutes)
+                Text("Until vault locks", bundle: .module).tag(SSHApprovalPolicy.untilVaultLocks)
+            } label: {
+                Text("Before using key", bundle: .module)
+            }
 
             if let status {
                 Toggle(
@@ -498,7 +608,11 @@ extension SettingsScreen {
             }
 
             NavigationLink {
-                AuditScreen(viewModel: auditModel, accountID: account.id)
+                AuditScreen(
+                    viewModel: auditModel,
+                    accountID: account.id,
+                    onSelectCipher: onSelectAuditCipher
+                )
             } label: {
                 Label {
                     Text("Password Health", bundle: .module)

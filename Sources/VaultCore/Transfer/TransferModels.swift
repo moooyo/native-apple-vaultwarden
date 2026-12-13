@@ -92,6 +92,30 @@ enum TransferHelpers {
         }
     }
 
+    /// Isolates malformed or incomplete SSH key items by skipping them with a human-readable
+    /// warning and incrementing `skippedCount`, rather than aborting the entire vault import.
+    static func isolateIncompleteSSHKeys(
+        in ciphers: inout [PlaintextCipher],
+        skippedCount: inout Int,
+        warnings: inout [String]
+    ) {
+        var valid: [PlaintextCipher] = []
+        valid.reserveCapacity(ciphers.count)
+        for cipher in ciphers {
+            if cipher.type == .sshKey {
+                guard let sshKey = cipher.sshKey, sshKey.isComplete else {
+                    skippedCount += 1
+                    warnings.append(
+                        "Skipped incomplete SSH key item '\(cipher.name)' (missing private key, public key, or fingerprint)."
+                    )
+                    continue
+                }
+            }
+            valid.append(cipher)
+        }
+        ciphers = valid
+    }
+
     /// Applies an explicit destination folder override when supplied by the caller.
     static func applyDestinationFolder(
         _ destinationFolderID: String?,

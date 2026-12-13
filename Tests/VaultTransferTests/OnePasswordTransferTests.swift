@@ -347,9 +347,9 @@ struct OnePasswordTransferTests {
                 PlaintextFolder(id: "vault-personal", name: "Personal"),
                 PlaintextFolder(id: "vault-work", name: "Work"),
             ])
-            #expect(result.skippedCount == 1)
-            #expect(result.warnings.count == 1)
-            #expect(result.ciphers.count == 5)
+            #expect(result.skippedCount == 0)
+            #expect(result.warnings.isEmpty)
+            #expect(result.ciphers.count == 6)
 
             // 1. Login
             let login = result.ciphers[0]
@@ -357,6 +357,7 @@ struct OnePasswordTransferTests {
             #expect(login.name == "Example Cloud")
             #expect(login.folderID == "vault-personal")
             #expect(login.favorite == true)
+            #expect(login.archivedDate == nil)
             #expect(login.notes == "Cloud console login")
             #expect(login.login?.username == "alice@example.com")
             #expect(login.login?.password == "Cloud!Pass123")
@@ -386,8 +387,14 @@ struct OnePasswordTransferTests {
                 code: "999"
             ))
 
-            // 4. Identity
-            let identity = result.ciphers[3]
+            // 4. Archived Login (preserved with archivedDate instead of dropped)
+            let archived = result.ciphers[3]
+            #expect(archived.type == .login)
+            #expect(archived.name == "Old Archived Login")
+            #expect(archived.archivedDate != nil)
+
+            // 5. Identity
+            let identity = result.ciphers[4]
             #expect(identity.type == .identity)
             #expect(identity.folderID == "vault-work")
             #expect(identity.identity?.firstName == "Alice")
@@ -401,8 +408,8 @@ struct OnePasswordTransferTests {
             #expect(identity.identity?.postalCode == "94105")
             #expect(identity.identity?.country == "US")
 
-            // 5. SSH Key
-            let ssh = result.ciphers[4]
+            // 6. SSH Key
+            let ssh = result.ciphers[5]
             #expect(ssh.type == .sshKey)
             #expect(ssh.folderID == "vault-work")
             #expect(ssh.sshKey?.isComplete == true)
@@ -497,7 +504,7 @@ struct OnePasswordTransferTests {
         }
     }
 
-    @Test("Rejects incomplete SSH key inside 1PUX archive")
+    @Test("Skips incomplete SSH key inside 1PUX archive with warning instead of aborting import")
     func incompleteSSHKeyIn1PUX() throws {
         let json = """
         {
@@ -540,8 +547,11 @@ struct OnePasswordTransferTests {
             try SyntheticZipEntry(name: "export.data", payload: Data(json.utf8), deflate: true),
         ])
 
-        #expect(throws: TransferError.incompleteSSHKey(itemName: "Broken 1P SSH Key")) {
-            _ = try TransferEngine.importData(archive, format: .onePassword1PUX)
-        }
+        let result = try TransferEngine.importData(archive, format: .onePassword1PUX)
+        #expect(result.folders.count == 1)
+        #expect(result.ciphers.isEmpty)
+        #expect(result.skippedCount == 1)
+        #expect(result.warnings.count == 1)
+        #expect(result.warnings[0].contains("Broken 1P SSH Key"))
     }
 }

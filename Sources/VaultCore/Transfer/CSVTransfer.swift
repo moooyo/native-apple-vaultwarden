@@ -169,6 +169,7 @@ public enum CSVTransfer {
 
         var excludedTrashCount = 0
         var excludedAttachmentsCount = 0
+        var excludedUnsupportedTypesCount = 0
         var rows: [[String]] = [bitwardenHeaders]
 
         for cipher in ciphers {
@@ -186,6 +187,7 @@ public enum CSVTransfer {
                 typeString = "note"
             case .card, .identity, .sshKey:
                 // Bitwarden CSV only represents login and secure note items.
+                excludedUnsupportedTypesCount += 1
                 continue
             }
 
@@ -236,7 +238,8 @@ public enum CSVTransfer {
             suggestedFileExtension: "csv",
             isEncrypted: false,
             excludedAttachmentsCount: excludedAttachmentsCount,
-            excludedTrashCount: excludedTrashCount
+            excludedTrashCount: excludedTrashCount,
+            excludedUnsupportedTypesCount: excludedUnsupportedTypesCount
         )
     }
 

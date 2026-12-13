@@ -1,0 +1,152 @@
+import CryptoKit
+import Foundation
+import VaultPrimitives
+
+/// Transport abstraction for Have I Been Pwned k-anonymity range queries, enabling
+/// deterministic offline unit tests without live network traffic.
+public protocol HIBPHTTPTransport: Sendable {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse)
+}
+
+/// Default ephemeral `URLSession` transport that never persists cookies, caches, or credentials.
+public struct EphemeralHIBPHTTPTransport: HIBPHTTPTransport, Sendable {
+    private let session: URLSession
+
+    public init(timeoutInterval: TimeInterval = 15) {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = timeoutInterval
+        config.timeoutIntervalForResource = timeoutInterval
+        self.session = URLSession(configuration: config)
+    }
+
+    public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await session.data(for: request)
+    }
+}
+
+/// Errors thrown during opt-in HIBP k-anonymity breach lookups.
+public enum HIBPBreachCheckerError: Error, Equatable, Sendable {
+    case invalidEndpoint
+    case unexpectedHTTPStatus(Int)
+    case invalidResponseEncoding
+}
+
+/// Result of an opt-in Have I Been Pwned k-anonymity password check.
+///
+/// By invariant, never stores the checked password or its full SHA-1 digest.
+public struct HIBPBreachResult: Sendable, Equatable, Hashable, Codable {
+    public let isBreached: Bool
+    public let exposureCount: Int
+
+    public init(exposureCount: Int) {
+        let sanitized = max(0, exposureCount)
+        self.exposureCount = sanitized
+        self.isBreached = sanitized > 0
+    }
+}
+
+/// Opt-in Have I Been Pwned Pwned Passwords k-anonymity checker.
+///
+/// Hashes passwords with SHA-1 locally (erasing temporary password bytes in `defer`),
+/// transmits ONLY the 5-character uppercase hex prefix to
+/// `https://api.pwnedpasswords.com/range/<prefix>` with `Add-Padding: true` over an
+/// `.ephemeral` `URLSession`, and matches the remaining 35-character suffix locally.
+public struct HIBPBreachChecker: Sendable {
+    public static let defaultBaseURL = URL(string: "https://api.pwnedpasswords.com/range/")!
+    private static let userAgent = "OpenVault-HIBP-Client/1.0"
+
+    private let transport: any HIBPHTTPTransport
+    private let baseURL: URL
+
+    public init(
+        transport: any HIBPHTTPTransport = EphemeralHIBPHTTPTransport(),
+        baseURL: URL = HIBPBreachChecker.defaultBaseURL
+    ) {
+        self.transport = transport
+        self.baseURL = baseURL
+    }
+
+    /// Checks whether `password` appears in public breach corpuses using k-anonymity.
+    public func check(password: String) async throws -> HIBPBreachResult {
+        var bytes = Data(password.utf8)
+        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+        return try await check(passwordBytes: bytes)
+    }
+
+    /// Checks UTF-8 password bytes against the HIBP k-anonymity range API.
+    /// Copies into a local wipeable buffer and erases it immediately after computing SHA-1.
+    public func check(passwordBytes: Data) async throws -> HIBPBreachResult {
+        guard !passwordBytes.isEmpty else {
+            return HIBPBreachResult(exposureCount: 0)
+        }
+
+        let (prefix, suffix) = Self.sha1PrefixAndSuffix(for: passwordBytes)
+        return try await queryRange(prefix: prefix, suffix: suffix)
+    }
+
+    /// Computes local SHA-1 and splits into a 5-char uppercase hex prefix and 35-char suffix.
+    internal static func sha1PrefixAndSuffix(for passwordBytes: Data) -> (prefix: String, suffix: String) {
+        var localBytes = passwordBytes
+        defer { localBytes.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let digest = Insecure.SHA1.hash(data: localBytes)
+        let fullHex = digest.map { byte -> String in
+            let hi = hexDigits[Int(byte >> 4)]
+            let lo = hexDigits[Int(byte & 0x0F)]
+            return String([hi, lo])
+        }.joined()
+        let splitIndex = fullHex.index(fullHex.startIndex, offsetBy: 5)
+        return (String(fullHex[..<splitIndex]), String(fullHex[splitIndex...]))
+    }
+
+    /// Parses an HIBP `SUFFIX:COUNT` range response body, ignoring zero-count padding entries.
+    internal static func parseRangeResponse(_ responseBody: String, matchingSuffix suffix: String) -> Int {
+        let normalizedTarget = suffix.uppercased()
+        for rawLine in responseBody.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let colonIndex = line.firstIndex(of: ":") else { continue }
+            let candidateSuffix = line[..<colonIndex].trimmingCharacters(in: .whitespaces).uppercased()
+            guard candidateSuffix == normalizedTarget else { continue }
+            let countString = line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
+            if let count = Int(countString), count > 0 {
+                return count
+            }
+            return 0
+        }
+        return 0
+    }
+
+    private func queryRange(prefix: String, suffix: String) async throws -> HIBPBreachResult {
+        guard prefix.count == 5,
+              prefix.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "F") }) else {
+            throw HIBPBreachCheckerError.invalidEndpoint
+        }
+
+        let endpoint = baseURL.appendingPathComponent(prefix)
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("true", forHTTPHeaderField: "Add-Padding")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await transport.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw HIBPBreachCheckerError.invalidEndpoint
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw HIBPBreachCheckerError.unexpectedHTTPStatus(httpResponse.statusCode)
+        }
+        guard let body = String(data: data, encoding: .utf8) else {
+            throw HIBPBreachCheckerError.invalidResponseEncoding
+        }
+
+        let count = Self.parseRangeResponse(body, matchingSuffix: suffix)
+        return HIBPBreachResult(exposureCount: count)
+    }
+
+    private static let hexDigits: [Character] = Array("0123456789ABCDEF")
+}

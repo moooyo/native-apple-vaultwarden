@@ -279,8 +279,8 @@ struct BitwardenJSONTransferTests {
         }
     }
 
-    @Test("Incomplete SSH keys are rejected atomically before returning any items")
-    func incompleteSSHKeyRejection() throws {
+    @Test("Incomplete SSH keys are skipped per-item with a warning while valid items still import")
+    func incompleteSSHKeyIsolation() throws {
         let baseValidLogin = """
         {
           "type": 1,
@@ -337,9 +337,12 @@ struct BitwardenJSONTransferTests {
               ]
             }
             """
-            #expect(throws: TransferError.incompleteSSHKey(itemName: testCase.name)) {
-                _ = try TransferEngine.importData(Data(json.utf8), format: .bitwardenJSON)
-            }
+            let result = try TransferEngine.importData(Data(json.utf8), format: .bitwardenJSON)
+            #expect(result.ciphers.count == 1)
+            #expect(result.ciphers[0].name == "Valid Login")
+            #expect(result.skippedCount == 1)
+            #expect(result.warnings.count == 1)
+            #expect(result.warnings[0].contains(testCase.name))
         }
     }
 

@@ -82,16 +82,20 @@ public enum PasswordStrengthEvaluator {
 
         // 2. Pattern & dictionary checks.
         let patternResult = analyzePatterns(
+            password: password,
             chars: chars,
             lowered: lowered,
             leetNormalized: leetNormalized
         )
 
         // 3. Effective entropy estimation.
-        let effectiveBits = estimateEffectiveEntropyBits(
+        var effectiveBits = estimateEffectiveEntropyBits(
             chars: chars,
             sequentialCount: patternResult.sequentialCharCount
         )
+        if let capBits = patternResult.entropyCapBits {
+            effectiveBits = min(effectiveBits, capBits)
+        }
         let isLowEntropy = effectiveBits < minimumRecommendedEntropyBits
         if isLowEntropy {
             reasons.append(.lowEntropy)
@@ -231,80 +235,333 @@ public enum PasswordStrengthEvaluator {
         let hasCommonPattern: Bool
         let isExactCommonPassword: Bool
         let sequentialCharCount: Int
+        let entropyCapBits: Double?
     }
 
     private static func analyzePatterns(
+        password: String,
         chars: [Character],
         lowered: String,
         leetNormalized: String
     ) -> PatternAnalysis {
         let length = chars.count
         let uniqueCount = Set(chars).count
+        let leetAltNormalized = normalizeLeetspeak(lowered, mapOneToL: true)
 
-        // Exact match against common breached passwords (raw or leetspeak-normalized).
-        if commonPasswords.contains(lowered) || commonPasswords.contains(leetNormalized) {
-            return PatternAnalysis(
-                hasCommonPattern: true,
-                isExactCommonPassword: true,
-                sequentialCharCount: max(0, length - 2)
-            )
-        }
-
-        // Core alphabetic/leetspeak word + trivial digit/symbol suffix/prefix
-        // (e.g. "Password123!", "P@ssw0rd123!", "W3lc0me2025!").
-        // Strip digit/symbol affixes BEFORE leetspeak normalization as well so trailing
-        // digits/punctuation like "123!" or "2025!" do not turn into letters ("i2ei").
-        let strippedRaw = stripAffixDigitsAndSymbols(lowered)
-        let strippedRawLeet = normalizeLeetspeak(strippedRaw)
-        let strippedLeet = stripAffixDigitsAndSymbols(leetNormalized)
-        if (!strippedRaw.isEmpty && commonPasswords.contains(strippedRaw) && length < 16)
-            || (!strippedRawLeet.isEmpty && commonPasswords.contains(strippedRawLeet) && length < 16)
-            || (!strippedLeet.isEmpty && commonPasswords.contains(strippedLeet) && length < 16)
+        // 1. Exact match against common breached passwords (raw or leetspeak-normalized).
+        if commonPasswords.contains(lowered)
+            || commonPasswords.contains(leetNormalized)
+            || commonPasswords.contains(leetAltNormalized)
         {
             return PatternAnalysis(
                 hasCommonPattern: true,
-                isExactCommonPassword: false,
-                sequentialCharCount: max(0, length - strippedRaw.count)
+                isExactCommonPassword: true,
+                sequentialCharCount: max(0, length - 2),
+                entropyCapBits: 12.0
             )
         }
 
-        // Repeated identical character run (4+ in a row) or severely collapsed character set.
+        // 2. Core dictionary word(s) + trivial digit/year/symbol affixes
+        //    (e.g. "Password123!", "P@ssw0rd2025!", "Liverpool2026!", "Summer2025!",
+        //    "CorrectHorse99!", "L1v3rp00l_2026!").
+        if let dictMatch = analyzeDictionaryCombinatoric(
+            original: password,
+            lowered: lowered
+        ) {
+            return dictMatch
+        }
+
+        // 3. Repeated identical character run (4+ in a row) or severely collapsed character set.
         if hasRepeatedRun(chars, minimumRunLength: 4) || (length >= 6 && uniqueCount <= 2) {
             return PatternAnalysis(
                 hasCommonPattern: true,
                 isExactCommonPassword: uniqueCount == 1,
-                sequentialCharCount: max(0, length - uniqueCount)
+                sequentialCharCount: max(0, length - uniqueCount),
+                entropyCapBits: uniqueCount == 1 ? 8.0 : 20.0
             )
         }
 
-        // Entire password consists of a short repeating chunk (e.g. "abcabcabc", "12121212").
-        if isRepeatedSubstring(lowered) {
+        // 4. Repeating substring pattern (entire password or >= 50% covered by a repeated chunk).
+        if isRepeatedSubstring(lowered) || hasSignificantRepeatedChunk(lowered) {
             return PatternAnalysis(
                 hasCommonPattern: true,
                 isExactCommonPassword: false,
-                sequentialCharCount: length / 2
+                sequentialCharCount: length / 2,
+                entropyCapBits: 28.0
             )
         }
 
-        // Date / year-like numeric pattern (e.g. "19900101", "2024-05-01").
+        // 5. Date / year-like numeric pattern (e.g. "19900101", "2024-05-01").
         if isDateLikePattern(lowered) {
             return PatternAnalysis(
                 hasCommonPattern: true,
                 isExactCommonPassword: false,
-                sequentialCharCount: length / 2
+                sequentialCharCount: length / 2,
+                entropyCapBits: 22.0
             )
         }
 
-        // Ascending/descending alphanumeric sequences or QWERTY keyboard walks.
+        // 6. Ascending/descending alphanumeric sequences or QWERTY/AZERTY/QWERTZ/numpad walks.
         let sequentialCount = countSequentialAndKeyboardRunChars(lowered)
         let hasSequentialPattern = sequentialCount >= 4
             && (Double(sequentialCount) / Double(length) >= 0.4 || length < 14)
 
+        let walkCap: Double? = hasSequentialPattern ? max(16.0, Double(length - sequentialCount) * 5.0 + 14.0) : nil
         return PatternAnalysis(
             hasCommonPattern: hasSequentialPattern,
             isExactCommonPassword: false,
-            sequentialCharCount: sequentialCount
+            sequentialCharCount: sequentialCount,
+            entropyCapBits: walkCap
         )
+    }
+
+    /// Detects 1-word or 2-word dictionary/common-password combinations decorated with
+    /// years (`1950...2035`), short digit runs, separators, leetspeak, or symbols.
+    ///
+    /// Leaves genuine multi-word random passphrases (e.g. 4-word diceware like
+    /// `"cobalt-river-lantern-velvet"`) untouched.
+    private static func analyzeDictionaryCombinatoric(
+        original: String,
+        lowered: String
+    ) -> PatternAnalysis? {
+        let length = lowered.count
+        let strippedRaw = stripAffixDigitsAndSymbols(lowered)
+        guard !strippedRaw.isEmpty else { return nil }
+
+        let affixCharsCount = max(0, length - strippedRaw.count)
+        let hasYear = containsRecentYear(lowered)
+        let affixPenaltyBits = estimateAffixEntropyBits(
+            fullLowered: lowered,
+            coreLength: strippedRaw.count,
+            hasYear: hasYear
+        )
+
+        // Allow realistic affixes (e.g. "2026!", "_99#", "123!@", etc.) without falsely
+        // capping a short dictionary word embedded inside 12+ random characters.
+        let isTrivialAffix = affixCharsCount <= 6 || (hasYear && affixCharsCount <= 8)
+
+        var candidateCores = uniqueNormalizedVariants(of: strippedRaw)
+        if !strippedRaw.isEmpty, let range = lowered.range(of: strippedRaw), range.upperBound < lowered.endIndex {
+            let nextChar = lowered[range.upperBound]
+            if "013457".contains(nextChar) {
+                for variant in uniqueNormalizedVariants(of: strippedRaw + String(nextChar)) where !candidateCores.contains(variant) {
+                    candidateCores.append(variant)
+                }
+            }
+        }
+
+        // (a) Single common password or dictionary word + trivial affix.
+        if isTrivialAffix {
+            for candidate in candidateCores {
+                if allDictionaryWords.contains(candidate) {
+                    // Single common word (~11-13 bits) + capitalization (~1-2 bits) + affix.
+                    let isExactCommon = (affixCharsCount == 0 && commonPasswords.contains(candidate))
+                    let cap = min(38.0, (isExactCommon ? 12.0 : 14.0) + affixPenaltyBits)
+                    return PatternAnalysis(
+                        hasCommonPattern: true,
+                        isExactCommonPassword: isExactCommon,
+                        sequentialCharCount: max(0, length - 2),
+                        entropyCapBits: cap
+                    )
+                }
+            }
+        }
+
+        // (b) Separator- or camelCase-split tokens (1 or 2 dictionary words + digits/year/symbols).
+        let rawTokens = splitWordTokens(original)
+        let wordTokens = rawTokens.filter { token in
+            let loweredToken = token.lowercased()
+            if isPureDigitsOrYear(loweredToken) { return false }
+            return loweredToken.contains(where: \.isLetter)
+        }
+        let nonWordCharCount = rawTokens.reduce(0) { acc, token in
+            let loweredToken = token.lowercased()
+            if isPureDigitsOrYear(loweredToken) {
+                return acc + loweredToken.count
+            }
+            return acc
+        }
+
+        if (1...2).contains(wordTokens.count) && nonWordCharCount <= 8 {
+            let allWordsAreDictionary = wordTokens.allSatisfy { token in
+                uniqueNormalizedVariants(of: token.lowercased()).contains { allDictionaryWords.contains($0) }
+            }
+            if allWordsAreDictionary {
+                let wordCount = wordTokens.count
+                let baseBits = wordCount == 1 ? 14.0 : 25.0
+                let cap = min(42.0, baseBits + affixPenaltyBits)
+                return PatternAnalysis(
+                    hasCommonPattern: true,
+                    isExactCommonPassword: false,
+                    sequentialCharCount: max(0, length - wordCount * 2),
+                    entropyCapBits: cap
+                )
+            }
+        }
+
+        // (c) Concatenated two-word dictionary compound without camelCase or separators
+        //     (e.g. "correcthorse99!", "summerlondon2026!", "c0rr3cth0rs3!").
+        if isTrivialAffix {
+            for candidate in candidateCores where candidate.count >= 6 && candidate.count <= 28 {
+                if matchesTwoDictionaryWords(candidate) {
+                    let cap = min(42.0, 25.0 + affixPenaltyBits)
+                    return PatternAnalysis(
+                        hasCommonPattern: true,
+                        isExactCommonPassword: false,
+                        sequentialCharCount: max(0, length - 4),
+                        entropyCapBits: cap
+                    )
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private static func uniqueNormalizedVariants(of text: String) -> [String] {
+        var variants: [String] = [text]
+        let leetI = normalizeLeetspeak(text, mapOneToL: false)
+        if !variants.contains(leetI) {
+            variants.append(leetI)
+        }
+        let leetL = normalizeLeetspeak(text, mapOneToL: true)
+        if !variants.contains(leetL) {
+            variants.append(leetL)
+        }
+        let lettersOnly = String(leetI.filter(\.isLetter))
+        if !lettersOnly.isEmpty && !variants.contains(lettersOnly) {
+            variants.append(lettersOnly)
+        }
+        return variants
+    }
+
+    private static func matchesTwoDictionaryWords(_ candidate: String) -> Bool {
+        let chars = Array(candidate)
+        let count = chars.count
+        guard count >= 6 else { return false }
+        for split in 3...(count - 3) {
+            let left = String(chars[0..<split])
+            guard allDictionaryWords.contains(left) else { continue }
+            let right = String(chars[split..<count])
+            if allDictionaryWords.contains(right) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func splitWordTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current: [Character] = []
+
+        func flush() {
+            if !current.isEmpty {
+                tokens.append(String(current))
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+
+        let chars = Array(text)
+        for index in chars.indices {
+            let ch = chars[index]
+            if !ch.isLetter && !ch.isNumber {
+                // Keep internal leetspeak symbols (`@`, `$`, `!`) attached when surrounded by letters
+                // so "P@ssw0rd" stays one token, while separating on `_`, `-`, `.`, ` `, etc.
+                let isInlineLeet = (ch == "@" || ch == "$")
+                    && index > 0 && index + 1 < chars.count
+                    && chars[index - 1].isLetter && chars[index + 1].isLetter
+                if isInlineLeet {
+                    current.append(ch)
+                } else {
+                    flush()
+                }
+                continue
+            }
+
+            if let prev = current.last {
+                // Split on camelCase transition: lowercase -> uppercase
+                if prev.isLowercase && ch.isUppercase {
+                    flush()
+                }
+                // Split between pure letter token and trailing year/number run (e.g. "Liverpool" + "2026")
+                else if prev.isLetter && ch.isNumber {
+                    // Only split if the remaining run of digits is purely trailing digits/symbols
+                    // (not inline leetspeak like "W3lc0me" where letters follow immediately).
+                    let nextIsLetter = (index + 1 < chars.count) && chars[index + 1].isLetter
+                    if !nextIsLetter {
+                        flush()
+                    }
+                } else if prev.isNumber && ch.isLetter {
+                    let prevTokenIsAllDigits = current.allSatisfy(\.isNumber)
+                    if prevTokenIsAllDigits {
+                        flush()
+                    }
+                }
+            }
+            current.append(ch)
+        }
+        flush()
+        return tokens
+    }
+
+    private static func isPureDigitsOrYear(_ text: String) -> Bool {
+        !text.isEmpty && text.allSatisfy { $0 >= "0" && $0 <= "9" }
+    }
+
+    private static func containsRecentYear(_ lowered: String) -> Bool {
+        let chars = Array(lowered)
+        guard chars.count >= 4 else { return false }
+        for index in 0...(chars.count - 4) {
+            let slice = chars[index..<(index + 4)]
+            guard slice.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { continue }
+            if let year = Int(String(slice)), (1950...2035).contains(year) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func estimateAffixEntropyBits(
+        fullLowered: String,
+        coreLength: Int,
+        hasYear: Bool
+    ) -> Double {
+        let extraChars = max(0, fullLowered.count - coreLength)
+        if extraChars == 0 {
+            return 2.0 // Capitalization / leetspeak variation
+        }
+        if hasYear {
+            // A year in 1950...2035 has ~6.4 bits of entropy; each extra non-year affix char adds ~3 bits.
+            let nonYearExtras = max(0, extraChars - 4)
+            return 7.0 + Double(nonYearExtras) * 3.0
+        }
+        return Double(extraChars) * 3.3
+    }
+
+    private static func hasSignificantRepeatedChunk(_ text: String) -> Bool {
+        let chars = Array(text)
+        let count = chars.count
+        guard count >= 6 else { return false }
+
+        let maxChunkLen = min(count / 2, 8)
+        guard maxChunkLen >= 3 else { return false }
+
+        for chunkLen in (3...maxChunkLen).reversed() {
+            var counts: [String: Int] = [:]
+            var index = 0
+            while index + chunkLen <= count {
+                let chunk = String(chars[index..<(index + chunkLen)])
+                counts[chunk, default: 0] += 1
+                if let seen = counts[chunk], seen >= 2 {
+                    let covered = seen * chunkLen
+                    if Double(covered) / Double(count) >= 0.5 {
+                        return true
+                    }
+                }
+                index += chunkLen
+            }
+        }
+        return false
     }
 
     private static func hasRepeatedRun(_ chars: [Character], minimumRunLength: Int) -> Bool {
@@ -459,7 +716,7 @@ public enum PasswordStrengthEvaluator {
         return String(chars[start..<end])
     }
 
-    private static func normalizeLeetspeak(_ lowered: String) -> String {
+    private static func normalizeLeetspeak(_ lowered: String, mapOneToL: Bool = false) -> String {
         var result = String()
         result.reserveCapacity(lowered.count)
         for ch in lowered {
@@ -469,7 +726,7 @@ public enum PasswordStrengthEvaluator {
             case "0":
                 result.append("o")
             case "1", "!":
-                result.append("i")
+                result.append(mapOneToL ? "l" : "i")
             case "3":
                 result.append("e")
             case "$", "5":
@@ -478,6 +735,8 @@ public enum PasswordStrengthEvaluator {
                 result.append("t")
             case "8":
                 result.append("b")
+            case "9":
+                result.append("g")
             default:
                 result.append(ch)
             }
@@ -542,21 +801,39 @@ public enum PasswordStrengthEvaluator {
     // MARK: - Static Pattern Dictionaries
 
     private static let keyboardRows: [String] = [
+        // QWERTY
         "1234567890-=",
+        "!@#$%^&*()_+",
         "qwertyuiop[]",
         "asdfghjkl;'",
         "zxcvbnm,./",
         "1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik,9ol.0p;/",
         "qazwsxedcrfvtgbyhnujmikolp",
+        // AZERTY
+        "azertyuiop^$",
+        "qsdfghjklm",
+        "wxcvbn,;:",
+        "aqwzsxedcrfvtgbyhnujikolpm",
+        // QWERTZ
+        "qwertzuiop",
+        "yxcvbnm",
+        // Numpad rows, columns, and diagonals
+        "7894561230",
+        "147258369",
+        "741852963",
+        "159357",
+        "951753",
+        "12369874",
+        "78963214",
     ]
 
     private static let commonPasswords: Set<String> = [
-        "password", "passw0rd", "password1", "password123", "password1234", "passwd",
+        "password", "passw0rd", "password1", "password123", "password1234", "passwd", "passphrase",
         "123456", "1234567", "12345678", "123456789", "1234567890", "12345", "1234",
-        "000000", "111111", "654321", "987654321", "0123456789",
-        "qwerty", "qwerty123", "qwertyuiop", "qwertz", "azerty",
-        "asdfgh", "asdfghjkl", "zxcvbn", "zxcvbnm",
-        "1q2w3e", "1q2w3e4r", "1q2w3e4r5t", "1qaz2wsx", "qazwsx", "zaq12wsx",
+        "000000", "111111", "654321", "987654321", "0123456789", "112233", "121212",
+        "qwerty", "qwerty123", "qwertyuiop", "qwertz", "azerty", "azertyuiop",
+        "asdfgh", "asdfghjkl", "zxcvbn", "zxcvbnm", "qsdfgh", "qsdfghjklm",
+        "1q2w3e", "1q2w3e4r", "1q2w3e4r5t", "1qaz2wsx", "qazwsx", "zaq12wsx", "zaq1xsw2",
         "abc123", "abcdef", "abcdefgh", "abcdefg",
         "letmein", "welcome", "welcome1", "admin", "admin123", "administrator",
         "root", "toor", "guest", "default", "changeme", "login", "access", "secret",
@@ -566,6 +843,64 @@ public enum PasswordStrengthEvaluator {
         "freedom", "whatever", "michael", "charlie", "andrew", "matthew", "jessica",
         "ashley", "daniel", "nicole", "joshua", "jordan", "thomas", "robert", "amanda",
         "summer", "winter", "spring", "autumn", "january", "february", "december",
-        "hunter2", "correcthorsebatterystaple", "bitwarden", "vaultwarden", "openvault",
+        "hunter2", "correcthorse", "batterystaple", "correcthorsebatterystaple",
+        "bitwarden", "vaultwarden", "openvault", "1password", "lastpass", "dashlane",
+        "icloud", "apple", "google", "amazon", "microsoft", "facebook", "netflix",
+        "spotify", "github", "linkedin", "instagram", "twitter", "discord", "steam",
     ]
+
+    private static let dictionaryWords: Set<String> = [
+        // Months, seasons, days, and holidays
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "spring", "summer", "autumn", "fall", "winter",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "holiday", "weekend", "christmas", "halloween", "thanksgiving", "birthday", "newyear",
+
+        // Sports teams & clubs
+        "liverpool", "arsenal", "chelsea", "manchester", "united", "tottenham", "everton",
+        "newcastle", "barcelona", "madrid", "bayern", "juventus", "milan", "dortmund",
+        "celtic", "rangers", "yankees", "dodgers", "redsox", "cubs", "lakers", "celtics",
+        "warriors", "bulls", "knicks", "cowboys", "patriots", "packers", "steelers",
+        "chiefs", "eagles", "niners", "giants", "mets", "braves", "astros", "raptors",
+        "bruins", "canadiens", "penguins", "blackhawks", "ferrari", "mercedes", "mclaren",
+
+        // Major cities & countries
+        "london", "paris", "tokyo", "newyork", "chicago", "boston", "seattle", "miami",
+        "dallas", "austin", "denver", "atlanta", "houston", "phoenix", "vegas", "berlin",
+        "munich", "rome", "lisbon", "dublin", "amsterdam", "vienna", "prague", "zurich",
+        "sydney", "melbourne", "toronto", "vancouver", "montreal", "singapore", "hongkong",
+        "seoul", "beijing", "shanghai", "dubai", "mumbai", "delhi", "bangkok",
+        "america", "england", "france", "germany", "italy", "spain", "japan", "china",
+        "canada", "brazil", "india", "australia",
+
+        // Common first names
+        "david", "james", "john", "william", "richard", "joseph", "charles", "christopher",
+        "anthony", "mark", "steven", "paul", "kevin", "brian", "george", "edward", "ronald",
+        "timothy", "jason", "jeffrey", "ryan", "jacob", "gary", "nicholas", "eric", "stephen",
+        "jonathan", "larry", "justin", "scott", "brandon", "benjamin", "samuel", "patrick",
+        "alexander", "jennifer", "elizabeth", "linda", "barbara", "susan", "sarah", "karen",
+        "nancy", "lisa", "betty", "margaret", "sandra", "kimberly", "emily", "donna",
+        "michelle", "carol", "melissa", "deborah", "stephanie", "rebecca", "sharon", "laura",
+        "cynthia", "kathleen", "angela", "shirley", "anna", "rachel", "hannah", "olivia",
+        "sophia", "emma", "chloe", "grace", "victoria", "sophie", "harry", "oliver", "jack",
+        "noah", "liam", "lucas", "ethan", "mason", "logan",
+
+        // Common password vocabulary & famous passphrase words
+        "correct", "horse", "battery", "staple", "pass", "user", "account", "vault",
+        "secure", "security", "system", "server", "network", "office", "company", "service",
+        "portal", "cloud", "email", "mail", "work", "home", "house", "family", "friend",
+        "love", "heart", "angel", "baby", "sweet", "happy", "lucky", "magic", "power",
+        "super", "mega", "ultra", "alpha", "omega", "delta", "sigma", "tiger", "lion",
+        "eagle", "wolf", "bear", "shark", "panda", "puppy", "kitty", "coffee", "pizza",
+        "chocolate", "cookie", "butter", "sugar", "honey", "orange", "banana", "cherry",
+        "silver", "golden", "diamond", "crystal", "purple", "yellow", "green", "black",
+        "white", "blue", "flower", "garden", "mountain", "ocean", "forest", "sunset",
+        "rainbow", "thunder", "storm", "galaxy", "planet", "rocket", "music", "guitar",
+        "soccer", "hockey", "tennis", "gaming", "player", "winner", "champion", "legend",
+        "knight", "king", "queen", "prince", "ninja", "pirate", "viking", "matrix",
+        "cyber", "crypto", "python", "swift", "docker", "linux", "ubuntu", "macbook", "iphone",
+    ]
+
+    private static let allDictionaryWords: Set<String> = commonPasswords.union(dictionaryWords)
 }

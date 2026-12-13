@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault signed-only iOS / iPadOS build & device-install script.
+# OpenVault signed-only iOS / iPadOS build, IPA export & device-install script.
 #
 # Usage:
-#   ./Scripts/build-ios.sh [--team TEAM_ID] [--bundle-id ID] [--destination device|simulator] [--device UDID] [--install] [--skip-tests]
+#   ./Scripts/build-ios.sh [--team TEAM_ID] [--bundle-id ID] [--destination device|simulator] [--ipa] [--export-method app-store-connect|development|ad-hoc] [--device UDID] [--install] [--skip-tests]
 #
 # Optional local defaults (gitignored): .openvault.signing.local at repository root
 #   OPENVAULT_DEVELOPMENT_TEAM=YOUR_TEAM_ID
@@ -49,6 +49,8 @@ IOS_AUTOFILL_PROFILE="${OPENVAULT_IOS_AUTOFILL_PROFILE:-}"
 ALLOW_PROVISIONING_UPDATES=1
 DEVICE_ID=""
 INSTALL_TO_DEVICE=0
+EXPORT_IPA=0
+EXPORT_METHOD="development"
 OUTPUT_DIR="build/ios"
 SKIP_TESTS=0
 
@@ -63,9 +65,11 @@ Usage: build-ios.sh [options]
   --app-profile NAME            Manual provisioning profile name/UUID for OpenVault-iOS
   --autofill-profile NAME       Manual provisioning profile name/UUID for OpenVaultAutoFill-iOS
   --no-provisioning-updates     Disable xcodebuild -allowProvisioningUpdates
+  --ipa                         Archive and export a distributable .ipa via xcodebuild archive + -exportArchive
+  --export-method METHOD        IPA export method: app-store-connect|development|ad-hoc (default: development)
   --device UDID_OR_NAME         Physical iOS device identifier for --install (auto-detects single connected device if omitted)
   --install                     Install built OpenVault.app onto a connected iOS device via xcrun devicectl
-  --output-dir DIR              Destination directory for verified app bundle copy (default: build/ios)
+  --output-dir DIR              Destination directory for verified app bundle or .ipa (default: build/ios)
   --skip-tests                  Skip pre-build swift test gate
 EOF
 }
@@ -80,6 +84,8 @@ while [[ $# -gt 0 ]]; do
     --app-profile) IOS_APP_PROFILE="$2"; shift 2 ;;
     --autofill-profile) IOS_AUTOFILL_PROFILE="$2"; shift 2 ;;
     --no-provisioning-updates) ALLOW_PROVISIONING_UPDATES=0; shift ;;
+    --ipa) EXPORT_IPA=1; shift ;;
+    --export-method) EXPORT_METHOD="$2"; shift 2 ;;
     --device) DEVICE_ID="$2"; shift 2 ;;
     --install) INSTALL_TO_DEVICE=1; shift ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
@@ -91,6 +97,16 @@ done
 
 if [[ "$DESTINATION" != "device" && "$DESTINATION" != "simulator" ]]; then
   echo "Invalid --destination '$DESTINATION' (expected 'device' or 'simulator')." >&2
+  exit 1
+fi
+
+if [[ "$EXPORT_METHOD" != "app-store-connect" && "$EXPORT_METHOD" != "development" && "$EXPORT_METHOD" != "ad-hoc" ]]; then
+  echo "Invalid --export-method '$EXPORT_METHOD' (expected 'app-store-connect', 'development', or 'ad-hoc')." >&2
+  exit 1
+fi
+
+if [[ "$EXPORT_IPA" -eq 1 && "$DESTINATION" != "device" ]]; then
+  echo "--ipa requires --destination device." >&2
   exit 1
 fi
 
@@ -180,13 +196,19 @@ if [[ -n "$TEAM_ID" ]]; then
   BUILD_ARGS+=("DEVELOPMENT_TEAM=$TEAM_ID")
 fi
 
+SIGNING_STYLE="automatic"
+RESOLVED_SIGN_IDENTITY=""
 if [[ "$DESTINATION" == "device" && ( -n "$SIGN_IDENTITY" || "$HAS_MANUAL_PROFILES" -eq 1 ) ]]; then
+  SIGNING_STYLE="manual"
   BUILD_ARGS+=("CODE_SIGN_STYLE=Manual")
   if [[ -n "$SIGN_IDENTITY" ]]; then
-    BUILD_ARGS+=("CODE_SIGN_IDENTITY=$SIGN_IDENTITY")
+    RESOLVED_SIGN_IDENTITY="$SIGN_IDENTITY"
+  elif [[ "$EXPORT_IPA" -eq 1 && ( "$EXPORT_METHOD" == "app-store-connect" || "$EXPORT_METHOD" == "ad-hoc" ) ]]; then
+    RESOLVED_SIGN_IDENTITY="Apple Distribution"
   else
-    BUILD_ARGS+=("CODE_SIGN_IDENTITY=Apple Development")
+    RESOLVED_SIGN_IDENTITY="Apple Development"
   fi
+  BUILD_ARGS+=("CODE_SIGN_IDENTITY=$RESOLVED_SIGN_IDENTITY")
   if [[ "$HAS_MANUAL_PROFILES" -eq 1 ]]; then
     BUILD_ARGS+=(
       "OPENVAULT_IOS_APP_PROFILE=$IOS_APP_PROFILE"
@@ -197,24 +219,96 @@ elif [[ "$DESTINATION" == "device" && "$ALLOW_PROVISIONING_UPDATES" -eq 1 ]]; th
   BUILD_ARGS+=(-allowProvisioningUpdates)
 fi
 
-echo "==> Building OpenVault-iOS (destination=$DESTINATION, config=$CONFIGURATION)..."
-xcodebuild "${BUILD_ARGS[@]}" build
+INSTALL_TARGET=""
+if [[ "$EXPORT_IPA" -eq 1 ]]; then
+  ARCHIVE_PATH="$WORK_DIR/OpenVault-iOS.xcarchive"
+  EXPORT_DIR="$WORK_DIR/ipa-export"
+  EXPORT_OPTIONS="$WORK_DIR/ExportOptions.plist"
 
-APP_PATH="$DERIVED/Build/Products/${PRODUCTS_SUBDIR}/OpenVault.app"
-AUTOFILL_PATH="$APP_PATH/PlugIns/OpenVaultAutoFill.appex"
-test -d "$APP_PATH" || { echo "Missing built iOS app at $APP_PATH" >&2; exit 1; }
-test -d "$AUTOFILL_PATH" || { echo "Missing embedded iOS AutoFill extension at $AUTOFILL_PATH" >&2; exit 1; }
+  echo "==> Archiving OpenVault-iOS (config=$CONFIGURATION, exportMethod=$EXPORT_METHOD, signingStyle=$SIGNING_STYLE)..."
+  xcodebuild "${BUILD_ARGS[@]}" -archivePath "$ARCHIVE_PATH" archive
 
-if [[ "$DESTINATION" == "device" ]]; then
-  echo "==> Verifying iOS device bundle signatures..."
-  codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-  codesign --verify --deep --strict --verbose=2 "$AUTOFILL_PATH"
+  python3 -I - "$EXPORT_OPTIONS" "$EXPORT_METHOD" "$TEAM_ID" "$SIGNING_STYLE" "$RESOLVED_SIGN_IDENTITY" "$BUNDLE_ID" "$IOS_APP_PROFILE" "$IOS_AUTOFILL_PROFILE" <<'PY'
+import plistlib, sys
+
+out_path, method, team_id, signing_style, sign_cert, bundle_id, app_prof, autofill_prof = sys.argv[1:9]
+options: dict = {
+    "method": method,
+    "signingStyle": signing_style,
+    "teamID": team_id,
+}
+if signing_style == "manual":
+    if sign_cert:
+        options["signingCertificate"] = sign_cert
+    profiles: dict[str, str] = {}
+    if app_prof:
+        profiles[bundle_id] = app_prof
+    if autofill_prof:
+        profiles[f"{bundle_id}.autofill"] = autofill_prof
+    if profiles:
+        options["provisioningProfiles"] = profiles
+
+with open(out_path, "wb") as fh:
+    plistlib.dump(options, fh, fmt=plistlib.FMT_XML)
+PY
+
+  EXPORT_ARGS=(
+    -exportArchive
+    -archivePath "$ARCHIVE_PATH"
+    -exportPath "$EXPORT_DIR"
+    -exportOptionsPlist "$EXPORT_OPTIONS"
+  )
+  if [[ "$SIGNING_STYLE" == "automatic" && "$ALLOW_PROVISIONING_UPDATES" -eq 1 ]]; then
+    EXPORT_ARGS+=(-allowProvisioningUpdates)
+  fi
+
+  echo "==> Exporting OpenVault-iOS .ipa (method=$EXPORT_METHOD)..."
+  xcodebuild "${EXPORT_ARGS[@]}"
+
+  STAGED_IPA="$EXPORT_DIR/OpenVault.ipa"
+  if [[ ! -f "$STAGED_IPA" ]]; then
+    STAGED_IPA="$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' | head -n 1 || true)"
+  fi
+  test -f "$STAGED_IPA" || { echo "Missing exported .ipa in $EXPORT_DIR" >&2; exit 1; }
+
+  VERIFY_IPA_DIR="$WORK_DIR/verify-ipa"
+  mkdir -p "$VERIFY_IPA_DIR"
+  ditto -x -k "$STAGED_IPA" "$VERIFY_IPA_DIR"
+  EXTRACTED_APP="$VERIFY_IPA_DIR/Payload/OpenVault.app"
+  EXTRACTED_AUTOFILL="$EXTRACTED_APP/PlugIns/OpenVaultAutoFill.appex"
+  test -d "$EXTRACTED_APP" || { echo "Exported .ipa is missing Payload/OpenVault.app" >&2; exit 1; }
+  test -d "$EXTRACTED_AUTOFILL" || { echo "Exported .ipa is missing embedded OpenVaultAutoFill.appex" >&2; exit 1; }
+
+  echo "==> Verifying exported .ipa bundle signatures..."
+  codesign --verify --deep --strict --verbose=2 "$EXTRACTED_APP"
+  codesign --verify --deep --strict --verbose=2 "$EXTRACTED_AUTOFILL"
+
+  OUT_IPA="$OUTPUT_ABS/OpenVault-iOS-${EXPORT_METHOD}-${SHORT_SHA}.ipa"
+  cp "$STAGED_IPA" "$OUT_IPA.tmp.$$"
+  mv -f "$OUT_IPA.tmp.$$" "$OUT_IPA"
+  echo "==> Exported verified iOS IPA: $OUT_IPA"
+  INSTALL_TARGET="$EXTRACTED_APP"
+else
+  echo "==> Building OpenVault-iOS (destination=$DESTINATION, config=$CONFIGURATION)..."
+  xcodebuild "${BUILD_ARGS[@]}" build
+
+  APP_PATH="$DERIVED/Build/Products/${PRODUCTS_SUBDIR}/OpenVault.app"
+  AUTOFILL_PATH="$APP_PATH/PlugIns/OpenVaultAutoFill.appex"
+  test -d "$APP_PATH" || { echo "Missing built iOS app at $APP_PATH" >&2; exit 1; }
+  test -d "$AUTOFILL_PATH" || { echo "Missing embedded iOS AutoFill extension at $AUTOFILL_PATH" >&2; exit 1; }
+
+  if [[ "$DESTINATION" == "device" ]]; then
+    echo "==> Verifying iOS device bundle signatures..."
+    codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+    codesign --verify --deep --strict --verbose=2 "$AUTOFILL_PATH"
+  fi
+
+  OUT_APP="$OUTPUT_ABS/OpenVault-iOS-signed-${DESTINATION}-${SHORT_SHA}.app"
+  rm -rf "$OUT_APP"
+  ditto "$APP_PATH" "$OUT_APP"
+  echo "==> Exported iOS app bundle: $OUT_APP"
+  INSTALL_TARGET="$OUT_APP"
 fi
-
-OUT_APP="$OUTPUT_ABS/OpenVault-iOS-signed-${DESTINATION}-${SHORT_SHA}.app"
-rm -rf "$OUT_APP"
-ditto "$APP_PATH" "$OUT_APP"
-echo "==> Exported iOS app bundle: $OUT_APP"
 
 if [[ "$INSTALL_TO_DEVICE" -eq 1 ]]; then
   if [[ -z "$DEVICE_ID" ]]; then
@@ -242,7 +336,7 @@ PY
     fi
   fi
 
-  echo "==> Installing $OUT_APP onto device $DEVICE_ID..."
-  xcrun devicectl device install app --device "$DEVICE_ID" "$OUT_APP"
+  echo "==> Installing $INSTALL_TARGET onto device $DEVICE_ID..."
+  xcrun devicectl device install app --device "$DEVICE_ID" "$INSTALL_TARGET"
   echo "==> Installed successfully onto device $DEVICE_ID."
 fi

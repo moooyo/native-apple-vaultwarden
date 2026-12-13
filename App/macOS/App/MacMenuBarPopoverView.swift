@@ -295,7 +295,10 @@ struct MacMenuBarPopoverView: View {
             .accessibilityAddTraits(isActive ? .isSelected : [])
             .accessibilityAction(named: Text("Copy Username")) {
                 guard let username = summary.subtitle, !username.isEmpty, summary.type == .login else { return }
-                appState.platformBridge.copyPlaintext(username)
+                appState.platformBridge.copySecret(
+                    username,
+                    lifetime: appState.settingsModel.clipboardLifetime.timeInterval
+                )
                 flashCopied("\(summary.id)-u")
                 VaultAccessibility.announce(appState.localized("Copied username"))
             }
@@ -314,7 +317,10 @@ struct MacMenuBarPopoverView: View {
                 if let username = summary.subtitle, !username.isEmpty, summary.type == .login {
                     let isCopied = copiedKey == "\(summary.id)-u"
                     Button {
-                        appState.platformBridge.copyPlaintext(username)
+                        appState.platformBridge.copySecret(
+                            username,
+                            lifetime: appState.settingsModel.clipboardLifetime.timeInterval
+                        )
                         flashCopied("\(summary.id)-u")
                         VaultAccessibility.announce(appState.localized("Copied username"))
                         Task {

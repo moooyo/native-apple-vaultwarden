@@ -202,6 +202,7 @@ struct IOSHiddenItemsView: View {
     @State private var warningHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var detailDismissSignal: Int = 0
+    @State private var detailReloadToken: Int = 0
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
 
@@ -320,8 +321,9 @@ struct IOSHiddenItemsView: View {
                     cipherID: cipherID,
                     clipboardLifetime: clipboardLifetime,
                     folders: folders,
-                    onEdit: { cipher in
-                        editPresentation = .edit(cipher)
+                    reloadToken: detailReloadToken,
+                    onEdit: { cipher, repromptPassword in
+                        editPresentation = .edit(cipher, repromptPassword: repromptPassword)
                     },
                     onTrash: {
                         trashHapticTrigger &+= 1
@@ -358,11 +360,6 @@ struct IOSHiddenItemsView: View {
                         }
                     },
                     onToggleFavorite: nil,
-                    onSaveInPlace: isTrashedItem ? nil : { updated in
-                        _ = try await core.patchCipher(accountID: accountID, patch: updated)
-                        await reloadHiddenLists()
-                        onMutated()
-                    },
                     onRestore: isTrashedItem ? {
                         dismiss()
                         Task {
@@ -452,6 +449,7 @@ struct IOSHiddenItemsView: View {
                 presentation: presentation,
                 onSaved: { _ in
                     editPresentation = nil
+                    detailReloadToken &+= 1
                     Task {
                         await reloadHiddenLists()
                         onMutated()

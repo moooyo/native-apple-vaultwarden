@@ -99,6 +99,60 @@ public struct UnprotectedLoginFinding: Identifiable, Codable, Sendable, Equatabl
     }
 }
 
+/// An active HTTPS login cipher that has neither a TOTP authenticator seed nor any FIDO2 passkey.
+public struct MissingTwoFactorFinding: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var id: String { cipherID }
+
+    public let cipherID: String
+    public let cipherName: String
+    public let username: String?
+    public let httpsURLs: [String]
+
+    public init(
+        cipherID: String,
+        cipherName: String,
+        username: String? = nil,
+        httpsURLs: [String]
+    ) {
+        self.cipherID = cipherID
+        self.cipherName = cipherName
+        self.username = username
+        self.httpsURLs = httpsURLs
+    }
+}
+
+/// An active payment card cipher that is already expired or will expire within 60 days.
+public struct ExpiringCardFinding: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var id: String { cipherID }
+
+    public let cipherID: String
+    public let cipherName: String
+    public let brand: String?
+    public let expMonth: Int
+    public let expYear: Int
+    public let isExpired: Bool
+    /// Whole days until expiration (negative or zero when already expired).
+    public let daysUntilExpiration: Int
+
+    public init(
+        cipherID: String,
+        cipherName: String,
+        brand: String? = nil,
+        expMonth: Int,
+        expYear: Int,
+        isExpired: Bool,
+        daysUntilExpiration: Int
+    ) {
+        self.cipherID = cipherID
+        self.cipherName = cipherName
+        self.brand = brand
+        self.expMonth = expMonth
+        self.expYear = expYear
+        self.isExpired = isExpired
+        self.daysUntilExpiration = daysUntilExpiration
+    }
+}
+
 /// Complete offline vault health report produced by `VaultHealthAnalyzer`.
 ///
 /// Contains only UI-safe metadata, opaque group identifiers, and counts — never
@@ -109,6 +163,10 @@ public struct VaultHealthReport: Codable, Sendable, Equatable {
     public let weakFindings: [WeakPasswordFinding]
     public let reusedGroups: [ReusedPasswordGroup]
     public let insecureURLFindings: [UnprotectedLoginFinding]
+    /// Active HTTPS login items lacking both TOTP and Passkeys.
+    public let missingTwoFactorItems: [MissingTwoFactorFinding]
+    /// Active payment card items that are already expired or expire within 60 days.
+    public let expiringCardItems: [ExpiringCardFinding]
     /// Count of active personal ciphers (of any type) lacking a per-item `encCipherKey`.
     public let legacyUserKeyedCount: Int
     public let generatedAt: Date
@@ -131,7 +189,9 @@ public struct VaultHealthReport: Codable, Sendable, Equatable {
         reusedGroups: [ReusedPasswordGroup],
         insecureURLFindings: [UnprotectedLoginFinding],
         legacyUserKeyedCount: Int,
-        generatedAt: Date
+        generatedAt: Date,
+        missingTwoFactorItems: [MissingTwoFactorFinding] = [],
+        expiringCardItems: [ExpiringCardFinding] = []
     ) {
         self.accountID = accountID
         self.scannedLoginCount = scannedLoginCount
@@ -140,5 +200,32 @@ public struct VaultHealthReport: Codable, Sendable, Equatable {
         self.insecureURLFindings = insecureURLFindings
         self.legacyUserKeyedCount = legacyUserKeyedCount
         self.generatedAt = generatedAt
+        self.missingTwoFactorItems = missingTwoFactorItems
+        self.expiringCardItems = expiringCardItems
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID
+        case scannedLoginCount
+        case weakFindings
+        case reusedGroups
+        case insecureURLFindings
+        case missingTwoFactorItems
+        case expiringCardItems
+        case legacyUserKeyedCount
+        case generatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.accountID = try container.decode(String.self, forKey: .accountID)
+        self.scannedLoginCount = try container.decode(Int.self, forKey: .scannedLoginCount)
+        self.weakFindings = try container.decode([WeakPasswordFinding].self, forKey: .weakFindings)
+        self.reusedGroups = try container.decode([ReusedPasswordGroup].self, forKey: .reusedGroups)
+        self.insecureURLFindings = try container.decode([UnprotectedLoginFinding].self, forKey: .insecureURLFindings)
+        self.missingTwoFactorItems = try container.decodeIfPresent([MissingTwoFactorFinding].self, forKey: .missingTwoFactorItems) ?? []
+        self.expiringCardItems = try container.decodeIfPresent([ExpiringCardFinding].self, forKey: .expiringCardItems) ?? []
+        self.legacyUserKeyedCount = try container.decode(Int.self, forKey: .legacyUserKeyedCount)
+        self.generatedAt = try container.decode(Date.self, forKey: .generatedAt)
     }
 }
