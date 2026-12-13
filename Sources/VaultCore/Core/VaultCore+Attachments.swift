@@ -262,10 +262,18 @@ extension VaultContainer {
         defer { resolved.contentKey.erase() }
 
         let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-enc")
-        let decryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-att-dl-plain")
         defer {
             try? FileManager.default.removeItem(at: encryptedTempURL)
-            try? FileManager.default.removeItem(at: decryptedTempURL)
+        }
+
+        // Stream decrypted plaintext strictly into an immediately-unlinked 0o600 anonymous file
+        // descriptor so SIGKILL / _exit(0) can never leave plaintext attachment bytes on disk.
+        let decryptedHandle = try CoreRPCAnonymousFileHandle.make(
+            containing: Data(),
+            prefix: "openvault-att-dl-plain"
+        )
+        defer {
+            try? decryptedHandle.close()
         }
 
         let maxPlaintextBytes = configuration.maximumSendFileBytes
@@ -282,18 +290,20 @@ extension VaultContainer {
         }
 
         let contentKey = resolved.contentKey
+        // Only legacy keyless attachments may use unauthenticated type-0 binary payloads; modern
+        // per-attachment-key items MUST enforce type-2 HMAC-SHA256 authentication.
+        let allowLegacyType0 = (encAttachmentKey == nil)
+        let sendableDecrypted = CoreRPCSendableFileHandle(decryptedHandle)
         do {
             _ = try await computePool.run {
                 let inputHandle = try FileHandle(forReadingFrom: encryptedTempURL)
                 defer { try? inputHandle.close() }
-                let outputHandle = try FileHandle(forWritingTo: decryptedTempURL)
-                defer { try? outputHandle.close() }
                 return try SendCryptography.readDecryptedFile(
                     from: inputHandle,
-                    to: outputHandle,
+                    to: sendableDecrypted.handle,
                     using: contentKey,
                     maximumBytes: maxPlaintextBytes,
-                    allowLegacyUnauthenticatedType0: true
+                    allowLegacyUnauthenticatedType0: allowLegacyType0
                 )
             }
         } catch {
@@ -302,7 +312,11 @@ extension VaultContainer {
 
         let plaintextData: Data
         do {
-            plaintextData = try Data(contentsOf: decryptedTempURL)
+            try decryptedHandle.seek(toOffset: 0)
+            plaintextData = try CoreRPCAnonymousFileHandle.readAll(
+                from: decryptedHandle,
+                maximumBytes: maxPlaintextBytes
+            )
         } catch {
             throw VaultCoreError.storage(
                 "Unable to read decrypted attachment file: \(LogRedaction.redact(error.localizedDescription))"
@@ -407,22 +421,24 @@ extension VaultContainer {
         attachmentRow: AttachmentRow,
         accountID: String
     ) async throws {
-        var payload = existingRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
-            ?? CipherPayload()
-        var attachments = payload.attachments ?? []
-        attachments.removeAll { $0.id == attachmentModel.id }
-        attachments.append(attachmentModel)
-        payload.attachments = attachments
-
-        let updatedBlob = try Self.encodeCipherPayload(payload)
-        let updatedRow = Self.copyingCipherRow(
-            existingRow,
-            encBlob: updatedBlob,
-            revisionDate: BitwardenJSON.formatISO8601Date(now())
-        )
-
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator.run { [database, now] in
+                // Re-read the live row inside the mutation lock so concurrent edits or push syncs
+                // that ran during the upload are never clobbered by a pre-upload snapshot.
+                let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
+                var payload = latestRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
+                    ?? CipherPayload()
+                var attachments = payload.attachments ?? []
+                attachments.removeAll { $0.id == attachmentModel.id }
+                attachments.append(attachmentModel)
+                payload.attachments = attachments
+
+                let updatedBlob = try Self.encodeCipherPayload(payload)
+                let updatedRow = Self.copyingCipherRow(
+                    latestRow,
+                    encBlob: updatedBlob,
+                    revisionDate: BitwardenJSON.formatISO8601Date(now())
+                )
                 try await database.upsertCiphers([updatedRow])
                 try await database.upsertAttachments([attachmentRow])
             }
@@ -436,26 +452,26 @@ extension VaultContainer {
         attachmentID: String,
         accountID: String
     ) async throws {
-        var payload = existingRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
-            ?? CipherPayload()
-        if var attachments = payload.attachments {
-            attachments.removeAll { $0.id == attachmentID }
-            payload.attachments = attachments.isEmpty ? nil : attachments
-        }
-
-        let updatedBlob = try Self.encodeCipherPayload(payload)
-        let updatedRow = Self.copyingCipherRow(
-            existingRow,
-            encBlob: updatedBlob,
-            revisionDate: BitwardenJSON.formatISO8601Date(now())
-        )
-
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator.run { [database, now] in
+                let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
+                var payload = latestRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
+                    ?? CipherPayload()
+                if var attachments = payload.attachments {
+                    attachments.removeAll { $0.id == attachmentID }
+                    payload.attachments = attachments.isEmpty ? nil : attachments
+                }
+
+                let updatedBlob = try Self.encodeCipherPayload(payload)
+                let updatedRow = Self.copyingCipherRow(
+                    latestRow,
+                    encBlob: updatedBlob,
+                    revisionDate: BitwardenJSON.formatISO8601Date(now())
+                )
                 try await database.upsertCiphers([updatedRow])
                 try await database.deleteAttachment(
                     id: attachmentID,
-                    cipherID: existingRow.id,
+                    cipherID: latestRow.id,
                     accountID: accountID
                 )
             }

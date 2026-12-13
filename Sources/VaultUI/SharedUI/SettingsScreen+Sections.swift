@@ -356,34 +356,37 @@ extension SettingsScreen {
                 Text("Copy Verification Code After AutoFill", bundle: .module)
             }
 
-            Button {
-                showDeviceApprovalsSheet = true
-                Task {
-                    await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
-                }
-            } label: {
-                HStack {
-                    Text("Pending Login Requests", bundle: .module)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if settingsModel.isLoadingDeviceApprovals {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else if !settingsModel.pendingDeviceApprovals.isEmpty {
-                        StatusPillBadge(
-                            text: Text("\(settingsModel.pendingDeviceApprovals.count)"),
-                            tint: .orange
-                        )
-                    } else {
-                        Text("None", bundle: .module)
-                            .foregroundStyle(.secondary)
+            if case .unlocked(let unlockedAccount) = sessionModel.phase,
+               unlockedAccount.id == account.id {
+                Button {
+                    showDeviceApprovalsSheet = true
+                    Task {
+                        await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                } label: {
+                    HStack {
+                        Text("Pending Login Requests", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if settingsModel.isLoadingDeviceApprovals {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if !settingsModel.pendingDeviceApprovals.isEmpty {
+                            StatusPillBadge(
+                                text: Text("\(settingsModel.pendingDeviceApprovals.count)"),
+                                tint: .orange
+                            )
+                        } else {
+                            Text("None", bundle: .module)
+                                .foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         } header: {
             Text("Security", bundle: .module)
         }
@@ -401,17 +404,29 @@ extension SettingsScreen {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if settingsModel.pendingDeviceApprovals.isEmpty {
-                    ContentUnavailableView {
-                        Label {
-                            Text("No Pending Requests", bundle: .module)
-                        } icon: {
-                            Image(systemName: "checkmark.shield")
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        if let error = settingsModel.errorMessage {
+                            ErrorBannerView(message: error)
+                                .padding(.horizontal, VaultTokens.Spacing.lg)
+                                .padding(.top, VaultTokens.Spacing.md)
                         }
-                    } description: {
-                        Text("When another device requests to sign in to \(account.email), you can verify its fingerprint phrase and approve or deny it here.", bundle: .module)
+                        ContentUnavailableView {
+                            Label {
+                                Text("No Pending Requests", bundle: .module)
+                            } icon: {
+                                Image(systemName: "checkmark.shield")
+                            }
+                        } description: {
+                            Text("When another device requests to sign in to \(account.email), you can verify its fingerprint phrase and approve or deny it here.", bundle: .module)
+                        }
                     }
                 } else {
                     List {
+                        if let error = settingsModel.errorMessage {
+                            Section {
+                                ErrorBannerView(message: error)
+                            }
+                        }
                         ForEach(settingsModel.pendingDeviceApprovals) { request in
                             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
                                 HStack {
@@ -472,7 +487,8 @@ extension SettingsScreen {
                                             try? await settingsModel.respondToDeviceApproval(
                                                 accountID: account.id,
                                                 requestID: request.id,
-                                                approve: true
+                                                approve: true,
+                                                expectedFingerprintPhrase: request.fingerprintPhrase
                                             )
                                         }
                                     } label: {

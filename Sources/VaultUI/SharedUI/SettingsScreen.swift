@@ -125,12 +125,24 @@ public struct SettingsScreen: View {
         }
         #endif
         .navigationTitle(Text("Settings", bundle: .module))
-        .task(id: account.id) {
+        .task(id: "\(account.id)::\(sessionModel.phase.isUnlocked)") {
             await settingsModel.loadStatus(for: account)
             await syncModel.loadOutbox(accountID: account.id)
-            await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+            if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
+                await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
+            } else {
+                settingsModel.clearTransientSessionState()
+                showDeviceApprovalsSheet = false
+            }
+        }
+        .onChange(of: sessionModel.contentGeneration) { _, _ in
+            showDeviceApprovalsSheet = false
         }
         .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
+            guard case .unlocked(let unlockedAccount) = sessionModel.phase,
+                  unlockedAccount.id == account.id else {
+                return
+            }
             Task {
                 await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
             }

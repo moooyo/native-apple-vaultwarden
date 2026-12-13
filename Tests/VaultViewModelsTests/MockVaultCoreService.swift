@@ -396,9 +396,11 @@ actor MockVaultCoreService: VaultCoreServicing {
     func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws {
         _ = accountID
+        _ = expectedFingerprintPhrase
         respondedDeviceApprovals.append((requestID: requestID, approve: approve))
         storedPendingDeviceApprovals.removeAll { $0.id == requestID }
     }

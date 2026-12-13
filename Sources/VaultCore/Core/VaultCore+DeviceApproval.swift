@@ -36,8 +36,7 @@ extension VaultContainer {
         do {
             (publicKeySPKI, privateKeyBuffer, accessCode, fingerprintPhrase) = try await computePool.run {
                 let keyPair = try RSACrypto.generateKeyPair()
-                let privBytes = keyPair.privateKeyPKCS8.withUnsafeBytes { Data($0) }
-                let privBuffer = ErasableBuffer(copying: privBytes)
+                let privBuffer = ErasableBuffer(copying: keyPair.privateKeyPKCS8)
                 let code = try Self.generateDeviceAccessCode(length: 25)
                 let wordList = try PassphraseGenerator.wordlist()
                 let phrase = RSACrypto.fingerprintPhrase(
@@ -103,6 +102,11 @@ extension VaultContainer {
         guard let session = pendingDeviceLogins[requestID] else {
             return .expired
         }
+        guard !inFlightDeviceLoginPolls.contains(requestID) else {
+            return .pending
+        }
+        inFlightDeviceLoginPolls.insert(requestID)
+        defer { inFlightDeviceLoginPolls.remove(requestID) }
 
         let environment = try makeServerEnvironment(
             serverURL: session.serverURL,
@@ -396,24 +400,60 @@ extension VaultContainer {
     public func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws {
         try await requireUnlocked(accountID: accountID)
+        let accountRow = try await requireAccountRow(accountID: accountID)
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
         let responseBody: DeviceApprovalResponseRequest
         if approve {
+            guard let expectedPhrase = expectedFingerprintPhrase?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+                  !expectedPhrase.isEmpty else {
+                throw VaultCoreError.invalidInput(
+                    "Fingerprint phrase confirmation is required to approve a device login request."
+                )
+            }
+
             let pending: [DeviceApprovalResponse]
             do {
                 pending = try await client.deviceApprovalPending(accountID: accountID, lease: lease)
             } catch {
                 throw VaultCoreError.map(error)
             }
-            guard let target = pending.first(where: { $0.id == requestID }),
+            guard let target = pending.first(where: { $0.id == requestID && $0.requestApproved == nil }),
                   let spki = Data(base64Encoded: target.publicKey),
                   !spki.isEmpty else {
                 throw VaultCoreError.invalidInput("Pending login request was not found or has expired.")
+            }
+
+            // Defeat TOCTOU public-key substitution: verify the server-returned SPKI still
+            // hashes to the exact 5-word fingerprint phrase the user confirmed before wrapping UserKey.
+            let wordList: [String]
+            do {
+                wordList = try PassphraseGenerator.wordlist()
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            let emailMaterial = (accountRow.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let actualPhrase = RSACrypto.fingerprintPhrase(
+                publicKeySPKI: spki,
+                material: emailMaterial,
+                wordlist: wordList
+            ).joined(separator: "-").lowercased()
+            let phrasesMatch = Data(actualPhrase.utf8).withUnsafeBytes { lhs in
+                Data(expectedPhrase.utf8).withUnsafeBytes { rhs in
+                    SecureBytes.constantTimeEqual(lhs, rhs)
+                }
+            }
+            guard phrasesMatch else {
+                throw VaultCoreError.crypto(
+                    "Device public key fingerprint changed since review. Approval aborted."
+                )
             }
 
             let wrappedUserKey: EncString

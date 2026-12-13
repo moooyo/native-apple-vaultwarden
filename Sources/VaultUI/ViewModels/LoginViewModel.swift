@@ -80,6 +80,9 @@ public final class LoginViewModel {
     /// Ephemeral password retained privately only while completing an active 2FA challenge
     /// so the observable `password` text field remains cleared immediately on submit.
     private var pendingTwoFactorPassword: String?
+    /// Monotonic token incremented whenever device-login flow is started, cancelled, or reset
+    /// so late `requestDeviceLogin()` / `pollDeviceLogin()` completions cannot resurrect stale state.
+    private var deviceLoginGeneration: UInt64 = 0
 
     public init(
         core: any VaultCoreServicing,
@@ -138,6 +141,8 @@ public final class LoginViewModel {
             return nil
         }
 
+        deviceLoginGeneration &+= 1
+        let capturedGeneration = deviceLoginGeneration
         isRequestingDeviceLogin = true
         defer { isRequestingDeviceLogin = false }
 
@@ -148,9 +153,14 @@ public final class LoginViewModel {
                 apiURL: resolvedAPIURL(),
                 email: trimmedEmail
             )
+            guard deviceLoginGeneration == capturedGeneration else {
+                await core.cancelDeviceLogin(requestID: pending.requestID)
+                return nil
+            }
             pendingDeviceLogin = pending
             return pending
         } catch {
+            guard deviceLoginGeneration == capturedGeneration else { return nil }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -201,6 +211,7 @@ public final class LoginViewModel {
 
     /// Cancels the active Login with Device request and erases its Core-side ephemeral RSA key.
     public func cancelDeviceLogin() async {
+        deviceLoginGeneration &+= 1
         guard let pending = pendingDeviceLogin else { return }
         pendingDeviceLogin = nil
         await core.cancelDeviceLogin(requestID: pending.requestID)
@@ -441,8 +452,16 @@ public final class LoginViewModel {
         }
     }
 
-    /// Exits the two-factor step and wipes any ephemeral password state.
+    /// Exits the two-factor step and wipes any ephemeral password or pending device-login state.
     public func cancelTwoFactor() {
+        deviceLoginGeneration &+= 1
+        if let staleDeviceLogin = pendingDeviceLogin {
+            pendingDeviceLogin = nil
+            let service = core
+            Task {
+                await service.cancelDeviceLogin(requestID: staleDeviceLogin.requestID)
+            }
+        }
         pendingTwoFactorPassword = nil
         twoFactorChallenge = nil
         twoFactorProvider = nil
@@ -465,6 +484,14 @@ public final class LoginViewModel {
 
     /// Resets transient form credentials and error state.
     public func reset() {
+        deviceLoginGeneration &+= 1
+        if let staleDeviceLogin = pendingDeviceLogin {
+            pendingDeviceLogin = nil
+            let service = core
+            Task {
+                await service.cancelDeviceLogin(requestID: staleDeviceLogin.requestID)
+            }
+        }
         password = ""
         pendingTwoFactorPassword = nil
         twoFactorChallenge = nil

@@ -391,12 +391,14 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
     func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws {
         try await rpcClient.respondToDeviceApproval(
             accountID: accountID,
             requestID: requestID,
-            approve: approve
+            approve: approve,
+            expectedFingerprintPhrase: expectedFingerprintPhrase
         )
     }
 

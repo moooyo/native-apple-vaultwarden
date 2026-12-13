@@ -1443,7 +1443,11 @@ extension VaultContainer {
 
         var userKeyData: Data
         do {
-            userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+            if protectedUserKey.type == .coseEncrypt0_B64 {
+                userKeyData = try COSEEncrypt0.decrypt(protectedUserKey, using: stretchedKey)
+            } else {
+                userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+            }
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):

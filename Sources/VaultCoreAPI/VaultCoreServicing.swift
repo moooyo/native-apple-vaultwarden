@@ -26,7 +26,8 @@ public protocol VaultSessionServicing: Sendable {
     func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws
     func sendTwoFactorEmailCode(
         serverURL: String,

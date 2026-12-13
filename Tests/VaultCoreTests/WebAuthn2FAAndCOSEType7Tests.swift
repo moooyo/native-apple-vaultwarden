@@ -17,7 +17,7 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let plaintext = Data("Bitwarden COSE_Encrypt0 Type 7 payload — OpenVault 2026".utf8)
         let kid = Data([0xDE, 0xAD, 0xBE, 0xEF])
 
-        for alg in COSEEncryptAlgorithm.allCases {
+        for alg in [COSEEncryptAlgorithm.a256GCM, .chacha20Poly1305] {
             let encrypted = try COSEEncrypt0.encrypt(
                 plaintext,
                 using: key,
@@ -70,9 +70,28 @@ struct WebAuthn2FAAndCOSEType7Tests {
                 _ = try COSEEncrypt0.decrypt(tampered, using: key, externalAAD: Data("ctx-v1".utf8))
             }
         }
+
+        // A128GCM strictly requires an explicit 16-byte raw key (never silently truncating a 32/64-byte key).
+        let raw16 = Data(repeating: 0x42, count: 16)
+        let enc128 = try raw16.withUnsafeBytes { ptr in
+            try COSEEncrypt0.encrypt(
+                plaintext,
+                usingRawKey: ptr,
+                algorithm: .a128GCM,
+                keyID: kid,
+                externalAAD: Data("ctx-128".utf8)
+            )
+        }
+        let dec128 = try raw16.withUnsafeBytes { ptr in
+            try COSEEncrypt0.decrypt(enc128, usingRawKey: ptr, externalAAD: Data("ctx-128".utf8))
+        }
+        #expect(dec128 == plaintext)
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try COSEEncrypt0.encrypt(plaintext, using: key, algorithm: .a128GCM)
+        }
     }
 
-    @Test("COSEEncrypt0 rejects duplicate protected/unprotected headers and accepts untagged RFC 9052 arrays")
+    @Test("COSEEncrypt0 rejects unprotected alg, unknown crit headers, and duplicate protected/unprotected headers")
     func coseEncrypt0DuplicateHeadersAndUntaggedForm() throws {
         let key = try SymmetricCryptoKey.random()
         defer { key.erase() }
@@ -90,6 +109,35 @@ struct WebAuthn2FAAndCOSEType7Tests {
         let dupEnc = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: dupEnvelope, mac: nil)
         #expect(throws: CryptoError.invalidEncString) {
             _ = try COSEEncrypt0.decrypt(dupEnc, using: key)
+        }
+
+        // Unprotected-only `alg` (RFC 9052 §3.1 downgrade attack) MUST be rejected.
+        let unprotAlgEnvelope = CBOR.tagged(16, .array([
+            .bytes(Data()),
+            .map([
+                .int(1): .int(COSEEncryptAlgorithm.a256GCM.rawValue),
+                .int(5): .bytes(Data(repeating: 0x01, count: 12)),
+            ]),
+            .bytes(Data(repeating: 0x02, count: 24)),
+        ])).encoded()
+        let unprotAlgEnc = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: unprotAlgEnvelope, mac: nil)
+        #expect(throws: CryptoError.invalidEncString) {
+            _ = try COSEEncrypt0.decrypt(unprotAlgEnc, using: key)
+        }
+
+        // Unrecognized `crit` header (label 2, RFC 9052 §3.1) MUST be rejected.
+        let critProtected = CBOR.map([
+            .int(1): .int(COSEEncryptAlgorithm.a256GCM.rawValue),
+            .int(2): .array([.int(-65538)]),
+        ]).encoded()
+        let critEnvelope = CBOR.tagged(16, .array([
+            .bytes(critProtected),
+            .map([.int(5): .bytes(Data(repeating: 0x01, count: 12))]),
+            .bytes(Data(repeating: 0x02, count: 24)),
+        ])).encoded()
+        let critEnc = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: critEnvelope, mac: nil)
+        #expect(throws: CryptoError.unsupportedEncStringType(EncryptionType.coseEncrypt0_B64.rawValue)) {
+            _ = try COSEEncrypt0.decrypt(critEnc, using: key)
         }
 
         // Untagged 3-element COSE_Encrypt0 array decodes & decrypts identically.
@@ -264,5 +312,51 @@ struct WebAuthn2FAAndCOSEType7Tests {
         #expect(response["authenticatorData"] as? String == Base64URL.encode(Data([0xAA, 0xBB])))
         #expect(response["signature"] as? String == Base64URL.encode(Data([0xCC, 0xDD, 0xEE])))
         #expect(response["userHandle"] as? String == Base64URL.encode(Data([0x11, 0x22])))
+    }
+
+    @Test("WebAuthnTwoFactorChallenge rejects cross-origin and public-suffix rpId phishing")
+    func webAuthnRejectsCrossOriginAndPublicSuffixRPID() {
+        let challengeB64 = Base64URL.encode(Data([0x01, 0x02, 0x03, 0x04]))
+        func makeDetails(rpId: String) -> [String: String] {
+            [
+                WebAuthnTwoFactorChallenge.rawPayloadDetailKey:
+                    "{\"challenge\":\"\(challengeB64)\",\"rpId\":\"\(rpId)\"}"
+            ]
+        }
+
+        // Same host and valid registrable parent domain are allowed.
+        #expect(
+            WebAuthnTwoFactorChallenge(
+                fromTwoFactorDetails: makeDetails(rpId: "vault.bitwarden.com"),
+                fallbackServerURL: "https://vault.bitwarden.com"
+            )?.relyingPartyID == "vault.bitwarden.com"
+        )
+        #expect(
+            WebAuthnTwoFactorChallenge(
+                fromTwoFactorDetails: makeDetails(rpId: "bitwarden.com"),
+                fallbackServerURL: "https://vault.bitwarden.com"
+            )?.relyingPartyID == "bitwarden.com"
+        )
+
+        // Cross-origin domain phishing MUST be rejected.
+        #expect(
+            WebAuthnTwoFactorChallenge(
+                fromTwoFactorDetails: makeDetails(rpId: "github.com"),
+                fallbackServerURL: "https://vault.evil.example"
+            ) == nil
+        )
+        // Public suffix (`com`, `co.uk`) MUST be rejected.
+        #expect(
+            WebAuthnTwoFactorChallenge(
+                fromTwoFactorDetails: makeDetails(rpId: "com"),
+                fallbackServerURL: "https://vault.bitwarden.com"
+            ) == nil
+        )
+        #expect(
+            WebAuthnTwoFactorChallenge(
+                fromTwoFactorDetails: makeDetails(rpId: "co.uk"),
+                fallbackServerURL: "https://vault.example.co.uk"
+            ) == nil
+        )
     }
 }

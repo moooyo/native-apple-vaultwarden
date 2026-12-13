@@ -62,6 +62,7 @@ public final class WebsiteIconCache {
     /// Immediately wipes all cached icons and cancels logical ownership of in-flight loads
     /// (called on lock, sign-out, or `contentGeneration` rotation).
     public func clear() {
+        activeAccountID = nil
         entries.removeAll(keepingCapacity: false)
         lruOrder.removeAll(keepingCapacity: false)
         inFlightDomains.removeAll(keepingCapacity: false)
@@ -95,7 +96,9 @@ public final class WebsiteIconCache {
         let capturedScope = scopeToken
         inFlightDomains.insert(key)
         defer {
-            inFlightDomains.remove(key)
+            if scopeToken == capturedScope {
+                inFlightDomains.remove(key)
+            }
         }
 
         let pngData: Data?
@@ -135,7 +138,14 @@ public final class WebsiteIconCache {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let host: String
-        if trimmed.contains("://"), let url = URL(string: trimmed), let h = url.host, !h.isEmpty {
+        if trimmed.contains("://") {
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let h = url.host,
+                  !h.isEmpty else {
+                return nil
+            }
             host = h.lowercased()
         } else {
             let stripped = trimmed

@@ -286,6 +286,11 @@ final class MacAppState {
         settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
             self?.timeoutMonitor.notePolicyChanged()
         }
+        settingsModel.onShowWebsiteIconsChanged = { [weak self] enabled in
+            guard let self else { return }
+            let unlockedID: String? = if case .unlocked(let acct) = self.sessionModel.phase { acct.id } else { nil }
+            self.websiteIconCache.configure(accountID: unlockedID, enabled: enabled)
+        }
         self.activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -453,11 +458,16 @@ final class MacAppState {
         transferModel.clear()
         auditModel.clear()
         syncModel.clear()
+        settingsModel.clearTransientSessionState()
     }
 
     func handlePhaseChanged() async {
         switch sessionModel.phase {
         case .unlocked(let account):
+            websiteIconCache.configure(
+                accountID: account.id,
+                enabled: settingsModel.showWebsiteIcons
+            )
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
             }
@@ -475,6 +485,7 @@ final class MacAppState {
             scheduleAutoSyncIfNeeded(for: account)
 
         case .locked(let account):
+            websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if lastActiveAccountID != nil && lastActiveAccountID != account.id {
                 sidebarSelection = .allItems
             }
@@ -488,6 +499,7 @@ final class MacAppState {
             // `corePolicyPreferences()` RPCs, which would immediately respawn `OpenVaultCore.xpc`.
 
         case .signedOut, .loading:
+            websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
             if case .signedOut = sessionModel.phase {
                 lastActiveAccountID = nil
                 sidebarSelection = .allItems

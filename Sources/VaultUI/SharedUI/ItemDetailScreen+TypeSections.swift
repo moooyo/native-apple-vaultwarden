@@ -716,7 +716,7 @@ extension ItemDetailScreen {
                                     .foregroundStyle(Color.accentColor)
                             }
                             .buttonStyle(.borderless)
-                            .disabled(viewModel.activeAttachmentID != nil)
+                            .disabled(viewModel.activeAttachmentID != nil || viewModel.isUploadingAttachment)
                             .help(Text("Download Attachment", bundle: .module))
                             .accessibilityLabel(Text("Download \(attachment.fileName)", bundle: .module))
 
@@ -728,7 +728,7 @@ extension ItemDetailScreen {
                                         .foregroundStyle(VaultTokens.Colors.weak)
                                 }
                                 .buttonStyle(.borderless)
-                                .disabled(viewModel.activeAttachmentID != nil)
+                                .disabled(viewModel.activeAttachmentID != nil || viewModel.isUploadingAttachment)
                                 .help(Text("Delete Attachment", bundle: .module))
                                 .accessibilityLabel(Text("Delete \(attachment.fileName)", bundle: .module))
                             }

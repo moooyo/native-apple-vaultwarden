@@ -377,17 +377,40 @@ private struct IOSSessionRouterView: View {
     @State private var displayedPhase: SessionPhase?
     @State private var unlockDelayTask: Task<Void, Never>?
     @State private var isShowingSignedOutSettings: Bool = false
-    @State private var websiteIconCache: WebsiteIconCache?
+    @State private var websiteIconCache: WebsiteIconCache
+
+    init(
+        root: IOSCompositionRoot,
+        core: any VaultCoreServicing,
+        scenePlatformBridge: IOSPlatformBridge,
+        sessionModel: AppSessionViewModel,
+        settingsModel: SettingsViewModel,
+        generatorModel: GeneratorViewModel,
+        transferModel: TransferViewModel,
+        auditModel: AuditViewModel,
+        syncModel: SyncStatusViewModel
+    ) {
+        self.root = root
+        self.core = core
+        self.scenePlatformBridge = scenePlatformBridge
+        self.sessionModel = sessionModel
+        self.settingsModel = settingsModel
+        self.generatorModel = generatorModel
+        self.transferModel = transferModel
+        self.auditModel = auditModel
+        self.syncModel = syncModel
+        let cache = WebsiteIconCache(core: core, isEnabled: settingsModel.showWebsiteIcons)
+        if case .unlocked(let account) = sessionModel.phase {
+            cache.configure(accountID: account.id, enabled: settingsModel.showWebsiteIcons)
+        }
+        self._websiteIconCache = State(initialValue: cache)
+    }
 
     private var activePhase: SessionPhase {
         displayedPhase ?? sessionModel.phase
     }
 
     var body: some View {
-        let iconCache = websiteIconCache ?? WebsiteIconCache(
-            core: core,
-            isEnabled: settingsModel.showWebsiteIcons
-        )
         ZStack {
             switch activePhase {
             case .loading:
@@ -473,7 +496,7 @@ private struct IOSSessionRouterView: View {
 
             switch newPhase {
             case .unlocked(let account):
-                (websiteIconCache ?? iconCache).configure(
+                websiteIconCache.configure(
                     accountID: account.id,
                     enabled: settingsModel.showWebsiteIcons
                 )
@@ -484,31 +507,28 @@ private struct IOSSessionRouterView: View {
                     await root.drainPasskeyHandoffsIfUnlocked(accountID: account.id)
                 }
             case .locked, .signedOut:
-                (websiteIconCache ?? iconCache).configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
+                websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)
                 scenePlatformBridge.cancelPendingDocumentOperations()
                 root.clearUnlockedViewModels()
             case .loading:
                 break
             }
         }
-        .environment(\.websiteIconCache, iconCache)
+        .environment(\.websiteIconCache, websiteIconCache)
         .onAppear {
-            if websiteIconCache == nil {
-                websiteIconCache = iconCache
-            }
             let unlockedID: String? = if case .unlocked(let acct) = sessionModel.phase { acct.id } else { nil }
-            (websiteIconCache ?? iconCache).configure(
+            websiteIconCache.configure(
                 accountID: unlockedID,
                 enabled: settingsModel.showWebsiteIcons
             )
         }
         .onChange(of: settingsModel.showWebsiteIcons) { _, enabled in
             let unlockedID: String? = if case .unlocked(let acct) = sessionModel.phase { acct.id } else { nil }
-            (websiteIconCache ?? iconCache).configure(accountID: unlockedID, enabled: enabled)
+            websiteIconCache.configure(accountID: unlockedID, enabled: enabled)
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
             scenePlatformBridge.cancelPendingDocumentOperations()
-            (websiteIconCache ?? iconCache).clear()
+            websiteIconCache.clear()
         }
     }
 }

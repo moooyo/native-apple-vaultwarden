@@ -93,11 +93,31 @@ struct LoginWithDeviceEndToEndTests {
         let matchOnA = try #require(approvalsOnA.first { $0.id == pendingReq.requestID })
         #expect(matchOnA.fingerprintPhrase == pendingReq.fingerprintPhrase)
 
-        // 4. Device A approves the request (wraps 64-byte user key under Device B's RSA-2048 SPKI).
+        // 4a. TOCTOU regression: approving with a mismatched or missing fingerprint phrase MUST fail
+        // before wrapping or transmitting the UserKey.
+        await #expect(throws: VaultCoreError.self) {
+            try await approverHarness.container.respondToDeviceApproval(
+                accountID: approverAccount.id,
+                requestID: pendingReq.requestID,
+                approve: true,
+                expectedFingerprintPhrase: "wrong-phrase-never-matches-attacker-key"
+            )
+        }
+        await #expect(throws: VaultCoreError.self) {
+            try await approverHarness.container.respondToDeviceApproval(
+                accountID: approverAccount.id,
+                requestID: pendingReq.requestID,
+                approve: true,
+                expectedFingerprintPhrase: nil
+            )
+        }
+
+        // 4b. Device A approves the request with the verified 5-word fingerprint phrase.
         try await approverHarness.container.respondToDeviceApproval(
             accountID: approverAccount.id,
             requestID: pendingReq.requestID,
-            approve: true
+            approve: true,
+            expectedFingerprintPhrase: matchOnA.fingerprintPhrase
         )
         let approvalsAfter = try await approverHarness.container.pendingDeviceApprovals(accountID: approverAccount.id)
         #expect(approvalsAfter.isEmpty)
@@ -157,7 +177,8 @@ struct LoginWithDeviceEndToEndTests {
         try await harness.container.respondToDeviceApproval(
             accountID: approver.id,
             requestID: req1.requestID,
-            approve: false
+            approve: false,
+            expectedFingerprintPhrase: nil
         )
         let denied = try await harness.container.pollDeviceLogin(requestID: req1.requestID)
         #expect(denied == .denied)

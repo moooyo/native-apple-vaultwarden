@@ -80,13 +80,25 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
 
         let explicitRPID = (Self.caseInsensitiveValue(in: rootObject, key: "rpid") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackHost = fallbackServerURL.flatMap { URL(string: $0)?.host }
         let resolvedRPID: String
         if let explicitRPID, !explicitRPID.isEmpty {
-            resolvedRPID = explicitRPID
-        } else if let fallbackServerURL,
-                  let host = URL(string: fallbackServerURL)?.host,
-                  !host.isEmpty {
-            resolvedRPID = host
+            guard let normalizedRPID = Self.normalizedValidRPID(explicitRPID) else {
+                return nil
+            }
+            // Enforce W3C WebAuthn §5.5 / §7.1: server-supplied `rpId` MUST equal or be a valid
+            // registrable suffix of the server's host so a malicious server cannot phish assertions
+            // for unrelated domains via hardware security keys.
+            if let fallbackHost, !fallbackHost.isEmpty {
+                guard let normalizedHost = Self.normalizedValidRPID(fallbackHost),
+                      Self.isValidRPID(normalizedRPID, forOriginHost: normalizedHost) else {
+                    return nil
+                }
+            }
+            resolvedRPID = normalizedRPID
+        } else if let fallbackHost,
+                  let normalizedHost = Self.normalizedValidRPID(fallbackHost) {
+            resolvedRPID = normalizedHost
         } else {
             return nil
         }
@@ -149,6 +161,52 @@ public struct WebAuthnTwoFactorChallenge: Codable, Sendable, Equatable {
             return v
         }
         return nil
+    }
+
+    private static func normalizedValidRPID(_ raw: String) -> String? {
+        for scalar in raw.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F || scalar == "%" {
+                return nil
+            }
+        }
+        if raw.contains(":") || raw.contains("[") || raw.contains("]") {
+            return nil
+        }
+        var host = raw.lowercased()
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty,
+              let ascii = PublicSuffixList.toASCIIHostname(host) else {
+            return nil
+        }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, ascii, &v4) == 1 {
+            return nil
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, ascii, &ipv6) == 1 {
+            return nil
+        }
+        let labels = ascii.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty, !labels.contains(where: \.isEmpty) else {
+            return nil
+        }
+        return ascii
+    }
+
+    private static func isValidRPID(_ rpID: String, forOriginHost originHost: String) -> Bool {
+        if rpID == originHost {
+            return true
+        }
+        guard originHost.hasSuffix("." + rpID) else {
+            return false
+        }
+        // Reject bare public suffixes (e.g. "com", "co.uk") as a parent rpId.
+        let labels = rpID.split(separator: ".").map(String.init)
+        guard labels.count >= 2 else { return false }
+        let suffixCount = PublicSuffixList.publicSuffixLabelCount(for: labels)
+        return labels.count > suffixCount
     }
 
     static func decodeBinary(_ raw: String) -> Data? {

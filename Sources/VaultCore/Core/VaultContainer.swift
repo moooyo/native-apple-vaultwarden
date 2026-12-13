@@ -155,6 +155,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
+    var inFlightDeviceLoginPolls: Set<String> = []
 
     /// Embedded SSH agent server state (and approval cache for external SSH bridge signing).
     var sshAgentServer: SSHAgentServer?
@@ -248,12 +249,28 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let environment = try serverEnvironment(for: accountRow)
 
+        // Re-verify unlocked state after suspending so concurrent lock/sign-out never
+        // resurrects a zombie AccountRuntime or performs network fetches while locked.
+        guard await keyring.isUnlocked(accountID: accountID) else {
+            throw VaultCoreError.locked
+        }
+
         let fetcher: WebsiteIconFetcher
         if let cached = accountRuntimes[accountID]?.iconFetcher, cached.environment == environment {
             fetcher = cached.fetcher
         } else {
             let created = websiteIconFetcherFactory(environment)
-            withRuntime(accountID) { $0.iconFetcher = (environment: environment, fetcher: created) }
+            let previousFetcher = withRuntime(accountID) { runtime -> WebsiteIconFetcher? in
+                let old = runtime.iconFetcher?.fetcher
+                runtime.iconFetcher = (environment: environment, fetcher: created)
+                return old
+            }
+            if let previousFetcher {
+                Task {
+                    await previousFetcher.setEnabled(false)
+                    await previousFetcher.clearCache()
+                }
+            }
             fetcher = created
         }
 
@@ -359,6 +376,13 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             try? await opened.suspendAndClose()
             throw VaultCoreError.locked
         }
+        // If another concurrent caller already opened and installed a live search index DB while
+        // we were suspended, reuse the live handle instead of closing it out from under active queries.
+        if let alreadyInstalled = accountRuntimes[accountID]?.searchIndexDatabase,
+           await alreadyInstalled.isOpen {
+            try? await opened.suspendAndClose()
+            return alreadyInstalled
+        }
         let previous = withRuntime(accountID) { runtime -> VaultSearchIndexDatabase? in
             let old = runtime.searchIndexDatabase
             runtime.searchIndexDatabase = opened
@@ -391,6 +415,13 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     /// Atomically tears down unlocked runtime resources across every tracked account.
     func teardownAllRuntimesForLock() async {
+        // Erase any ephemeral Login with Device RSA-2048 private keys on global lock.
+        for session in pendingDeviceLogins.values {
+            session.erase()
+        }
+        pendingDeviceLogins.removeAll(keepingCapacity: false)
+        inFlightDeviceLoginPolls.removeAll(keepingCapacity: false)
+
         var detachedList: [AccountRuntime.DetachedLockResources] = []
         for accountID in Array(accountRuntimes.keys) {
             if let detached = accountRuntimes[accountID]?.detachResourcesForLock() {

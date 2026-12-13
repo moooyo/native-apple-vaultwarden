@@ -393,6 +393,7 @@ final class IOSCompositionRoot {
         transferModel?.clear()
         auditModel?.clear()
         syncModel?.clear()
+        settingsModel?.clearTransientSessionState()
 
         Self.cleanupTemporaryStagingDirectories()
     }

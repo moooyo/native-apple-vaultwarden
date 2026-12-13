@@ -43,7 +43,8 @@ public protocol CoreUIService: Sendable {
     func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws
 
     func sendTwoFactorEmailCode(
@@ -318,12 +319,14 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
     public func respondToDeviceApproval(
         accountID: String,
         requestID: String,
-        approve: Bool
+        approve: Bool,
+        expectedFingerprintPhrase: String?
     ) async throws {
         try await service.respondToDeviceApproval(
             accountID: accountID,
             requestID: requestID,
-            approve: approve
+            approve: approve,
+            expectedFingerprintPhrase: expectedFingerprintPhrase
         )
     }
 
