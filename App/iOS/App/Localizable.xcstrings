@@ -2152,6 +2152,40 @@
           }
         }
       }
+    },
+    "Vault database configuration is unavailable.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault database configuration is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保险库数据库配置不可用。"
+          }
+        }
+      }
+    },
+    "Import file exceeds the 32 MiB size limit.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import file exceeds the 32 MiB size limit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入文件超过 32 MiB 大小限制。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

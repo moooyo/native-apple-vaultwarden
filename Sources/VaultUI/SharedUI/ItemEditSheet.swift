@@ -8,6 +8,7 @@ import VaultPrimitives
 public struct ItemEditSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
@@ -25,9 +26,33 @@ public struct ItemEditSheet: View {
     @State private var hasEditedName = false
     @State private var hasAttemptedSave = false
     @State private var isPresentingRepromptForSave = false
+    @State private var isConfirmingDiscard = false
+    @State private var initialFormSignature: String = ""
     @State private var typeChangeHapticTrigger = 0
     @State private var saveSuccessHapticTrigger = 0
+    @State private var saveErrorHapticTrigger = 0
     @FocusState private var isNameFieldFocused: Bool
+
+    private var currentFormSignature: String {
+        "\(viewModel.type.rawValue)|\(viewModel.name)|\(viewModel.folderID ?? "")|\(viewModel.favorite)|\(viewModel.reprompt)|\(viewModel.notes)|\(viewModel.loginUsername)|\(viewModel.loginPassword)|\(viewModel.loginTOTP)|\(viewModel.loginURIs.map(\.uri).joined(separator: ","))|\(viewModel.cardNumber)|\(viewModel.cardCode)|\(viewModel.identityFirstName)|\(viewModel.identityLastName)|\(viewModel.sshPrivateKey)|\(viewModel.fields.map { "\($0.name):\($0.value)" }.joined(separator: ","))"
+    }
+
+    private var hasUnsavedChanges: Bool {
+        !initialFormSignature.isEmpty && currentFormSignature != initialFormSignature
+    }
+
+    private var saveAccessibilityLabel: Text {
+        switch viewModel.validationError {
+        case .none:
+            return Text("Save", bundle: .module)
+        case .emptyName:
+            return Text("Save (enter a name first)", bundle: .module)
+        case .invalidTOTPSeed:
+            return Text("Save (fix invalid authenticator key first)", bundle: .module)
+        case .incompleteSSHKey:
+            return Text("Save (complete SSH key fields first)", bundle: .module)
+        }
+    }
 
     public init(
         viewModel: ItemEditViewModel,
@@ -81,7 +106,11 @@ public struct ItemEditSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        onCancel()
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            onCancel()
+                        }
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
@@ -132,11 +161,7 @@ public struct ItemEditSheet: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!isSaveEnabled)
-                    .accessibilityLabel(
-                        viewModel.isValid
-                            ? Text("Save", bundle: .module)
-                            : Text("Save (enter a name first)", bundle: .module)
-                    )
+                    .accessibilityLabel(saveAccessibilityLabel)
                     #else
                     Button {
                         hasAttemptedSave = true
@@ -152,11 +177,7 @@ public struct ItemEditSheet: View {
                     }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!isSaveEnabled)
-                    .accessibilityLabel(
-                        viewModel.isValid
-                            ? Text("Save", bundle: .module)
-                            : Text("Save (enter a name first)", bundle: .module)
-                    )
+                    .accessibilityLabel(saveAccessibilityLabel)
                     #endif
                 }
             }
@@ -171,6 +192,9 @@ public struct ItemEditSheet: View {
                     Task { @MainActor in
                         isNameFieldFocused = true
                     }
+                }
+                if initialFormSignature.isEmpty {
+                    initialFormSignature = currentFormSignature
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
@@ -210,7 +234,7 @@ public struct ItemEditSheet: View {
                 }
             }
         }
-        .interactiveDismissDisabled(viewModel.isSaving)
+        .interactiveDismissDisabled(viewModel.isSaving || hasUnsavedChanges)
         #if os(macOS)
         .macScreenCaptureProtected()
         #else
@@ -220,6 +244,22 @@ public struct ItemEditSheet: View {
         #endif
         .vaultHaptic(.selection, trigger: typeChangeHapticTrigger)
         .vaultHaptic(.success, trigger: saveSuccessHapticTrigger)
+        .vaultHaptic(.error, trigger: saveErrorHapticTrigger)
+        .confirmationDialog(
+            Text("Discard Unsaved Changes?", bundle: .module),
+            isPresented: $isConfirmingDiscard,
+            titleVisibility: .visible
+        ) {
+            Button(role: .destructive) {
+                onCancel()
+            } label: {
+                Text("Discard Changes", bundle: .module)
+            }
+            Button(role: .cancel) {
+            } label: {
+                Text("Keep Editing", bundle: .module)
+            }
+        }
     }
 
     private var sheetTitle: Text {
@@ -249,7 +289,7 @@ public struct ItemEditSheet: View {
         if !viewModel.isEditing {
             Section {
                 LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 84), spacing: 8)],
+                    columns: [GridItem(.adaptive(minimum: dynamicTypeSize.isAccessibilitySize ? 132 : 84), spacing: 8)],
                     spacing: 8
                 ) {
                     ForEach([CipherType.login, .card, .identity, .secureNote, .sshKey], id: \.self) { cipherType in
@@ -261,13 +301,15 @@ public struct ItemEditSheet: View {
                             VStack(spacing: 6) {
                                 Image(systemName: cipherType.symbolName)
                                     .font(.title3.weight(.semibold))
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                     .foregroundStyle(selected ? Color.accentColor : cipherType.accentColor)
                                     .frame(height: 24)
                                 cipherType.labelText
                                     .font(VaultTokens.Typography.caption.weight(.semibold))
                                     .foregroundStyle(selected ? Color.accentColor : .primary)
-                                    .lineLimit(1)
+                                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                                     .minimumScaleFactor(0.8)
+                                    .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity, minHeight: 60)
                             .padding(.vertical, 8)
@@ -460,15 +502,19 @@ public struct ItemEditSheet: View {
                 .accessibilityLabel(style.accessibilityLabelText)
             }
 
+            let totpLocked = viewModel.isTOTPRedacted || !viewModel.canViewPassword
             TextField(
                 text: $viewModel.loginTOTP,
-                prompt: Text("otpauth:// or Base32 secret", bundle: .module)
+                prompt: totpLocked
+                    ? Text("Hidden by organization policy", bundle: .module)
+                    : Text("otpauth:// or Base32 secret", bundle: .module)
             ) {
                 Text("Authenticator Key (TOTP)", bundle: .module)
             }
             .font(VaultTokens.Typography.monospacedSecret)
             .privacySensitive()
             .autocorrectionDisabled()
+            .disabled(totpLocked)
             #if os(iOS)
             .textInputAutocapitalization(.never)
             #endif
@@ -854,6 +900,7 @@ public struct ItemEditSheet: View {
 
         Section {
             ForEach($viewModel.fields) { $field in
+                let isLockedField = field.isRedacted || (!viewModel.canViewPassword && field.type == .hidden)
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                     HStack {
                         TextField(
@@ -862,6 +909,7 @@ public struct ItemEditSheet: View {
                         ) {
                             Text("Field Name", bundle: .module)
                         }
+                        .disabled(isLockedField)
 
                         let availableTypes: [FieldType] = field.type == .linked
                             ? [.text, .hidden, .boolean, .linked]
@@ -874,22 +922,25 @@ public struct ItemEditSheet: View {
                             Text("Field Type", bundle: .module)
                         }
                         .labelsHidden()
+                        .disabled(isLockedField)
 
-                        Button(role: .destructive) {
-                            viewModel.removeCustomField(id: field.id)
-                        } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .foregroundStyle(.red)
-                                #if !os(macOS)
-                                .frame(
-                                    minWidth: VaultTokens.Spacing.minTouchTarget,
-                                    minHeight: VaultTokens.Spacing.minTouchTarget
-                                )
-                                .contentShape(Rectangle())
-                                #endif
+                        if !isLockedField {
+                            Button(role: .destructive) {
+                                viewModel.removeCustomField(id: field.id)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.red)
+                                    #if !os(macOS)
+                                    .frame(
+                                        minWidth: VaultTokens.Spacing.minTouchTarget,
+                                        minHeight: VaultTokens.Spacing.minTouchTarget
+                                    )
+                                    .contentShape(Rectangle())
+                                    #endif
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Remove custom field", bundle: .module))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text("Remove custom field", bundle: .module))
                     }
 
                     switch field.type {
@@ -904,16 +955,20 @@ public struct ItemEditSheet: View {
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        .disabled(isLockedField)
                     case .hidden:
                         SecureField(
                             text: $field.value,
-                            prompt: Text("Hidden value", bundle: .module)
+                            prompt: isLockedField
+                                ? Text("Hidden by organization policy", bundle: .module)
+                                : Text("Hidden value", bundle: .module)
                         ) {
                             Text("Value", bundle: .module)
                         }
                         .font(VaultTokens.Typography.monospacedSecret)
                         .privacySensitive()
                         .autocorrectionDisabled()
+                        .disabled(isLockedField)
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
@@ -965,9 +1020,12 @@ public struct ItemEditSheet: View {
             return
         }
         Task {
-            if let summary = try? await viewModel.save(accountID: accountID) {
+            do {
+                let summary = try await viewModel.save(accountID: accountID)
                 saveSuccessHapticTrigger &+= 1
                 onSaved(summary)
+            } catch {
+                saveErrorHapticTrigger &+= 1
             }
         }
     }

@@ -94,7 +94,7 @@ struct IOSUnlockedWorkspace: View {
                     syncModel: syncModel,
                     pendingCompactHiddenRoute: $pendingCompactHiddenRoute,
                     pendingAuditCipherID: $pendingAuditCipherID,
-                    editCommandTrigger: editCommandTrigger,
+                    editCommandTrigger: selectedTab == .vault ? editCommandTrigger : 0,
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
@@ -195,7 +195,7 @@ struct IOSUnlockedWorkspace: View {
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
                             forcedTitleKey: Self.typeTitle(for: cipherType),
-                            editCommandTrigger: editCommandTrigger,
+                            editCommandTrigger: selectedTab == .type(cipherType) ? editCommandTrigger : 0,
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -218,7 +218,7 @@ struct IOSUnlockedWorkspace: View {
                             vaultListModel: vaultListModel,
                             syncModel: syncModel,
                             forcedVerbatimTitle: folder.name,
-                            editCommandTrigger: editCommandTrigger,
+                            editCommandTrigger: selectedTab == .folder(folder.id) ? editCommandTrigger : 0,
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
@@ -248,6 +248,7 @@ struct IOSUnlockedWorkspace: View {
                             folders: vaultListModel.folders,
                             showUsername: settingsModel.showUsernamesInList,
                             showWebsiteIcons: settingsModel.showWebsiteIcons,
+                            revisionToken: sessionModel.vaultChangeRevision,
                             onMutated: {
                                 Task {
                                     await vaultListModel.load(accountID: account.id)
@@ -279,6 +280,7 @@ struct IOSUnlockedWorkspace: View {
                             folders: vaultListModel.folders,
                             showUsername: settingsModel.showUsernamesInList,
                             showWebsiteIcons: settingsModel.showWebsiteIcons,
+                            revisionToken: sessionModel.vaultChangeRevision,
                             onMutated: {
                                 Task {
                                     await vaultListModel.load(accountID: account.id)
@@ -310,6 +312,11 @@ struct IOSUnlockedWorkspace: View {
         .onChange(of: selectedTab) { _, destination in
             root.recordUserActivity()
             applySidebarDestination(destination)
+        }
+        .onChange(of: vaultListModel.folders.map(\.id)) { _, folderIDs in
+            if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {
+                selectedTab = .vault
+            }
         }
         .onChange(of: horizontalSizeClass) { oldSize, newSize in
             // When resizing an iPad window into compact Split View, sidebar-only destinations
@@ -480,6 +487,12 @@ struct IOSUnlockedWorkspace: View {
     }
 
     private var selectedVaultSummary: CipherSummary? {
+        switch selectedTab {
+        case .vault, .type, .folder:
+            break
+        case .codes, .send, .generator, .search, .archived, .trashed:
+            return nil
+        }
         guard let selectedID = vaultListModel.selectedCipherID else { return nil }
         return vaultListModel.summaries.first(where: { $0.id == selectedID })
     }
@@ -549,15 +562,18 @@ struct IOSUnlockedWorkspace: View {
                 root.recordUserActivity()
                 guard let selected, selected.type == .login else { return }
                 Task {
-                    if let secret = try? await core.revealSecret(
-                        accountID: account.id,
-                        cipherID: selected.id,
-                        field: .password
-                    ) {
+                    do {
+                        let secret = try await core.revealSecret(
+                            accountID: account.id,
+                            cipherID: selected.id,
+                            field: .password
+                        )
                         platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_password")
                         commandCopyHapticTrigger &+= 1
                         showCommandToast(IOSLocalized.text("Copied password", locale: locale))
+                    } catch {
+                        showCommandToast(error.localizedDescription)
                     }
                 }
             },
@@ -565,11 +581,14 @@ struct IOSUnlockedWorkspace: View {
                 root.recordUserActivity()
                 guard let selected, selected.hasTOTP else { return }
                 Task {
-                    if let snapshot = try? await core.totpCode(accountID: account.id, cipherID: selected.id, at: Date()) {
+                    do {
+                        let snapshot = try await core.totpCode(accountID: account.id, cipherID: selected.id, at: Date())
                         platformBridge.copySecret(snapshot.code, lifetime: settingsModel.clipboardLifetime.timeInterval)
                         try? await core.recordUse(accountID: account.id, cipherID: selected.id, context: "keyboard.copy_totp")
                         commandCopyHapticTrigger &+= 1
                         showCommandToast(IOSLocalized.text("Copied verification code", locale: locale))
+                    } catch {
+                        showCommandToast(error.localizedDescription)
                     }
                 }
             },

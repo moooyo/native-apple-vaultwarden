@@ -47,6 +47,15 @@ public struct CodesScreen: View {
             if viewModel.isLoading && viewModel.entries.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let error = viewModel.errorMessage, entries.isEmpty {
+                VStack(spacing: VaultTokens.Spacing.lg) {
+                    ErrorBannerView(message: error) {
+                        Task { await viewModel.load(accountID: accountID, at: Date()) }
+                    }
+                    .frame(maxWidth: 440)
+                }
+                .padding(VaultTokens.Spacing.lg)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if entries.isEmpty {
                 emptyStateView
             } else {

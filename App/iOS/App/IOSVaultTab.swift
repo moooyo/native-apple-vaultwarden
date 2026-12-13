@@ -61,6 +61,7 @@ struct IOSVaultTab: View {
     @State private var renamingFolder: FolderSummary?
     @State private var renameFolderName: String = ""
     @State private var deletingFolder: FolderSummary?
+    @State private var pendingPermanentDeleteCipherID: String?
     @State private var copyHapticTrigger: Int = 0
     @State private var trashHapticTrigger: Int = 0
     @State private var chipHapticTrigger: Int = 0
@@ -104,37 +105,7 @@ struct IOSVaultTab: View {
                         }
                 } detail: {
                     if let selectedID = vaultListModel.selectedCipherID {
-                        IOSItemDetailHost(
-                            core: core,
-                            accountID: account.id,
-                            cipherID: selectedID,
-                            clipboardLifetime: settingsModel.clipboardLifetime.timeInterval,
-                            folders: vaultListModel.folders,
-                            reloadToken: detailReloadToken,
-                            editCommandTrigger: editCommandTrigger,
-                            onEdit: { cipher, repromptPassword in
-                                editPresentation = .edit(cipher, repromptPassword: repromptPassword)
-                            },
-                            onTrash: {
-                                trashHapticTrigger &+= 1
-                                Task {
-                                    try? await vaultListModel.trashCipher(accountID: account.id, cipherID: selectedID)
-                                    await refreshHiddenCounts()
-                                }
-                            },
-                            onArchive: {
-                                trashHapticTrigger &+= 1
-                                Task {
-                                    try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: selectedID)
-                                    await refreshHiddenCounts()
-                                }
-                            },
-                            onToggleFavorite: {
-                                Task {
-                                    try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: selectedID)
-                                }
-                            }
-                        )
+                        itemDetailDestination(cipherID: selectedID, popOnMutate: false)
                     } else {
                         ContentUnavailableView(
                             "Select an Item",
@@ -194,7 +165,7 @@ struct IOSVaultTab: View {
                 }
             }
         }
-        .onChange(of: pendingCompactHiddenRoute.wrappedValue) { _, newScope in
+        .onChange(of: pendingCompactHiddenRoute.wrappedValue, initial: true) { _, newScope in
             guard let scope = newScope, !usesPadSplitLayout else { return }
             navigationPath = [.hidden(scope)]
             pendingCompactHiddenRoute.wrappedValue = nil
@@ -316,7 +287,12 @@ struct IOSVaultTab: View {
                     return false
                 }
                 Task {
-                    try? await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
+                    do {
+                        try await vaultListModel.deleteFolder(accountID: account.id, folderID: folder.id)
+                        showResultToast(IOSLocalized.text("Deleted folder \"\(folder.name)\"", locale: locale))
+                    } catch {
+                        showResultToast(error.localizedDescription)
+                    }
                 }
             }
             Button("Cancel", role: .cancel) {
@@ -326,6 +302,38 @@ struct IOSVaultTab: View {
             if let folder = deletingFolder {
                 Text("The \(folder.itemCount) item(s) in this folder will not be deleted and will move to Unfiled.")
             }
+        }
+        .alert(
+            "Delete Item Permanently?",
+            isPresented: Binding(
+                get: { pendingPermanentDeleteCipherID != nil },
+                set: { if !$0 { pendingPermanentDeleteCipherID = nil } }
+            )
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                guard let targetID = pendingPermanentDeleteCipherID else { return }
+                pendingPermanentDeleteCipherID = nil
+                if !usesPadSplitLayout && !navigationPath.isEmpty {
+                    navigationPath.removeLast()
+                }
+                if vaultListModel.selectedCipherID == targetID {
+                    vaultListModel.selectedCipherID = nil
+                }
+                Task {
+                    do {
+                        try await vaultListModel.permanentlyDeleteCipher(accountID: account.id, cipherID: targetID)
+                        showResultToast(IOSLocalized.text("Deleted permanently", locale: locale))
+                        await reloadVaultAndCounts()
+                    } catch {
+                        showResultToast(error.localizedDescription)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingPermanentDeleteCipherID = nil
+            }
+        } message: {
+            Text("This item will be permanently destroyed and cannot be recovered.")
         }
     }
 
@@ -380,6 +388,7 @@ struct IOSVaultTab: View {
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
                 showWebsiteIcons: settingsModel.showWebsiteIcons,
+                revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
                     hasExplicitSelection = true
@@ -404,6 +413,7 @@ struct IOSVaultTab: View {
                 folders: vaultListModel.folders,
                 showUsername: settingsModel.showUsernamesInList,
                 showWebsiteIcons: settingsModel.showWebsiteIcons,
+                revisionToken: sessionModel.vaultChangeRevision,
                 onSelectCipher: { cipherID in
                     vaultListModel.selectedCipherID = cipherID
                     hasExplicitSelection = true
@@ -448,14 +458,43 @@ struct IOSVaultTab: View {
                     navigationPath.removeLast()
                 }
                 Task {
-                    try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
-                    await refreshHiddenCounts()
+                    let detail = try? await core.cipherDetail(accountID: account.id, cipherID: cipherID)
+                    if detail?.archivedDate != nil {
+                        do {
+                            try await vaultListModel.unarchiveCipher(accountID: account.id, cipherID: cipherID)
+                            if let name = detail?.name {
+                                showResultToast(IOSLocalized.text("Unarchived \"\(name)\"", locale: locale))
+                            }
+                        } catch {
+                            showResultToast(error.localizedDescription)
+                        }
+                    } else {
+                        try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: cipherID)
+                    }
+                    await reloadVaultAndCounts()
                 }
             },
             onToggleFavorite: {
                 Task {
                     try? await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
                 }
+            },
+            onRestore: {
+                if popOnMutate && !navigationPath.isEmpty {
+                    navigationPath.removeLast()
+                }
+                Task {
+                    do {
+                        try await vaultListModel.restoreCipher(accountID: account.id, cipherID: cipherID)
+                        showResultToast(IOSLocalized.text("Restored item", locale: locale))
+                        await reloadVaultAndCounts()
+                    } catch {
+                        showResultToast(error.localizedDescription)
+                    }
+                }
+            },
+            onDeletePermanently: {
+                pendingPermanentDeleteCipherID = cipherID
             }
         )
     }
@@ -586,11 +625,12 @@ struct IOSVaultTab: View {
                 }
             }
 
-            // 4-column Pinned overview grid with matched zoom transition (§3.7, §5.3)
+            // 4-column Pinned overview grid (2-column at AX1-AX5) with matched zoom transition (§3.7, §5.3)
             if showPinnedOverview {
+                let pinnedColumns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
                 Section("Pinned") {
                     LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: pinnedColumns),
                         spacing: 12
                     ) {
                         ForEach(vaultListModel.pinnedSummaries.prefix(4)) { pinned in
@@ -605,7 +645,8 @@ struct IOSVaultTab: View {
                                     Text(pinned.name)
                                         .font(VaultTokens.Typography.footnote.weight(.medium))
                                         .foregroundStyle(.primary)
-                                        .lineLimit(1)
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                                        .multilineTextAlignment(.center)
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
@@ -620,7 +661,7 @@ struct IOSVaultTab: View {
 
             if !isScopedSidebarView && (!isSplitView || !vaultListModel.folders.isEmpty || vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly) {
                 Section {
-                    if isSplitView && (vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly) {
+                    if vaultListModel.folderFilter != nil || vaultListModel.unfiledOnly {
                         Button {
                             vaultListModel.folderFilter = nil
                             vaultListModel.unfiledOnly = false

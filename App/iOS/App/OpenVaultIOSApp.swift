@@ -147,6 +147,12 @@ private struct OpenVaultIOSCommands: Commands {
             .keyboardShortcut("k", modifiers: .command)
             .disabled(workspaceCommands == nil)
 
+            Button("Find") {
+                workspaceCommands?.focusSearch()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(workspaceCommands == nil)
+
             Divider()
 
             Button("Edit") {
@@ -219,14 +225,11 @@ private struct OpenVaultIOSCommands: Commands {
 }
 
 private struct OptionalLocaleModifier: ViewModifier {
+    @Environment(\.locale) private var systemLocale
     let locale: Locale?
 
     func body(content: Content) -> some View {
-        if let locale {
-            content.environment(\.locale, locale)
-        } else {
-            content
-        }
+        content.environment(\.locale, locale ?? systemLocale)
     }
 }
 
@@ -477,6 +480,9 @@ private struct IOSSessionRouterView: View {
             case .loading:
                 break
             }
+        }
+        .onChange(of: sessionModel.contentGeneration) { _, _ in
+            scenePlatformBridge.cancelPendingDocumentOperations()
         }
     }
 }

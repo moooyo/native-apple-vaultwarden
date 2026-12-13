@@ -543,6 +543,10 @@ public struct ErrorBannerView: View {
                 } label: {
                     Text("Retry", bundle: .module)
                         .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        #if !os(macOS)
+                        .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                        #endif
                 }
                 .buttonStyle(.borderless)
             }

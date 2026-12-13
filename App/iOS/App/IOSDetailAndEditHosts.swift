@@ -164,11 +164,17 @@ struct IOSTypeFilterStrip: View {
                     title: "All",
                     count: vaultListModel.totalActiveCount,
                     systemImage: "square.grid.2x2.fill",
-                    isSelected: vaultListModel.typeFilter == nil && !vaultListModel.favoritesOnly && !vaultListModel.codesOnly
+                    isSelected: vaultListModel.typeFilter == nil
+                        && !vaultListModel.favoritesOnly
+                        && !vaultListModel.codesOnly
+                        && vaultListModel.folderFilter == nil
+                        && !vaultListModel.unfiledOnly
                 ) {
                     vaultListModel.typeFilter = nil
                     vaultListModel.favoritesOnly = false
                     vaultListModel.codesOnly = false
+                    vaultListModel.folderFilter = nil
+                    vaultListModel.unfiledOnly = false
                     onChipChanged()
                 }
 

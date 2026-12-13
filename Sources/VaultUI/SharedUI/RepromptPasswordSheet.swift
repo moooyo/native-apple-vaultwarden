@@ -18,6 +18,7 @@ public struct RepromptPasswordSheet: View {
     private let onCancel: () -> Void
 
     @State private var password: String = ""
+    @State private var showPassword: Bool = false
     @State private var isVerifying: Bool = false
     @State private var errorMessage: String?
     @State private var failCount: Int = 0
@@ -45,31 +46,71 @@ public struct RepromptPasswordSheet: View {
                 }
 
                 Section {
-                    SecureField(
-                        text: $password,
-                        prompt: Text("Enter master password", bundle: .module)
-                    ) {
-                        Text("Master Password", bundle: .module)
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Group {
+                            if showPassword {
+                                TextField(
+                                    text: $password,
+                                    prompt: Text("Enter master password", bundle: .module)
+                                ) {
+                                    Text("Master Password", bundle: .module)
+                                }
+                            } else {
+                                SecureField(
+                                    text: $password,
+                                    prompt: Text("Enter master password", bundle: .module)
+                                ) {
+                                    Text("Master Password", bundle: .module)
+                                }
+                            }
+                        }
+                        .textContentType(.password)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.done)
+                        #endif
+                        .privacySensitive()
+                        .focused($isPasswordFocused)
+                        .disabled(isVerifying)
+                        .onChange(of: password) { _, newValue in
+                            if !newValue.isEmpty {
+                                errorMessage = nil
+                            }
+                        }
+                        .onSubmit {
+                            submit()
+                        }
+
+                        Button {
+                            let wasFocused = isPasswordFocused
+                            showPassword.toggle()
+                            if wasFocused {
+                                Task { @MainActor in
+                                    isPasswordFocused = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: showPassword ? "eye.slash" : "eye")
+                                .foregroundStyle(.secondary)
+                                #if !os(macOS)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
+                                #endif
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isVerifying)
+                        .accessibilityLabel(
+                            showPassword
+                                ? Text("Hide password", bundle: .module)
+                                : Text("Show password", bundle: .module)
+                        )
                     }
-                    .textContentType(.password)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.done)
-                    #endif
-                    .privacySensitive()
-                    .focused($isPasswordFocused)
-                    .disabled(isVerifying)
                     .vaultShake(trigger: failCount)
                     .vaultHaptic(.error, trigger: failCount)
-                    .onChange(of: password) { _, newValue in
-                        if !newValue.isEmpty {
-                            errorMessage = nil
-                        }
-                    }
-                    .onSubmit {
-                        submit()
-                    }
                 } header: {
                     HStack(spacing: VaultTokens.Spacing.xs) {
                         Image(systemName: "lock.shield.fill")
@@ -176,12 +217,14 @@ public struct RepromptPasswordSheet: View {
         isVerifying = true
 
         Task {
-            defer { isVerifying = false }
             do {
                 try await onVerify(entered)
+                isVerifying = false
             } catch {
+                isVerifying = false
                 errorMessage = error.localizedDescription
                 failCount &+= 1
+                await Task.yield()
                 isPasswordFocused = true
             }
         }

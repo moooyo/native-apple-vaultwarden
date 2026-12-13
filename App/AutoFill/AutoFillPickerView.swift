@@ -23,6 +23,7 @@ struct AutoFillPickerView: View {
     let statusMessage: String?
     let statusKind: AutoFillStatusKind
     let activeSearchQuery: String
+    let showSearchOther: Bool
     let onSearch: (String) -> Void
     let onSelect: (CredentialCandidate) -> Void
     let onCancel: () -> Void
@@ -34,6 +35,7 @@ struct AutoFillPickerView: View {
         statusMessage: String?,
         statusKind: AutoFillStatusKind = .info,
         activeSearchQuery: String = "",
+        showSearchOther: Bool = true,
         onSearch: @escaping (String) -> Void,
         onSelect: @escaping (CredentialCandidate) -> Void,
         onCancel: @escaping () -> Void
@@ -44,6 +46,7 @@ struct AutoFillPickerView: View {
         self.statusMessage = statusMessage
         self.statusKind = statusKind
         self.activeSearchQuery = activeSearchQuery
+        self.showSearchOther = showSearchOther
         self.onSearch = onSearch
         self.onSelect = onSelect
         self.onCancel = onCancel
@@ -131,12 +134,21 @@ struct AutoFillPickerView: View {
 
                 if displayedCandidates.isEmpty {
                         if isSearchingOther {
-                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
                                 ContentUnavailableView(
                                     "Search Other Credentials",
                                     systemImage: "magnifyingglass",
                                     description: Text("Type a name, username, or website to search your vault.")
                                 )
+                            } else if activeSearchQuery != trimmed {
+                                HStack(spacing: VaultTokens.Spacing.sm) {
+                                    ProgressView()
+                                    Text("Searching…")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .listRowBackground(Color.clear)
                             } else {
                                 ContentUnavailableView(
                                     "No Results",
@@ -200,7 +212,7 @@ struct AutoFillPickerView: View {
                         }
                     }
 
-                    if !isSearchingOther {
+                    if !isSearchingOther && showSearchOther {
                         Section {
                             Button {
                                 enterInlineSearch()

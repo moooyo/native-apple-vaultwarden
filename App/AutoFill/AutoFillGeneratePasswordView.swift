@@ -65,8 +65,10 @@ struct AutoFillGeneratePasswordView: View {
                                 regenerate()
                             } label: {
                                 Label("Regenerate", systemImage: "arrow.clockwise")
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
                             }
                             .buttonStyle(.bordered)
+                            .controlSize(.large)
 
                             Spacer()
 

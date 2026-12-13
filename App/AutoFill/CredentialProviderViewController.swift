@@ -719,6 +719,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             statusMessage: status,
             statusKind: statusKind,
             activeSearchQuery: activeSearchQuery,
+            showSearchOther: onRetryUnlock == nil,
             onSearch: { [weak self] query in self?.handleSearch(query) },
             onSelect: { [weak self] candidate in self?.handleSelection(candidate) },
             onCancel: { [weak self] in
@@ -1195,10 +1196,18 @@ private struct AutoFillPickerContainerView: View {
                                 action: onRetryUnlock
                             )
                             .accessibilityIdentifier("autofill-unlock-again-button")
+                            .padding(.horizontal, VaultTokens.Spacing.lg)
+                            .padding(.vertical, VaultTokens.Spacing.md)
+                            .background(VaultTokens.Colors.groupedBackground)
+                            .overlay(alignment: .top) {
+                                Rectangle()
+                                    .fill(contrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator)
+                                    .frame(height: contrast == .increased ? 1 : 0.5)
+                            }
                         }
                     }
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.md)
+                    .padding(.horizontal, glassStyle == .glass ? VaultTokens.Spacing.lg : 0)
+                    .padding(.vertical, glassStyle == .glass ? VaultTokens.Spacing.md : 0)
                 }
             }
     }

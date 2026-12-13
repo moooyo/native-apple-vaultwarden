@@ -318,6 +318,8 @@ public struct OTPRingCountdown: View {
 /// Floating Liquid Glass operation toast supporting both result-only (`2.4s`)
 /// and undoable (`4.0s`) notifications.
 public struct VaultToastBanner: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     let message: String
     let undoTitle: String?
     let onUndo: (() -> Void)?
@@ -336,50 +338,96 @@ public struct VaultToastBanner: View {
     }
 
     public var body: some View {
-        GlassScrim(in: Capsule(), interactive: true) {
-            HStack(spacing: VaultTokens.Spacing.xs) {
-                Text(message)
-                    .font(VaultTokens.Typography.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .padding(.leading, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.sm + 2)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                GlassScrim(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true) {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        Text(message)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                if let onUndo {
-                    Button(action: onUndo) {
-                        Group {
-                            if let undoTitle, undoTitle != "Undo" {
-                                Text(undoTitle)
-                            } else {
-                                Text("Undo", bundle: .module)
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            if let onUndo {
+                                Button(action: onUndo) {
+                                    Group {
+                                        if let undoTitle, undoTitle != "Undo" {
+                                            Text(undoTitle)
+                                        } else {
+                                            Text("Undo", bundle: .module)
+                                        }
+                                    }
+                                    .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                                }
+                                .buttonStyle(.borderless)
+                                .tint(.accentColor)
                             }
+                            Spacer(minLength: 0)
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(
+                                        minWidth: VaultTokens.Spacing.minTouchTarget,
+                                        minHeight: VaultTokens.Spacing.minTouchTarget
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Dismiss", bundle: .module))
                         }
-                        .font(VaultTokens.Typography.subheadline.weight(.semibold))
-                        .padding(.horizontal, VaultTokens.Spacing.sm)
-                        .frame(
-                            minWidth: VaultTokens.Spacing.minTouchTarget,
-                            minHeight: VaultTokens.Spacing.minTouchTarget
-                        )
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
-                    .tint(.accentColor)
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.vertical, VaultTokens.Spacing.sm)
                 }
+            } else {
+                GlassScrim(in: Capsule(), interactive: true) {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        Text(message)
+                            .font(VaultTokens.Typography.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .padding(.leading, VaultTokens.Spacing.lg)
+                            .padding(.vertical, VaultTokens.Spacing.sm + 2)
 
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(
-                            minWidth: VaultTokens.Spacing.minTouchTarget,
-                            minHeight: VaultTokens.Spacing.minTouchTarget
-                        )
-                        .contentShape(Circle())
+                        if let onUndo {
+                            Button(action: onUndo) {
+                                Group {
+                                    if let undoTitle, undoTitle != "Undo" {
+                                        Text(undoTitle)
+                                    } else {
+                                        Text("Undo", bundle: .module)
+                                    }
+                                }
+                                .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                                .padding(.horizontal, VaultTokens.Spacing.sm)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .tint(.accentColor)
+                        }
+
+                        Button(action: onDismiss) {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Dismiss", bundle: .module))
+                    }
+                    .padding(.trailing, VaultTokens.Spacing.xs)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Dismiss", bundle: .module))
             }
-            .padding(.trailing, VaultTokens.Spacing.xs)
         }
         .onAppear {
             VaultAccessibility.announce(message)

@@ -23,6 +23,7 @@ public struct UnlockScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
@@ -359,11 +360,15 @@ public struct UnlockScreen: View {
                 Button {
                     startBiometricEvaluation(automatic: false)
                 } label: {
-                    Label {
+                    HStack(spacing: VaultTokens.Spacing.sm) {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "faceid")
+                        }
                         Text(hasFailed ? "Try Again" : "Unlock with Face ID", bundle: .module)
                             .fontWeight(.semibold)
-                    } icon: {
-                        Image(systemName: "faceid")
                     }
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
@@ -372,20 +377,16 @@ public struct UnlockScreen: View {
                 .controlSize(.large)
                 .buttonBorderShape(.capsule)
                 .disabled(!viewModel.canRetryBiometrics || isBusy)
-                .opacity(isBusy ? 0.4 : 1.0)
-                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
             } else {
                 ProminentActionButton(
                     hasFailed ? "Try Again" : "Unlock with Face ID",
                     bundle: .module,
                     systemImage: "faceid",
-                    isLoading: false
+                    isLoading: isBusy
                 ) {
                     startBiometricEvaluation(automatic: false)
                 }
                 .disabled(!viewModel.canRetryBiometrics || isBusy)
-                .opacity(isBusy ? 0.4 : 1.0)
-                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
             }
 
             if useGlassButtons {
@@ -403,7 +404,7 @@ public struct UnlockScreen: View {
                 .buttonStyle(.glass)
                 .controlSize(.large)
                 .buttonBorderShape(.capsule)
-                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+                .disabled(viewModel.isVerifying || viewModel.didUnlock)
             } else {
                 Button {
                     cancelBiometricScan()
@@ -418,7 +419,7 @@ public struct UnlockScreen: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+                .disabled(viewModel.isVerifying || viewModel.didUnlock)
             }
         }
     }
@@ -433,6 +434,15 @@ public struct UnlockScreen: View {
         ) == .glass
 
         return VStack(spacing: VaultTokens.Spacing.md) {
+            if dynamicTypeSize.isAccessibilitySize, let error = passwordErrorText {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(VaultTokens.Typography.subheadline)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isStaticText)
+            }
+
             HStack(spacing: VaultTokens.Spacing.xs) {
                 Group {
                     if showPassword {
@@ -462,7 +472,13 @@ public struct UnlockScreen: View {
                 }
 
                 Button {
+                    let wasFocused = isPasswordFieldFocused
                     showPassword.toggle()
+                    if wasFocused {
+                        Task { @MainActor in
+                            isPasswordFieldFocused = true
+                        }
+                    }
                 } label: {
                     Image(systemName: showPassword ? "eye.slash" : "eye")
                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -489,7 +505,7 @@ public struct UnlockScreen: View {
             .vaultShake(trigger: viewModel.passwordFailureCount)
             // Error anchors its bottom edge 10pt above the field out of layout flow so field and buttons never shift, even at AX1-AX5 (§9.6 #3)
             .overlay(alignment: .top) {
-                if let error = passwordErrorText {
+                if !dynamicTypeSize.isAccessibilitySize, let error = passwordErrorText {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(VaultTokens.Typography.subheadline)
                         .foregroundStyle(.primary)
@@ -1041,13 +1057,12 @@ public struct UnlockScreen: View {
                         locale: locale
                     )
                     #else
-                    localBiometricError = VaultSharedStrings.localized(
+                    let message = VaultSharedStrings.localized(
                         "Face ID Not Recognized",
                         locale: locale
                     )
-                    if localBiometricFailCount >= viewModel.maxBiometricRetries {
-                        viewModel.switchToPasswordInput()
-                    }
+                    localBiometricError = message
+                    viewModel.recordLocalBiometricFailure(message: message)
                     #endif
                 default:
                     if !automatic {

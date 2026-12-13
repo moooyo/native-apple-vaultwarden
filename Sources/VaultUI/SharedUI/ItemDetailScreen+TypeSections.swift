@@ -229,7 +229,7 @@ extension ItemDetailScreen {
                         .font(VaultTokens.Typography.body)
                         .foregroundStyle(.primary)
                     } else {
-                        Text(passkey.rpName ?? passkey.rpID ?? "")
+                        Text(fallbackLabel)
                             .font(VaultTokens.Typography.body)
                             .foregroundStyle(.primary)
                     }
@@ -244,6 +244,7 @@ extension ItemDetailScreen {
                 Spacer()
 
                 Image(systemName: "person.badge.key.fill")
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
             }
@@ -548,6 +549,7 @@ extension ItemDetailScreen {
                         .font(VaultTokens.Typography.monospacedSecret)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityLabel(Text("Hidden", bundle: .module))
                 }
             }
             .contentShape(Rectangle())
@@ -581,8 +583,8 @@ extension ItemDetailScreen {
                     .foregroundStyle(.secondary)
                     .accessibilityAddTraits(.isHeader)
 
-                ForEach(fields, id: \.index) { field in
-                    if field.index > 0 {
+                ForEach(Array(fields.enumerated()), id: \.element.index) { offset, field in
+                    if offset > 0 {
                         Divider()
                     }
                     let fieldName = field.name ?? ""

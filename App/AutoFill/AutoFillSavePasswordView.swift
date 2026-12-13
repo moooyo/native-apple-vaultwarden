@@ -121,13 +121,22 @@ struct AutoFillSavePasswordView: View {
                         .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    let isTitleMissing = selectedTargetCipherID == nil
+                        && title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button {
                         isSaving = true
                         saveHapticTrigger &+= 1
                         onSave(title, username, selectedTargetCipherID)
+                    } label: {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save")
+                                .fontWeight(.semibold)
+                        }
                     }
-                    .fontWeight(.semibold)
-                    .disabled(isSaving || password.isEmpty)
+                    .disabled(isSaving || password.isEmpty || isTitleMissing)
                 }
             }
         }
