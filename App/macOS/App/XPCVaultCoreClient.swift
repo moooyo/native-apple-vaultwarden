@@ -352,6 +352,54 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         try await rpcClient.signIn(request)
     }
 
+    func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest {
+        try await rpcClient.requestDeviceLogin(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            email: email
+        )
+    }
+
+    func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome {
+        try await rpcClient.pollDeviceLogin(
+            requestID: requestID,
+            twoFactorProvider: twoFactorProvider,
+            twoFactorToken: twoFactorToken,
+            rememberTwoFactor: rememberTwoFactor
+        )
+    }
+
+    func cancelDeviceLogin(requestID: String) async {
+        await rpcClient.cancelDeviceLogin(requestID: requestID)
+    }
+
+    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
+        try await rpcClient.pendingDeviceApprovals(accountID: accountID)
+    }
+
+    func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws {
+        try await rpcClient.respondToDeviceApproval(
+            accountID: accountID,
+            requestID: requestID,
+            approve: approve
+        )
+    }
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,

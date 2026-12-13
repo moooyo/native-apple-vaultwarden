@@ -1606,6 +1606,29 @@ public actor VaultKeyring {
         }
     }
 
+    // MARK: - Login with Device Approval
+
+    /// Wraps the unlocked account's 64-byte user key with an approving request's ephemeral
+    /// RSA-2048 public key (SPKI DER) using Bitwarden's canonical RSA-OAEP-SHA1 envelope (type `4`).
+    public func wrapUserKeyForDeviceApproval(
+        accountID: String,
+        recipientPublicKeySPKI: Data
+    ) throws -> EncString {
+        let context = try requireContext(for: accountID)
+        var rawUserKey = context.userKey.withCombinedBytes { Data($0) }
+        defer { rawUserKey.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        do {
+            return try RSACrypto.encrypt(
+                rawUserKey,
+                publicKeySPKI: recipientPublicKeySPKI,
+                type: .rsa2048_OaepSha1_B64
+            )
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
+    }
+
     // MARK: - Private Key Installation & Resolution
 
     private func installContext(

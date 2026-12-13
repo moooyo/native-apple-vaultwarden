@@ -390,6 +390,40 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return .authenticated(account)
     }
 
+    public func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest {
+        PendingDeviceLoginRequest(
+            requestID: "fixture-req-1",
+            email: email,
+            fingerprintPhrase: "amber-cedar-delta-ember-frost"
+        )
+    }
+
+    public func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome {
+        .pending
+    }
+
+    public func cancelDeviceLogin(requestID: String) async {}
+
+    public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
+        []
+    }
+
+    public func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws {}
+
     public func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,

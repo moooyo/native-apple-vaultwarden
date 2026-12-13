@@ -132,6 +132,24 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     var autoFillAccessMode: AutoFillAccessMode
     var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
 
+    /// In-memory ephemeral Login with Device requester state (RSA-2048 private key never leaves Core).
+    struct EphemeralDeviceLoginSession {
+        let requestID: String
+        let serverURL: String
+        let identityURL: String?
+        let apiURL: String?
+        let email: String
+        let accessCode: String
+        let privateKeyPKCS8: ErasableBuffer
+        let createdAt: Date
+
+        func erase() {
+            privateKeyPKCS8.erase()
+        }
+    }
+
+    var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
+
     /// Embedded SSH agent server state (and approval cache for external SSH bridge signing).
     var sshAgentServer: SSHAgentServer?
     let sshBridgeApprovalCache = SSHApprovalCache()

@@ -9,6 +9,25 @@ public protocol VaultSessionServicing: Sendable {
     func switchActiveAccount(accountID: String) async throws -> AccountInfo
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
+    func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest
+    func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome
+    func cancelDeviceLogin(requestID: String) async
+    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval]
+    func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,

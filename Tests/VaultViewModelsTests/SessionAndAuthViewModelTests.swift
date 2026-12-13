@@ -428,6 +428,52 @@ struct LoginViewModelTests {
         #expect(recorded.last?.twoFactorToken == token)
     }
 
+    @Test("LoginViewModel and SettingsViewModel drive Login with Device request, poll, and approve/deny")
+    func loginAndSettingsDeviceApprovalViewModelFlow() async throws {
+        let mock = MockVaultCoreService()
+        let acct = MockFixtures.account(id: "acct-dev", email: "alice@example.com", isUnlocked: true)
+        let pendingReq = PendingDeviceLoginRequest(
+            requestID: "req-vm-1",
+            email: "alice@example.com",
+            fingerprintPhrase: "amber-birch-cedar-delta-ember"
+        )
+        await mock.setPendingDeviceLogin(pendingReq, pollOutcomes: [.pending, .authenticated(acct)])
+
+        let loginVM = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        loginVM.serverURL = "https://vault.example.com"
+        loginVM.email = "alice@example.com"
+
+        let started = await loginVM.startDeviceLogin()
+        #expect(started?.fingerprintPhrase == "amber-birch-cedar-delta-ember")
+        #expect(loginVM.pendingDeviceLogin?.requestID == "req-vm-1")
+
+        let poll1 = await loginVM.pollPendingDeviceLogin()
+        #expect(poll1 == .pending)
+
+        let poll2 = await loginVM.pollPendingDeviceLogin()
+        #expect(poll2 == .authenticated(acct))
+        #expect(loginVM.pendingDeviceLogin == nil)
+        #expect(loginVM.authenticatedAccount?.id == "acct-dev")
+
+        // Approver side via SettingsViewModel
+        await mock.setPendingDeviceApprovals([
+            PendingDeviceApproval(
+                id: "req-vm-2",
+                fingerprintPhrase: "frost-grove-haven-ivory-joker",
+                requestDeviceType: "iOS",
+                requestIPAddress: "10.0.0.12"
+            ),
+        ])
+        let settingsVM = SettingsViewModel(core: mock, defaults: ephemeralDefaults())
+        await settingsVM.loadPendingDeviceApprovals(accountID: "acct-dev")
+        #expect(settingsVM.pendingDeviceApprovals.count == 1)
+
+        try await settingsVM.respondToDeviceApproval(accountID: "acct-dev", requestID: "req-vm-2", approve: true)
+        #expect(settingsVM.pendingDeviceApprovals.isEmpty)
+        let recordedResponses = await mock.respondedDeviceApprovals
+        #expect(recordedResponses.count == 1 && recordedResponses[0].requestID == "req-vm-2" && recordedResponses[0].approve)
+    }
+
     @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")
     func usesCustomEndpointsFromSettings() async {
         let mock = MockVaultCoreService()

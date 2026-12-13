@@ -21,6 +21,31 @@ public protocol CoreUIService: Sendable {
 
     func signIn(_ request: LoginRequest) async throws -> LoginOutcome
 
+    func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest
+
+    func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome
+
+    func cancelDeviceLogin(requestID: String) async
+
+    @RPCMethod(idempotent: true)
+    func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval]
+
+    func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -249,6 +274,54 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 
     public func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
         try await service.signIn(request)
+    }
+
+    public func requestDeviceLogin(
+        serverURL: String,
+        identityURL: String?,
+        apiURL: String?,
+        email: String
+    ) async throws -> PendingDeviceLoginRequest {
+        try await service.requestDeviceLogin(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            email: email
+        )
+    }
+
+    public func pollDeviceLogin(
+        requestID: String,
+        twoFactorProvider: TwoFactorProvider?,
+        twoFactorToken: String?,
+        rememberTwoFactor: Bool
+    ) async throws -> DeviceLoginPollOutcome {
+        try await service.pollDeviceLogin(
+            requestID: requestID,
+            twoFactorProvider: twoFactorProvider,
+            twoFactorToken: twoFactorToken,
+            rememberTwoFactor: rememberTwoFactor
+        )
+    }
+
+    public func cancelDeviceLogin(requestID: String) async {
+        await service.cancelDeviceLogin(requestID: requestID)
+    }
+
+    public func pendingDeviceApprovals(accountID: String) async throws -> [PendingDeviceApproval] {
+        try await service.pendingDeviceApprovals(accountID: accountID)
+    }
+
+    public func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws {
+        try await service.respondToDeviceApproval(
+            accountID: accountID,
+            requestID: requestID,
+            approve: approve
+        )
     }
 
     public func sendTwoFactorEmailCode(

@@ -272,7 +272,7 @@ extension VaultContainer {
         }
     }
 
-    private func performSignInCommit(
+    func performSignInCommit(
         accountID: String,
         request: LoginRequest,
         normalizedEmail: String,
@@ -289,7 +289,8 @@ extension VaultContainer {
         effectiveMemory: Int?,
         effectiveParallelism: Int?,
         effectiveKdfParameters: KdfParameters,
-        sessionActor: AccountSessionActor
+        sessionActor: AccountSessionActor,
+        preUnwrappedUserKey: SymmetricCryptoKey? = nil
     ) async throws -> LoginOutcome {
         let epoch = await sessionActor.setState(.unlocking)
         do {
@@ -297,19 +298,23 @@ extension VaultContainer {
             let password = request.password
 
             // Offload master key derivation + user key unwrap onto the non-cooperative worker pool
-            // before installing into VaultKeyring.
+            // before installing into VaultKeyring (or reuse the RSA-unwrapped user key for Login with Device).
             let userKey: SymmetricCryptoKey
-            do {
-                userKey = try await computePool.run {
-                    try Self.deriveAndUnwrapUserKey(
-                        password: password,
-                        email: effectiveEmail,
-                        parameters: effectiveKdfParameters,
-                        protectedUserKey: protectedUserKey
-                    )
+            if let preUnwrappedUserKey {
+                userKey = preUnwrappedUserKey.isolatedCopy()
+            } else {
+                do {
+                    userKey = try await computePool.run {
+                        try Self.deriveAndUnwrapUserKey(
+                            password: password,
+                            email: effectiveEmail,
+                            parameters: effectiveKdfParameters,
+                            protectedUserKey: protectedUserKey
+                        )
+                    }
+                } catch {
+                    throw VaultCoreError.map(error)
                 }
-            } catch {
-                throw VaultCoreError.map(error)
             }
             defer { userKey.erase() }
 

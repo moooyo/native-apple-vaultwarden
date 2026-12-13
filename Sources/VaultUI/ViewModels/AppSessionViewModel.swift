@@ -42,6 +42,7 @@ public final class AppSessionViewModel {
     public private(set) var contentGeneration: UUID = UUID()
     public var lastError: String?
     public private(set) var vaultChangeRevision: UInt64 = 0
+    public private(set) var deviceApprovalRevision: UInt64 = 0
 
     /// Optional hook invoked synchronously whenever `contentGeneration` rotates, allowing
     /// app-lifetime coordinators (e.g. macOS when the main window is closed) to clear
@@ -207,6 +208,11 @@ public final class AppSessionViewModel {
             if activeAccount?.id == accountID {
                 vaultChangeRevision &+= 1
                 onVaultChanged?()
+            }
+
+        case .deviceApprovalRequested(let accountID, _):
+            if activeAccount?.id == accountID {
+                deviceApprovalRevision &+= 1
             }
         }
     }

@@ -405,15 +405,55 @@ public actor BitwardenAPIClient {
         return try await decodeJSON(TokenResponse.self, from: data)
     }
 
+    /// Initiates an unauthenticated login-with-device request (`POST /api/auth-requests`).
+    public func createDeviceApprovalRequest(
+        _ requestBody: DeviceApprovalCreateRequest
+    ) async throws -> DeviceApprovalResponse {
+        let url = try environment.apiURL(pathComponents: ["auth-requests"])
+        let body = try encodeJSON(requestBody)
+        var request = makeRequest(
+            url: url,
+            method: "POST",
+            contentType: "application/json",
+            body: body
+        )
+        request.setValue(requestBody.deviceIdentifier, forHTTPHeaderField: "Device-Identifier")
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
+        try validateHTTPStatus(response, data: data)
+        return try await decodeJSON(DeviceApprovalResponse.self, from: data)
+    }
+
+    /// Polls an unauthenticated login-with-device request for approval (`GET /api/auth-requests/{id}/response?code={accessCode}`).
+    public func deviceApprovalResponse(
+        id: String,
+        accessCode: String
+    ) async throws -> DeviceApprovalResponse {
+        let url = try environment.apiURL(
+            pathComponents: ["auth-requests", id, "response"],
+            queryItems: [URLQueryItem(name: "code", value: accessCode)]
+        )
+        let request = makeRequest(url: url, method: "GET")
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
+        try validateHTTPStatus(response, data: data)
+        return try await decodeJSON(DeviceApprovalResponse.self, from: data)
+    }
+
     /// Login-with-device token exchange (`POST /identity/connect/token`).
     public func deviceLoginToken(
         email: String,
         requestID: String,
         accessCode: String,
-        device: DeviceMetadata
+        device: DeviceMetadata,
+        twoFactor: TwoFactorLoginRequest? = nil
     ) async throws -> TokenResponse {
         let url = try environment.identityURL(pathComponents: ["connect", "token"])
-        let fields: [(String, String)] = [
+        var fields: [(String, String)] = [
             ("grant_type", "password"),
             ("username", email),
             ("password", accessCode),
@@ -424,6 +464,11 @@ public actor BitwardenAPIClient {
             ("deviceIdentifier", device.identifier),
             ("deviceName", device.name),
         ]
+        if let twoFactor {
+            fields.append(("twoFactorProvider", String(twoFactor.provider.rawValue)))
+            fields.append(("twoFactorToken", twoFactor.token))
+            fields.append(("twoFactorRemember", twoFactor.remember ? "1" : "0"))
+        }
         let body = Self.formURLEncoded(fields)
         var request = makeRequest(
             url: url,

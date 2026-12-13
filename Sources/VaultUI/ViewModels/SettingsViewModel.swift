@@ -250,6 +250,9 @@ public final class SettingsViewModel {
     public private(set) var sshAgentStatus: SSHAgentStatus?
     public private(set) var isUpdatingBiometrics: Bool = false
     public private(set) var isUpdatingSSHAgent: Bool = false
+    public private(set) var pendingDeviceApprovals: [PendingDeviceApproval] = []
+    public private(set) var isLoadingDeviceApprovals: Bool = false
+    public private(set) var respondingDeviceApprovalID: String?
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
@@ -497,6 +500,45 @@ public final class SettingsViewModel {
             return false
         }
         return now >= deadline
+    }
+
+    // MARK: - Login with Device Approvals
+
+    /// Refreshes pending Login with Device requests awaiting approval on `accountID`.
+    public func loadPendingDeviceApprovals(accountID: String) async {
+        isLoadingDeviceApprovals = true
+        defer { isLoadingDeviceApprovals = false }
+        do {
+            pendingDeviceApprovals = try await core.pendingDeviceApprovals(accountID: accountID)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Approves or denies a pending Login with Device request and updates `pendingDeviceApprovals`.
+    public func respondToDeviceApproval(
+        accountID: String,
+        requestID: String,
+        approve: Bool
+    ) async throws {
+        respondingDeviceApprovalID = requestID
+        errorMessage = nil
+        defer {
+            if respondingDeviceApprovalID == requestID {
+                respondingDeviceApprovalID = nil
+            }
+        }
+        do {
+            try await core.respondToDeviceApproval(
+                accountID: accountID,
+                requestID: requestID,
+                approve: approve
+            )
+            pendingDeviceApprovals.removeAll { $0.id == requestID }
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
     }
 
     /// Returns the remaining monotonic duration before `accountID`'s session expires,

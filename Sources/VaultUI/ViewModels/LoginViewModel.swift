@@ -46,6 +46,8 @@ public final class LoginViewModel {
     public private(set) var isSubmitting: Bool = false
     public private(set) var isRequestingEmailCode: Bool = false
     public private(set) var isRequestingPasswordHint: Bool = false
+    public private(set) var pendingDeviceLogin: PendingDeviceLoginRequest?
+    public private(set) var isRequestingDeviceLogin: Bool = false
     public var errorMessage: String?
     public private(set) var emailCodeSentMessage: String?
     public private(set) var passwordHintMessage: String?
@@ -59,7 +61,7 @@ public final class LoginViewModel {
         guard hasServer, hasEmail else { return false }
 
         if twoFactorChallenge != nil {
-            let hasPassword = !password.isEmpty || pendingTwoFactorPassword != nil
+            let hasPassword = !password.isEmpty || pendingTwoFactorPassword != nil || pendingDeviceLogin != nil
             let hasProvider = twoFactorProvider != nil
             let normalizedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
             let hasValidCode: Bool
@@ -115,6 +117,95 @@ public final class LoginViewModel {
         return outcome
     }
 
+    /// Initiates a Login with Device request for `email` on `serverURL` and returns the
+    /// redacted handle + 5-word fingerprint phrase.
+    @discardableResult
+    public func startDeviceLogin() async -> PendingDeviceLoginRequest? {
+        guard !isRequestingDeviceLogin, !isSubmitting else { return nil }
+        let trimmedServer = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        password = ""
+        errorMessage = nil
+        emailCodeSentMessage = nil
+        passwordHintMessage = nil
+
+        guard !trimmedServer.isEmpty else {
+            errorMessage = VaultCoreError.invalidInput("Server URL is required.").localizedDescription
+            return nil
+        }
+        guard !trimmedEmail.isEmpty, trimmedEmail.contains("@") else {
+            errorMessage = VaultCoreError.invalidInput("Enter your email address first to log in with a device.").localizedDescription
+            return nil
+        }
+
+        isRequestingDeviceLogin = true
+        defer { isRequestingDeviceLogin = false }
+
+        do {
+            let pending = try await core.requestDeviceLogin(
+                serverURL: trimmedServer,
+                identityURL: resolvedIdentityURL(),
+                apiURL: resolvedAPIURL(),
+                email: trimmedEmail
+            )
+            pendingDeviceLogin = pending
+            return pending
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Polls the currently active Login with Device request once.
+    @discardableResult
+    public func pollPendingDeviceLogin() async -> DeviceLoginPollOutcome? {
+        guard let pending = pendingDeviceLogin else { return nil }
+        do {
+            let outcome = try await core.pollDeviceLogin(
+                requestID: pending.requestID,
+                twoFactorProvider: nil,
+                twoFactorToken: nil,
+                rememberTwoFactor: rememberTwoFactor
+            )
+            guard pendingDeviceLogin?.requestID == pending.requestID else { return nil }
+            switch outcome {
+            case .pending:
+                return .pending
+            case .denied:
+                pendingDeviceLogin = nil
+                errorMessage = VaultCoreError.invalidInput("Login request was denied on the approving device.").localizedDescription
+                return .denied
+            case .expired:
+                pendingDeviceLogin = nil
+                errorMessage = VaultCoreError.invalidInput("Login request expired. Please request again.").localizedDescription
+                return .expired
+            case .authenticated(let account):
+                recordRecentServer(serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
+                pendingDeviceLogin = nil
+                authenticatedAccount = account
+                errorMessage = nil
+                return .authenticated(account)
+            case .twoFactorRequired(let providers, let details):
+                let challenge = TwoFactorChallenge(providers: providers, details: details)
+                twoFactorChallenge = challenge
+                twoFactorProvider = Self.preferredProvider(from: providers)
+                twoFactorCode = ""
+                errorMessage = nil
+                return .twoFactorRequired(providers: providers, details: details)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Cancels the active Login with Device request and erases its Core-side ephemeral RSA key.
+    public func cancelDeviceLogin() async {
+        guard let pending = pendingDeviceLogin else { return }
+        pendingDeviceLogin = nil
+        await core.cancelDeviceLogin(requestID: pending.requestID)
+    }
+
     /// Submits credentials (or the active two-factor response) to `core.signIn(_:)`.
     ///
     /// Clears `password = ""` immediately before any async suspension point.
@@ -151,9 +242,12 @@ public final class LoginViewModel {
             errorMessage = VaultCoreError.invalidInput("Email address is required.").localizedDescription
             return nil
         }
-        guard !capturedPassword.isEmpty else {
-            errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
-            return nil
+        let activeDeviceLoginID = isTwoFactorStep ? pendingDeviceLogin?.requestID : nil
+        if activeDeviceLoginID == nil {
+            guard !capturedPassword.isEmpty else {
+                errorMessage = VaultCoreError.invalidInput("Master password is required.").localizedDescription
+                return nil
+            }
         }
 
         let trimmedCode = Self.normalizedTwoFactorCode(twoFactorCode, provider: twoFactorProvider)
@@ -169,6 +263,51 @@ public final class LoginViewModel {
             if (twoFactorProvider == .authenticator || twoFactorProvider == .email)
                 && (trimmedCode.count != 6 || !trimmedCode.allSatisfy(\.isASCII) || !trimmedCode.allSatisfy(\.isNumber)) {
                 errorMessage = VaultCoreError.invalidInput("Enter a 6-digit verification code.").localizedDescription
+                return nil
+            }
+        }
+
+        if let deviceRequestID = activeDeviceLoginID {
+            isSubmitting = true
+            defer { isSubmitting = false }
+            do {
+                let pollOutcome = try await core.pollDeviceLogin(
+                    requestID: deviceRequestID,
+                    twoFactorProvider: twoFactorProvider,
+                    twoFactorToken: trimmedCode,
+                    rememberTwoFactor: rememberTwoFactor
+                )
+                switch pollOutcome {
+                case .authenticated(let account):
+                    recordRecentServer(trimmedServer)
+                    pendingDeviceLogin = nil
+                    pendingTwoFactorPassword = nil
+                    twoFactorChallenge = nil
+                    twoFactorProvider = nil
+                    twoFactorCode = ""
+                    authenticatedAccount = account
+                    errorMessage = nil
+                    return .authenticated(account)
+                case .twoFactorRequired(let providers, let details):
+                    let challenge = TwoFactorChallenge(providers: providers, details: details)
+                    twoFactorChallenge = challenge
+                    twoFactorCode = ""
+                    return .twoFactorRequired(providers: providers, details: details)
+                case .denied:
+                    pendingDeviceLogin = nil
+                    twoFactorChallenge = nil
+                    errorMessage = VaultCoreError.invalidInput("Login request was denied.").localizedDescription
+                    return nil
+                case .expired:
+                    pendingDeviceLogin = nil
+                    twoFactorChallenge = nil
+                    errorMessage = VaultCoreError.invalidInput("Login request expired. Please try again.").localizedDescription
+                    return nil
+                case .pending:
+                    return nil
+                }
+            } catch {
+                errorMessage = error.localizedDescription
                 return nil
             }
         }
