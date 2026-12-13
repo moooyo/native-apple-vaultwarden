@@ -466,9 +466,10 @@ extension VaultContainer {
     }
 
     private func ensureSearchIndexSynced(accountID: String) async throws -> VaultSearchIndexDatabase {
-        let currentGen = summaryCacheGenerations[accountID] ?? 0
-        if searchIndexSyncedGenerations[accountID] == currentGen,
-           let existing = searchIndexDatabases[accountID],
+        let runtime = accountRuntimes[accountID]
+        let currentGen = runtime?.indexGeneration ?? 0
+        if runtime?.syncedIndexGeneration == currentGen,
+           let existing = runtime?.searchIndexDatabase,
            await existing.isOpen {
             return existing
         }
@@ -477,11 +478,11 @@ extension VaultContainer {
     }
 
     private func cachedSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
-        if let cached = metadataCache[accountID] {
+        if let cached = accountRuntimes[accountID]?.metadataCache {
             return cached
         }
 
-        let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
+        let capturedGeneration = accountRuntimes[accountID]?.indexGeneration ?? 0
         let folderRows: [FolderRow]
         let orgRows: [OrganizationRow]
         let collectionRows: [CollectionRow]
@@ -552,9 +553,9 @@ extension VaultContainer {
             organizations: organizations,
             collections: collections
         )
-        if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
+        if (accountRuntimes[accountID]?.indexGeneration ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
-            metadataCache[accountID] = metadata
+            withRuntime(accountID) { $0.metadataCache = metadata }
         }
         return metadata
     }
@@ -565,7 +566,7 @@ extension VaultContainer {
     public func syncSearchIndex(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
 
-        let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
+        let capturedGeneration = accountRuntimes[accountID]?.indexGeneration ?? 0
         let metadata = try await cachedSnapshotMetadata(accountID: accountID)
         let folderNameByID = Dictionary(
             uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) }
@@ -629,10 +630,12 @@ extension VaultContainer {
                     throw VaultCoreError.map(error)
                 }
             }
-            if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
+            if (accountRuntimes[accountID]?.indexGeneration ?? 0) == capturedGeneration,
                await keyring.isUnlocked(accountID: accountID) {
-                searchIndexSyncedGenerations[accountID] = capturedGeneration
-                searchIndexFullSyncCounts[accountID, default: 0] += 1
+                withRuntime(accountID) { runtime in
+                    runtime.syncedIndexGeneration = capturedGeneration
+                    runtime.fullIndexSyncCount += 1
+                }
             }
             return
         }
@@ -681,10 +684,12 @@ extension VaultContainer {
             }
         }
 
-        if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
+        if (accountRuntimes[accountID]?.indexGeneration ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
-            searchIndexSyncedGenerations[accountID] = capturedGeneration
-            searchIndexFullSyncCounts[accountID, default: 0] += 1
+            withRuntime(accountID) { runtime in
+                runtime.syncedIndexGeneration = capturedGeneration
+                runtime.fullIndexSyncCount += 1
+            }
         }
     }
 
@@ -714,17 +719,19 @@ extension VaultContainer {
             return
         }
 
-        let currentGen = summaryCacheGenerations[accountID] ?? 0
-        guard searchIndexSyncedGenerations[accountID] == currentGen,
-              let indexDB = searchIndexDatabases[accountID],
+        let currentGen = accountRuntimes[accountID]?.indexGeneration ?? 0
+        guard accountRuntimes[accountID]?.syncedIndexGeneration == currentGen,
+              let indexDB = accountRuntimes[accountID]?.searchIndexDatabase,
               await indexDB.isOpen else {
-            summaryCacheGenerations[accountID] = currentGen &+ 1
-            searchIndexSyncedGenerations.removeValue(forKey: accountID)
+            withRuntime(accountID) { runtime in
+                runtime.indexGeneration = currentGen &+ 1
+                runtime.syncedIndexGeneration = nil
+            }
             return
         }
 
         let patchGeneration = currentGen &+ 1
-        summaryCacheGenerations[accountID] = patchGeneration
+        withRuntime(accountID) { $0.indexGeneration = patchGeneration }
 
         do {
             let outboxRows = try await database.outbox(accountID: accountID)
@@ -752,7 +759,7 @@ extension VaultContainer {
 
             var folderNameByID: [String: String] = [:]
             if updatedRows.contains(where: { $0.folderID != nil }) {
-                if let cachedMeta = metadataCache[accountID] {
+                if let cachedMeta = accountRuntimes[accountID]?.metadataCache {
                     folderNameByID = Dictionary(
                         uniqueKeysWithValues: cachedMeta.folders.map { ($0.id, $0.name) }
                     )
@@ -797,12 +804,12 @@ extension VaultContainer {
                 )
             }
 
-            guard (summaryCacheGenerations[accountID] ?? 0) == patchGeneration,
+            guard (accountRuntimes[accountID]?.indexGeneration ?? 0) == patchGeneration,
                   await keyring.isUnlocked(accountID: accountID) else {
                 invalidateSummaryCache(accountID: accountID)
                 return
             }
-            searchIndexSyncedGenerations[accountID] = patchGeneration
+            withRuntime(accountID) { $0.syncedIndexGeneration = patchGeneration }
         } catch {
             invalidateSummaryCache(accountID: accountID)
         }

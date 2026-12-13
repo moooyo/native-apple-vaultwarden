@@ -499,12 +499,30 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload {
-        try await service.exportVault(
+        let payload = try await service.exportVault(
             accountID: accountID,
             masterPassword: masterPassword,
             format: format,
             exportPassword: exportPassword
         )
+        // Stream export payloads out-of-band over XPC via an immediately-unlinked anonymous
+        // `FileHandle` so large vault exports never hit the 4 MiB OVRP binary-plist frame cap.
+        if let outgoingBox = CoreRPCServerContext.outgoingFileHandleBox, !payload.data.isEmpty {
+            let handle = try CoreRPCAnonymousFileHandle.make(
+                containing: payload.data,
+                prefix: "openvault-export"
+            )
+            outgoingBox.store(CoreRPCSendableFileHandle(handle))
+            return TransferExportPayload(
+                data: Data(),
+                suggestedFileExtension: payload.suggestedFileExtension,
+                isEncrypted: payload.isEncrypted,
+                excludedAttachmentsCount: payload.excludedAttachmentsCount,
+                excludedTrashCount: payload.excludedTrashCount,
+                excludedUnsupportedTypesCount: payload.excludedUnsupportedTypesCount
+            )
+        }
+        return payload
     }
 
     public func healthReport(accountID: String) async throws -> VaultHealthReport {

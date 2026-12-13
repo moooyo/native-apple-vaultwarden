@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 import VaultPrimitives
@@ -141,6 +142,107 @@ public struct CoreRPCSendableFileHandle: @unchecked Sendable {
     }
 }
 
+/// Thread-safe one-shot box carrying an out-of-band `FileHandle` back from server RPC dispatch
+/// (for large responses such as `exportVault` or attachment downloads that exceed the 4 MiB frame cap).
+public final class CoreRPCFileHandleBox: Sendable {
+    private let storage = OSAllocatedUnfairLock<CoreRPCSendableFileHandle?>(initialState: nil)
+
+    public init() {}
+
+    public func store(_ handle: CoreRPCSendableFileHandle?) {
+        let displaced = storage.withLock { current -> CoreRPCSendableFileHandle? in
+            let old = current
+            current = handle
+            return old
+        }
+        if let displaced {
+            try? displaced.handle.close()
+        }
+    }
+
+    public func take() -> CoreRPCSendableFileHandle? {
+        storage.withLock { current in
+            defer { current = nil }
+            return current
+        }
+    }
+
+    deinit {
+        if let remaining = take() {
+            try? remaining.handle.close()
+        }
+    }
+}
+
+/// Helper creating immediately-unlinked `0o600` regular file descriptors for zero-residue XPC
+/// streaming of large payloads (`importVault`, `exportVault`, file Sends, and attachments).
+///
+/// Unlinking the path immediately after `open(O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC)` ensures
+/// the kernel reclaims all bytes automatically when the descriptor closes — even on `SIGKILL`.
+public enum CoreRPCAnonymousFileHandle {
+    public static let defaultMaximumStreamBytes = 256 * 1024 * 1024
+
+    public static func make(
+        containing data: Data,
+        prefix: String = "openvault-xpc-stream"
+    ) throws -> FileHandle {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
+        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw VaultCoreError.storage("Unable to allocate anonymous XPC stream file (errno=\(errno)).")
+        }
+        _ = Darwin.unlink(url.path)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            if !data.isEmpty {
+                try handle.write(contentsOf: data)
+                try handle.seek(toOffset: 0)
+            }
+            return handle
+        } catch {
+            try? handle.close()
+            throw VaultCoreError.storage(
+                "Unable to write anonymous XPC stream file: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+    }
+
+    public static func readAll(
+        from handle: FileHandle,
+        maximumBytes: Int = defaultMaximumStreamBytes
+    ) throws -> Data {
+        defer { try? handle.close() }
+
+        var st = stat()
+        guard Darwin.fstat(handle.fileDescriptor, &st) == 0 else {
+            throw VaultCoreError.storage("Unable to inspect streamed XPC response descriptor (errno=\(errno)).")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw VaultCoreError.invalidInput("Streamed XPC response FileHandle must reference a regular file.")
+        }
+        if st.st_size > Int64(maximumBytes) {
+            throw VaultCoreError.invalidInput("Streamed XPC response exceeds the \(maximumBytes)-byte limit.")
+        }
+
+        try? handle.seek(toOffset: 0)
+        var result = Data()
+        if st.st_size > 0, st.st_size <= Int64(maximumBytes) {
+            result.reserveCapacity(Int(st.st_size))
+        }
+        while true {
+            guard let chunk = try handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
+                break
+            }
+            if result.count + chunk.count > maximumBytes {
+                throw VaultCoreError.invalidInput("Streamed XPC response exceeds the \(maximumBytes)-byte limit.")
+            }
+            result.append(chunk)
+        }
+        return result
+    }
+}
+
 /// Client-side byte transport used by generated `<Protocol>RPCClient` types.
 public protocol CoreRPCClientTransport: Sendable {
     func send(
@@ -166,12 +268,17 @@ public enum CoreRPCServerContext {
     /// Verified, sandbox-staged `0o600` regular file URL produced from a transferred `FileHandle`.
     /// Always `nil` when no `FileHandle` was transferred over XPC.
     @TaskLocal public static var stagedFileURL: URL?
+
+    /// Optional one-shot box allowing server RPC implementations to stream large response payloads
+    /// (e.g. `exportVault` > 4 MiB or attachment downloads) out-of-band via an anonymous `FileHandle`.
+    @TaskLocal public static var outgoingFileHandleBox: CoreRPCFileHandleBox?
 }
 
-/// Client-side `@TaskLocal` context carrying an optional out-of-band `FileHandle` for streaming
-/// RPC methods (`createSend`, `importVault`).
+/// Client-side `@TaskLocal` context carrying optional out-of-band `FileHandle` transfer slots
+/// for streaming RPC methods (`createSend`, `importVault`, `exportVault`).
 public enum CoreRPCClientContext {
     @TaskLocal public static var outgoingFileHandle: CoreRPCSendableFileHandle?
+    @TaskLocal public static var incomingFileHandleBox: CoreRPCFileHandleBox?
 }
 
 // MARK: - Fail-Closed Transport Fallbacks for Non-Throwing RPC Methods
