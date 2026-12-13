@@ -265,6 +265,9 @@ if [[ "$PROFILE" == "signed" ]]; then
   codesign --verify --deep --strict --verbose=2 "$AUTOFILL_PATH"
 fi
 
+echo "==> Verifying Option A zero-privilege security boundaries..."
+"$SRC_DIR/Scripts/verify-security-boundaries.sh" --app "$APP_PATH"
+
 SUFFIX="$PROFILE"
 if [[ "$PROFILE" == "local" && "$SELF_SIGNED" -eq 1 ]]; then
   SUFFIX="local-self-signed"
