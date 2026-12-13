@@ -44,7 +44,12 @@ struct SendDetailContent: View {
                                 Text("Edit", bundle: .module)
                             }
                             .buttonStyle(.bordered)
+                            #if os(macOS)
                             .controlSize(.small)
+                            #else
+                            .controlSize(.regular)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                            #endif
                         }
 
                         Text(send.name)
@@ -100,7 +105,12 @@ struct SendDetailContent: View {
                             Text("Edit", bundle: .module)
                         }
                         .buttonStyle(.bordered)
+                        #if os(macOS)
                         .controlSize(.small)
+                        #else
+                        .controlSize(.regular)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        #endif
                     }
                 }
 
@@ -351,7 +361,7 @@ struct SendDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: .confirmationAction) {
                     Button {
                         onClose()
                     } label: {
@@ -360,5 +370,9 @@ struct SendDetailSheet: View {
                 }
             }
         }
+        #if os(iOS)
+        .presentationDragIndicator(.visible)
+        .presentationSizing(.page)
+        #endif
     }
 }

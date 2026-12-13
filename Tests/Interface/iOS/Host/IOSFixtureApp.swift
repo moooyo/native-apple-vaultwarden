@@ -620,10 +620,11 @@ private struct IOSFixtureVaultTab: View {
                 NavigationSplitView {
                     vaultListContent(isSplitView: true)
                         .navigationSplitViewColumnWidth(
-                            min: dynamicTypeSize.isAccessibilitySize ? 340 : 270,
-                            ideal: dynamicTypeSize.isAccessibilitySize ? 380 : 310,
-                            max: dynamicTypeSize.isAccessibilitySize ? 440 : 360
+                            min: dynamicTypeSize.isAccessibilitySize ? 340 : 300,
+                            ideal: dynamicTypeSize.isAccessibilitySize ? 380 : 340,
+                            max: dynamicTypeSize.isAccessibilitySize ? 440 : 400
                         )
+                        .toolbar(removing: .sidebarToggle)
                         .navigationDestination(for: IOSFixtureVaultRoute.self) { route in
                             routeDestination(route, popOnMutate: false)
                         }
@@ -676,27 +677,24 @@ private struct IOSFixtureVaultTab: View {
         .task(id: reloadKey) {
             await reloadVaultAndCounts()
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let banner = vaultListModel.undoBanner {
-                GlassScrim(in: Capsule()) {
-                    HStack(spacing: VaultTokens.Spacing.md) {
-                        Text(banner.message)
-                            .font(VaultTokens.Typography.subheadline)
-                            .lineLimit(2)
-                        Spacer(minLength: VaultTokens.Spacing.sm)
-                        Button("Undo") {
-                            Task {
-                                try? await vaultListModel.performUndo(accountID: account.id)
-                                await refreshHiddenCounts()
-                            }
+                VaultToastBanner(
+                    message: banner.message,
+                    undoTitle: "Undo",
+                    onUndo: {
+                        Task {
+                            try? await vaultListModel.performUndo(accountID: account.id)
+                            await refreshHiddenCounts()
                         }
-                        .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                    },
+                    onDismiss: {
+                        vaultListModel.dismissUndoBanner()
                     }
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.md)
-                }
+                )
+                .id(banner.id)
                 .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.bottom, VaultTokens.Spacing.md)
+                .padding(.bottom, VaultTokens.Spacing.sm)
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             }
         }
@@ -782,13 +780,110 @@ private struct IOSFixtureVaultTab: View {
 
     @ViewBuilder
     private func vaultListContent(isSplitView: Bool) -> some View {
-        List {
+        let splitSelection = Binding<String?>(
+            get: { vaultListModel.selectedCipherID },
+            set: { newID in
+                guard let newID else { return }
+                vaultListModel.selectedCipherID = newID
+            }
+        )
+
+        Group {
+            if isSplitView {
+                List(selection: splitSelection) {
+                    fixtureVaultListSections(isSplitView: true)
+                }
+                .listStyle(.sidebar)
+            } else {
+                List {
+                    fixtureVaultListSections(isSplitView: false)
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .navigationTitle("Vault")
+        .refreshable {
+            _ = try? await syncModel.sync(accountID: account.id)
+            await reloadVaultAndCounts()
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    Picker("Sort By", selection: $vaultListModel.sortOrder) {
+                        Text("Name").tag(VaultSortOrder.name)
+                        Text("Modified Date").tag(VaultSortOrder.modifiedDate)
+                        Text("Type").tag(VaultSortOrder.type)
+                    }
+
+                    Divider()
+
+                    Button {
+                        newFolderName = ""
+                        isCreatingFolder = true
+                    } label: {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                    }
+
+                    Button {
+                        Task {
+                            _ = try? await syncModel.sync(accountID: account.id)
+                            await reloadVaultAndCounts()
+                        }
+                    } label: {
+                        Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                }
+                .accessibilityLabel("Vault Options")
+            }
+
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        editPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
+                    } label: {
+                        Label("Login", systemImage: "key.fill")
+                    }
+                    Button {
+                        editPresentation = .create(type: .card, folderID: vaultListModel.folderFilter)
+                    } label: {
+                        Label("Card", systemImage: "creditcard.fill")
+                    }
+                    Button {
+                        editPresentation = .create(type: .identity, folderID: vaultListModel.folderFilter)
+                    } label: {
+                        Label("Identity", systemImage: "person.text.rectangle.fill")
+                    }
+                    Button {
+                        editPresentation = .create(type: .secureNote, folderID: vaultListModel.folderFilter)
+                    } label: {
+                        Label("Secure Note", systemImage: "note.text")
+                    }
+                    Button {
+                        editPresentation = .create(type: .sshKey, folderID: vaultListModel.folderFilter)
+                    } label: {
+                        Label("SSH Key", systemImage: "terminal.fill")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("New Item")
+                .accessibilityIdentifier("new-item-menu-button")
+
+                IOSFixtureSettingsGearButton(action: onOpenSettings)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fixtureVaultListSections(isSplitView: Bool) -> some View {
             Section {
                 IOSFixtureTypeFilterStrip(
                     selectedType: $vaultListModel.typeFilter,
                     favoritesOnly: $vaultListModel.favoritesOnly
                 )
-                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                 .listRowBackground(Color.clear)
             }
 
@@ -828,6 +923,8 @@ private struct IOSFixtureVaultTab: View {
                             isCreatingFolder = true
                         } label: {
                             Image(systemName: "plus")
+                                .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: 28, alignment: .trailing)
+                                .contentShape(Rectangle().inset(by: -8))
                         }
                         .accessibilityLabel("New Folder")
                     }
@@ -877,98 +974,19 @@ private struct IOSFixtureVaultTab: View {
                 }
                 .accessibilityIdentifier("hidden-trash-row")
             }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("Vault")
-        .refreshable {
-            _ = try? await syncModel.sync(accountID: account.id)
-            await reloadVaultAndCounts()
-        }
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Menu {
-                    Picker("Sort By", selection: $vaultListModel.sortOrder) {
-                        Text("Name").tag(VaultSortOrder.name)
-                        Text("Modified Date").tag(VaultSortOrder.modifiedDate)
-                        Text("Type").tag(VaultSortOrder.type)
-                    }
-
-                    Divider()
-
-                    Button {
-                        newFolderName = ""
-                        isCreatingFolder = true
-                    } label: {
-                        Label("New Folder", systemImage: "folder.badge.plus")
-                    }
-
-                    Button {
-                        Task {
-                            _ = try? await syncModel.sync(accountID: account.id)
-                            await reloadVaultAndCounts()
-                        }
-                    } label: {
-                        Label("Sync Vault", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .accessibilityLabel("Vault Options")
-            }
-
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        editPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
-                    } label: {
-                        Label("Login", systemImage: "key.fill")
-                    }
-                    Button {
-                        editPresentation = .create(type: .card, folderID: vaultListModel.folderFilter)
-                    } label: {
-                        Label("Card", systemImage: "creditcard.fill")
-                    }
-                    Button {
-                        editPresentation = .create(type: .identity, folderID: vaultListModel.folderFilter)
-                    } label: {
-                        Label("Identity", systemImage: "person.text.rectangle.fill")
-                    }
-                    Button {
-                        editPresentation = .create(type: .secureNote, folderID: vaultListModel.folderFilter)
-                    } label: {
-                        Label("Secure Note", systemImage: "note.text")
-                    }
-                    Button {
-                        editPresentation = .create(type: .sshKey, folderID: vaultListModel.folderFilter)
-                    } label: {
-                        Label("SSH Key", systemImage: "terminal.fill")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .accessibilityLabel("New Item")
-                .accessibilityIdentifier("new-item-menu-button")
-
-                IOSFixtureSettingsGearButton(action: onOpenSettings)
-            }
-        }
     }
 
     @ViewBuilder
     private func vaultItemRowLink(summary: CipherSummary, isSplitView: Bool) -> some View {
         if isSplitView {
-            Button {
-                vaultListModel.selectedCipherID = summary.id
-            } label: {
-                VaultItemRow(summary: summary)
+            NavigationLink(value: summary.id) {
+                VaultItemRow(
+                    summary: summary,
+                    isSelected: vaultListModel.selectedCipherID == summary.id
+                )
             }
-            .tint(.primary)
             .accessibilityIdentifier("vault-item-\(summary.id)")
-            .listRowBackground(
-                vaultListModel.selectedCipherID == summary.id
-                    ? Color.accentColor.opacity(0.14)
-                    : nil
-            )
+            .tag(summary.id)
         } else {
             NavigationLink(value: IOSFixtureVaultRoute.item(summary.id)) {
                 VaultItemRow(summary: summary)
@@ -1351,32 +1369,35 @@ private struct IOSFixtureTypeFilterStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                chip(title: "All", systemImage: "square.grid.2x2.fill", isSelected: selectedType == nil && !favoritesOnly) {
-                    selectedType = nil
-                    favoritesOnly = false
+            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    chip(title: "All", systemImage: "square.grid.2x2.fill", isSelected: selectedType == nil && !favoritesOnly) {
+                        selectedType = nil
+                        favoritesOnly = false
+                    }
+                    chip(title: "Pinned", systemImage: "star.fill", isSelected: favoritesOnly) {
+                        favoritesOnly.toggle()
+                    }
+                    chip(title: "Logins", systemImage: "key.fill", isSelected: selectedType == .login) {
+                        toggle(.login)
+                    }
+                    chip(title: "Cards", systemImage: "creditcard.fill", isSelected: selectedType == .card) {
+                        toggle(.card)
+                    }
+                    chip(title: "Identities", systemImage: "person.text.rectangle.fill", isSelected: selectedType == .identity) {
+                        toggle(.identity)
+                    }
+                    chip(title: "Notes", systemImage: "note.text", isSelected: selectedType == .secureNote) {
+                        toggle(.secureNote)
+                    }
+                    chip(title: "SSH", systemImage: "terminal.fill", isSelected: selectedType == .sshKey) {
+                        toggle(.sshKey)
+                    }
                 }
-                chip(title: "Pinned", systemImage: "star.fill", isSelected: favoritesOnly) {
-                    favoritesOnly.toggle()
-                }
-                chip(title: "Logins", systemImage: "key.fill", isSelected: selectedType == .login) {
-                    toggle(.login)
-                }
-                chip(title: "Cards", systemImage: "creditcard.fill", isSelected: selectedType == .card) {
-                    toggle(.card)
-                }
-                chip(title: "Identities", systemImage: "person.text.rectangle.fill", isSelected: selectedType == .identity) {
-                    toggle(.identity)
-                }
-                chip(title: "Notes", systemImage: "note.text", isSelected: selectedType == .secureNote) {
-                    toggle(.secureNote)
-                }
-                chip(title: "SSH", systemImage: "terminal.fill", isSelected: selectedType == .sshKey) {
-                    toggle(.sshKey)
-                }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
             }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
+        .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }
 
     private func toggle(_ type: CipherType) {
@@ -1393,23 +1414,33 @@ private struct IOSFixtureTypeFilterStrip: View {
             colorScheme: colorScheme,
             contrast: contrast
         )
+        let unselectedFill: Color = colorScheme == .dark
+            ? VaultTokens.Colors.subtleFill
+            : VaultTokens.Colors.cardBackground
+
         return Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(VaultTokens.Typography.footnote.weight(.semibold))
                 .padding(.horizontal, VaultTokens.Spacing.md)
                 .padding(.vertical, VaultTokens.Spacing.sm)
-                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
                 .background(
-                    isSelected ? Color.accentColor : VaultTokens.Colors.cardBackground,
+                    isSelected ? Color.accentColor : unselectedFill,
                     in: Capsule()
                 )
                 .overlay {
-                    if !isSelected && contrast == .increased {
-                        Capsule()
-                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                    if !isSelected {
+                        if contrast == .increased {
+                            Capsule()
+                                .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                        } else if colorScheme == .dark {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        }
                     }
                 }
                 .foregroundStyle(isSelected ? selectedFg : Color.primary)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }

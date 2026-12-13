@@ -19,6 +19,7 @@ public struct ItemDetailScreen: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
+    @Environment(\.vaultToastCoordinator) private var toastCoordinator
     #if !os(macOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -60,6 +61,7 @@ public struct ItemDetailScreen: View {
     @State var copiedNoteBadge = false
     @State var copiedNoteTrigger = 0
     @State private var urlCopyTrigger = 0
+    @State private var pinHapticTrigger = 0
     @State var showItemInfoPopover = false
     @State private var isLoadingEditDraft = false
     @State private var pendingRepromptAction: PendingRepromptAction?
@@ -138,20 +140,21 @@ public struct ItemDetailScreen: View {
             }
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
-        .overlay(alignment: .bottom) {
-            if let toastMessage {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if toastCoordinator == nil, let toastMessage {
                 VaultToastBanner(message: toastMessage) {
                     dismissToast()
                 }
                 .id(toastMessage)
                 .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.bottom, VaultTokens.Spacing.lg)
+                .padding(.bottom, VaultTokens.Spacing.sm)
                 .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
             }
         }
         .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
         .vaultHaptic(.lightImpact, trigger: copiedNoteTrigger)
         .vaultHaptic(.lightImpact, trigger: urlCopyTrigger)
+        .vaultHaptic(.selection, trigger: pinHapticTrigger)
         .toolbar {
             detailToolbar
         }
@@ -278,7 +281,10 @@ public struct ItemDetailScreen: View {
 
             ToolbarItemGroup(placement: .primaryAction) {
                 if let onToggleFavorite, cipher.deletedDate == nil {
-                    Button(action: onToggleFavorite) {
+                    Button {
+                        pinHapticTrigger &+= 1
+                        onToggleFavorite()
+                    } label: {
                         Image(systemName: cipher.favorite ? "star.fill" : "star")
                             .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
                     }
@@ -432,7 +438,12 @@ public struct ItemDetailScreen: View {
                         Text("Delete Permanently…", bundle: .module)
                     }
                     .buttonStyle(.bordered)
+                    #if os(macOS)
                     .controlSize(.small)
+                    #else
+                    .controlSize(.regular)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                    #endif
                 }
                 if let onRestore {
                     let onAccent = VaultTokens.Colors.onAccentForeground(
@@ -444,7 +455,12 @@ public struct ItemDetailScreen: View {
                             .foregroundStyle(onAccent)
                     }
                     .buttonStyle(.borderedProminent)
+                    #if os(macOS)
                     .controlSize(.small)
+                    #else
+                    .controlSize(.regular)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                    #endif
                 }
             }
         }
@@ -723,6 +739,10 @@ public struct ItemDetailScreen: View {
     }
 
     func showToast(_ message: String) {
+        if let toastCoordinator {
+            toastCoordinator.show(message: message, duration: VaultMotion.resultToastDuration)
+            return
+        }
         toastTask?.cancel()
         toastMessage = message
         toastTask = Task {

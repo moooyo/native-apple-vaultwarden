@@ -53,8 +53,7 @@ struct IOSUnlockedWorkspace: View {
     @State private var sendCreateTrigger: Int = 0
     @State private var editCommandTrigger: Int = 0
     @State private var isSearchPresented: Bool = false
-    @State private var commandToastMessage: String?
-    @State private var commandToastTask: Task<Void, Never>?
+    @State private var toastCoordinator = VaultToastCoordinator()
     @State private var commandCopyHapticTrigger: Int = 0
 
     init(
@@ -99,6 +98,7 @@ struct IOSUnlockedWorkspace: View {
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
+                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .vault)
             }
 
             Tab("Codes", systemImage: "number.square.fill", value: IOSDestination.codes) {
@@ -122,6 +122,7 @@ struct IOSUnlockedWorkspace: View {
                         }
                     }
                 }
+                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .codes)
             }
 
             Tab("Send", systemImage: "paperplane.fill", value: IOSDestination.send) {
@@ -147,6 +148,7 @@ struct IOSUnlockedWorkspace: View {
                         }
                     }
                 }
+                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .send)
             }
 
             Tab("Generator", systemImage: "key.fill", value: IOSDestination.generator) {
@@ -164,6 +166,7 @@ struct IOSUnlockedWorkspace: View {
                         }
                     }
                 }
+                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .generator)
             }
 
             Tab(value: IOSDestination.search, role: .search) {
@@ -178,6 +181,7 @@ struct IOSUnlockedWorkspace: View {
                     onOpenSettings: { isShowingSettings = true },
                     onActivity: { root.recordUserActivity() }
                 )
+                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .search)
             }
 
             TabSection("Types") {
@@ -195,6 +199,7 @@ struct IOSUnlockedWorkspace: View {
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
+                        .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .type(cipherType))
                     }
                     .badge(vaultListModel.count(for: cipherType))
                     .tabPlacement(.sidebarOnly)
@@ -217,6 +222,7 @@ struct IOSUnlockedWorkspace: View {
                             onOpenSettings: { isShowingSettings = true },
                             onActivity: { root.recordUserActivity() }
                         )
+                        .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .folder(folder.id))
                     }
                     .badge(folder.itemCount)
                     .tabPlacement(.sidebarOnly)
@@ -257,6 +263,7 @@ struct IOSUnlockedWorkspace: View {
                             }
                         }
                     }
+                    .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .archived)
                 }
                 .badge(sidebarArchivedCount)
                 .tabPlacement(.sidebarOnly)
@@ -287,6 +294,7 @@ struct IOSUnlockedWorkspace: View {
                             }
                         }
                     }
+                    .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .trashed)
                 }
                 .badge(sidebarTrashedCount)
                 .tabPlacement(.sidebarOnly)
@@ -442,21 +450,33 @@ struct IOSUnlockedWorkspace: View {
             }
             .presentationSizing(.page)
         }
+        .environment(\.vaultToastCoordinator, toastCoordinator)
+        .onChange(of: vaultListModel.undoBanner?.id) { _, _ in
+            guard let banner = vaultListModel.undoBanner else { return }
+            let message = IOSLocalized.undoBannerMessage(banner.kind, locale: locale)
+            let bannerID = banner.id
+            toastCoordinator.show(
+                message: message,
+                id: bannerID,
+                undoTitle: "Undo",
+                onUndo: {
+                    Task {
+                        try? await vaultListModel.performUndo(accountID: account.id)
+                        await refreshSidebarHiddenCounts()
+                        if selectedTab == .search {
+                            await searchListModel.search(accountID: account.id)
+                        }
+                    }
+                },
+                onDismiss: {
+                    if vaultListModel.undoBanner?.id == bannerID {
+                        vaultListModel.dismissUndoBanner()
+                    }
+                }
+            )
+        }
         .focusedSceneValue(\.iosWorkspaceCommands, workspaceCommandActions)
         .vaultHaptic(.lightImpact, trigger: commandCopyHapticTrigger)
-        .overlay(alignment: .bottom) {
-            if let commandToastMessage {
-                VaultToastBanner(message: commandToastMessage) {
-                    commandToastTask?.cancel()
-                    self.commandToastMessage = nil
-                }
-                .id(commandToastMessage)
-                .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.bottom, VaultTokens.Spacing.md)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-            }
-        }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: commandToastMessage)
     }
 
     private var selectedVaultSummary: CipherSummary? {
@@ -562,13 +582,7 @@ struct IOSUnlockedWorkspace: View {
     }
 
     private func showCommandToast(_ message: String) {
-        commandToastTask?.cancel()
-        commandToastMessage = message
-        commandToastTask = Task {
-            try? await Task.sleep(for: VaultMotion.resultToastDuration)
-            guard !Task.isCancelled else { return }
-            commandToastMessage = nil
-        }
+        toastCoordinator.show(message: message, duration: VaultMotion.resultToastDuration)
     }
 
     private func applySidebarDestination(_ destination: IOSDestination) {

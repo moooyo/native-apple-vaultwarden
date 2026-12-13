@@ -194,6 +194,7 @@ struct IOSHiddenItemsView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.locale) private var locale
+    @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var viewModel: VaultListViewModel
     @State private var archivedViewModel: VaultListViewModel
     @State private var pendingDeleteCipher: CipherSummary?
@@ -203,8 +204,6 @@ struct IOSHiddenItemsView: View {
     @State private var trashHapticTrigger: Int = 0
     @State private var detailDismissSignal: Int = 0
     @State private var detailReloadToken: Int = 0
-    @State private var toastMessage: String?
-    @State private var toastTask: Task<Void, Never>?
 
     init(
         core: any VaultCoreServicing,
@@ -297,19 +296,6 @@ struct IOSHiddenItemsView: View {
         .navigationTitle(includeArchivedSection ? "Trash & Archive" : (scope == .trashed ? "Trash" : "Archived"))
         .vaultHaptic(.warning, trigger: warningHapticTrigger)
         .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
-        .overlay(alignment: .bottom) {
-            if let toastMessage {
-                VaultToastBanner(message: toastMessage) {
-                    toastTask?.cancel()
-                    self.toastMessage = nil
-                }
-                .id(toastMessage)
-                .padding(.horizontal, VaultTokens.Spacing.lg)
-                .padding(.bottom, VaultTokens.Spacing.md)
-                .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-            }
-        }
-        .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toastMessage)
         .navigationDestination(for: String.self) { cipherID in
             let isTrashedItem = viewModel.summaries.contains(where: { $0.id == cipherID && $0.isTrashed })
             let archiveTargetModel = includeArchivedSection ? archivedViewModel : viewModel
@@ -607,12 +593,6 @@ struct IOSHiddenItemsView: View {
     }
 
     private func showToast(_ message: String) {
-        toastTask?.cancel()
-        toastMessage = message
-        toastTask = Task {
-            try? await Task.sleep(for: VaultMotion.resultToastDuration)
-            guard !Task.isCancelled else { return }
-            toastMessage = nil
-        }
+        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
     }
 }

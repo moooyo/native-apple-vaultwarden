@@ -14,6 +14,8 @@ struct SettingsFoldersScreen: View {
     @State private var renamingFolder: FolderSummary?
     @State private var renameDraft = ""
     @State private var pendingDeleteFolder: FolderSummary?
+    @State private var successHapticTrigger = 0
+    @State private var warningHapticTrigger = 0
 
     var body: some View {
         List {
@@ -42,6 +44,7 @@ struct SettingsFoldersScreen: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if onDeleteFolder != nil {
                             Button(role: .destructive) {
+                                warningHapticTrigger &+= 1
                                 if folder.itemCount == 0 {
                                     Task { await onDeleteFolder?(folder.id) }
                                 } else {
@@ -72,6 +75,7 @@ struct SettingsFoldersScreen: View {
                         }
                         if onDeleteFolder != nil {
                             Button(role: .destructive) {
+                                warningHapticTrigger &+= 1
                                 if folder.itemCount == 0 {
                                     Task { await onDeleteFolder?(folder.id) }
                                 } else {
@@ -91,6 +95,8 @@ struct SettingsFoldersScreen: View {
         .listStyle(.inset)
         #endif
         .navigationTitle(Text("Folders", bundle: .module))
+        .vaultHaptic(.success, trigger: successHapticTrigger)
+        .vaultHaptic(.warning, trigger: warningHapticTrigger)
         .toolbar {
             if onCreateFolder != nil {
                 ToolbarItem(placement: .primaryAction) {
@@ -113,6 +119,7 @@ struct SettingsFoldersScreen: View {
                 guard !trimmed.isEmpty else { return }
                 newFolderName = ""
                 showCreateAlert = false
+                successHapticTrigger &+= 1
                 Task { await onCreateFolder?(trimmed) }
             }
             Button(role: .cancel) { newFolderName = "" } label: { Text("Cancel", bundle: .module) }

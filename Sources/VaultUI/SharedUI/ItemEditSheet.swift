@@ -25,6 +25,8 @@ public struct ItemEditSheet: View {
     @State private var hasEditedName = false
     @State private var hasAttemptedSave = false
     @State private var isPresentingRepromptForSave = false
+    @State private var typeChangeHapticTrigger = 0
+    @State private var saveSuccessHapticTrigger = 0
     @FocusState private var isNameFieldFocused: Bool
 
     public init(
@@ -105,6 +107,7 @@ public struct ItemEditSheet: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     let isSaveEnabled = viewModel.isValid && !viewModel.isSaving
+                    #if os(macOS)
                     let onAccent = VaultTokens.Colors.onAccentForeground(
                         colorScheme: colorScheme,
                         contrast: contrast
@@ -131,6 +134,27 @@ public struct ItemEditSheet: View {
                             ? Text("Save", bundle: .module)
                             : Text("Save (enter a name first)", bundle: .module)
                     )
+                    #else
+                    Button {
+                        hasAttemptedSave = true
+                        saveItem()
+                    } label: {
+                        if viewModel.isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Save", bundle: .module)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isSaveEnabled)
+                    .accessibilityLabel(
+                        viewModel.isValid
+                            ? Text("Save", bundle: .module)
+                            : Text("Save (enter a name first)", bundle: .module)
+                    )
+                    #endif
                 }
             }
             .onAppear {
@@ -185,8 +209,12 @@ public struct ItemEditSheet: View {
         }
         #if os(iOS)
         .frame(minHeight: horizontalSizeClass == .regular ? 580 : nil)
+        .interactiveDismissDisabled(viewModel.isSaving)
+        .presentationDragIndicator(.visible)
         .presentationSizing(.form)
         #endif
+        .vaultHaptic(.selection, trigger: typeChangeHapticTrigger)
+        .vaultHaptic(.success, trigger: saveSuccessHapticTrigger)
     }
 
     private var sheetTitle: Text {
@@ -223,19 +251,21 @@ public struct ItemEditSheet: View {
                         let selected = viewModel.type == cipherType
                         Button {
                             viewModel.type = cipherType
+                            typeChangeHapticTrigger &+= 1
                         } label: {
                             VStack(spacing: 6) {
                                 Image(systemName: cipherType.symbolName)
                                     .font(.title3.weight(.semibold))
                                     .foregroundStyle(selected ? Color.accentColor : cipherType.accentColor)
+                                    .frame(height: 24)
                                 cipherType.labelText
                                     .font(VaultTokens.Typography.caption.weight(.semibold))
                                     .foregroundStyle(selected ? Color.accentColor : .primary)
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 60)
+                            .padding(.vertical, 8)
                             .background(
                                 selected
                                     ? Color.accentColor.opacity(contrast == .increased ? 0.24 : 0.14)
@@ -478,6 +508,13 @@ public struct ItemEditSheet: View {
                         } label: {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.red)
+                                #if !os(macOS)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
+                                #endif
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text("Remove website", bundle: .module))
@@ -838,6 +875,13 @@ public struct ItemEditSheet: View {
                         } label: {
                             Image(systemName: "minus.circle.fill")
                                 .foregroundStyle(.red)
+                                #if !os(macOS)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
+                                #endif
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text("Remove custom field", bundle: .module))
@@ -917,6 +961,7 @@ public struct ItemEditSheet: View {
         }
         Task {
             if let summary = try? await viewModel.save(accountID: accountID) {
+                saveSuccessHapticTrigger &+= 1
                 onSaved(summary)
             }
         }

@@ -135,48 +135,53 @@ extension SettingsScreen {
             Section {
                 ForEach(accounts) { candidate in
                     let isActive = candidate.id == account.id
-                    Button {
-                        guard !isActive else { return }
-                        Task {
-                            await sessionModel.switchAccount(candidate.id)
+                    let rowContent = HStack(spacing: VaultTokens.Spacing.sm) {
+                        AccountInitialsAvatar(email: candidate.email, size: 30)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(candidate.email)
+                                .font(VaultTokens.Typography.subheadline.weight(isActive ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(displayHost(candidate.serverURL))
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .environment(\.layoutDirection, .leftToRight)
                         }
-                    } label: {
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            AccountInitialsAvatar(email: candidate.email, size: 30)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(candidate.email)
-                                    .font(VaultTokens.Typography.subheadline.weight(isActive ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(displayHost(candidate.serverURL))
-                                    .font(VaultTokens.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .environment(\.layoutDirection, .leftToRight)
-                            }
+                        Spacer(minLength: VaultTokens.Spacing.xs)
 
-                            Spacer(minLength: VaultTokens.Spacing.xs)
-
-                            if isActive {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
-                                    .accessibilityLabel(Text("Active Account", bundle: .module))
-                            } else {
-                                StatusPillBadge(
-                                    text: candidate.isUnlocked
-                                        ? Text("Unlocked", bundle: .module)
-                                        : Text("Locked", bundle: .module),
-                                    tint: candidate.isUnlocked ? VaultTokens.Colors.strong : .secondary
-                                )
-                            }
+                        if isActive {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityLabel(Text("Active Account", bundle: .module))
+                        } else {
+                            StatusPillBadge(
+                                text: candidate.isUnlocked
+                                    ? Text("Unlocked", bundle: .module)
+                                    : Text("Locked", bundle: .module),
+                                tint: candidate.isUnlocked ? VaultTokens.Colors.strong : .secondary
+                            )
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isActive)
-                    .accessibilityAddTraits(isActive ? .isSelected : [])
+                    .contentShape(Rectangle())
+
+                    if isActive {
+                        rowContent
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isSelected)
+                    } else {
+                        Button {
+                            Task {
+                                await sessionModel.switchAccount(candidate.id)
+                            }
+                        } label: {
+                            rowContent
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 if let onAddAccount {

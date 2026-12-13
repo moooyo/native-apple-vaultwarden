@@ -15,6 +15,8 @@ struct AutoFillGeneratePasswordView: View {
     @State private var preferredLength: Int
     @State private var passphraseWords: Int = 4
     @State private var generatedValue: String = ""
+    @State private var regenerateHapticTrigger: Int = 0
+    @State private var optionHapticTrigger: Int = 0
 
     private let allowAlphanumeric: Bool
     private let allowPassphrase: Bool
@@ -46,14 +48,20 @@ struct AutoFillGeneratePasswordView: View {
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(generatedValue)
-                            .font(.title3.monospaced().weight(.medium))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 6)
+                        ColoredSecretText(
+                            generatedValue,
+                            font: .title3.monospaced().weight(.medium),
+                            isRevealed: true,
+                            lineLimit: 3
+                        )
+                        .privacySensitive()
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 6)
 
                         HStack {
                             Button {
+                                regenerateHapticTrigger &+= 1
                                 regenerate()
                             } label: {
                                 Label("Regenerate", systemImage: "arrow.clockwise")
@@ -85,12 +93,14 @@ struct AutoFillGeneratePasswordView: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: selectedKind) { _, _ in
+                        optionHapticTrigger &+= 1
                         regenerate()
                     }
 
                     if selectedKind == .passphrase {
                         Stepper("Words: \(passphraseWords)", value: $passphraseWords, in: 3...8)
                             .onChange(of: passphraseWords) { _, _ in
+                                optionHapticTrigger &+= 1
                                 regenerate()
                             }
                     } else {
@@ -99,6 +109,7 @@ struct AutoFillGeneratePasswordView: View {
                         let range = minLen...maxLen
                         Stepper("Length: \(preferredLength)", value: $preferredLength, in: range)
                             .onChange(of: preferredLength) { _, _ in
+                                optionHapticTrigger &+= 1
                                 regenerate()
                             }
                     }
@@ -106,6 +117,8 @@ struct AutoFillGeneratePasswordView: View {
             }
             .navigationTitle("Generate Password")
             .navigationBarTitleDisplayMode(.inline)
+            .vaultHaptic(.lightImpact, trigger: regenerateHapticTrigger)
+            .vaultHaptic(.selection, trigger: optionHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: onCancel)

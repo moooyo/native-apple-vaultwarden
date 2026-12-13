@@ -547,6 +547,13 @@ extension ItemDetailScreen {
                         Image(systemName: isRevealed ? "eye.slash" : "eye")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                            #if !os(macOS)
+                            .frame(
+                                minWidth: VaultTokens.Spacing.minTouchTarget,
+                                minHeight: VaultTokens.Spacing.minTouchTarget
+                            )
+                            .contentShape(Rectangle())
+                            #endif
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(

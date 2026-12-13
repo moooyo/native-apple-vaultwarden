@@ -159,92 +159,95 @@ struct IOSTypeFilterStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                chip(
-                    title: "All",
-                    count: vaultListModel.totalActiveCount,
-                    systemImage: "square.grid.2x2.fill",
-                    isSelected: vaultListModel.typeFilter == nil && !vaultListModel.favoritesOnly && !vaultListModel.codesOnly
-                ) {
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.favoritesOnly = false
-                    vaultListModel.codesOnly = false
-                    onChipChanged()
-                }
+            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    chip(
+                        title: "All",
+                        count: vaultListModel.totalActiveCount,
+                        systemImage: "square.grid.2x2.fill",
+                        isSelected: vaultListModel.typeFilter == nil && !vaultListModel.favoritesOnly && !vaultListModel.codesOnly
+                    ) {
+                        vaultListModel.typeFilter = nil
+                        vaultListModel.favoritesOnly = false
+                        vaultListModel.codesOnly = false
+                        onChipChanged()
+                    }
 
-                chip(
-                    title: "Pinned",
-                    count: vaultListModel.pinnedCount,
-                    systemImage: "star.fill",
-                    isSelected: vaultListModel.favoritesOnly
-                ) {
-                    let next = !vaultListModel.favoritesOnly
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.codesOnly = false
-                    vaultListModel.favoritesOnly = next
-                    onChipChanged()
-                }
+                    chip(
+                        title: "Pinned",
+                        count: vaultListModel.pinnedCount,
+                        systemImage: "star.fill",
+                        isSelected: vaultListModel.favoritesOnly
+                    ) {
+                        let next = !vaultListModel.favoritesOnly
+                        vaultListModel.typeFilter = nil
+                        vaultListModel.codesOnly = false
+                        vaultListModel.favoritesOnly = next
+                        onChipChanged()
+                    }
 
-                chip(
-                    title: "Logins",
-                    count: vaultListModel.count(for: .login),
-                    systemImage: "key.fill",
-                    isSelected: vaultListModel.typeFilter == .login
-                ) {
-                    toggle(.login)
-                }
+                    chip(
+                        title: "Logins",
+                        count: vaultListModel.count(for: .login),
+                        systemImage: "key.fill",
+                        isSelected: vaultListModel.typeFilter == .login
+                    ) {
+                        toggle(.login)
+                    }
 
-                chip(
-                    title: "Codes",
-                    count: vaultListModel.codesCount,
-                    systemImage: "timer",
-                    isSelected: vaultListModel.codesOnly
-                ) {
-                    let next = !vaultListModel.codesOnly
-                    vaultListModel.typeFilter = nil
-                    vaultListModel.favoritesOnly = false
-                    vaultListModel.codesOnly = next
-                    onChipChanged()
-                }
+                    chip(
+                        title: "Codes",
+                        count: vaultListModel.codesCount,
+                        systemImage: "timer",
+                        isSelected: vaultListModel.codesOnly
+                    ) {
+                        let next = !vaultListModel.codesOnly
+                        vaultListModel.typeFilter = nil
+                        vaultListModel.favoritesOnly = false
+                        vaultListModel.codesOnly = next
+                        onChipChanged()
+                    }
 
-                chip(
-                    title: "Cards",
-                    count: vaultListModel.count(for: .card),
-                    systemImage: "creditcard.fill",
-                    isSelected: vaultListModel.typeFilter == .card
-                ) {
-                    toggle(.card)
-                }
+                    chip(
+                        title: "Cards",
+                        count: vaultListModel.count(for: .card),
+                        systemImage: "creditcard.fill",
+                        isSelected: vaultListModel.typeFilter == .card
+                    ) {
+                        toggle(.card)
+                    }
 
-                chip(
-                    title: "Identities",
-                    count: vaultListModel.count(for: .identity),
-                    systemImage: "person.text.rectangle.fill",
-                    isSelected: vaultListModel.typeFilter == .identity
-                ) {
-                    toggle(.identity)
-                }
+                    chip(
+                        title: "Identities",
+                        count: vaultListModel.count(for: .identity),
+                        systemImage: "person.text.rectangle.fill",
+                        isSelected: vaultListModel.typeFilter == .identity
+                    ) {
+                        toggle(.identity)
+                    }
 
-                chip(
-                    title: "Notes",
-                    count: vaultListModel.count(for: .secureNote),
-                    systemImage: "note.text",
-                    isSelected: vaultListModel.typeFilter == .secureNote
-                ) {
-                    toggle(.secureNote)
-                }
+                    chip(
+                        title: "Notes",
+                        count: vaultListModel.count(for: .secureNote),
+                        systemImage: "note.text",
+                        isSelected: vaultListModel.typeFilter == .secureNote
+                    ) {
+                        toggle(.secureNote)
+                    }
 
-                chip(
-                    title: "SSH",
-                    count: vaultListModel.count(for: .sshKey),
-                    systemImage: "terminal.fill",
-                    isSelected: vaultListModel.typeFilter == .sshKey
-                ) {
-                    toggle(.sshKey)
+                    chip(
+                        title: "SSH",
+                        count: vaultListModel.count(for: .sshKey),
+                        systemImage: "terminal.fill",
+                        isSelected: vaultListModel.typeFilter == .sshKey
+                    ) {
+                        toggle(.sshKey)
+                    }
                 }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
             }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
+        .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }
 
     private func toggle(_ type: CipherType) {
@@ -266,6 +269,9 @@ struct IOSTypeFilterStrip: View {
             colorScheme: colorScheme,
             contrast: contrast
         )
+        let unselectedFill: Color = colorScheme == .dark
+            ? VaultTokens.Colors.subtleFill
+            : VaultTokens.Colors.cardBackground
 
         return Button(action: action) {
             HStack(spacing: 5) {
@@ -284,12 +290,24 @@ struct IOSTypeFilterStrip: View {
             }
             .padding(.horizontal, VaultTokens.Spacing.md)
             .padding(.vertical, VaultTokens.Spacing.sm)
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
             .background(
-                isSelected ? Color.accentColor : VaultTokens.Colors.cardBackground,
+                isSelected ? Color.accentColor : unselectedFill,
                 in: Capsule()
             )
+            .overlay {
+                if !isSelected {
+                    if contrast == .increased {
+                        Capsule()
+                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                    } else if colorScheme == .dark {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                    }
+                }
+            }
             .foregroundStyle(isSelected ? selectedFg : Color.primary)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .contentShape(Capsule())
         }
         .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
         .accessibilityAddTraits(isSelected ? .isSelected : [])

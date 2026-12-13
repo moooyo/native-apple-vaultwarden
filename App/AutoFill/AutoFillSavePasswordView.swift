@@ -19,6 +19,8 @@ struct AutoFillSavePasswordView: View {
     @State private var selectedTargetCipherID: String?
     @State private var revealPassword: Bool = false
     @State private var isSaving: Bool = false
+    @State private var revealHapticTrigger: Int = 0
+    @State private var saveHapticTrigger: Int = 0
 
     init(
         serviceIdentifier: String,
@@ -78,9 +80,13 @@ struct AutoFillSavePasswordView: View {
 
                     HStack {
                         if revealPassword {
-                            Text(password)
-                                .font(.body.monospaced())
-                                .lineLimit(2)
+                            ColoredSecretText(
+                                password,
+                                font: .body.monospaced(),
+                                isRevealed: true,
+                                lineLimit: 2
+                            )
+                            .privacySensitive()
                         } else {
                             Text("••••••••••••")
                                 .font(.body.monospaced())
@@ -89,9 +95,15 @@ struct AutoFillSavePasswordView: View {
                         Spacer()
                         Button {
                             revealPassword.toggle()
+                            revealHapticTrigger &+= 1
                         } label: {
                             Image(systemName: revealPassword ? "eye.slash" : "eye")
                                 .foregroundStyle(.secondary)
+                                .frame(
+                                    minWidth: VaultTokens.Spacing.minTouchTarget,
+                                    minHeight: VaultTokens.Spacing.minTouchTarget
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(revealPassword ? "Hide password" : "Show password")
@@ -100,6 +112,9 @@ struct AutoFillSavePasswordView: View {
             }
             .navigationTitle(selectedTargetCipherID == nil ? "Save Password" : "Update Password")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSaving)
+            .vaultHaptic(.selection, trigger: revealHapticTrigger)
+            .vaultHaptic(.success, trigger: saveHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: onCancel)
@@ -108,6 +123,7 @@ struct AutoFillSavePasswordView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         isSaving = true
+                        saveHapticTrigger &+= 1
                         onSave(title, username, selectedTargetCipherID)
                     }
                     .fontWeight(.semibold)

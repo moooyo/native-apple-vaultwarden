@@ -8,29 +8,35 @@ import VaultPrimitives
 public struct VaultItemRow: View, Equatable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.locale) private var locale
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private let summary: CipherSummary
     private let showUsername: Bool
     private let showWebsiteIcons: Bool
     private let subtitleOverride: String?
+    private let isSelected: Bool
 
     public nonisolated static func == (lhs: VaultItemRow, rhs: VaultItemRow) -> Bool {
         lhs.summary == rhs.summary
             && lhs.showUsername == rhs.showUsername
             && lhs.showWebsiteIcons == rhs.showWebsiteIcons
             && lhs.subtitleOverride == rhs.subtitleOverride
+            && lhs.isSelected == rhs.isSelected
     }
 
     public init(
         summary: CipherSummary,
         showUsername: Bool = true,
         showWebsiteIcons: Bool = true,
-        subtitleOverride: String? = nil
+        subtitleOverride: String? = nil,
+        isSelected: Bool = false
     ) {
         self.summary = summary
         self.showUsername = showUsername
         self.showWebsiteIcons = showWebsiteIcons
         self.subtitleOverride = subtitleOverride
+        self.isSelected = isSelected
     }
 
     public var body: some View {
@@ -38,6 +44,18 @@ public struct VaultItemRow: View, Equatable {
         let lineLimit = isAccessibility ? 3 : 1
         let useWebsiteMonogram = showWebsiteIcons && summary.type == .login && !summary.domains.isEmpty
         let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
+        #if os(macOS)
+        let usesSelectedAccentPalette = false
+        #else
+        let usesSelectedAccentPalette = isSelected
+        #endif
+        let onAccent = VaultTokens.Colors.onAccentForeground(
+            colorScheme: colorScheme,
+            contrast: contrast
+        )
+        let titleColor: Color = usesSelectedAccentPalette ? onAccent : .primary
+        let subtitleColor: Color = usesSelectedAccentPalette ? onAccent.opacity(0.84) : .secondary
+        let badgeAccent: Color = usesSelectedAccentPalette ? onAccent : summary.type.accentColor
 
         Group {
             if isAccessibility {
@@ -46,12 +64,12 @@ public struct VaultItemRow: View, Equatable {
                         ItemTileBadge(
                             symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                             monogram: summary.name,
-                            accentColor: summary.type.accentColor,
+                            accentColor: badgeAccent,
                             size: 32
                         )
                         Text(summary.name)
                             .font(VaultTokens.Typography.headline)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(titleColor)
                             .lineLimit(lineLimit)
                             .fixedSize(horizontal: false, vertical: true)
 
@@ -59,7 +77,7 @@ public struct VaultItemRow: View, Equatable {
                             Image(systemName: "star.fill")
                                 .font(.caption)
                                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .foregroundStyle(VaultTokens.Colors.pinned)
+                                .foregroundStyle(usesSelectedAccentPalette ? onAccent : VaultTokens.Colors.pinned)
                                 .accessibilityLabel(Text("Pinned", bundle: .module))
                         }
 
@@ -69,13 +87,13 @@ public struct VaultItemRow: View, Equatable {
                     if let subtitle = resolvedSubtitle {
                         subtitle
                             .font(VaultTokens.Typography.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(subtitleColor)
                             .lineLimit(lineLimit)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if hasIndicators {
-                        indicatorBadges
+                        indicatorBadges(onAccent: usesSelectedAccentPalette ? onAccent : nil)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .padding(.top, 2)
                     }
@@ -86,7 +104,7 @@ public struct VaultItemRow: View, Equatable {
                     ItemTileBadge(
                         symbolName: useWebsiteMonogram ? nil : summary.type.symbolName,
                         monogram: summary.name,
-                        accentColor: summary.type.accentColor,
+                        accentColor: badgeAccent,
                         size: 36
                     )
 
@@ -94,13 +112,13 @@ public struct VaultItemRow: View, Equatable {
                         HStack(spacing: VaultTokens.Spacing.xs) {
                             Text(summary.name)
                                 .font(VaultTokens.Typography.headline)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(titleColor)
                                 .lineLimit(1)
 
                             if summary.favorite {
                                 Image(systemName: "star.fill")
                                     .font(.caption)
-                                    .foregroundStyle(VaultTokens.Colors.pinned)
+                                    .foregroundStyle(usesSelectedAccentPalette ? onAccent : VaultTokens.Colors.pinned)
                                     .accessibilityLabel(Text("Pinned", bundle: .module))
                             }
                         }
@@ -108,14 +126,17 @@ public struct VaultItemRow: View, Equatable {
                         if let subtitle = resolvedSubtitle {
                             subtitle
                                 .font(VaultTokens.Typography.subheadline)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(subtitleColor)
                                 .lineLimit(1)
                         }
+                    }
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
                     }
 
                     Spacer(minLength: VaultTokens.Spacing.sm)
 
-                    indicatorBadges
+                    indicatorBadges(onAccent: usesSelectedAccentPalette ? onAccent : nil)
                 }
             }
         }
@@ -170,38 +191,38 @@ public struct VaultItemRow: View, Equatable {
     }
 
     @ViewBuilder
-    private var indicatorBadges: some View {
+    private func indicatorBadges(onAccent: Color?) -> some View {
         HStack(spacing: VaultTokens.Spacing.xs) {
             if summary.hasTOTP {
                 Image(systemName: "timer")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
                     .accessibilityLabel(Text("Verification code configured", bundle: .module))
             }
 
             if summary.hasPasskey {
                 Image(systemName: "person.badge.key.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(onAccent ?? Color.accentColor)
                     .accessibilityLabel(Text("Passkey", bundle: .module))
             }
 
             if summary.hasAttachments {
                 Image(systemName: "paperclip")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
                     .accessibilityLabel(Text("Has attachments", bundle: .module))
             }
 
             if summary.pendingIssue != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(VaultTokens.Colors.expiring)
+                    .foregroundStyle(onAccent ?? VaultTokens.Colors.expiring)
                     .accessibilityLabel(Text("Sync conflict", bundle: .module))
             } else if summary.hasPendingChanges {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
                     .accessibilityLabel(Text("Pending sync", bundle: .module))
             }
         }

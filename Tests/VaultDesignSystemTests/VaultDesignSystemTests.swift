@@ -268,4 +268,47 @@ struct VaultDesignSystemTests {
         #expect(strong.localizedAccessibilityLabel(locale: en) == "Password strength: Strong")
         #expect(strong.localizedAccessibilityLabel(locale: zhHans) == "密码强度：强")
     }
+
+    // MARK: - VaultToastCoordinator
+
+    @Test("VaultToastCoordinator enforces single active toast and id-scoped dismissal")
+    @MainActor
+    func toastCoordinatorSingleActiveToast() {
+        let coordinator = VaultToastCoordinator()
+        var dismissedFirst = false
+        var dismissedSecond = false
+        let firstID = UUID()
+        let secondID = UUID()
+
+        coordinator.show(
+            message: "Copied password",
+            id: firstID,
+            duration: .seconds(60),
+            onDismiss: { dismissedFirst = true }
+        )
+        #expect(coordinator.activeToast?.id == firstID)
+        #expect(coordinator.activeToast?.message == "Copied password")
+
+        // Replacing prevents glass-on-glass stacking across workspace, tab, and detail hosts.
+        coordinator.show(
+            message: "Moved item to Trash",
+            id: secondID,
+            undoTitle: "Undo",
+            duration: .seconds(60),
+            onUndo: {},
+            onDismiss: { dismissedSecond = true }
+        )
+        #expect(coordinator.activeToast?.id == secondID)
+        #expect(coordinator.activeToast?.undoTitle == "Undo")
+
+        // Dismissing a stale ID must not dismiss the newer active toast.
+        coordinator.dismiss(id: firstID)
+        #expect(coordinator.activeToast?.id == secondID)
+        #expect(!dismissedSecond)
+
+        coordinator.dismiss(id: secondID)
+        #expect(coordinator.activeToast == nil)
+        #expect(dismissedSecond)
+        #expect(!dismissedFirst)
+    }
 }
