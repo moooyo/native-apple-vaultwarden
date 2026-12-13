@@ -9,9 +9,10 @@ import VaultPrimitives
 /// `SMAppService` LaunchAgent.
 ///
 /// Security invariants:
-/// - Zero network, zero Keychain, zero SQLCipher, zero private keys.
-/// - Answers `SSH_AGENTC_REQUEST_IDENTITIES` (`ssh-add -l`) directly from `<AppGroup>/ssh/identities.bin`,
-///   suppressing vault item titles (`itemName`) whenever the vault is locked.
+/// - Zero App Group, zero network, zero Keychain, zero SQLCipher, zero private keys.
+/// - Answers `SSH_AGENTC_REQUEST_IDENTITIES` (`ssh-add -l`) by fetching public keys from
+///   `OpenVaultCore.app` over code-signed Mach XPC (`core-ssh`), suppressing vault item titles
+///   (`itemName`) whenever the vault is locked.
 /// - Authenticates every connecting Unix-socket peer via `SSHWirePeerIdentity.resolveMacOS`
 ///   (`getpeereid` + `LOCAL_PEERTOKEN` `audit_token_t`, rejecting ad-hoc signatures and requiring Apple
 ///   trust roots).
@@ -22,6 +23,7 @@ import VaultPrimitives
 /// - Relays `SSH_AGENTC_SIGN_REQUEST` directly over code-signed Mach XPC (`core-ssh`) to
 ///   `OpenVaultCore.app` (`launchd` on-demand activation without waking `OpenVault.app`).
 final class SSHBridgeListener: @unchecked Sendable {
+    typealias IdentitiesProvider = @Sendable () async -> SSHPublicIdentitySnapshot?
     typealias SignRelayHandler = @Sendable (SSHBridgeSignRequest) async -> SSHBridgeSignResponse
 
     private enum ExtensionOutcome {
@@ -44,7 +46,7 @@ final class SSHBridgeListener: @unchecked Sendable {
 
     private let socketPath: String
     private let compatSymlinkPath: String?
-    private let identitiesFileURL: URL
+    private let identitiesProvider: IdentitiesProvider
     private let signRelay: SignRelayHandler
     private let ioQueue = DispatchQueue(label: "dev.moooyo.openvault.ssh-bridge.io", qos: .userInitiated)
     private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "Listener")
@@ -55,12 +57,12 @@ final class SSHBridgeListener: @unchecked Sendable {
     init(
         socketPath: String,
         compatSymlinkPath: String?,
-        identitiesFileURL: URL,
+        identitiesProvider: @escaping IdentitiesProvider,
         signRelay: @escaping SignRelayHandler
     ) {
         self.socketPath = socketPath
         self.compatSymlinkPath = compatSymlinkPath
-        self.identitiesFileURL = identitiesFileURL
+        self.identitiesProvider = identitiesProvider
         self.signRelay = signRelay
     }
 
@@ -113,8 +115,6 @@ final class SSHBridgeListener: @unchecked Sendable {
             state.ownsBoundSocket = finalOwnsSocket
         }
 
-        reconcileCompatSymlink()
-
         for source in finalSources {
             source.resume()
         }
@@ -149,9 +149,13 @@ final class SSHBridgeListener: @unchecked Sendable {
         }
     }
 
-    func reconcileCompatSymlink() {
+    func refreshAndReconcileCompatSymlink() async {
+        let snapshot = await identitiesProvider()
+        reconcileCompatSymlink(using: snapshot)
+    }
+
+    func reconcileCompatSymlink(using snapshot: SSHPublicIdentitySnapshot?) {
         guard let compatSymlinkPath else { return }
-        let snapshot = SSHPublicIdentitySnapshotStore.readSynchronously(from: identitiesFileURL)
         let shouldLink = (snapshot?.isEnabled == true) && (snapshot?.useBitwardenCompatPath == true)
         let expectedIdentity = lifecycleState.withLock { $0.boundSocketIdentity }
 
@@ -219,6 +223,7 @@ final class SSHBridgeListener: @unchecked Sendable {
     private func handleClient(socket: SSHWireAsyncUnixSocket, peer: SSHWirePeerIdentity) async {
         var packetCount = 0
         var sessionBinding: SSHWireVerifiedSessionBinding?
+        var connectionSnapshot: SSHPublicIdentitySnapshot?
 
         while !Task.isCancelled && packetCount < Self.maxPacketsPerConnection {
             let payload: Data
@@ -252,7 +257,10 @@ final class SSHBridgeListener: @unchecked Sendable {
                     reply = SSHWireCodec.buildFailure()
                     shouldClose = true
                 } else {
-                    reply = buildIdentitiesAnswer()
+                    let snapshot = await identitiesProvider()
+                    connectionSnapshot = snapshot
+                    reconcileCompatSymlink(using: snapshot)
+                    reply = buildIdentitiesAnswer(using: snapshot)
                 }
 
             case SSHWireMessageType.extensionMessage:
@@ -271,7 +279,8 @@ final class SSHBridgeListener: @unchecked Sendable {
                 reply = await handleSignRequest(
                     payload: payload,
                     peer: peer,
-                    sessionBinding: sessionBinding
+                    sessionBinding: sessionBinding,
+                    cachedSnapshot: connectionSnapshot
                 )
 
             default:
@@ -290,8 +299,7 @@ final class SSHBridgeListener: @unchecked Sendable {
         }
     }
 
-    private func buildIdentitiesAnswer() -> Data {
-        let snapshot = SSHPublicIdentitySnapshotStore.readSynchronously(from: identitiesFileURL)
+    private func buildIdentitiesAnswer(using snapshot: SSHPublicIdentitySnapshot?) -> Data {
         let isEnabled = snapshot?.isEnabled == true
         let isVaultUnlocked = snapshot?.isVaultUnlocked == true
         let entries = isEnabled ? (snapshot?.identities ?? []) : []
@@ -342,7 +350,8 @@ final class SSHBridgeListener: @unchecked Sendable {
     private func handleSignRequest(
         payload: Data,
         peer: SSHWirePeerIdentity,
-        sessionBinding: SSHWireVerifiedSessionBinding?
+        sessionBinding: SSHWireVerifiedSessionBinding?,
+        cachedSnapshot: SSHPublicIdentitySnapshot?
     ) async -> Data {
         let wireRequest: SSHWireSignRequest
         do {
@@ -366,7 +375,13 @@ final class SSHBridgeListener: @unchecked Sendable {
             return SSHWireCodec.buildFailure()
         }
 
-        guard let snapshot = SSHPublicIdentitySnapshotStore.readSynchronously(from: identitiesFileURL),
+        let resolvedSnapshot: SSHPublicIdentitySnapshot?
+        if let cachedSnapshot {
+            resolvedSnapshot = cachedSnapshot
+        } else {
+            resolvedSnapshot = await identitiesProvider()
+        }
+        guard let snapshot = resolvedSnapshot,
               snapshot.isEnabled,
               let identity = snapshot.identities.first(where: { $0.publicKeyBlob == wireRequest.publicKeyBlob }) else {
             return SSHWireCodec.buildFailure()

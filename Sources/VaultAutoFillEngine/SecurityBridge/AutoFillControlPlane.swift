@@ -91,20 +91,34 @@ public actor SnapshotGenerationWatermarkStore {
         self.keychain = nil
     }
 
-    /// Returns the highest published snapshot generation recorded for `accountID`, or `0` if none.
-    public func minimumGeneration(for accountID: String) async -> UInt64 {
-        guard !accountID.isEmpty else { return 0 }
+    /// Returns the highest published snapshot generation recorded for `accountID`, or `0` if no
+    /// watermark has ever been persisted.
+    ///
+    /// Fails closed by throwing on Keychain read errors or corrupt/tampered watermark payloads
+    /// so rollback enforcement can never silently degrade to `0` on a cold AutoFill extension.
+    public func minimumGeneration(for accountID: String) async throws -> UInt64 {
+        guard !accountID.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
         let cached = inMemoryWatermarks[accountID] ?? 0
         guard let keychain else { return cached }
 
         let key = Self.keychainAccount(for: accountID)
-        if let raw = try? await keychain.getSecret(account: key),
-           let decoded = Self.decode(raw) {
-            let best = max(decoded.minimumGeneration, cached)
-            inMemoryWatermarks[accountID] = best
-            return best
+        let raw: Data?
+        do {
+            raw = try await keychain.getSecret(account: key)
+        } catch SecurityBridgeError.notFound {
+            return cached
         }
-        return cached
+        guard let raw else {
+            return cached
+        }
+        guard let decoded = Self.decode(raw) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let best = max(decoded.minimumGeneration, cached)
+        inMemoryWatermarks[accountID] = best
+        return best
     }
 
     /// Monotonically advances the minimum accepted snapshot generation for `accountID`
@@ -118,8 +132,10 @@ public actor SnapshotGenerationWatermarkStore {
             let key = Self.keychainAccount(for: accountID)
             let storedExisting: UInt64
             do {
-                if let raw = try await keychain.getSecret(account: key),
-                   let decoded = Self.decode(raw) {
+                if let raw = try await keychain.getSecret(account: key) {
+                    guard let decoded = Self.decode(raw) else {
+                        throw SecurityBridgeError.invalidHandoffEnvelope
+                    }
                     storedExisting = decoded.minimumGeneration
                 } else {
                     storedExisting = 0

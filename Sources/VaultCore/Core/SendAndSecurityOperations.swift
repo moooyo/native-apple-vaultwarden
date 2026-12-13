@@ -1,6 +1,10 @@
 import Foundation
 import VaultPrimitives
 import VaultAutoFillEngine
+import VaultCoreAPI
+#if os(macOS)
+import notify
+#endif
 
 /// Per-container FIFO serializer for interactive SSH bridge approval prompts so
 /// concurrent `signSSHBridgeRequest` calls never overlap UI sheets or race approvals.
@@ -1411,5 +1415,11 @@ extension VaultContainer {
             identities: snapshotEntries,
             isVaultUnlocked: isVaultUnlocked
         )
+        #if os(macOS)
+        let hostBundleID = (Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String)
+            ?? "dev.moooyo.openvault"
+        let notificationName = SSHBridgeRuntimeContract.configChangedNotificationName(bundleID: hostBundleID)
+        _ = notificationName.withCString { notify_post($0) }
+        #endif
     }
 }

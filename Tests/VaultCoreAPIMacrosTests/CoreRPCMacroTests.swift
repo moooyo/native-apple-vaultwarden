@@ -612,10 +612,10 @@ final class CoreRPCMacroTests: XCTestCase {
         XCTAssertNil(CoreUIServiceMethodDescriptor.metadata(forOpcode: 0))
         XCTAssertNil(CoreUIServiceMethodDescriptor.metadata(forOpcode: UInt16.max))
 
-        // CoreSSH exposes strictly signSSHRequest and cancelSSHRequest.
+        // CoreSSH exposes strictly fetchSSHIdentitySnapshot, signSSHRequest, and cancelSSHRequest.
         XCTAssertEqual(
             CoreSSHServiceMethodDescriptor.all.map(\.name),
-            ["signSSHRequest", "cancelSSHRequest"]
+            ["fetchSSHIdentitySnapshot", "signSSHRequest", "cancelSSHRequest"]
         )
     }
 }

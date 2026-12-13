@@ -20,7 +20,8 @@ private final class CancellableCoreSSHXPCHost: NSObject, NSXPCListenerDelegate, 
 
     init(
         service: any VaultCoreServicing,
-        onSignEntered: (@Sendable (UUID) async -> Void)? = nil
+        onSignEntered: (@Sendable (UUID) async -> Void)? = nil,
+        identitySnapshotProvider: (@Sendable () async throws -> SSHPublicIdentitySnapshot)? = nil
     ) {
         let cancelled = OSAllocatedUnfairLock<[UUID]>(initialState: [])
         self.listener = NSXPCListener.anonymous()
@@ -28,6 +29,7 @@ private final class CancellableCoreSSHXPCHost: NSObject, NSXPCListenerDelegate, 
         self.dispatcher = CoreSSHServiceRPCDispatcher(
             service: VaultCoreSSHServiceAdapter(
                 service: service,
+                identitySnapshotProvider: identitySnapshotProvider,
                 onCancel: { id in
                     cancelled.withLock { $0.append(id) }
                 }
@@ -184,7 +186,8 @@ struct Phase1MachAgentContractTests {
     func coreUIAndCoreSSHStrictIsolation() async throws {
         // 1. Method descriptor isolation.
         #expect(CoreUIServiceMethodDescriptor.schemaDigest != CoreSSHServiceMethodDescriptor.schemaDigest)
-        #expect(CoreSSHServiceMethodDescriptor.all.map(\.name) == ["signSSHRequest", "cancelSSHRequest"])
+        #expect(CoreSSHServiceMethodDescriptor.all.map(\.name) == ["fetchSSHIdentitySnapshot", "signSSHRequest", "cancelSSHRequest"])
+        #expect(!CoreUIServiceMethodDescriptor.all.contains(where: { $0.name.localizedCaseInsensitiveContains("fetchSSHIdentity") }))
         #expect(!CoreUIServiceMethodDescriptor.all.contains(where: { $0.name.localizedCaseInsensitiveContains("signSSH") }))
         #expect(!CoreUIServiceMethodDescriptor.all.contains(where: { $0.name.localizedCaseInsensitiveContains("cancelSSH") }))
 
@@ -484,6 +487,73 @@ struct Phase1MachAgentContractTests {
         _ = await container.lockAll()
         #expect(await container.isAccountUnlocked(accountID: info.id) == false)
         #expect(await container.hasAnyUnlockedAccount() == false)
+    }
+
+    @Test("CoreSSHService serves SSHPublicIdentitySnapshot over core-ssh without App Group file access")
+    func coreSSHIdentitySnapshotRoundtripOverXPC() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-core-ssh-identities-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SSHPublicIdentitySnapshotStore(directoryURL: tempDir)
+        let entry = SSHPublicIdentityEntry(
+            accountID: "acct-ssh-rpc",
+            cipherID: "cipher-ssh-rpc",
+            itemName: "",
+            publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey",
+            publicKeyBlob: Data([0x01, 0x02, 0x03, 0x04]),
+            fingerprint: "SHA256:mock-fp"
+        )
+        _ = try await store.publish(
+            isEnabled: true,
+            useBitwardenCompatPath: true,
+            activeAccountID: "acct-ssh-rpc",
+            identities: [entry],
+            isVaultUnlocked: false
+        )
+
+        let db = try VaultDatabase(
+            databaseURL: tempDir.appendingPathComponent("core-private.sqlite"),
+            passphrase: Data("mach-test-passphrase-32bytes!!!!".utf8),
+            mode: .readWrite
+        )
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.group", service: "test.openvault"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        let container = VaultContainer(
+            database: db,
+            keychain: keychain,
+            configuration: VaultContainerConfiguration(useExternalSSHBridge: true)
+        )
+
+        let fileURL = tempDir.appendingPathComponent(SSHPublicIdentitySnapshotStore.fileName)
+        let host = CancellableCoreSSHXPCHost(
+            service: container,
+            identitySnapshotProvider: {
+                SSHPublicIdentitySnapshotStore.readSynchronously(from: fileURL)
+                    ?? SSHPublicIdentitySnapshot(
+                        generation: 0,
+                        lockEpoch: 0,
+                        isEnabled: false,
+                        useBitwardenCompatPath: false,
+                        activeAccountID: nil,
+                        identities: [],
+                        isVaultUnlocked: false
+                    )
+            }
+        )
+        let conn = host.makeConnection()
+        defer { conn.invalidate() }
+        let client = CoreSSHServiceRPCClient(transport: AnonymousCoreSSHTransport(connection: conn))
+
+        let snapshot = try await client.fetchSSHIdentitySnapshot()
+        #expect(snapshot.isEnabled == true)
+        #expect(snapshot.useBitwardenCompatPath == true)
+        #expect(snapshot.isVaultUnlocked == false)
+        #expect(snapshot.identities == [entry])
     }
 }
 #endif

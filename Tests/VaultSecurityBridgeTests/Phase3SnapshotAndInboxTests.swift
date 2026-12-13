@@ -78,7 +78,7 @@ struct Phase3SnapshotAndInboxTests {
             snapshotKey: snapKey
         )
         #expect(gen1 == 1)
-        #expect(await watermarkStore.minimumGeneration(for: accountID) == 1)
+        #expect(try await watermarkStore.minimumGeneration(for: accountID) == 1)
 
         let gen2 = try await store.publish(
             AutoFillSnapshotBuildInput(
@@ -91,7 +91,7 @@ struct Phase3SnapshotAndInboxTests {
             snapshotKey: snapKey
         )
         #expect(gen2 == 2)
-        #expect(await watermarkStore.minimumGeneration(for: accountID) == 2)
+        #expect(try await watermarkStore.minimumGeneration(for: accountID) == 2)
 
         // Verify snap-1.ovsnap is still retained (current + 1 previous), then rewrite `current` back to gen 1.
         let acctDir = try accountDirectory(in: dir)
@@ -132,12 +132,195 @@ struct Phase3SnapshotAndInboxTests {
             snapshotKey: snapKey
         )
         #expect(gen3 == 3)
-        #expect(await watermarkStore.minimumGeneration(for: accountID) == 3)
+        #expect(try await watermarkStore.minimumGeneration(for: accountID) == 3)
 
         let reader3 = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
         defer { reader3.close() }
         #expect(reader3.generation == 3)
         #expect(reader3.cipherCount == 3)
+    }
+
+    @Test("Watermark store fails closed on Keychain errors and corrupt payloads")
+    func watermarkStoreFailsClosedOnErrorsAndCorruption() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Step1-WatermarkFailClosed")
+        defer { TempTestDirectory.remove(dir) }
+
+        let accountID = "acct-wm-failclosed"
+        let backing = InMemoryKeychainItemStore()
+        let keychain = makeKeychain(itemStore: backing)
+        let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
+        let store = AutoFillSnapshotStore(directoryURL: dir, watermarkStore: watermarkStore)
+
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
+
+        let (snapKey, _) = try await makeSnapshotKey(accountID: accountID, keyring: keyring)
+        defer { snapKey.erase() }
+
+        _ = try await store.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: accountID,
+                ciphers: [makeLoginCipher(id: "c-1", accountID: accountID)]
+            ),
+            snapshotKey: snapKey
+        )
+
+        // Simulate a cold AutoFill extension with a transient Keychain read error:
+        // openSnapshot MUST fail closed rather than silently falling back to generation 0.
+        let coldWatermark = SnapshotGenerationWatermarkStore(keychain: makeKeychain(itemStore: backing))
+        let coldStore = AutoFillSnapshotStore(directoryURL: dir, watermarkStore: coldWatermark)
+
+        backing.injectNextGetError(.unavailable)
+        await #expect(throws: SecurityBridgeError.unavailable) {
+            _ = try await coldWatermark.minimumGeneration(for: accountID)
+        }
+        backing.injectNextGetError(.unavailable)
+        await #expect(throws: SecurityBridgeError.unavailable) {
+            _ = try await coldStore.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        }
+
+        // Corrupt the stored watermark payload in Keychain: both read & advance must fail closed.
+        try await keychain.setSecret(
+            Data("not-valid-json".utf8),
+            account: "openvault.autofill-snapshot.watermark|\(accountID)",
+            biometryGated: false
+        )
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            _ = try await coldWatermark.minimumGeneration(for: accountID)
+        }
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            try await coldWatermark.advanceMinimumGeneration(5, for: accountID)
+        }
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            _ = try await coldStore.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        }
+    }
+
+    @Test(".ovsnap v2 uses distinct per-generation salts and authenticates the full 96-byte header")
+    func snapshotV2PerGenerationSaltAndAuthenticatedHeader() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Step1-OVSnapV2Salt")
+        defer { TempTestDirectory.remove(dir) }
+
+        let accountID = "acct-salt-v2"
+        let store = AutoFillSnapshotStore(directoryURL: dir)
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
+
+        let (snapKey, _) = try await makeSnapshotKey(accountID: accountID, keyring: keyring)
+        defer { snapKey.erase() }
+
+        let input = AutoFillSnapshotBuildInput(
+            accountID: accountID,
+            ciphers: [makeLoginCipher(id: "c-salt-1", accountID: accountID)]
+        )
+        let gen1 = try await store.publish(input, snapshotKey: snapKey)
+        let gen2 = try await store.publish(input, snapshotKey: snapKey)
+        #expect(gen1 == 1)
+        #expect(gen2 == 2)
+
+        let acctDir = try accountDirectory(in: dir)
+        let snap1Data = try Data(contentsOf: acctDir.appendingPathComponent("snap-1.ovsnap"))
+        let snap2URL = acctDir.appendingPathComponent("snap-2.ovsnap")
+        let snap2Data = try Data(contentsOf: snap2URL)
+
+        #expect(snap1Data.count >= 96)
+        #expect(snap2Data.count >= 96)
+        let salt1 = snap1Data.subdata(in: 64..<96)
+        let salt2 = snap2Data.subdata(in: 64..<96)
+        #expect(salt1 != salt2)
+
+        // Tampering with reserved header bytes (offset 6) MUST fail header authentication.
+        var tamperedReserved = snap2Data
+        tamperedReserved[6] ^= 0x01
+        try tamperedReserved.write(to: snap2URL, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        }
+
+        // Tampering with file salt byte (offset 64) MUST fail derived subkey/AAD authentication.
+        var tamperedSalt = snap2Data
+        tamperedSalt[64] ^= 0x80
+        try tamperedSalt.write(to: snap2URL, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        }
+
+        // Restoring original bytes succeeds cleanly.
+        try snap2Data.write(to: snap2URL, options: .atomic)
+        let reader = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        defer { reader.close() }
+        #expect(reader.generation == 2)
+    }
+
+    @Test("recents.ovrec v2 authenticates header prefix and rejects cross-generation replay")
+    func recentsV2HeaderAuthenticationAndReplayRejection() async throws {
+        let dir = try TempTestDirectory.make(prefix: "Step1-RecentsV2")
+        defer { TempTestDirectory.remove(dir) }
+
+        let accountID = "acct-recents-v2"
+        let store = AutoFillSnapshotStore(directoryURL: dir)
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        _ = try await keyring.unlock(accountID: accountID, userKey: userKey)
+
+        let (snapKey, rawKeyData) = try await makeSnapshotKey(accountID: accountID, keyring: keyring)
+        defer { snapKey.erase() }
+
+        // Publishing recents before any snapshot exists must fail (no baseGeneration == 0 loophole).
+        await #expect(throws: SecurityBridgeError.notFound) {
+            try await store.publishRecents(accountID: accountID, recentCipherIDs: ["c-1"], snapshotKey: rawKeyData)
+        }
+
+        _ = try await store.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: accountID,
+                recentCipherIDs: ["c-0"],
+                ciphers: [
+                    makeLoginCipher(id: "c-0", accountID: accountID),
+                    makeLoginCipher(id: "c-1", accountID: accountID),
+                ]
+            ),
+            snapshotKey: snapKey
+        )
+
+        try await store.publishRecents(accountID: accountID, recentCipherIDs: ["c-1"], snapshotKey: rawKeyData)
+        let acctDir = try accountDirectory(in: dir)
+        let recentsURL = acctDir.appendingPathComponent("recents.ovrec")
+        let gen1RecentsBytes = try Data(contentsOf: recentsURL)
+        #expect(gen1RecentsBytes.count >= 56 + 28)
+
+        // Tampering with baseGeneration in the 56-byte recents header prefix MUST fail GCM AAD check.
+        var tamperedRecents = gen1RecentsBytes
+        tamperedRecents[8] ^= 0x02
+        try tamperedRecents.write(to: recentsURL, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.readRecents(accountID: accountID, snapshotKey: rawKeyData)
+        }
+
+        // Publish generation 2, then replay the authentic gen-1 recents.ovrec file onto gen 2:
+        // openSnapshot MUST ignore the stale gen-1 recents sidecar!
+        _ = try await store.publish(
+            AutoFillSnapshotBuildInput(
+                accountID: accountID,
+                recentCipherIDs: ["c-0"],
+                ciphers: [
+                    makeLoginCipher(id: "c-0", accountID: accountID),
+                    makeLoginCipher(id: "c-1", accountID: accountID),
+                ]
+            ),
+            snapshotKey: snapKey
+        )
+        try gen1RecentsBytes.write(to: recentsURL, options: .atomic)
+
+        let reader2 = try await store.openSnapshot(accountID: accountID, snapshotKey: snapKey)
+        defer { reader2.close() }
+        #expect(reader2.generation == 2)
+        #expect(reader2.metadata.recentCipherIDs == ["c-0"])
     }
 
     @Test("publishRecents updates recent order via recents.ovrec without changing .ovsnap generation")
