@@ -47,6 +47,33 @@ public protocol CoreUIService: Sendable {
         expectedFingerprintPhrase: String?
     ) async throws
 
+    @RPCMethod(idempotent: true)
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
+
+    func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup
+
+    func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String?
+    ) async throws
+
+    func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws
+
+    func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,
@@ -327,6 +354,58 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
             requestID: requestID,
             approve: approve,
             expectedFingerprintPhrase: expectedFingerprintPhrase
+        )
+    }
+
+    public func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
+        try await service.twoFactorProviderStatuses(accountID: accountID)
+    }
+
+    public func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        try await service.beginAuthenticatorTwoFactorSetup(
+            accountID: accountID,
+            masterPassword: masterPassword
+        )
+    }
+
+    public func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String?
+    ) async throws {
+        try await service.enableAuthenticatorTwoFactor(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            secretKey: secretKey,
+            verificationCode: verificationCode,
+            userVerificationToken: userVerificationToken
+        )
+    }
+
+    public func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        try await service.disableTwoFactorProvider(
+            accountID: accountID,
+            provider: provider,
+            masterPassword: masterPassword
+        )
+    }
+
+    public func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode {
+        try await service.twoFactorRecoveryCode(
+            accountID: accountID,
+            masterPassword: masterPassword
         )
     }
 

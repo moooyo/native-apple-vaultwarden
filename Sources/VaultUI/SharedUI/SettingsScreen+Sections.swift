@@ -386,6 +386,35 @@ extension SettingsScreen {
                     }
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    showTwoFactorSheet = true
+                    Task {
+                        await settingsModel.loadTwoFactorProviders(accountID: account.id)
+                    }
+                } label: {
+                    HStack {
+                        Text("Two-Step Verification", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if settingsModel.isLoadingTwoFactorProviders && settingsModel.twoFactorProviders.isEmpty {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if settingsModel.hasEnabledTwoFactorProvider {
+                            StatusPillBadge(
+                                text: Text("Enabled", bundle: .module),
+                                tint: VaultTokens.Colors.strong
+                            )
+                        } else {
+                            Text("Off", bundle: .module)
+                                .foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
             }
         } header: {
             Text("Security", bundle: .module)

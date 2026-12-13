@@ -23,6 +23,25 @@ public struct TwoFactorProviderResponse: Codable, Sendable, Equatable {
         self.enabled = enabled
         self.type = type
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, Enabled
+        case type, TypeKey = "Type"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+            ?? container.decode(Bool.self, forKey: .Enabled)
+        self.type = try container.decodeIfPresent(TwoFactorProvider.self, forKey: .type)
+            ?? container.decode(TwoFactorProvider.self, forKey: .TypeKey)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encode(type, forKey: .type)
+    }
 }
 
 /// Response from two-factor provider setup / verification endpoints
@@ -43,6 +62,70 @@ public struct TwoFactorProviderSetupResponse: Codable, Sendable, Equatable {
         self.key = key
         self.email = email
         self.userVerificationToken = userVerificationToken
+    }
+
+    private struct NestedAuthenticator: Decodable {
+        let enabled: Bool?
+        let key: String?
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, Enabled
+        case key, Key
+        case email, Email
+        case userVerificationToken, UserVerificationToken
+        case authenticator, Authenticator
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let nestedLower = try container.decodeIfPresent(NestedAuthenticator.self, forKey: .authenticator)
+        let nestedUpper = try container.decodeIfPresent(NestedAuthenticator.self, forKey: .Authenticator)
+        let nested = nestedLower ?? nestedUpper
+        let enabledLower = try container.decodeIfPresent(Bool.self, forKey: .enabled)
+        let enabledUpper = try container.decodeIfPresent(Bool.self, forKey: .Enabled)
+        self.enabled = enabledLower ?? enabledUpper ?? nested?.enabled ?? false
+        let keyLower = try container.decodeIfPresent(String.self, forKey: .key)
+        let keyUpper = try container.decodeIfPresent(String.self, forKey: .Key)
+        self.key = keyLower ?? keyUpper ?? nested?.key
+        let emailLower = try container.decodeIfPresent(String.self, forKey: .email)
+        let emailUpper = try container.decodeIfPresent(String.self, forKey: .Email)
+        self.email = emailLower ?? emailUpper
+        let uvtLower = try container.decodeIfPresent(String.self, forKey: .userVerificationToken)
+        let uvtUpper = try container.decodeIfPresent(String.self, forKey: .UserVerificationToken)
+        self.userVerificationToken = uvtLower ?? uvtUpper
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encodeIfPresent(key, forKey: .key)
+        try container.encodeIfPresent(email, forKey: .email)
+        try container.encodeIfPresent(userVerificationToken, forKey: .userVerificationToken)
+    }
+}
+
+/// Response from `POST /api/two-factor/get-recover`.
+public struct TwoFactorRecoveryCodeResponse: Codable, Sendable, Equatable {
+    public let code: String?
+
+    public init(code: String?) {
+        self.code = code
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code, Code
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = try container.decodeIfPresent(String.self, forKey: .code)
+            ?? container.decodeIfPresent(String.self, forKey: .Code)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(code, forKey: .code)
     }
 }
 
@@ -1146,13 +1229,47 @@ public actor BitwardenAPIClient {
         )
     }
 
-    /// Disables a two-factor provider (`POST /api/two-factor/disable`).
+    /// Disables a two-factor provider (`DELETE /api/two-factor/<provider>`).
     public func disableTwoFactor(
         _ requestBody: TwoFactorDisableRequest,
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> TwoFactorProviderResponse {
-        let url = try environment.apiURL(pathComponents: ["two-factor", "disable"])
+        let pathComponents: [String]
+        switch requestBody.type {
+        case .authenticator:
+            pathComponents = ["two-factor", "authenticator"]
+        case .email:
+            pathComponents = ["two-factor", "email"]
+        case .duo, .organizationDuo:
+            pathComponents = ["two-factor", "duo"]
+        case .yubikey:
+            pathComponents = ["two-factor", "yubikey"]
+        case .webAuthn, .u2f:
+            pathComponents = ["two-factor", "webauthn", "all"]
+        case .remember:
+            throw NetworkingError.invalidPathComponent("remember")
+        }
+        let url = try environment.apiURL(pathComponents: pathComponents)
+        let body = try encodeJSON(requestBody)
+        // Modern Vaultwarden returns HTTP 200 with an empty body on `DELETE /api/two-factor/<provider>`.
+        try await performAuthenticatedVoid(
+            url: url,
+            method: "DELETE",
+            body: body,
+            accountID: accountID,
+            lease: lease
+        )
+        return TwoFactorProviderResponse(enabled: false, type: requestBody.type)
+    }
+
+    /// Retrieves the account's two-factor recovery code (`POST /api/two-factor/get-recover`).
+    public func twoFactorRecoveryCode(
+        _ requestBody: TwoFactorVerifyRequest,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> TwoFactorRecoveryCodeResponse {
+        let url = try environment.apiURL(pathComponents: ["two-factor", "get-recover"])
         let body = try encodeJSON(requestBody)
         return try await performAuthenticatedJSON(
             url: url,

@@ -504,6 +504,53 @@ struct LoginViewModelTests {
         #expect(loginVM.twoFactorChallenge == nil)
     }
 
+    @Test("SettingsViewModel manages in-app 2FA setup, recovery code, disable, and clears secrets on session reset")
+    func settingsViewModelTwoFactorManagementAndTeardown() async throws {
+        let mock = MockVaultCoreService()
+        let vm = SettingsViewModel(core: mock, defaults: ephemeralDefaults())
+
+        await vm.loadTwoFactorProviders(accountID: "acct-2fa")
+        #expect(!vm.hasEnabledTwoFactorProvider)
+
+        let setup = try await vm.beginAuthenticatorTwoFactorSetup(
+            accountID: "acct-2fa",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(setup.secretKey == "JBSWY3DPEHPK3PXP")
+        #expect(vm.activeAuthenticatorSetup != nil)
+
+        try await vm.enableAuthenticatorTwoFactor(
+            accountID: "acct-2fa",
+            masterPassword: "MasterPassword!2026",
+            verificationCode: "123456"
+        )
+        #expect(vm.activeAuthenticatorSetup == nil)
+        #expect(vm.hasEnabledTwoFactorProvider)
+
+        let code = try await vm.loadTwoFactorRecoveryCode(
+            accountID: "acct-2fa",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(code == "MOCK-RECOVER-1234")
+        #expect(vm.revealedRecoveryCode == "MOCK-RECOVER-1234")
+
+        // Lock / account switch MUST purge both provider state and revealed recovery code.
+        vm.clearTransientSessionState()
+        #expect(vm.revealedRecoveryCode == nil)
+        #expect(vm.activeAuthenticatorSetup == nil)
+        #expect(vm.twoFactorProviders.isEmpty)
+
+        // Disable flow
+        await vm.loadTwoFactorProviders(accountID: "acct-2fa")
+        #expect(vm.hasEnabledTwoFactorProvider)
+        try await vm.disableTwoFactorProvider(
+            accountID: "acct-2fa",
+            provider: .authenticator,
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(!vm.hasEnabledTwoFactorProvider)
+    }
+
     @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")
     func usesCustomEndpointsFromSettings() async {
         let mock = MockVaultCoreService()

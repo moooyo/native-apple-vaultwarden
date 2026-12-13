@@ -139,6 +139,48 @@ public struct PendingDeviceApproval: Identifiable, Codable, Sendable, Equatable 
     }
 }
 
+/// Configured two-factor authentication provider status for an unlocked account.
+public struct TwoFactorProviderStatus: Identifiable, Codable, Sendable, Equatable {
+    public let provider: TwoFactorProvider
+    public let enabled: Bool
+
+    public var id: Int { provider.rawValue }
+
+    public init(provider: TwoFactorProvider, enabled: Bool) {
+        self.provider = provider
+        self.enabled = enabled
+    }
+}
+
+/// Ephemeral TOTP authenticator setup payload returned by Core after verifying master password.
+public struct AuthenticatorTwoFactorSetup: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let secretKey: String
+    public let otpauthURI: String
+    public let userVerificationToken: String?
+
+    public init(
+        enabled: Bool,
+        secretKey: String,
+        otpauthURI: String,
+        userVerificationToken: String? = nil
+    ) {
+        self.enabled = enabled
+        self.secretKey = secretKey
+        self.otpauthURI = otpauthURI
+        self.userVerificationToken = userVerificationToken
+    }
+}
+
+/// Ephemeral two-factor recovery code returned by Core after verifying master password.
+public struct TwoFactorRecoveryCode: Codable, Sendable, Equatable {
+    public let code: String
+
+    public init(code: String) {
+        self.code = code
+    }
+}
+
 /// Multicast session and vault lifecycle events broadcast by `VaultCoreServicing.events()`.
 public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case signedIn(AccountInfo)

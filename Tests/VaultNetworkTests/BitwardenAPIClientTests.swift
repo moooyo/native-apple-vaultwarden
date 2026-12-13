@@ -523,7 +523,7 @@ struct BitwardenAPIClientTests {
                 return .response(statusCode: 200, body: Data(#"{"enabled":false,"key":"BASE32SECRET"}"#.utf8))
             case ("PUT", "/api/two-factor/authenticator"):
                 return .response(statusCode: 200, body: Data(#"{"enabled":true,"key":"BASE32SECRET"}"#.utf8))
-            case ("POST", "/api/two-factor/disable"):
+            case ("DELETE", "/api/two-factor/authenticator"):
                 return .response(statusCode: 200, body: Data(#"{"enabled":false,"type":0}"#.utf8))
             case ("GET", "/api/auth-requests/pending"):
                 return .response(statusCode: 200, body: Data(#"{"data":[{"id":"ar-1","publicKey":"pk-b64","requestDeviceType":7}]}"#.utf8))

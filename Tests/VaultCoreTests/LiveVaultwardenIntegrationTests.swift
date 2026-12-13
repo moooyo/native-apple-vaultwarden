@@ -863,6 +863,99 @@ struct LiveVaultwardenIntegrationTests {
         #expect(afterDenyPoll == .expired)
     }
 
+    @Test("In-app 2FA management: live Vaultwarden enroll Authenticator TOTP, recovery code, sign in with 2FA, and disable")
+    func inAppTwoFactorManagementLiveFlow() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+        let email = "ov-twofa-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let masterPassword = "OpenVault-TwoFA-\(UUID().uuidString.prefix(8))!"
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: masterPassword,
+            kdf: .pbkdf2(iterations: 100_000)
+        )
+
+        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { harness.cleanup() }
+
+        guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        )) else {
+            Issue.record("Initial sign-in failed")
+            return
+        }
+
+        // 1. Verify Authenticator is initially disabled.
+        let initial = try await harness.container.twoFactorProviderStatuses(accountID: account.id)
+        #expect(initial.first(where: { $0.provider == .authenticator })?.enabled == false)
+
+        // 2. Begin setup and confirm with live RFC 6238 TOTP code.
+        let setup = try await harness.container.beginAuthenticatorTwoFactorSetup(
+            accountID: account.id,
+            masterPassword: masterPassword
+        )
+        #expect(!setup.secretKey.isEmpty)
+        let totpConfig = try TOTP.parse(setup.otpauthURI)
+        // Use the previous 30s window (T-1, accepted within Vaultwarden's +/-1 step tolerance)
+        // for enrollment so Step 4's immediate TOTP login in window T does not trip RFC 6238 replay protection.
+        let enrollCode = TOTP.code(for: totpConfig, at: Date().addingTimeInterval(-30))
+        try await harness.container.enableAuthenticatorTwoFactor(
+            accountID: account.id,
+            masterPassword: masterPassword,
+            secretKey: setup.secretKey,
+            verificationCode: enrollCode,
+            userVerificationToken: setup.userVerificationToken
+        )
+
+        let afterEnable = try await harness.container.twoFactorProviderStatuses(accountID: account.id)
+        #expect(afterEnable.first(where: { $0.provider == .authenticator })?.enabled == true)
+
+        // 3. Fetch recovery code from live Vaultwarden.
+        let recovery = try await harness.container.twoFactorRecoveryCode(
+            accountID: account.id,
+            masterPassword: masterPassword
+        )
+        #expect(!recovery.code.isEmpty)
+
+        // 4. Sign out and verify fresh sign-in challenges for Authenticator 2FA, then succeeds with TOTP code.
+        try await harness.container.signOut(accountID: account.id)
+        let challengeOutcome = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword
+        ))
+        guard case .twoFactorRequired(let providers, _) = challengeOutcome else {
+            Issue.record("Expected .twoFactorRequired after enabling Authenticator 2FA, got \(challengeOutcome)")
+            return
+        }
+        #expect(providers.contains(.authenticator))
+
+        let loginCode = TOTP.code(for: totpConfig, at: Date())
+        let verifiedOutcome = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: masterPassword,
+            twoFactorProvider: .authenticator,
+            twoFactorToken: loginCode
+        ))
+        guard case .authenticated(let reauthedAccount) = verifiedOutcome else {
+            Issue.record("Expected .authenticated with TOTP 2FA code, got \(verifiedOutcome)")
+            return
+        }
+
+        // 5. Disable Authenticator 2FA and verify it returns to disabled.
+        try await harness.container.disableTwoFactorProvider(
+            accountID: reauthedAccount.id,
+            provider: .authenticator,
+            masterPassword: masterPassword
+        )
+        let afterDisable = try await harness.container.twoFactorProviderStatuses(accountID: reauthedAccount.id)
+        #expect(afterDisable.first(where: { $0.provider == .authenticator })?.enabled == false)
+    }
+
     // MARK: - Helpers
 
     private struct LiveHarness {

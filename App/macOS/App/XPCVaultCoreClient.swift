@@ -402,6 +402,58 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         )
     }
 
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
+        try await rpcClient.twoFactorProviderStatuses(accountID: accountID)
+    }
+
+    func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        try await rpcClient.beginAuthenticatorTwoFactorSetup(
+            accountID: accountID,
+            masterPassword: masterPassword
+        )
+    }
+
+    func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String?
+    ) async throws {
+        try await rpcClient.enableAuthenticatorTwoFactor(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            secretKey: secretKey,
+            verificationCode: verificationCode,
+            userVerificationToken: userVerificationToken
+        )
+    }
+
+    func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        try await rpcClient.disableTwoFactorProvider(
+            accountID: accountID,
+            provider: provider,
+            masterPassword: masterPassword
+        )
+    }
+
+    func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode {
+        try await rpcClient.twoFactorRecoveryCode(
+            accountID: accountID,
+            masterPassword: masterPassword
+        )
+    }
+
     func sendTwoFactorEmailCode(
         serverURL: String,
         identityURL: String?,

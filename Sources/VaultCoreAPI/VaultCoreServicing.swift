@@ -151,12 +151,74 @@ public protocol VaultToolsServicing: Sendable {
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
     func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data?
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
+    func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup
+    func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String?
+    ) async throws
+    func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws
+    func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode
 }
 
 public extension VaultToolsServicing {
     func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
         _ = (accountID, domain)
         return nil
+    }
+
+    func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus] {
+        _ = accountID
+        return []
+    }
+
+    func beginAuthenticatorTwoFactorSetup(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> AuthenticatorTwoFactorSetup {
+        _ = (accountID, masterPassword)
+        throw VaultCoreError.invalidInput("Two-factor setup is unavailable.")
+    }
+
+    func enableAuthenticatorTwoFactor(
+        accountID: String,
+        masterPassword: String,
+        secretKey: String,
+        verificationCode: String,
+        userVerificationToken: String? = nil
+    ) async throws {
+        _ = (accountID, masterPassword, secretKey, verificationCode, userVerificationToken)
+        throw VaultCoreError.invalidInput("Two-factor setup is unavailable.")
+    }
+
+    func disableTwoFactorProvider(
+        accountID: String,
+        provider: TwoFactorProvider,
+        masterPassword: String
+    ) async throws {
+        _ = (accountID, provider, masterPassword)
+        throw VaultCoreError.invalidInput("Two-factor management is unavailable.")
+    }
+
+    func twoFactorRecoveryCode(
+        accountID: String,
+        masterPassword: String
+    ) async throws -> TwoFactorRecoveryCode {
+        _ = (accountID, masterPassword)
+        throw VaultCoreError.invalidInput("Two-factor recovery code is unavailable.")
     }
 }
 
