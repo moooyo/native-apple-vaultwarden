@@ -63,14 +63,19 @@ public struct SendWorkspaceScreen: View {
         Group {
             if usesSplitLayout {
                 HStack(spacing: 0) {
+                    #if os(macOS)
                     sendListColumn(viewModel: viewModel)
-                        #if os(macOS)
                         .frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
-                        #else
-                        .frame(minWidth: 260, idealWidth: 300, maxWidth: 340)
-                        #endif
 
                     Divider()
+                    #else
+                    sendListColumn(viewModel: viewModel)
+                        .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
+
+                    VaultTokens.Colors.separator.opacity(0.45)
+                        .frame(width: 0.5)
+                        .ignoresSafeArea(.container, edges: .vertical)
+                    #endif
 
                     if let activeSend = viewModel.filteredSends.first(where: { $0.id == activeSplitSendID })
                         ?? viewModel.filteredSends.first {
@@ -317,11 +322,12 @@ public struct SendWorkspaceScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder
     private func sendListColumn(viewModel: SendWorkspaceViewModel) -> some View {
         @Bindable var viewModel = viewModel
 
-        return VStack(spacing: 0) {
-            #if os(macOS)
+        #if os(macOS)
+        VStack(spacing: 0) {
             Picker(selection: $viewModel.filter) {
                 ForEach(SendFilter.allCases, id: \.self) { filter in
                     filter.labelText.tag(filter)
@@ -333,10 +339,6 @@ public struct SendWorkspaceScreen: View {
             .labelsHidden()
             .padding(.horizontal, VaultTokens.Spacing.lg)
             .padding(.vertical, VaultTokens.Spacing.sm)
-            #else
-            sendFilterCapsules(viewModel: viewModel)
-                .padding(.vertical, VaultTokens.Spacing.sm)
-            #endif
 
             Group {
                 if viewModel.isLoading && viewModel.sends.isEmpty {
@@ -356,7 +358,6 @@ public struct SendWorkspaceScreen: View {
                         emptyStateView
                     }
                 } else {
-                    #if os(macOS)
                     List(selection: $activeSplitSendID) {
                         if let error = viewModel.errorMessage {
                             Section {
@@ -372,69 +373,169 @@ public struct SendWorkspaceScreen: View {
                         }
                     }
                     .listStyle(.inset)
-                    #else
-                    List {
-                        if let error = viewModel.errorMessage {
-                            Section {
-                                ErrorBannerView(message: error) {
-                                    Task { await viewModel.load(accountID: accountID) }
-                                }
-                            }
-                        }
+                }
+            }
+        }
+        #else
+        Group {
+            if usesSplitLayout {
+                List(selection: $activeSplitSendID) {
+                    iosSendListSections(viewModel: viewModel)
+                }
+                .listStyle(.sidebar)
+            } else {
+                List {
+                    iosSendListSections(viewModel: viewModel)
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .onChange(of: viewModel.filteredSends.map(\.id), initial: true) { _, ids in
+            guard usesSplitLayout else { return }
+            if let current = activeSplitSendID, ids.contains(current) {
+                return
+            }
+            activeSplitSendID = ids.first
+        }
+        #endif
+    }
 
-                        ForEach(viewModel.filteredSends) { send in
-                            sendRow(send)
-                        }
-                    }
-                    .listStyle(.insetGrouped)
-                    #endif
+    #if !os(macOS)
+    @ViewBuilder
+    private func iosSendListSections(viewModel: SendWorkspaceViewModel) -> some View {
+        Section {
+            sendFilterCapsules(viewModel: viewModel)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
+        }
+
+        if let error = viewModel.errorMessage {
+            Section {
+                ErrorBannerView(message: error) {
+                    Task { await viewModel.load(accountID: accountID) }
+                }
+            }
+        }
+
+        if viewModel.isLoading && viewModel.sends.isEmpty {
+            Section {
+                ProgressView()
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .listRowBackground(Color.clear)
+        } else if viewModel.filteredSends.isEmpty {
+            Section {
+                emptyStateView
+                    .listRowBackground(Color.clear)
+            }
+        } else if usesSplitLayout {
+            ForEach(viewModel.filteredSends) { send in
+                iosSendRow(send, viewModel: viewModel)
+            }
+        } else {
+            Section {
+                ForEach(viewModel.filteredSends) { send in
+                    iosSendRow(send, viewModel: viewModel)
                 }
             }
         }
     }
 
-    #if !os(macOS)
+    private func iosSendRow(_ send: PlaintextSend, viewModel: SendWorkspaceViewModel) -> some View {
+        let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
+        let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
+        let isUnavailable = isExpired || send.disabled
+
+        return sendRow(send)
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if let shareLink, !isUnavailable {
+                    Button {
+                        platformBridge.copySecret(shareLink, lifetime: clipboardLifetime)
+                        copyHapticTrigger &+= 1
+                        copiedSendID = send.id
+                    } label: {
+                        Label {
+                            Text("Copy Link", bundle: .module)
+                        } icon: {
+                            Image(systemName: "link")
+                        }
+                    }
+                    .tint(.blue)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button(role: .destructive) {
+                    pendingDeleteSend = send
+                } label: {
+                    Label {
+                        Text("Delete", bundle: .module)
+                    } icon: {
+                        Image(systemName: "trash")
+                    }
+                }
+            }
+            .tag(send.id)
+    }
+
     private func sendFilterCapsules(viewModel: SendWorkspaceViewModel) -> some View {
         let allCount = viewModel.sends.count
         let textCount = viewModel.sends.filter { $0.type == .text }.count
         let fileCount = viewModel.sends.filter { $0.type == .file }.count
         let selectedFg = VaultTokens.Colors.onAccentForeground(colorScheme: colorScheme, contrast: contrast)
+        let unselectedFill: Color = colorScheme == .dark
+            ? VaultTokens.Colors.subtleFill
+            : VaultTokens.Colors.cardBackground
 
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                ForEach(SendFilter.allCases, id: \.self) { filter in
-                    let isSelected = viewModel.filter == filter
-                    let count: Int = switch filter {
-                    case .all: allCount
-                    case .text: textCount
-                    case .file: fileCount
-                    }
-                    Button {
-                        viewModel.filter = filter
-                    } label: {
-                        HStack(spacing: 5) {
-                            filter.labelText
-                                .font(VaultTokens.Typography.footnote.weight(.semibold))
-                            Text("\(count)")
-                                .font(VaultTokens.Typography.caption.weight(.semibold))
-                                .monospacedDigit()
-                                .opacity(isSelected ? 0.85 : 0.65)
+            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    ForEach(SendFilter.allCases, id: \.self) { filter in
+                        let isSelected = viewModel.filter == filter
+                        let count: Int = switch filter {
+                        case .all: allCount
+                        case .text: textCount
+                        case .file: fileCount
                         }
-                        .padding(.horizontal, VaultTokens.Spacing.md)
-                        .padding(.vertical, VaultTokens.Spacing.sm)
-                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
-                        .background(
-                            isSelected ? Color.accentColor : VaultTokens.Colors.cardBackground,
-                            in: Capsule()
-                        )
-                        .foregroundStyle(isSelected ? selectedFg : Color.primary)
+                        Button {
+                            viewModel.filter = filter
+                        } label: {
+                            HStack(spacing: 5) {
+                                filter.labelText
+                                    .font(VaultTokens.Typography.footnote.weight(.semibold))
+                                Text("\(count)")
+                                    .font(VaultTokens.Typography.caption.weight(.semibold))
+                                    .monospacedDigit()
+                                    .opacity(isSelected ? 0.85 : 0.65)
+                            }
+                            .padding(.horizontal, VaultTokens.Spacing.md)
+                            .padding(.vertical, VaultTokens.Spacing.sm)
+                            .background(
+                                isSelected ? Color.accentColor : unselectedFill,
+                                in: Capsule()
+                            )
+                            .overlay {
+                                if !isSelected {
+                                    if contrast == .increased {
+                                        Capsule()
+                                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                                    } else if colorScheme == .dark {
+                                        Capsule()
+                                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(isSelected ? selectedFg : Color.primary)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
-                    .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
             }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
+        .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }
     #endif
 
@@ -444,8 +545,21 @@ public struct SendWorkspaceScreen: View {
         let isUnavailable = isExpired || send.disabled
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let hasPills = send.hasPassword || send.disabled || isExpired
+        #if os(macOS)
+        let isSelectedAccentRow = false
+        #else
+        let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id
+        #endif
+        let onAccent = VaultTokens.Colors.onAccentForeground(
+            colorScheme: colorScheme,
+            contrast: contrast
+        )
+        let titleColor: Color = isSelectedAccentRow ? onAccent : .primary
+        let subtitleColor: Color = isSelectedAccentRow ? onAccent.opacity(0.84) : .secondary
+        let badgeAccent: Color = isSelectedAccentRow ? onAccent : (isUnavailable ? .secondary : send.type.accentColor)
 
-        let subtitleLayout = isAccessibility
+        let useVerticalSubtitle = isAccessibility || usesSplitLayout
+        let subtitleLayout = useVerticalSubtitle
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
             : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.xs))
 
@@ -456,26 +570,31 @@ public struct SendWorkspaceScreen: View {
         let subtitleView = subtitleLayout {
             if isExpired {
                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                if !isAccessibility {
+                    .lineLimit(1)
+                if !useVerticalSubtitle {
                     Text("·")
                         .accessibilityHidden(true)
                 }
                 Text("Link expired", bundle: .module)
+                    .lineLimit(1)
             } else {
                 Text("Deletes in \(send.deletionDate, style: .relative)", bundle: .module)
-                if !isAccessibility {
+                    .lineLimit(1)
+                if !useVerticalSubtitle {
                     Text("·")
                         .accessibilityHidden(true)
                 }
                 if let maxAccess = send.maxAccessCount {
                     Text("Views: \(send.accessCount)/\(maxAccess)", bundle: .module)
+                        .lineLimit(1)
                 } else {
                     Text("Views: \(send.accessCount)", bundle: .module)
+                        .lineLimit(1)
                 }
             }
         }
         .font(VaultTokens.Typography.caption)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(subtitleColor)
         .fixedSize(horizontal: false, vertical: true)
 
         let pillsView = Group {
@@ -485,21 +604,21 @@ public struct SendWorkspaceScreen: View {
                         StatusPillBadge(
                             text: Text("Password", bundle: .module),
                             systemImage: "lock.fill",
-                            tint: .blue
+                            tint: isSelectedAccentRow ? onAccent : .blue
                         )
                     }
                     if send.disabled {
                         StatusPillBadge(
                             text: Text("Disabled", bundle: .module),
                             systemImage: "nosign",
-                            tint: .secondary
+                            tint: isSelectedAccentRow ? onAccent : .secondary
                         )
                     }
                     if isExpired {
                         StatusPillBadge(
                             text: Text("Expired", bundle: .module),
                             systemImage: "clock.badge.exclamationmark",
-                            tint: VaultTokens.Colors.fair
+                            tint: isSelectedAccentRow ? onAccent : VaultTokens.Colors.fair
                         )
                     }
                 }
@@ -507,61 +626,67 @@ public struct SendWorkspaceScreen: View {
             }
         }
 
-        return HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
-            Button {
-                if usesSplitLayout {
-                    activeSplitSendID = send.id
-                } else {
-                    selectedSend = send
+        let rowLabel = Group {
+            if isAccessibility {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                    HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
+                        ItemTileBadge(
+                            symbolName: send.type.symbolName,
+                            monogram: send.name,
+                            accentColor: badgeAccent,
+                            size: 32
+                        )
+                        Text(send.name)
+                            .font(VaultTokens.Typography.headline)
+                            .foregroundStyle(titleColor)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    subtitleView
+                    pillsView
                 }
-            } label: {
-                if isAccessibility {
-                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
-                        HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
-                            ItemTileBadge(
-                                symbolName: send.type.symbolName,
-                                monogram: send.name,
-                                accentColor: isUnavailable ? .secondary : send.type.accentColor,
-                                size: 32
-                            )
-                            Text(send.name)
-                                .font(VaultTokens.Typography.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            } else {
+                HStack(spacing: VaultTokens.Spacing.md) {
+                    ItemTileBadge(
+                        symbolName: send.type.symbolName,
+                        monogram: send.name,
+                        accentColor: badgeAccent,
+                        size: 36
+                    )
+
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
+                        Text(send.name)
+                            .font(VaultTokens.Typography.headline)
+                            .foregroundStyle(titleColor)
+                            .lineLimit(1)
 
                         subtitleView
                         pillsView
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                } else {
-                    HStack(spacing: VaultTokens.Spacing.md) {
-                        ItemTileBadge(
-                            symbolName: send.type.symbolName,
-                            monogram: send.name,
-                            accentColor: isUnavailable ? .secondary : send.type.accentColor,
-                            size: 36
-                        )
-
-                        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-                            Text(send.name)
-                                .font(VaultTokens.Typography.headline)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-
-                            subtitleView
-                            pillsView
-                        }
-
-                        Spacer(minLength: VaultTokens.Spacing.xs)
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
                     }
-                    .contentShape(Rectangle())
                 }
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+        }
+
+        return HStack(alignment: isAccessibility ? .top : .center, spacing: VaultTokens.Spacing.md) {
+            if usesSplitLayout {
+                rowLabel
+            } else {
+                Button {
+                    selectedSend = send
+                } label: {
+                    rowLabel
+                }
+                .buttonStyle(.plain)
+            }
 
             InlineCopyBadge(
                 isPresented: Binding(
@@ -583,7 +708,7 @@ public struct SendWorkspaceScreen: View {
                     copiedSendID = send.id
                 } label: {
                     Image(systemName: "link")
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(isSelectedAccentRow ? onAccent : Color.accentColor)
                         .frame(
                             minWidth: VaultTokens.Spacing.minTouchTarget,
                             minHeight: VaultTokens.Spacing.minTouchTarget

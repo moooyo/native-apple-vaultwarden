@@ -51,8 +51,11 @@ struct AutoFillPickerView: View {
         self.onCancel = onCancel
     }
 
+    @Namespace private var searchGlassNamespace
     @State private var isSearchingOther = false
     @State private var searchText = ""
+    @State private var selectHapticTrigger = 0
+    @State private var searchToggleHapticTrigger = 0
     @FocusState private var isSearchFieldFocused: Bool
 
     private var displayedCandidates: [CredentialCandidate] {
@@ -73,68 +76,63 @@ struct AutoFillPickerView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            List {
                 if !requestingDomain.isEmpty && !isSearchingOther {
-                    HStack(spacing: VaultTokens.Spacing.xs) {
+                    Section {
                         Text(
                             requestedKind == .oneTimeCode
                                 ? "Choose verification code for \(requestingDomain)"
                                 : "Choose credential for \(requestingDomain)"
                         )
-                            .font(VaultTokens.Typography.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                        .font(VaultTokens.Typography.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .listRowInsets(EdgeInsets(top: 4, leading: VaultTokens.Spacing.lg, bottom: 2, trailing: VaultTokens.Spacing.lg))
+                        .listRowBackground(Color.clear)
                     }
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.top, VaultTokens.Spacing.sm)
-                    .padding(.bottom, VaultTokens.Spacing.xs)
-                }
-
-                if isSearchingOther {
-                    inlineSearchBar
-                        .padding(.horizontal, VaultTokens.Spacing.lg)
-                        .padding(.vertical, VaultTokens.Spacing.sm)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
 
                 if let statusMessage, !statusMessage.isEmpty {
                     let isSuccess = statusKind == .success
-                    HStack(spacing: VaultTokens.Spacing.sm) {
-                        switch statusKind {
-                        case .success:
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(VaultTokens.Colors.strong)
-                                .accessibilityHidden(true)
-                        case .busy:
-                            ProgressView()
-                                .controlSize(.small)
-                                .accessibilityHidden(true)
-                        case .info:
-                            Image(systemName: "info.circle")
-                                .foregroundStyle(.secondary)
-                                .accessibilityHidden(true)
+                    Section {
+                        HStack(spacing: VaultTokens.Spacing.sm) {
+                            switch statusKind {
+                            case .success:
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(VaultTokens.Colors.strong)
+                                    .accessibilityHidden(true)
+                            case .busy:
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .accessibilityHidden(true)
+                            case .info:
+                                Image(systemName: "info.circle")
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(statusMessage)
+                                .font(VaultTokens.Typography.footnote.weight(isSuccess ? .semibold : .regular))
+                                .foregroundStyle(isSuccess ? .primary : .secondary)
+                            Spacer(minLength: 0)
                         }
-                        Text(statusMessage)
-                            .font(VaultTokens.Typography.footnote.weight(isSuccess ? .semibold : .regular))
-                            .foregroundStyle(isSuccess ? .primary : .secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.sm)
-                    .background((isSuccess ? VaultTokens.Colors.strong.opacity(0.12) : VaultTokens.Colors.subtleFill.opacity(0.6)))
-                    .accessibilityElement(children: .combine)
-                    .onAppear {
-                        VaultAccessibility.announce(statusMessage)
-                    }
-                    .onChange(of: statusMessage) { _, newValue in
-                        VaultAccessibility.announce(newValue)
+                        .accessibilityElement(children: .combine)
+                        .listRowBackground(
+                            isSuccess
+                                ? VaultTokens.Colors.strong.opacity(0.12)
+                                : VaultTokens.Colors.subtleFill.opacity(0.6)
+                        )
+                        .onAppear {
+                            VaultAccessibility.announce(statusMessage)
+                        }
+                        .onChange(of: statusMessage) { _, newValue in
+                            VaultAccessibility.announce(newValue)
+                        }
                     }
                 }
 
-                List {
-                    if displayedCandidates.isEmpty {
+                if displayedCandidates.isEmpty {
                         if isSearchingOther {
                             if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 ContentUnavailableView(
@@ -213,14 +211,27 @@ struct AutoFillPickerView: View {
                                 Label("Search Other Credentials", systemImage: "magnifyingglass")
                                     .font(VaultTokens.Typography.body.weight(.medium))
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 8)
+                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                             }
                             .accessibilityIdentifier("autofill-search-other-button")
                         }
                     }
+            }
+            #if os(iOS)
+            .listStyle(.insetGrouped)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            #endif
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if isSearchingOther {
+                    inlineSearchBar
+                        .padding(.horizontal, VaultTokens.Spacing.lg)
+                        .padding(.vertical, VaultTokens.Spacing.sm)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                 }
             }
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.26), value: isSearchingOther)
+            .vaultHaptic(.lightImpact, trigger: selectHapticTrigger)
+            .vaultHaptic(.selection, trigger: searchToggleHapticTrigger)
             .onKeyPress(.escape) {
                 guard isSearchingOther else { return .ignored }
                 if !searchText.isEmpty {
@@ -246,13 +257,7 @@ struct AutoFillPickerView: View {
 
                 #if os(iOS)
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        onCancel()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                    }
-                    .accessibilityLabel("Close")
+                    Button(role: .close, action: onCancel)
                 }
                 #else
                 ToolbarItem(placement: .cancellationAction) {
@@ -264,72 +269,71 @@ struct AutoFillPickerView: View {
     }
 
     private var inlineSearchBar: some View {
-        HStack(spacing: VaultTokens.Spacing.sm) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-
-                TextField("Search credentials", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .focused($isSearchFieldFocused)
-                    .onChange(of: searchText) { _, newValue in
-                        onSearch(newValue)
-                    }
-                    .onKeyPress(.escape) {
-                        if !searchText.isEmpty {
-                            searchText = ""
-                            onSearch("")
-                        } else {
-                            exitInlineSearch()
-                        }
-                        return .handled
-                    }
-
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                        onSearch("")
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
+        GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                GlassScrim(in: Capsule(), interactive: true) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search")
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-            .background(VaultTokens.Colors.subtleFill, in: Capsule())
+                            .accessibilityHidden(true)
 
-            Button("Cancel") {
-                exitInlineSearch()
-            }
-            .font(VaultTokens.Typography.subheadline.weight(.medium))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-            .background {
-                if reduceTransparency || contrast == .increased {
-                    Capsule()
-                        .fill(VaultTokens.Colors.cardBackground)
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(
-                                    contrast == .increased
-                                        ? VaultTokens.Colors.highContrastBorder
-                                        : VaultTokens.Colors.separator,
-                                    lineWidth: contrast == .increased ? 1 : 0.5
-                                )
+                        TextField("Search credentials", text: $searchText)
+                            .textFieldStyle(.plain)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .focused($isSearchFieldFocused)
+                            .onChange(of: searchText) { _, newValue in
+                                onSearch(newValue)
+                            }
+                            .onKeyPress(.escape) {
+                                if !searchText.isEmpty {
+                                    searchText = ""
+                                    onSearch("")
+                                } else {
+                                    exitInlineSearch()
+                                }
+                                return .handled
+                            }
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                                onSearch("")
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(
+                                        minWidth: VaultTokens.Spacing.minTouchTarget,
+                                        minHeight: VaultTokens.Spacing.minTouchTarget
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
                         }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, searchText.isEmpty ? 14 : 4)
+                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                 }
+                .glassEffectID("autofill-search-field", in: searchGlassNamespace)
+
+                Button {
+                    exitInlineSearch()
+                } label: {
+                    GlassScrim(in: Capsule(), interactive: true) {
+                        Text("Cancel")
+                            .font(VaultTokens.Typography.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                    }
+                }
+                .buttonStyle(.plain)
+                .glassEffectID("autofill-search-cancel", in: searchGlassNamespace)
             }
-            .modifier(AutoFillConditionalGlassCapsuleModifier(enabled: !reduceTransparency && contrast != .increased))
         }
     }
 
@@ -338,6 +342,7 @@ struct AutoFillPickerView: View {
         let lineLimit = isAccessibility ? 2 : 1
 
         return Button {
+            selectHapticTrigger &+= 1
             onSelect(candidate)
         } label: {
             if isAccessibility {
@@ -437,6 +442,7 @@ struct AutoFillPickerView: View {
     }
 
     private func enterInlineSearch() {
+        searchToggleHapticTrigger &+= 1
         withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.26)) {
             isSearchingOther = true
         }
@@ -446,6 +452,7 @@ struct AutoFillPickerView: View {
     }
 
     private func exitInlineSearch() {
+        searchToggleHapticTrigger &+= 1
         searchText = ""
         onSearch("")
         isSearchFieldFocused = false
@@ -467,18 +474,6 @@ struct AutoFillPickerView: View {
         case .password: .blue
         case .oneTimeCode: .orange
         case .passkey: .indigo
-        }
-    }
-}
-
-private struct AutoFillConditionalGlassCapsuleModifier: ViewModifier {
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content
         }
     }
 }

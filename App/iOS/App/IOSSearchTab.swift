@@ -19,6 +19,7 @@ struct IOSSearchTab: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.platformBridge) private var platformBridge
     @Environment(\.locale) private var locale
+    @Environment(\.vaultToastCoordinator) private var toastCoordinator
     @State private var searchPath: [String] = []
     @State private var editPresentation: IOSEditPresentation?
     @State private var chipHapticTrigger: Int = 0
@@ -26,8 +27,6 @@ struct IOSSearchTab: View {
     @State private var trashHapticTrigger: Int = 0
     @State private var detailReloadToken: Int = 0
     @State private var lastLoadedSearchRevision: UInt64?
-    @State private var resultToastMessage: String?
-    @State private var resultToastTask: Task<Void, Never>?
 
     private var searchKey: String {
         let typePart = searchModel.typeFilter.map { String($0.rawValue) } ?? "all"
@@ -48,49 +47,6 @@ struct IOSSearchTab: View {
             .vaultHaptic(.selection, trigger: chipHapticTrigger)
             .vaultHaptic(.lightImpact, trigger: copyHapticTrigger)
             .vaultHaptic(.mediumImpact, trigger: trashHapticTrigger)
-            .overlay(alignment: .bottom) {
-                if let banner = vaultListModel.undoBanner {
-                    VaultToastBanner(
-                        message: IOSLocalized.undoBannerMessage(banner.kind, locale: locale),
-                        undoTitle: "Undo",
-                        onUndo: {
-                            Task {
-                                try? await vaultListModel.performUndo(accountID: account.id)
-                                await searchModel.search(accountID: account.id)
-                            }
-                        },
-                        onDismiss: {
-                            vaultListModel.dismissUndoBanner()
-                        }
-                    )
-                    .id(banner.id)
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.bottom, VaultTokens.Spacing.md)
-                    .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-                    .task(id: banner.id) {
-                        let duration: Duration = VaultAccessibility.isVoiceOverRunning
-                            ? .seconds(12)
-                            : VaultMotion.undoToastDuration
-                        try? await Task.sleep(for: duration)
-                        guard !Task.isCancelled else { return }
-                        if vaultListModel.undoBanner?.id == banner.id {
-                            vaultListModel.dismissUndoBanner()
-                        }
-                    }
-                } else if let toast = resultToastMessage {
-                    VaultToastBanner(
-                        message: toast,
-                        onDismiss: {
-                            resultToastMessage = nil
-                        }
-                    )
-                        .padding(.horizontal, VaultTokens.Spacing.lg)
-                        .padding(.bottom, VaultTokens.Spacing.md)
-                        .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
-                }
-            }
-            .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: resultToastMessage)
-            .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: vaultListModel.undoBanner?.id)
             .navigationDestination(for: String.self) { cipherID in
                 IOSItemDetailHost(
                     core: core,
@@ -298,16 +254,7 @@ struct IOSSearchTab: View {
     }
 
     private func showSearchToast(_ message: String) {
-        resultToastTask?.cancel()
-        withAnimation(VaultMotion.feedback(reduceMotion: reduceMotion)) {
-            resultToastMessage = message
-        }
-        resultToastTask = Task {
-            try? await Task.sleep(for: VaultMotion.resultToastDuration)
-            guard !Task.isCancelled else { return }
-            withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.25)) {
-                resultToastMessage = nil
-            }
-        }
+        vaultListModel.dismissUndoBanner()
+        toastCoordinator?.show(message: message, duration: VaultMotion.resultToastDuration)
     }
 }

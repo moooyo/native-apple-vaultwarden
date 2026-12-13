@@ -56,7 +56,7 @@ private struct IOSPrivacyShieldContent: View {
                 .ignoresSafeArea()
 
             VStack(spacing: VaultTokens.Spacing.md) {
-                OpenVaultMark(size: 76)
+                OpenVaultAppIconTile(size: 76)
 
                 Text("OpenVault")
                     .font(VaultTokens.Typography.title)

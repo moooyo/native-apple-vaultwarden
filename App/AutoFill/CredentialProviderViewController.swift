@@ -1,5 +1,6 @@
 @preconcurrency import AuthenticationServices
 import SwiftUI
+import VaultUI
 import VaultPrimitives
 import VaultAutoFillEngine
 
@@ -1157,30 +1158,47 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 /// Hosts `AutoFillPickerView` and surfaces an interactive "Unlock Again" retry bar when
 /// biometric unlock fails or is canceled in picker mode so the user is never stranded.
 private struct AutoFillPickerContainerView: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let picker: AutoFillPickerView
     let onRetryUnlock: (() -> Void)?
 
     var body: some View {
+        let glassStyle = GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: contrast
+        )
+
         picker
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let onRetryUnlock {
-                    VStack(spacing: 0) {
-                        Divider()
-                        Button(action: onRetryUnlock) {
-                            Label(
-                                String(localized: "Unlock Again"),
-                                systemImage: "lock.open.fill"
+                    Group {
+                        if glassStyle == .glass {
+                            Button(action: onRetryUnlock) {
+                                Label(
+                                    String(localized: "Unlock Again"),
+                                    systemImage: "lock.open.fill"
+                                )
+                                .font(.body.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                            }
+                            .buttonStyle(.glassProminent)
+                            .controlSize(.large)
+                            .buttonBorderShape(.capsule)
+                            .accessibilityIdentifier("autofill-unlock-again-button")
+                        } else {
+                            ProminentActionButton(
+                                title: String(localized: "Unlock Again"),
+                                systemImage: "lock.open.fill",
+                                action: onRetryUnlock
                             )
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                            .accessibilityIdentifier("autofill-unlock-again-button")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("autofill-unlock-again-button")
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
                     }
-                    .background(.regularMaterial)
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.vertical, VaultTokens.Spacing.md)
                 }
             }
     }

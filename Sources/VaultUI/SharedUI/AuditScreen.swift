@@ -11,6 +11,8 @@ public struct AuditScreen: View {
     private let accountID: String
     private let onSelectCipher: ((String) -> Void)?
 
+    @State private var auditHapticTrigger = 0
+
     public init(
         viewModel: AuditViewModel,
         accountID: String,
@@ -88,11 +90,19 @@ public struct AuditScreen: View {
             .frame(maxWidth: .infinity)
             .padding(VaultTokens.Spacing.lg)
         }
+        #if !os(macOS)
+        .refreshable {
+            auditHapticTrigger &+= 1
+            await viewModel.runAudit(accountID: accountID)
+        }
+        #endif
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(Text("Password Health", bundle: .module))
+        .vaultHaptic(.lightImpact, trigger: auditHapticTrigger)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    auditHapticTrigger &+= 1
                     Task { await viewModel.runAudit(accountID: accountID) }
                 } label: {
                     Label {
@@ -356,7 +366,10 @@ public struct AuditScreen: View {
                                                 .foregroundStyle(.tertiary)
                                                 .accessibilityHidden(true)
                                         }
-                                        .padding(.vertical, 2)
+                                        .padding(.vertical, 6)
+                                        #if !os(macOS)
+                                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                                        #endif
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)

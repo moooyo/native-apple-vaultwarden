@@ -86,13 +86,16 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let shape: S
+    private let interactive: Bool
     private let content: Content
 
     public init(
         in shape: S,
+        interactive: Bool = false,
         @ViewBuilder content: () -> Content
     ) {
         self.shape = shape
+        self.interactive = interactive
         self.content = content()
     }
 
@@ -105,7 +108,7 @@ public struct GlassScrim<S: InsettableShape, Content: View>: View {
         switch style {
         case .glass:
             content
-                .glassEffect(.regular, in: shape)
+                .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
         case .opaqueMaterial:
             content
                 .background(VaultTokens.Colors.cardBackground, in: shape)
@@ -129,10 +132,12 @@ public extension GlassScrim where S == RoundedRectangle {
     /// Creates a `GlassScrim` using a continuous rounded rectangle.
     init(
         cornerRadius: CGFloat = VaultTokens.cardCornerRadius,
+        interactive: Bool = false,
         @ViewBuilder content: () -> Content
     ) {
         self.init(
             in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+            interactive: interactive,
             content: content
         )
     }
@@ -618,6 +623,7 @@ public struct VerificationCodeField: View {
 
 /// Purely visual rounded-square icon or monogram tile with zero brand or domain heuristics.
 public struct ItemTileBadge: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let symbolName: String?
@@ -672,6 +678,8 @@ public struct ItemTileBadge: View {
         .overlay {
             if isHighContrast {
                 shape.strokeBorder(accentColor.opacity(0.75), lineWidth: 1)
+            } else if colorScheme == .dark {
+                shape.strokeBorder(accentColor.opacity(0.28), lineWidth: 0.5)
             }
         }
         .accessibilityHidden(true)

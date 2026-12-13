@@ -20,12 +20,12 @@ public struct OpenVaultAppIconTile: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         let gradientColors: [Color] = colorScheme == .dark
-            ? [VaultTokens.Colors.cardBackground, VaultTokens.Colors.groupedBackground]
-            : [VaultTokens.Colors.cardBackground, VaultTokens.Colors.groupedBackground]
+            ? [Color(white: 0.17), Color(white: 0.09)]
+            : [Color.white, Color(white: 0.94)]
 
         let ringOpacity: Double = contrast == .increased
             ? 0.45
-            : (colorScheme == .dark ? 0.16 : 0.10)
+            : (colorScheme == .dark ? 0.18 : 0.12)
 
         let shadowColor: Color = colorScheme == .dark
             ? Color.black.opacity(0.45)
@@ -336,12 +336,14 @@ public struct VaultToastBanner: View {
     }
 
     public var body: some View {
-        GlassScrim(in: Capsule()) {
-            HStack(spacing: VaultTokens.Spacing.md) {
+        GlassScrim(in: Capsule(), interactive: true) {
+            HStack(spacing: VaultTokens.Spacing.xs) {
                 Text(message)
                     .font(VaultTokens.Typography.subheadline)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
+                    .padding(.leading, VaultTokens.Spacing.lg)
+                    .padding(.vertical, VaultTokens.Spacing.sm + 2)
 
                 if let onUndo {
                     Button(action: onUndo) {
@@ -353,6 +355,12 @@ public struct VaultToastBanner: View {
                             }
                         }
                         .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                        .padding(.horizontal, VaultTokens.Spacing.sm)
+                        .frame(
+                            minWidth: VaultTokens.Spacing.minTouchTarget,
+                            minHeight: VaultTokens.Spacing.minTouchTarget
+                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
                     .tint(.accentColor)
@@ -362,12 +370,16 @@ public struct VaultToastBanner: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(
+                            minWidth: VaultTokens.Spacing.minTouchTarget,
+                            minHeight: VaultTokens.Spacing.minTouchTarget
+                        )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Dismiss", bundle: .module))
             }
-            .padding(.horizontal, VaultTokens.Spacing.lg)
-            .padding(.vertical, VaultTokens.Spacing.sm + 2)
+            .padding(.trailing, VaultTokens.Spacing.xs)
         }
         .onAppear {
             VaultAccessibility.announce(message)
@@ -375,6 +387,141 @@ public struct VaultToastBanner: View {
         .onChange(of: message) { _, newMessage in
             VaultAccessibility.announce(newMessage)
         }
+    }
+}
+
+// MARK: - VaultToastCoordinator
+
+/// Single-active-toast coordinator preventing glass-on-glass banner stacking across
+/// workspace, tab, and pushed detail views.
+public struct VaultToastRequest: Identifiable, Sendable {
+    public let id: UUID
+    public let message: String
+    public let undoTitle: String?
+    public let onUndo: (@MainActor @Sendable () -> Void)?
+    public let onDismiss: (@MainActor @Sendable () -> Void)?
+
+    public init(
+        id: UUID = UUID(),
+        message: String,
+        undoTitle: String? = nil,
+        onUndo: (@MainActor @Sendable () -> Void)? = nil,
+        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.undoTitle = undoTitle
+        self.onUndo = onUndo
+        self.onDismiss = onDismiss
+    }
+}
+
+@MainActor
+@Observable
+public final class VaultToastCoordinator {
+    public private(set) var activeToast: VaultToastRequest?
+    private var dismissTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func show(
+        message: String,
+        id: UUID = UUID(),
+        undoTitle: String? = nil,
+        duration: Duration? = nil,
+        onUndo: (@MainActor @Sendable () -> Void)? = nil,
+        onDismiss: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        dismissTask?.cancel()
+        let request = VaultToastRequest(
+            id: id,
+            message: message,
+            undoTitle: undoTitle,
+            onUndo: onUndo,
+            onDismiss: onDismiss
+        )
+        activeToast = request
+        let resolvedDuration: Duration = if let duration {
+            duration
+        } else if onUndo != nil {
+            VaultAccessibility.isVoiceOverRunning ? .seconds(12) : VaultMotion.undoToastDuration
+        } else {
+            .seconds(2.2)
+        }
+        dismissTask = Task { [weak self] in
+            try? await Task.sleep(for: resolvedDuration)
+            guard !Task.isCancelled, let self else { return }
+            if self.activeToast?.id == request.id {
+                self.activeToast = nil
+                request.onDismiss?()
+            }
+        }
+    }
+
+    public func dismiss(id: UUID? = nil) {
+        if let id, activeToast?.id != id {
+            return
+        }
+        dismissTask?.cancel()
+        dismissTask = nil
+        let previous = activeToast
+        activeToast = nil
+        previous?.onDismiss?()
+    }
+}
+
+private struct VaultToastCoordinatorKey: EnvironmentKey {
+    static let defaultValue: VaultToastCoordinator? = nil
+}
+
+public extension EnvironmentValues {
+    var vaultToastCoordinator: VaultToastCoordinator? {
+        get { self[VaultToastCoordinatorKey.self] }
+        set { self[VaultToastCoordinatorKey.self] = newValue }
+    }
+}
+
+public extension View {
+    /// Presents the active `VaultToastCoordinator` banner inside the bottom safe area
+    /// so it clears the iOS 26 floating Tab Bar and bottom Search bar without glass-on-glass overlap.
+    func vaultToastHost(
+        coordinator: VaultToastCoordinator,
+        isActive: Bool = true
+    ) -> some View {
+        modifier(VaultToastHostModifier(coordinator: coordinator, isActive: isActive))
+    }
+}
+
+private struct VaultToastHostModifier: ViewModifier {
+    let coordinator: VaultToastCoordinator
+    let isActive: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let toast = isActive ? coordinator.activeToast : nil
+        content
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let toast {
+                    VaultToastBanner(
+                        message: toast.message,
+                        undoTitle: toast.undoTitle,
+                        onUndo: toast.onUndo.map { action in
+                            {
+                                coordinator.dismiss(id: toast.id)
+                                action()
+                            }
+                        },
+                        onDismiss: {
+                            coordinator.dismiss(id: toast.id)
+                        }
+                    )
+                    .id(toast.id)
+                    .padding(.horizontal, VaultTokens.Spacing.lg)
+                    .padding(.bottom, VaultTokens.Spacing.sm)
+                    .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+                }
+            }
+            .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast?.id)
     }
 }
 

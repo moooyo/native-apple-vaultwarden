@@ -7,6 +7,9 @@ import VaultAutoFillEngine
 /// Stage 1 browses display-only summaries across Logins, Cards, Identities, and Secure Notes.
 /// Stage 2 JIT-decrypts a single chosen item and lets the user tap any field to insert.
 struct AutoFillTextInsertView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let onLoadItems: (String, TextInsertableItemCategory?) async throws -> [TextInsertableItemSummary]
     let onLoadFields: (String) async throws -> [TextInsertableField]
     let onInsertText: (String) -> Void
@@ -17,58 +20,59 @@ struct AutoFillTextInsertView: View {
     @State private var items: [TextInsertableItemSummary] = []
     @State private var isLoading: Bool = true
     @State private var errorMessage: String?
+    @State private var categoryHapticTrigger: Int = 0
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                categoryBar
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.vertical, VaultTokens.Spacing.sm)
+            List {
+                Section {
+                    categoryBar
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                        .listRowBackground(Color.clear)
+                }
 
-                List {
-                    if isLoading {
-                        HStack(spacing: VaultTokens.Spacing.sm) {
-                            ProgressView()
-                            Text("Unlocking OpenVault…")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if let errorMessage {
-                        ContentUnavailableView(
-                            "Unable to Load Vault",
-                            systemImage: "lock.slash",
-                            description: Text(errorMessage)
-                        )
-                    } else if items.isEmpty {
-                        ContentUnavailableView(
-                            "No Matching Items",
-                            systemImage: "doc.text.magnifyingglass",
-                            description: Text("Try a different search term or category.")
-                        )
-                    } else {
-                        ForEach(items) { item in
-                            NavigationLink {
-                                AutoFillTextInsertFieldListView(
-                                    item: item,
-                                    onLoadFields: onLoadFields,
-                                    onInsertText: onInsertText
+                if isLoading {
+                    HStack(spacing: VaultTokens.Spacing.sm) {
+                        ProgressView()
+                        Text("Unlocking OpenVault…")
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let errorMessage {
+                    ContentUnavailableView(
+                        "Unable to Load Vault",
+                        systemImage: "lock.slash",
+                        description: Text(errorMessage)
+                    )
+                } else if items.isEmpty {
+                    ContentUnavailableView(
+                        "No Matching Items",
+                        systemImage: "doc.text.magnifyingglass",
+                        description: Text("Try a different search term or category.")
+                    )
+                } else {
+                    ForEach(items) { item in
+                        NavigationLink {
+                            AutoFillTextInsertFieldListView(
+                                item: item,
+                                onLoadFields: onLoadFields,
+                                onInsertText: onInsertText
+                            )
+                        } label: {
+                            HStack(spacing: VaultTokens.Spacing.md) {
+                                ItemTileBadge(
+                                    symbolName: symbolName(for: item.category),
+                                    accentColor: accentColor(for: item.category)
                                 )
-                            } label: {
-                                HStack(spacing: VaultTokens.Spacing.md) {
-                                    ItemTileBadge(
-                                        symbolName: symbolName(for: item.category),
-                                        accentColor: accentColor(for: item.category)
-                                    )
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.title)
-                                            .font(VaultTokens.Typography.headline)
-                                            .foregroundStyle(.primary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(VaultTokens.Typography.headline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .font(VaultTokens.Typography.subheadline)
+                                            .foregroundStyle(.secondary)
                                             .lineLimit(1)
-                                        if let subtitle = item.subtitle, !subtitle.isEmpty {
-                                            Text(subtitle)
-                                                .font(VaultTokens.Typography.subheadline)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
                                     }
                                 }
                             }
@@ -76,18 +80,14 @@ struct AutoFillTextInsertView: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .searchable(text: $searchText, prompt: Text("Search vault"))
             .navigationTitle("Insert from OpenVault")
             .navigationBarTitleDisplayMode(.inline)
+            .vaultHaptic(.selection, trigger: categoryHapticTrigger)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        onCancel()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                    }
-                    .accessibilityLabel("Close")
+                    Button(role: .close, action: onCancel)
                 }
             }
             .task(id: "\(searchText)|\(selectedCategory?.rawValue ?? "all")") {
@@ -98,32 +98,59 @@ struct AutoFillTextInsertView: View {
 
     private var categoryBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: VaultTokens.Spacing.xs) {
-                categoryChip(title: "All", category: nil)
-                categoryChip(title: "Cards", category: .card)
-                categoryChip(title: "Identities", category: .identity)
-                categoryChip(title: "Logins", category: .login)
-                categoryChip(title: "Notes", category: .secureNote)
+            GlassEffectContainer(spacing: VaultTokens.Spacing.xs) {
+                HStack(spacing: VaultTokens.Spacing.xs) {
+                    categoryChip(title: "All", category: nil)
+                    categoryChip(title: "Cards", category: .card)
+                    categoryChip(title: "Identities", category: .identity)
+                    categoryChip(title: "Logins", category: .login)
+                    categoryChip(title: "Notes", category: .secureNote)
+                }
+                .padding(.horizontal, VaultTokens.Spacing.lg)
             }
         }
+        .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }
 
     private func categoryChip(title: LocalizedStringKey, category: TextInsertableItemCategory?) -> some View {
         let isSelected = selectedCategory == category
+        let selectedFg = VaultTokens.Colors.onAccentForeground(
+            colorScheme: colorScheme,
+            contrast: contrast
+        )
+        let unselectedFill: Color = colorScheme == .dark
+            ? VaultTokens.Colors.subtleFill
+            : VaultTokens.Colors.cardBackground
+
         return Button {
             selectedCategory = category
+            categoryHapticTrigger &+= 1
         } label: {
             Text(title)
-                .font(VaultTokens.Typography.footnote.weight(.medium))
+                .font(VaultTokens.Typography.footnote.weight(.semibold))
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .foregroundStyle(isSelected ? Color.white : .primary)
+                .padding(.vertical, 8)
+                .foregroundStyle(isSelected ? selectedFg : .primary)
                 .background(
-                    isSelected ? Color.accentColor : VaultTokens.Colors.subtleFill,
+                    isSelected ? Color.accentColor : unselectedFill,
                     in: Capsule()
                 )
+                .overlay {
+                    if !isSelected {
+                        if contrast == .increased {
+                            Capsule()
+                                .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                        } else if colorScheme == .dark {
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        }
+                    }
+                }
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(VaultPressButtonStyle(pressedScale: 0.94))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func reloadItems() async {
@@ -165,6 +192,7 @@ private struct AutoFillTextInsertFieldListView: View {
     @State private var fields: [TextInsertableField] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var insertHapticTrigger = 0
 
     var body: some View {
         List {
@@ -186,6 +214,7 @@ private struct AutoFillTextInsertFieldListView: View {
                 Section("Tap a field to insert") {
                     ForEach(fields) { field in
                         Button {
+                            insertHapticTrigger &+= 1
                             onInsertText(field.value)
                         } label: {
                             HStack(spacing: VaultTokens.Spacing.md) {
@@ -197,12 +226,14 @@ private struct AutoFillTextInsertFieldListView: View {
                                         .font(field.isSensitive ? .body.monospaced() : VaultTokens.Typography.body)
                                         .foregroundStyle(.primary)
                                         .lineLimit(2)
+                                        .privacySensitive(field.isSensitive)
                                 }
                                 Spacer(minLength: 0)
                                 Image(systemName: "text.insert")
                                     .foregroundStyle(Color.accentColor)
                                     .accessibilityHidden(true)
                             }
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -210,6 +241,7 @@ private struct AutoFillTextInsertFieldListView: View {
                 }
             }
         }
+        .vaultHaptic(.lightImpact, trigger: insertHapticTrigger)
         .navigationTitle(item.title)
         .navigationBarTitleDisplayMode(.inline)
         .task {

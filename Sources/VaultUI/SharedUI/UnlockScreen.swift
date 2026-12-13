@@ -245,29 +245,16 @@ public struct UnlockScreen: View {
                                     }
                                 }
                             } label: {
-                                Image(systemName: "ellipsis")
-                                    .font(.body.weight(.semibold))
-                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Circle())
-                            }
-                            .background {
-                                if reduceTransparency || colorSchemeContrast == .increased {
-                                    Circle()
-                                        .fill(VaultTokens.Colors.cardBackground)
-                                        .overlay {
-                                            Circle()
-                                                .strokeBorder(
-                                                    colorSchemeContrast == .increased
-                                                        ? VaultTokens.Colors.highContrastBorder
-                                                        : VaultTokens.Colors.separator,
-                                                    lineWidth: colorSchemeContrast == .increased ? 1 : 0.5
-                                                )
-                                        }
+                                GlassScrim(in: Circle(), interactive: true) {
+                                    Image(systemName: "ellipsis")
+                                        .font(.body.weight(.semibold))
+                                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                        .foregroundStyle(.primary)
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Circle())
                                 }
                             }
-                            .modifier(ConditionalInteractiveGlassCircleModifier(enabled: !reduceTransparency && colorSchemeContrast != .increased))
+                            .buttonStyle(.plain)
                             .accessibilityLabel(Text("More", bundle: .module))
                             .accessibilityIdentifier("unlock-more-menu")
                         }
@@ -355,41 +342,90 @@ public struct UnlockScreen: View {
     private var iosBiometricActions: some View {
         let hasFailed = biometricErrorText != nil
         let isBusy = isBiometricScanning || viewModel.isVerifying || viewModel.didUnlock
+        let useGlassButtons = GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast
+        ) == .glass
 
         return VStack(spacing: VaultTokens.Spacing.md) {
-            ProminentActionButton(
-                hasFailed ? "Try Again" : "Unlock with Face ID",
-                bundle: .module,
-                systemImage: "faceid",
-                isLoading: false
-            ) {
-                startBiometricEvaluation(automatic: false)
-            }
-            .disabled(!viewModel.canRetryBiometrics || isBusy)
-            .opacity(isBusy ? 0.4 : 1.0)
-            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
-
-            Button {
-                cancelBiometricScan()
-                withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34)) {
-                    viewModel.switchToPasswordInput()
-                }
-            } label: {
-                Text("Use Master Password", bundle: .module)
-                    .font(.body.weight(.semibold))
+            if useGlassButtons {
+                Button {
+                    startBiometricEvaluation(automatic: false)
+                } label: {
+                    Label {
+                        Text(hasFailed ? "Try Again" : "Unlock with Face ID", bundle: .module)
+                            .fontWeight(.semibold)
+                    } icon: {
+                        Image(systemName: "faceid")
+                    }
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .disabled(!viewModel.canRetryBiometrics || isBusy)
+                .opacity(isBusy ? 0.4 : 1.0)
+                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+            } else {
+                ProminentActionButton(
+                    hasFailed ? "Try Again" : "Unlock with Face ID",
+                    bundle: .module,
+                    systemImage: "faceid",
+                    isLoading: false
+                ) {
+                    startBiometricEvaluation(automatic: false)
+                }
+                .disabled(!viewModel.canRetryBiometrics || isBusy)
+                .opacity(isBusy ? 0.4 : 1.0)
+                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .opacity(isBusy ? 0.4 : 1.0)
-            .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+
+            if useGlassButtons {
+                Button {
+                    cancelBiometricScan()
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34)) {
+                        viewModel.switchToPasswordInput()
+                    }
+                } label: {
+                    Text("Use Master Password", bundle: .module)
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                }
+                .buttonStyle(.glass)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .opacity(isBusy ? 0.4 : 1.0)
+                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+            } else {
+                Button {
+                    cancelBiometricScan()
+                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.34)) {
+                        viewModel.switchToPasswordInput()
+                    }
+                } label: {
+                    Text("Use Master Password", bundle: .module)
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .opacity(isBusy ? 0.4 : 1.0)
+                .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
+            }
         }
     }
 
     private var iosPasswordActions: some View {
         @Bindable var viewModel = viewModel
         let isBusy = viewModel.isVerifying || viewModel.didUnlock
+        let inputShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let useGlassButtons = GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast
+        ) == .glass
 
         return VStack(spacing: VaultTokens.Spacing.md) {
             HStack(spacing: VaultTokens.Spacing.xs) {
@@ -436,10 +472,14 @@ public struct UnlockScreen: View {
             }
             .padding(.horizontal, VaultTokens.Spacing.lg)
             .frame(minHeight: 56)
-            .background(
-                VaultTokens.Colors.cardBackground,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
+            .background(VaultTokens.Colors.cardBackground, in: inputShape)
+            .overlay {
+                if isPasswordFieldFocused {
+                    inputShape.strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                } else if colorSchemeContrast == .increased {
+                    inputShape.strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                }
+            }
             .vaultShake(trigger: viewModel.passwordFailureCount)
             // Error anchors its bottom edge 10pt above the field out of layout flow so field and buttons never shift, even at AX1-AX5 (§9.6 #3)
             .overlay(alignment: .top) {
@@ -459,60 +499,93 @@ public struct UnlockScreen: View {
             .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.24), value: passwordErrorText)
 
             let unlockEnabled = !viewModel.password.isEmpty && !isBusy
-            Button {
-                submitPassword()
-            } label: {
-                let onAccent = VaultTokens.Colors.onAccentForeground(
-                    colorScheme: colorScheme,
-                    contrast: colorSchemeContrast
-                )
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    if viewModel.didUnlock {
-                        Image(systemName: "checkmark")
-                            .fontWeight(.bold)
-                        Text("Unlocked", bundle: .module)
-                            .fontWeight(.semibold)
-                    } else if viewModel.isVerifying {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(onAccent)
-                        Text("Unlocking…", bundle: .module)
-                            .fontWeight(.semibold)
-                    } else {
-                        Text("Unlock Vault", bundle: .module)
-                            .fontWeight(.semibold)
-                    }
+            let onAccent = VaultTokens.Colors.onAccentForeground(
+                colorScheme: colorScheme,
+                contrast: colorSchemeContrast
+            )
+            let unlockLabel = HStack(spacing: VaultTokens.Spacing.sm) {
+                if viewModel.didUnlock {
+                    Image(systemName: "checkmark")
+                        .fontWeight(.bold)
+                    Text("Unlocked", bundle: .module)
+                        .fontWeight(.semibold)
+                } else if viewModel.isVerifying {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(onAccent)
+                    Text("Unlocking…", bundle: .module)
+                        .fontWeight(.semibold)
+                } else {
+                    Text("Unlock Vault", bundle: .module)
+                        .fontWeight(.semibold)
                 }
-                .foregroundStyle((unlockEnabled || viewModel.didUnlock || viewModel.isVerifying) ? onAccent : Color.secondary)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
-                .contentTransition(.opacity)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(viewModel.password.isEmpty || isBusy)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+            .contentTransition(.opacity)
+
+            if useGlassButtons {
+                Button {
+                    submitPassword()
+                } label: {
+                    unlockLabel
+                }
+                .buttonStyle(.glassProminent)
+                .controlSize(.large)
+                .buttonBorderShape(.capsule)
+                .disabled(viewModel.password.isEmpty || isBusy)
+            } else {
+                Button {
+                    submitPassword()
+                } label: {
+                    unlockLabel
+                        .foregroundStyle((unlockEnabled || viewModel.didUnlock || viewModel.isVerifying) ? onAccent : Color.secondary)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(viewModel.password.isEmpty || isBusy)
+            }
 
             if viewModel.canRetryBiometrics {
-                Button {
-                    localBiometricFailCount = 0
-                    withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30)) {
-                        viewModel.switchToBiometricInput()
-                    }
-                    // Immediately trigger Face ID per §0
-                    startBiometricEvaluation(automatic: false)
-                } label: {
-                    Label {
-                        Text("Use Face ID", bundle: .module)
-                            .fontWeight(.semibold)
-                    } icon: {
-                        Image(systemName: "faceid")
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                let faceIDLabel = Label {
+                    Text("Use Face ID", bundle: .module)
+                        .fontWeight(.semibold)
+                } icon: {
+                    Image(systemName: "faceid")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .disabled(isBusy)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+
+                if useGlassButtons {
+                    Button {
+                        localBiometricFailCount = 0
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30)) {
+                            viewModel.switchToBiometricInput()
+                        }
+                        // Immediately trigger Face ID per §0
+                        startBiometricEvaluation(automatic: false)
+                    } label: {
+                        faceIDLabel
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.large)
+                    .buttonBorderShape(.capsule)
+                    .disabled(isBusy)
+                } else {
+                    Button {
+                        localBiometricFailCount = 0
+                        withAnimation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.30)) {
+                            viewModel.switchToBiometricInput()
+                        }
+                        // Immediately trigger Face ID per §0
+                        startBiometricEvaluation(automatic: false)
+                    } label: {
+                        faceIDLabel
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(isBusy)
+                }
             }
         }
     }
@@ -987,18 +1060,4 @@ public struct UnlockScreen: View {
         onUnlocked?()
     }
 }
-
-#if !os(macOS)
-private struct ConditionalInteractiveGlassCircleModifier: ViewModifier {
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.glassEffect(.regular.interactive(), in: Circle())
-        } else {
-            content
-        }
-    }
-}
-#endif
 

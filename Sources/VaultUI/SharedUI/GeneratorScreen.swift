@@ -22,6 +22,7 @@ public struct GeneratorScreen: View {
     @State private var showHistoryInspector = true
     @State private var showHistorySheet = false
     @State private var copyTrigger = 0
+    @State private var regenerateTrigger = 0
     @State private var modeSwitchTrigger = 0
     @ScaledMetric(relativeTo: .title3) private var outputBoxHeight: CGFloat = 76
     #if !os(macOS)
@@ -103,12 +104,14 @@ public struct GeneratorScreen: View {
                 )) {
                     mobileHistorySheet(viewModel: viewModel)
                         .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
                 }
             #endif
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(Text("Generator", bundle: .module))
         .vaultHaptic(.lightImpact, trigger: copyTrigger)
+        .vaultHaptic(.lightImpact, trigger: regenerateTrigger)
         .vaultHaptic(.selection, trigger: modeSwitchTrigger)
         .task(id: accountID) {
             if viewModel.generatedValue.isEmpty {
@@ -190,7 +193,7 @@ public struct GeneratorScreen: View {
         @Bindable var viewModel = viewModel
 
         return ScrollView {
-            VStack(spacing: VaultTokens.Spacing.lg) {
+            VStack(spacing: VaultTokens.Spacing.md) {
                 Picker(selection: $viewModel.mode) {
                     ForEach(GeneratorMode.allCases, id: \.self) { mode in
                         mode.labelText.tag(mode)
@@ -215,7 +218,13 @@ public struct GeneratorScreen: View {
             }
             .frame(maxWidth: 560)
             .frame(maxWidth: .infinity)
+            #if os(macOS)
             .padding(VaultTokens.Spacing.lg)
+            #else
+            .padding(.horizontal, VaultTokens.Spacing.lg)
+            .padding(.top, VaultTokens.Spacing.sm)
+            .padding(.bottom, VaultTokens.Spacing.xxl)
+            #endif
         }
     }
 
@@ -266,6 +275,7 @@ public struct GeneratorScreen: View {
 
                 actionLayout {
                     Button {
+                        regenerateTrigger &+= 1
                         withAnimation(VaultMotion.snappy(reduceMotion: reduceMotion)) {
                             _ = viewModel.generate()
                         }
@@ -336,6 +346,7 @@ public struct GeneratorScreen: View {
     private func optionsCard(viewModel: GeneratorViewModel) -> some View {
         @Bindable var viewModel = viewModel
 
+        #if os(macOS)
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 Text("Options", bundle: .module)
@@ -353,6 +364,28 @@ public struct GeneratorScreen: View {
                 }
             }
         }
+        #else
+        VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+            Text("Options", bundle: .module)
+                .font(VaultTokens.Typography.footnote.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, VaultTokens.Spacing.md)
+                .accessibilityAddTraits(.isHeader)
+
+            ConcentricRectangleCard {
+                VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                    switch viewModel.mode {
+                    case .password:
+                        passwordOptionsView(viewModel: viewModel)
+                    case .passphrase:
+                        passphraseOptionsView(viewModel: viewModel)
+                    case .username:
+                        usernameOptionsView(viewModel: viewModel)
+                    }
+                }
+            }
+        }
+        #endif
     }
 
     @ViewBuilder

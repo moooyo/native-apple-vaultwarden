@@ -23,6 +23,8 @@ public struct LoginScreen: View {
     @State private var passwordHintEmailDraft = ""
     @State private var showHelpPopover = false
     @State private var emailResentBanner = false
+    @State private var authFailureCount = 0
+    @State private var authSuccessCount = 0
     @FocusState private var focusedField: LoginField?
 
     private enum LoginField: Hashable {
@@ -50,6 +52,8 @@ public struct LoginScreen: View {
             iosLoginLayout(viewModel: viewModel)
             #endif
         }
+        .vaultHaptic(.error, trigger: authFailureCount)
+        .vaultHaptic(.success, trigger: authSuccessCount)
         .onChange(of: viewModel.twoFactorChallenge != nil) { _, isTwoFactor in
             if isTwoFactor {
                 emailResentBanner = false
@@ -238,26 +242,27 @@ public struct LoginScreen: View {
                 }
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "globe")
-                    .font(.caption.weight(.semibold))
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                Text(displayHost.isEmpty ? "vault.example.com" : displayHost)
-                    .font(VaultTokens.Typography.footnote.weight(.medium))
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.75)
-                    .multilineTextAlignment(.center)
-                    .environment(\.layoutDirection, .leftToRight)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    .accessibilityHidden(true)
+            GlassScrim(in: Capsule(), interactive: true) {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.caption.weight(.semibold))
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    Text(displayHost.isEmpty ? "vault.example.com" : displayHost)
+                        .font(VaultTokens.Typography.footnote.weight(.medium))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.75)
+                        .multilineTextAlignment(.center)
+                        .environment(\.layoutDirection, .leftToRight)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(VaultTokens.Colors.subtleFill, in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text("Server URL", bundle: .module))
@@ -669,6 +674,7 @@ public struct LoginScreen: View {
     @ViewBuilder
     private func credentialsCard(viewModel: LoginViewModel) -> some View {
         @Bindable var viewModel = viewModel
+        let fieldShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
         VStack(spacing: VaultTokens.Spacing.lg) {
             ConcentricRectangleCard {
@@ -686,7 +692,7 @@ public struct LoginScreen: View {
                         ) {
                             Text("Email Address", bundle: .module)
                         }
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
                         .textContentType(.username)
                         .autocorrectionDisabled()
                         #if os(iOS)
@@ -696,6 +702,17 @@ public struct LoginScreen: View {
                         #endif
                         .focused($focusedField, equals: .email)
                         .onSubmit { focusedField = .password }
+                        .padding(.horizontal, VaultTokens.Spacing.md)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .background(VaultTokens.Colors.subtleFill, in: fieldShape)
+                        .overlay {
+                            fieldShape.strokeBorder(
+                                focusedField == .email
+                                    ? Color.accentColor.opacity(0.85)
+                                    : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator.opacity(0.6)),
+                                lineWidth: focusedField == .email ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
+                            )
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
@@ -722,7 +739,7 @@ public struct LoginScreen: View {
                                     }
                                 }
                             }
-                            .textFieldStyle(.roundedBorder)
+                            .textFieldStyle(.plain)
                             .textContentType(.password)
                             .autocorrectionDisabled()
                             #if os(iOS)
@@ -741,6 +758,7 @@ public struct LoginScreen: View {
                                     .foregroundStyle(.secondary)
                                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                     .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(
@@ -749,9 +767,22 @@ public struct LoginScreen: View {
                                     : Text("Show password", bundle: .module)
                             )
                         }
+                        .padding(.leading, VaultTokens.Spacing.md)
+                        .padding(.trailing, VaultTokens.Spacing.xxs)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .background(VaultTokens.Colors.subtleFill, in: fieldShape)
+                        .overlay {
+                            fieldShape.strokeBorder(
+                                focusedField == .password
+                                    ? Color.accentColor.opacity(0.85)
+                                    : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator.opacity(0.6)),
+                                lineWidth: focusedField == .password ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
+                            )
+                        }
                     }
                 }
             }
+            .vaultShake(trigger: authFailureCount)
 
             ProminentActionButton(
                 "Sign In",
@@ -773,11 +804,12 @@ public struct LoginScreen: View {
                     }
                     Text("Get Master Password Hint", bundle: .module)
                         .font(VaultTokens.Typography.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.accentColor)
                         .multilineTextAlignment(.center)
                 }
                 .padding(.vertical, VaultTokens.Spacing.xs)
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: VaultTokens.Spacing.minTouchTarget)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .fixedSize(horizontal: false, vertical: true)
@@ -949,7 +981,10 @@ public struct LoginScreen: View {
         Task {
             let outcome = await viewModel.submit()
             if case .authenticated = outcome {
+                authSuccessCount &+= 1
                 onAuthenticated()
+            } else if viewModel.errorMessage != nil {
+                authFailureCount &+= 1
             }
         }
     }

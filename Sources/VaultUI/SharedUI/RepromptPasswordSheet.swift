@@ -61,6 +61,7 @@ public struct RepromptPasswordSheet: View {
                     .focused($isPasswordFocused)
                     .disabled(isVerifying)
                     .vaultShake(trigger: failCount)
+                    .vaultHaptic(.error, trigger: failCount)
                     .onChange(of: password) { _, newValue in
                         if !newValue.isEmpty {
                             errorMessage = nil
@@ -99,6 +100,7 @@ public struct RepromptPasswordSheet: View {
 
                 ToolbarItem(placement: .confirmationAction) {
                     let isEnabled = !password.isEmpty && !isVerifying
+                    #if os(macOS)
                     let onAccent = VaultTokens.Colors.onAccentForeground(
                         colorScheme: colorScheme,
                         contrast: contrast
@@ -119,6 +121,21 @@ public struct RepromptPasswordSheet: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!isEnabled)
+                    #else
+                    Button {
+                        submit()
+                    } label: {
+                        if isVerifying {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Continue", bundle: .module)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!isEnabled)
+                    #endif
                 }
             }
             .onAppear {
@@ -138,7 +155,9 @@ public struct RepromptPasswordSheet: View {
         #if os(macOS)
         .frame(width: 420, height: 220)
         #else
-        .presentationDetents([.medium])
+        .interactiveDismissDisabled(isVerifying)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .presentationSizing(.form)
         #endif
     }

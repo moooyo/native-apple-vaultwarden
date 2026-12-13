@@ -174,16 +174,24 @@ public struct SettingsScreen: View {
         return HStack(spacing: 0) {
             List(PadSettingsCategory.allCases, selection: $selectedPadCategory) { category in
                 let isSelected = (selectedPadCategory ?? .account) == category
-                let useHighContrastSelectionFg = isSelected && colorScheme == .dark && contrast == .increased
-                padCategoryLabel(category)
-                    .foregroundStyle(useHighContrastSelectionFg ? Color.black : Color.primary)
-                    .tint(useHighContrastSelectionFg ? Color.black : Color.accentColor)
-                    .tag(category)
+                let useDarkHighContrastSelectionFg = isSelected && colorScheme == .dark && contrast == .increased
+                Group {
+                    if useDarkHighContrastSelectionFg {
+                        padCategoryLabel(category)
+                            .foregroundStyle(Color.black)
+                            .tint(Color.black)
+                    } else {
+                        padCategoryLabel(category)
+                    }
+                }
+                .tag(category)
             }
             .listStyle(.sidebar)
             .frame(width: sidebarWidth)
 
-            Divider()
+            VaultTokens.Colors.separator.opacity(0.45)
+                .frame(width: 0.5)
+                .ignoresSafeArea(.container, edges: .vertical)
 
             Group {
                 switch selectedPadCategory ?? .account {

@@ -291,6 +291,7 @@ struct SendEditorSheet: View {
                     .disabled(viewModel.isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
+                    #if os(macOS)
                     let onAccent = VaultTokens.Colors.onAccentForeground(
                         colorScheme: colorScheme,
                         contrast: contrast
@@ -320,6 +321,29 @@ struct SendEditorSheet: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
+                    #else
+                    Button {
+                        submit()
+                    } label: {
+                        if viewModel.isSubmitting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if existing == nil {
+                            Text("Create", bundle: .module)
+                                .fontWeight(.semibold)
+                        } else {
+                            Text("Save", bundle: .module)
+                                .fontWeight(.semibold)
+                        }
+                    }
+                    .accessibilityLabel(
+                        existing == nil
+                            ? Text("Create & Copy Link", bundle: .module)
+                            : Text("Save", bundle: .module)
+                    )
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+                    #endif
                 }
             }
             .onAppear {
@@ -334,6 +358,10 @@ struct SendEditorSheet: View {
                 cleanupStagedSendFileFallback(selectedFileURL)
             }
         }
+        #if os(iOS)
+        .interactiveDismissDisabled(viewModel.isSubmitting)
+        .presentationDragIndicator(.visible)
+        #endif
     }
 
     private func pickFile() {

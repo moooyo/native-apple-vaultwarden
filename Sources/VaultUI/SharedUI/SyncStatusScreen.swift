@@ -13,6 +13,8 @@ public struct SyncStatusScreen: View {
     private let viewModel: SyncStatusViewModel
     private let accountID: String
 
+    @State private var syncHapticTrigger = 0
+
     public init(
         viewModel: SyncStatusViewModel,
         accountID: String
@@ -45,8 +47,15 @@ public struct SyncStatusScreen: View {
             .frame(maxWidth: .infinity)
             .padding(VaultTokens.Spacing.lg)
         }
+        #if !os(macOS)
+        .refreshable {
+            syncHapticTrigger &+= 1
+            _ = try? await viewModel.sync(accountID: accountID)
+        }
+        #endif
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(Text("Sync Status", bundle: .module))
+        .vaultHaptic(.lightImpact, trigger: syncHapticTrigger)
         .task(id: accountID) {
             await viewModel.loadOutbox(accountID: accountID)
         }
