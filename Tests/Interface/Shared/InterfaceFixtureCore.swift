@@ -788,7 +788,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         fileName: String?,
         repromptPassword: String?
     ) async throws -> CipherDetailView {
-        guard var cipher = ciphers[cipherID] else {
+        guard var stored = ciphers[cipherID], stored.accountID == accountID else {
             throw VaultCoreError.invalidInput("Cipher not found")
         }
         let resolvedName = (fileName?.isEmpty == false) ? fileName! : fileURL.lastPathComponent
@@ -801,10 +801,10 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             url: nil,
             hasEncryptionKey: true
         )
-        cipher.attachments.append(attachment)
-        ciphers[cipherID] = cipher
+        stored.cipher.attachments.append(attachment)
+        ciphers[cipherID] = stored
         emit(.vaultChanged(accountID: accountID))
-        return CipherDetailView(redacting: cipher, id: cipherID)
+        return CipherDetailView(redacting: stored.cipher, id: cipherID)
     }
 
     public func downloadAttachment(
@@ -813,8 +813,9 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         attachmentID: String,
         repromptPassword: String?
     ) async throws -> DownloadedAttachment {
-        guard let cipher = ciphers[cipherID],
-              let attachment = cipher.attachments.first(where: { $0.id == attachmentID }) else {
+        guard let stored = ciphers[cipherID],
+              stored.accountID == accountID,
+              let attachment = stored.cipher.attachments.first(where: { $0.id == attachmentID }) else {
             throw VaultCoreError.invalidInput("Attachment not found")
         }
         return DownloadedAttachment(
@@ -830,13 +831,13 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         attachmentID: String,
         repromptPassword: String?
     ) async throws -> CipherDetailView {
-        guard var cipher = ciphers[cipherID] else {
+        guard var stored = ciphers[cipherID], stored.accountID == accountID else {
             throw VaultCoreError.invalidInput("Cipher not found")
         }
-        cipher.attachments.removeAll { $0.id == attachmentID }
-        ciphers[cipherID] = cipher
+        stored.cipher.attachments.removeAll { $0.id == attachmentID }
+        ciphers[cipherID] = stored
         emit(.vaultChanged(accountID: accountID))
-        return CipherDetailView(redacting: cipher, id: cipherID)
+        return CipherDetailView(redacting: stored.cipher, id: cipherID)
     }
 
     // MARK: - Folders
