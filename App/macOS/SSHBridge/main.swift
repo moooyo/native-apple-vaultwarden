@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import notify
 import os
 import VaultCoreAPI
 import VaultPrimitives
@@ -72,6 +73,17 @@ final class SSHBridgeCoreClient: CoreRPCClientTransport, @unchecked Sendable {
             return box
         }
         existing?.connection.invalidate()
+    }
+
+    /// Fetches the latest public-key identity snapshot directly from `OpenVaultCore.app` over
+    /// `core-ssh` (requiring zero App Group access on `OpenVaultSSHBridge`).
+    func fetchSSHIdentitySnapshot() async -> SSHPublicIdentitySnapshot? {
+        do {
+            return try await rpcClient.fetchSSHIdentitySnapshot()
+        } catch {
+            logger.error("Failed to fetch SSH identity snapshot over core-ssh: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return nil
+        }
     }
 
     /// Relays an OpenSSH `SIGN_REQUEST` directly to `OpenVaultCore.app` over `core-ssh`.
@@ -215,21 +227,26 @@ final class SSHBridgeCoreClient: CoreRPCClientTransport, @unchecked Sendable {
     }
 }
 
-// MARK: - DispatchSource Watcher on <AppGroup>/ssh/
+// MARK: - Debounced Zero-Payload Darwin Notification Observer
 
-/// Watches `<AppGroup>/ssh/` via `DispatchSource.makeFileSystemObjectSource` so atomic
-/// replacements of `identities.bin` by `OpenVaultCore.app` automatically reconcile the
-/// `~/.bitwarden-ssh-agent.sock` compatibility symlink with zero reverse IPC.
-final class SSHIdentitiesDirectoryWatcher: @unchecked Sendable {
-    private let directoryURL: URL
-    private let onChange: @Sendable () -> Void
-    private let queue = DispatchQueue(label: "dev.moooyo.openvault.ssh-bridge.dirwatch", qos: .utility)
-    private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "DirWatcher")
-    private var source: DispatchSourceFileSystemObject?
+/// Observes Core's zero-payload Darwin config-changed notification and triggers a debounced
+/// refresh over code-signed `core-ssh` so `~/.bitwarden-ssh-agent.sock` reconciles immediately
+/// without giving `OpenVaultSSHBridge` access to the shared App Group.
+final class SSHConfigChangeObserver: @unchecked Sendable {
+    private let notificationName: String
+    private let onRefresh: @Sendable () async -> Void
+    private let queue = DispatchQueue(label: "dev.moooyo.openvault.ssh-bridge.notify", qos: .utility)
+    private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "ConfigObserver")
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(directoryURL: URL, onChange: @escaping @Sendable () -> Void) {
-        self.directoryURL = directoryURL
-        self.onChange = onChange
+    private struct State: Sendable {
+        var token: Int32 = NOTIFY_TOKEN_INVALID
+        var pendingTask: Task<Void, Never>?
+    }
+
+    init(notificationName: String, onRefresh: @escaping @Sendable () async -> Void) {
+        self.notificationName = notificationName
+        self.onRefresh = onRefresh
     }
 
     deinit {
@@ -237,57 +254,46 @@ final class SSHIdentitiesDirectoryWatcher: @unchecked Sendable {
     }
 
     func start() {
-        queue.async { [weak self] in
-            self?.installWatcherLocked()
+        var outToken: Int32 = NOTIFY_TOKEN_INVALID
+        let status = notificationName.withCString { cName in
+            notify_register_dispatch(cName, &outToken, queue) { [weak self] _ in
+                self?.scheduleDebouncedRefresh()
+            }
         }
+        guard status == NOTIFY_STATUS_OK else {
+            logger.error("Failed to register SSH config Darwin notification observer (status=\(status, privacy: .public)).")
+            return
+        }
+        let registeredToken = outToken
+        state.withLock { $0.token = registeredToken }
     }
 
     func stop() {
-        queue.sync {
-            source?.cancel()
-            source = nil
+        let (token, task) = state.withLock { s -> (Int32, Task<Void, Never>?) in
+            let oldToken = s.token
+            let oldTask = s.pendingTask
+            s.token = NOTIFY_TOKEN_INVALID
+            s.pendingTask = nil
+            return (oldToken, oldTask)
+        }
+        task?.cancel()
+        if token != NOTIFY_TOKEN_INVALID {
+            _ = notify_cancel(token)
         }
     }
 
-    private func installWatcherLocked() {
-        source?.cancel()
-        source = nil
-
-        do {
-            try FileManager.default.createDirectory(
-                at: directoryURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
-            )
-        } catch {
-            logger.error("Unable to ensure SSH identities directory exists: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
-            return
-        }
-
-        let fd = Darwin.open(directoryURL.path, O_EVTONLY | O_CLOEXEC)
-        guard fd >= 0 else {
-            logger.error("Unable to open SSH identities directory for DispatchSource watch (errno=\(errno, privacy: .public)).")
-            return
-        }
-
-        let fsSource = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .rename, .delete, .extend, .attrib],
-            queue: queue
-        )
-        fsSource.setEventHandler { [weak self, weak fsSource] in
-            guard let self else { return }
-            let flags = fsSource?.data ?? []
-            self.onChange()
-            if flags.contains(.delete) || flags.contains(.rename) {
-                self.installWatcherLocked()
+    private func scheduleDebouncedRefresh() {
+        let onRefresh = self.onRefresh
+        let previous = state.withLock { s -> Task<Void, Never>? in
+            let old = s.pendingTask
+            s.pendingTask = Task {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                await onRefresh()
             }
+            return old
         }
-        fsSource.setCancelHandler {
-            _ = Darwin.close(fd)
-        }
-        source = fsSource
-        fsSource.resume()
+        previous?.cancel()
     }
 }
 
@@ -319,13 +325,8 @@ private func validatedInfoString(_ key: String) -> String? {
 
 private let logger = Logger(subsystem: "dev.moooyo.openvault.ssh-bridge", category: "Main")
 
-guard let appGroupID = validatedInfoString("OpenVaultAppGroupID"),
-      let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) else {
-    logger.fault("OpenVaultSSHBridge: Shared App Group container unavailable.")
-    Darwin._exit(1)
-}
-
 guard let coreBundleID = validatedInfoString("OpenVaultCoreBundleID"),
+      let hostBundleID = validatedInfoString("OpenVaultHostBundleID"),
       let teamID = validatedInfoString("OpenVaultDevelopmentTeam"),
       teamID.count == 10,
       teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
@@ -334,18 +335,15 @@ guard let coreBundleID = validatedInfoString("OpenVaultCoreBundleID"),
     Darwin._exit(1)
 }
 
-let sshDirectoryURL = groupURL.appendingPathComponent("ssh", isDirectory: true)
-let identitiesURL = sshDirectoryURL.appendingPathComponent(
-    SSHPublicIdentitySnapshotStore.fileName,
-    isDirectory: false
-)
-
-let groupSocketPath = groupURL.appendingPathComponent("ssh-agent.sock", isDirectory: false).path
-let socketPath = groupSocketPath.utf8.count <= 103
-    ? groupSocketPath
+let homeDir = resolveRealUserHomeDirectory()
+let primarySocketPath = homeDir
+    .appendingPathComponent(SSHBridgeRuntimeContract.primarySocketFilename, isDirectory: false)
+    .path
+let socketPath = primarySocketPath.utf8.count <= 103
+    ? primarySocketPath
     : FileManager.default.temporaryDirectory.appendingPathComponent("openvault-ssh-agent.sock").path
-let compatPath = resolveRealUserHomeDirectory()
-    .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
+let compatPath = homeDir
+    .appendingPathComponent(SSHBridgeRuntimeContract.compatSocketFilename, isDirectory: false)
     .path
 
 let coreClient = SSHBridgeCoreClient(
@@ -357,14 +355,18 @@ let coreClient = SSHBridgeCoreClient(
 let bridgeListener = SSHBridgeListener(
     socketPath: socketPath,
     compatSymlinkPath: compatPath,
-    identitiesFileURL: identitiesURL,
+    identitiesProvider: {
+        await coreClient.fetchSSHIdentitySnapshot()
+    },
     signRelay: { request in
         await coreClient.signSSHRequest(request)
     }
 )
 
-let directoryWatcher = SSHIdentitiesDirectoryWatcher(directoryURL: sshDirectoryURL) { [weak bridgeListener] in
-    bridgeListener?.reconcileCompatSymlink()
+let configObserver = SSHConfigChangeObserver(
+    notificationName: SSHBridgeRuntimeContract.configChangedNotificationName(bundleID: hostBundleID)
+) { [weak bridgeListener] in
+    await bridgeListener?.refreshAndReconcileCompatSymlink()
 }
 
 do {
@@ -374,8 +376,11 @@ do {
     Darwin._exit(1)
 }
 
-directoryWatcher.start()
+configObserver.start()
+Task { [weak bridgeListener] in
+    await bridgeListener?.refreshAndReconcileCompatSymlink()
+}
 
-withExtendedLifetime((coreClient, bridgeListener, directoryWatcher)) {
+withExtendedLifetime((coreClient, bridgeListener, configObserver)) {
     dispatchMain()
 }

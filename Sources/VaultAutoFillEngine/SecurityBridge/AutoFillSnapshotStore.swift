@@ -124,10 +124,14 @@ public struct AutoFillSnapshotMetadata: Codable, Sendable, Equatable {
 private enum OVSnapFormat {
     static let magic: UInt32 = 0x4E53_564F // "OVSN" little-endian
     static let magicBytes: [UInt8] = [0x4F, 0x56, 0x53, 0x4E]
+    static let recentsMagic: UInt32 = 0x4352_564F // "OVRC" little-endian
     static let recentsMagicBytes: [UInt8] = [0x4F, 0x56, 0x52, 0x43] // "OVRC"
-    static let version: UInt16 = 1
-    static let recentsVersion: UInt16 = 1
-    static let headerBytes = 64
+    static let version: UInt16 = 2
+    static let recentsVersion: UInt16 = 2
+    static let saltBytes = 32
+    static let headerBytes = 96 // 64B fixed fields + 32B per-snapshot CSPRNG salt
+    static let recentsHeaderBytes = 56 // 4B magic + 2B version + 2B reserved + 8B baseGen + 8B seq + 32B salt
+    static let gcmOverheadBytes = 28 // 12B nonce + 16B tag
     static let blindEntryBytes = 21 // 1B scope + 16B tokenHash + 4B slot
     static let slotDescriptorBytes = 16 // 4B pageIndex + 4B offset + 4B len + 1B type + 1B flags + 2B reserved
     static let idHashEntryBytes = 20 // 16B sha256Prefix + 4B slot
@@ -136,6 +140,9 @@ private enum OVSnapFormat {
     static let maxHeaderSectionBytes = 32 * 1_024 * 1_024
     static let maxPageBytes = 4 * 1_024 * 1_024
     static let maxRecentsBytes = 64 * 1_024
+
+    static let fileKeyHKDFInfo = Data("OpenVault.OVSnap.FileKey.v2".utf8)
+    static let recentsKeyHKDFInfo = Data("OpenVault.OVRec.FileKey.v2".utf8)
 
     static let sectionMetadata: UInt8 = 1
     static let sectionBlindIndex: UInt8 = 2
@@ -167,28 +174,98 @@ private enum OVSnapFormat {
         }
     }
 
-    static func makeAAD(
-        accountTag: Data,
-        generation: UInt64,
+    /// Derives a unique 32-byte AES-256-GCM subkey for a single `.ovsnap` or `recents.ovrec`
+    /// file using HKDF-SHA256 keyed by the account's `snapshotKey` and a per-file 32-byte CSPRNG salt.
+    static func deriveFileSubkey(
+        from masterKey: ErasableBuffer,
+        salt: Data,
+        info: Data
+    ) throws -> ErasableBuffer {
+        guard salt.count == saltBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        return try masterKey.withLiveBytes { raw in
+            guard raw.count == 32 else { throw SecurityBridgeError.invalidUserKey }
+            let derived = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: raw),
+                salt: salt,
+                info: info,
+                outputByteCount: 32
+            )
+            return derived.withUnsafeBytes { bytes in
+                var copy = Array(bytes)
+                defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+                return ErasableBuffer(copying: copy)
+            }
+        }
+    }
+
+    /// Derives a unique 32-byte AES-256-GCM subkey from raw `Data` snapshot key bytes.
+    static func deriveFileSubkey(
+        from rawMasterKey: Data,
+        salt: Data,
+        info: Data
+    ) throws -> ErasableBuffer {
+        guard rawMasterKey.count == 32 else {
+            throw SecurityBridgeError.invalidUserKey
+        }
+        guard salt.count == saltBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: rawMasterKey),
+            salt: salt,
+            info: info,
+            outputByteCount: 32
+        )
+        return derived.withUnsafeBytes { bytes in
+            var copy = Array(bytes)
+            defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
+            return ErasableBuffer(copying: copy)
+        }
+    }
+
+    /// Authenticates all 96 bytes of the plaintext `.ovsnap` header (including magic, version,
+    /// reserved flags, generation, account tag, section offsets/lengths, and per-file salt)
+    /// alongside the section ID and page index.
+    static func makeHeaderAuthenticatedAAD(
+        headerBytes: Data,
         sectionID: UInt8,
         pageIndex: UInt32
     ) -> Data {
         var aad = Data()
-        aad.reserveCapacity(4 + 2 + 16 + 8 + 1 + 4)
-        aad.append(contentsOf: magicBytes)
-        appendLE(version, to: &aad)
-        aad.append(accountTag)
-        appendLE(generation, to: &aad)
+        aad.reserveCapacity(headerBytes.count + 1 + 4)
+        aad.append(headerBytes)
         aad.append(sectionID)
         appendLE(pageIndex, to: &aad)
         return aad
     }
 
-    static func makeRecentsAAD(accountTag: Data) -> Data {
+    /// Authenticates data pages with account tag, generation, per-file salt, section ID, and page index.
+    static func makeDataPageAAD(
+        accountTag: Data,
+        generation: UInt64,
+        fileSalt: Data,
+        pageIndex: UInt32
+    ) -> Data {
         var aad = Data()
-        aad.reserveCapacity(4 + 2 + 16)
-        aad.append(contentsOf: recentsMagicBytes)
-        appendLE(recentsVersion, to: &aad)
+        aad.reserveCapacity(4 + 2 + 16 + 8 + saltBytes + 1 + 4)
+        aad.append(contentsOf: magicBytes)
+        appendLE(version, to: &aad)
+        aad.append(accountTag)
+        appendLE(generation, to: &aad)
+        aad.append(fileSalt)
+        aad.append(sectionDataPage)
+        appendLE(pageIndex, to: &aad)
+        return aad
+    }
+
+    /// Authenticates all 56 bytes of the `recents.ovrec` header prefix (magic, version, reserved,
+    /// baseGeneration, sequence, per-write salt) together with `accountTag`.
+    static func makeRecentsAAD(headerPrefix: Data, accountTag: Data) -> Data {
+        var aad = Data()
+        aad.reserveCapacity(headerPrefix.count + accountTag.count)
+        aad.append(headerPrefix)
         aad.append(accountTag)
         return aad
     }
@@ -344,7 +421,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
     public let pageCount: Int
 
     private let accountTag: Data
-    private let snapshotKey: ErasableBuffer
+    private let fileSalt: Data
+    private let fileKey: ErasableBuffer
     private let slots: [SlotDescriptor]
     private let pageTable: [PageTableEntry]
     private let state: OSAllocatedUnfairLock<MutableState>
@@ -382,7 +460,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             throw SecurityBridgeError.notFound
         }
 
-        let keyCopy = snapshotKey.isolatedCopy()
+        var derivedFileKey: ErasableBuffer?
         do {
             var st = stat()
             guard Darwin.fstat(fd, &st) == 0,
@@ -394,7 +472,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
             let header = try Self.preadExact(fd: fd, offset: 0, length: OVSnapFormat.headerBytes)
             guard OVSnapFormat.readUInt32(header, at: 0) == OVSnapFormat.magic,
-                  OVSnapFormat.readUInt16(header, at: 4) == OVSnapFormat.version else {
+                  OVSnapFormat.readUInt16(header, at: 4) == OVSnapFormat.version,
+                  OVSnapFormat.readUInt16(header, at: 6) == 0 else {
                 throw SecurityBridgeError.invalidHandoffEnvelope
             }
 
@@ -413,6 +492,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             let dirLen = Int(OVSnapFormat.readUInt32(header, at: 52))
             let ptOffset = UInt64(OVSnapFormat.readUInt32(header, at: 56))
             let ptLen = Int(OVSnapFormat.readUInt32(header, at: 60))
+            let fileSalt = header.subdata(in: 64..<OVSnapFormat.headerBytes)
 
             for (off, len) in [(metaOffset, metaLen), (indexOffset, indexLen), (dirOffset, dirLen), (ptOffset, ptLen)] {
                 guard len > 0,
@@ -428,12 +508,23 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 }
             }
 
-            // Section 1: Metadata
+            let perFileKey = try OVSnapFormat.deriveFileSubkey(
+                from: snapshotKey,
+                salt: fileSalt,
+                info: OVSnapFormat.fileKeyHKDFInfo
+            )
+            derivedFileKey = perFileKey
+
+            // Section 1: Metadata (authenticates all 96 header bytes including offsets & fileSalt)
             let metaSealed = try Self.preadExact(fd: fd, offset: metaOffset, length: metaLen)
             var metaPlain = try OVSnapFormat.open(
                 metaSealed,
-                key: keyCopy,
-                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionMetadata, pageIndex: 0)
+                key: perFileKey,
+                aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                    headerBytes: header,
+                    sectionID: OVSnapFormat.sectionMetadata,
+                    pageIndex: 0
+                )
             )
             defer { metaPlain.withUnsafeMutableBytes(SecureBytes.erase) }
             let decodedMeta = try JSONDecoder().decode(AutoFillSnapshotMetadata.self, from: metaPlain)
@@ -460,8 +551,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             let indexSealed = try Self.preadExact(fd: fd, offset: indexOffset, length: indexLen)
             let indexPlain = try OVSnapFormat.open(
                 indexSealed,
-                key: keyCopy,
-                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionBlindIndex, pageIndex: 0)
+                key: perFileKey,
+                aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                    headerBytes: header,
+                    sectionID: OVSnapFormat.sectionBlindIndex,
+                    pageIndex: 0
+                )
             )
             guard indexPlain.count % OVSnapFormat.blindEntryBytes == 0 else {
                 throw SecurityBridgeError.invalidHandoffEnvelope
@@ -471,8 +566,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             let dirSealed = try Self.preadExact(fd: fd, offset: dirOffset, length: dirLen)
             var dirPlain = try OVSnapFormat.open(
                 dirSealed,
-                key: keyCopy,
-                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionDirectory, pageIndex: 0)
+                key: perFileKey,
+                aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                    headerBytes: header,
+                    sectionID: OVSnapFormat.sectionDirectory,
+                    pageIndex: 0
+                )
             )
             defer { dirPlain.withUnsafeMutableBytes(SecureBytes.erase) }
             guard dirPlain.count >= 4 else {
@@ -510,8 +609,12 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             let ptSealed = try Self.preadExact(fd: fd, offset: ptOffset, length: ptLen)
             var ptPlain = try OVSnapFormat.open(
                 ptSealed,
-                key: keyCopy,
-                aad: OVSnapFormat.makeAAD(accountTag: expectedTag, generation: generation, sectionID: OVSnapFormat.sectionPageTable, pageIndex: 0)
+                key: perFileKey,
+                aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                    headerBytes: header,
+                    sectionID: OVSnapFormat.sectionPageTable,
+                    pageIndex: 0
+                )
             )
             defer { ptPlain.withUnsafeMutableBytes(SecureBytes.erase) }
             guard ptPlain.count >= 4 else {
@@ -548,7 +651,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             self.cipherCount = slotCount
             self.pageCount = pageCount
             self.accountTag = expectedTag
-            self.snapshotKey = keyCopy
+            self.fileSalt = fileSalt
+            self.fileKey = perFileKey
             self.slots = parsedSlots
             self.pageTable = parsedPages
             self.state = OSAllocatedUnfairLock(initialState: MutableState(
@@ -558,7 +662,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             ))
         } catch {
             _ = Darwin.close(fd)
-            keyCopy.erase()
+            derivedFileKey?.erase()
             throw error
         }
     }
@@ -569,7 +673,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
     /// Closes the read-only file descriptor and erases all in-memory decrypted index/page buffers.
     public func close() {
-        snapshotKey.erase()
+        fileKey.erase()
         state.withLock { s in
             if !s.isClosed {
                 s.isClosed = true
@@ -954,11 +1058,11 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         )
         var plain = try OVSnapFormat.open(
             sealed,
-            key: snapshotKey,
-            aad: OVSnapFormat.makeAAD(
+            key: fileKey,
+            aad: OVSnapFormat.makeDataPageAAD(
                 accountTag: accountTag,
                 generation: generation,
-                sectionID: OVSnapFormat.sectionDataPage,
+                fileSalt: fileSalt,
                 pageIndex: pageIndex
             )
         )
@@ -1039,9 +1143,10 @@ public actor AutoFillSnapshotStore {
     }
 
     private struct RecentsRecord: Codable, Sendable {
-        static let currentVersion = 1
+        static let currentVersion = 2
         let version: Int
         let baseGeneration: UInt64
+        let sequence: UInt64
         let recentCipherIDs: [String]
     }
 
@@ -1079,7 +1184,7 @@ public actor AutoFillSnapshotStore {
         let existingPointer = readPointer(in: accountDir)
         let pointerGeneration = existingPointer?.generation ?? 0
         let watermarkMinGeneration: UInt64 = if let watermarkStore {
-            await watermarkStore.minimumGeneration(for: input.accountID)
+            try await watermarkStore.minimumGeneration(for: input.accountID)
         } else {
             0
         }
@@ -1088,6 +1193,21 @@ public actor AutoFillSnapshotStore {
             throw SecurityBridgeError.storageUnavailable
         }
         let nextGeneration = baseGeneration + 1
+
+        // Derive a fresh per-snapshot 32-byte AES-256-GCM subkey using a 32-byte CSPRNG salt
+        // so AES-GCM keys are never reused across snapshot generations.
+        let fileSalt: Data
+        do {
+            fileSalt = try SecureRandom.bytes(OVSnapFormat.saltBytes)
+        } catch {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        let fileKey = try OVSnapFormat.deriveFileSubkey(
+            from: snapshotKey,
+            salt: fileSalt,
+            info: OVSnapFormat.fileKeyHKDFInfo
+        )
+        defer { fileKey.erase() }
 
         // Filter out SSH keys strictly (AutoFill never needs SSH private keys).
         let eligibleCiphers = input.ciphers
@@ -1118,11 +1238,11 @@ public actor AutoFillSnapshotStore {
             }
             let sealed = try OVSnapFormat.seal(
                 currentPage,
-                key: snapshotKey,
-                aad: OVSnapFormat.makeAAD(
+                key: fileKey,
+                aad: OVSnapFormat.makeDataPageAAD(
                     accountTag: tagBytes,
                     generation: nextGeneration,
-                    sectionID: OVSnapFormat.sectionDataPage,
+                    fileSalt: fileSalt,
                     pageIndex: pageIndex
                 )
             )
@@ -1156,7 +1276,7 @@ public actor AutoFillSnapshotStore {
         }
         try flushCurrentPage()
 
-        // Section 1: Metadata
+        // Section 1 plaintext: Metadata
         let meta = AutoFillSnapshotMetadata(
             accountID: input.accountID,
             generation: nextGeneration,
@@ -1168,13 +1288,8 @@ public actor AutoFillSnapshotStore {
         )
         var metaPlain = try encoder.encode(meta)
         defer { metaPlain.withUnsafeMutableBytes(SecureBytes.erase) }
-        let metaSealed = try OVSnapFormat.seal(
-            metaPlain,
-            key: snapshotKey,
-            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionMetadata, pageIndex: 0)
-        )
 
-        // Section 2: Sorted Blind-Index Array
+        // Section 2 plaintext: Sorted Blind-Index Array
         var packedBlind: [(scopeCode: UInt8, tokenHash: Data, slot: UInt32)] = []
         packedBlind.reserveCapacity(input.blindEntries.count)
         var seenBlind = Set<AutoFillSnapshotBlindEntry>()
@@ -1200,13 +1315,8 @@ public actor AutoFillSnapshotStore {
             OVSnapFormat.appendLE(item.slot, to: &indexPlain)
         }
         defer { indexPlain.withUnsafeMutableBytes(SecureBytes.erase) }
-        let indexSealed = try OVSnapFormat.seal(
-            indexPlain,
-            key: snapshotKey,
-            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionBlindIndex, pageIndex: 0)
-        )
 
-        // Section 3: Cipher Directory (slots + sorted cipherIDHash16 -> slot)
+        // Section 3 plaintext: Cipher Directory (slots + sorted cipherIDHash16 -> slot)
         var dirPlain = Data()
         dirPlain.reserveCapacity(
             4 + (slotDescriptors.count * OVSnapFormat.slotDescriptorBytes)
@@ -1234,17 +1344,14 @@ public actor AutoFillSnapshotStore {
             OVSnapFormat.appendLE(row.slot, to: &dirPlain)
         }
         defer { dirPlain.withUnsafeMutableBytes(SecureBytes.erase) }
-        let dirSealed = try OVSnapFormat.seal(
-            dirPlain,
-            key: snapshotKey,
-            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionDirectory, pageIndex: 0)
-        )
 
-        // Compute deterministic section offsets with overflow-safe bounds.
+        // Compute deterministic sealed section lengths & offsets BEFORE sealing sections 1–4
+        // so the complete 96-byte header (including offsets, lengths, and fileSalt) is
+        // cryptographically authenticated as AAD for all four header sections.
         let metaOffset = UInt32(OVSnapFormat.headerBytes)
-        guard let metaLenU32 = UInt32(exactly: metaSealed.count),
-              let indexLenU32 = UInt32(exactly: indexSealed.count),
-              let dirLenU32 = UInt32(exactly: dirSealed.count) else {
+        guard let metaLenU32 = UInt32(exactly: metaPlain.count + OVSnapFormat.gcmOverheadBytes),
+              let indexLenU32 = UInt32(exactly: indexPlain.count + OVSnapFormat.gcmOverheadBytes),
+              let dirLenU32 = UInt32(exactly: dirPlain.count + OVSnapFormat.gcmOverheadBytes) else {
             throw SecurityBridgeError.storageUnavailable
         }
         let (indexOffset, indexOverflow) = metaOffset.addingReportingOverflow(metaLenU32)
@@ -1256,7 +1363,7 @@ public actor AutoFillSnapshotStore {
 
         // Page table ciphertext size = 12 (nonce) + plaintext + 16 (tag).
         let ptPlainLen = 4 + (pagesSealed.count * OVSnapFormat.pageTableEntryBytes)
-        let ptSealedLen = 12 + ptPlainLen + 16
+        let ptSealedLen = ptPlainLen + OVSnapFormat.gcmOverheadBytes
         guard let ptSealedLenU32 = UInt32(exactly: ptSealedLen) else {
             throw SecurityBridgeError.storageUnavailable
         }
@@ -1282,15 +1389,8 @@ public actor AutoFillSnapshotStore {
             pageCursor = nextCursor
         }
         defer { ptPlain.withUnsafeMutableBytes(SecureBytes.erase) }
-        let ptSealed = try OVSnapFormat.seal(
-            ptPlain,
-            key: snapshotKey,
-            aad: OVSnapFormat.makeAAD(accountTag: tagBytes, generation: nextGeneration, sectionID: OVSnapFormat.sectionPageTable, pageIndex: 0)
-        )
-        precondition(ptSealed.count == ptSealedLen, "Unexpected AES-GCM overhead for page table")
 
-        // Build 64-byte header and stream header + sections + pages directly to the temp file
-        // descriptor without concatenating a single multi-MB buffer in RAM.
+        // Build complete 96-byte header (64B fixed fields + 32B per-snapshot salt).
         var headerData = Data()
         headerData.reserveCapacity(OVSnapFormat.headerBytes)
         headerData.append(contentsOf: OVSnapFormat.magicBytes)
@@ -1306,7 +1406,53 @@ public actor AutoFillSnapshotStore {
         OVSnapFormat.appendLE(dirLenU32, to: &headerData)
         OVSnapFormat.appendLE(ptOffset, to: &headerData)
         OVSnapFormat.appendLE(ptSealedLenU32, to: &headerData)
+        headerData.append(fileSalt)
         precondition(headerData.count == OVSnapFormat.headerBytes)
+
+        // Seal Sections 1–4 with full 96-byte header bound as AAD.
+        let metaSealed = try OVSnapFormat.seal(
+            metaPlain,
+            key: fileKey,
+            aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                headerBytes: headerData,
+                sectionID: OVSnapFormat.sectionMetadata,
+                pageIndex: 0
+            )
+        )
+        let indexSealed = try OVSnapFormat.seal(
+            indexPlain,
+            key: fileKey,
+            aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                headerBytes: headerData,
+                sectionID: OVSnapFormat.sectionBlindIndex,
+                pageIndex: 0
+            )
+        )
+        let dirSealed = try OVSnapFormat.seal(
+            dirPlain,
+            key: fileKey,
+            aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                headerBytes: headerData,
+                sectionID: OVSnapFormat.sectionDirectory,
+                pageIndex: 0
+            )
+        )
+        let ptSealed = try OVSnapFormat.seal(
+            ptPlain,
+            key: fileKey,
+            aad: OVSnapFormat.makeHeaderAuthenticatedAAD(
+                headerBytes: headerData,
+                sectionID: OVSnapFormat.sectionPageTable,
+                pageIndex: 0
+            )
+        )
+        precondition(
+            metaSealed.count == Int(metaLenU32)
+                && indexSealed.count == Int(indexLenU32)
+                && dirSealed.count == Int(dirLenU32)
+                && ptSealed.count == ptSealedLen,
+            "Unexpected AES-GCM overhead for snapshot header sections"
+        )
 
         let filename = "snap-\(nextGeneration).\(Self.fileExtension)"
         let snapshotURL = accountDir.appendingPathComponent(filename, isDirectory: false)
@@ -1348,6 +1494,10 @@ public actor AutoFillSnapshotStore {
 
     /// Atomically writes up to 100 `recentCipherIDs` into an AES-256-GCM-sealed
     /// `<directoryURL>/<accountTag>/recents.ovrec` file without rewriting full `.ovsnap` pages.
+    ///
+    /// Uses a fresh per-write 32-byte CSPRNG salt + HKDF subkey and authenticates the full
+    /// 56-byte header prefix (`magic`, `version`, `reserved`, `baseGeneration`, `sequence`, `salt`)
+    /// alongside `accountTag` in GCM AAD.
     public func publishRecents(
         accountID: String,
         recentCipherIDs: [String],
@@ -1363,11 +1513,49 @@ public actor AutoFillSnapshotStore {
         let tagHex = OVSnapFormat.accountTagHex(for: accountID)
         let tagBytes = OVSnapFormat.accountTagBytes(for: accountID)
         let accountDir = try prepareAccountDirectory(accountTagHex: tagHex)
-        let currentGen = readPointer(in: accountDir)?.generation ?? 0
+        guard let currentGen = readPointer(in: accountDir)?.generation, currentGen > 0 else {
+            throw SecurityBridgeError.notFound
+        }
+
+        let existingSeq: UInt64
+        if let existing = try? readRecentsRecord(in: accountDir, accountTag: tagBytes, rawKey: snapshotKey),
+           existing.baseGeneration == currentGen {
+            existingSeq = existing.sequence
+        } else {
+            existingSeq = 0
+        }
+        guard existingSeq < UInt64.max else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        let nextSequence = existingSeq + 1
+
+        let recentsSalt: Data
+        do {
+            recentsSalt = try SecureRandom.bytes(OVSnapFormat.saltBytes)
+        } catch {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        let recentsKey = try OVSnapFormat.deriveFileSubkey(
+            from: snapshotKey,
+            salt: recentsSalt,
+            info: OVSnapFormat.recentsKeyHKDFInfo
+        )
+        defer { recentsKey.erase() }
+
+        var headerPrefix = Data()
+        headerPrefix.reserveCapacity(OVSnapFormat.recentsHeaderBytes)
+        headerPrefix.append(contentsOf: OVSnapFormat.recentsMagicBytes)
+        OVSnapFormat.appendLE(OVSnapFormat.recentsVersion, to: &headerPrefix)
+        OVSnapFormat.appendLE(UInt16(0), to: &headerPrefix)
+        OVSnapFormat.appendLE(currentGen, to: &headerPrefix)
+        OVSnapFormat.appendLE(nextSequence, to: &headerPrefix)
+        headerPrefix.append(recentsSalt)
+        precondition(headerPrefix.count == OVSnapFormat.recentsHeaderBytes)
 
         let record = RecentsRecord(
             version: RecentsRecord.currentVersion,
             baseGeneration: currentGen,
+            sequence: nextSequence,
             recentCipherIDs: Array(recentCipherIDs.prefix(100))
         )
         var plaintext = try JSONEncoder().encode(record)
@@ -1375,15 +1563,19 @@ public actor AutoFillSnapshotStore {
 
         let sealed = try OVSnapFormat.seal(
             plaintext,
-            rawKey: snapshotKey,
-            aad: OVSnapFormat.makeRecentsAAD(accountTag: tagBytes)
+            key: recentsKey,
+            aad: OVSnapFormat.makeRecentsAAD(headerPrefix: headerPrefix, accountTag: tagBytes)
         )
-        guard sealed.count <= OVSnapFormat.maxRecentsBytes else {
+        var output = Data()
+        output.reserveCapacity(headerPrefix.count + sealed.count)
+        output.append(headerPrefix)
+        output.append(sealed)
+        guard output.count <= OVSnapFormat.maxRecentsBytes else {
             throw SecurityBridgeError.storageUnavailable
         }
 
         let recentsURL = accountDir.appendingPathComponent(Self.recentsFileName, isDirectory: false)
-        try writeAtomically(sealed, to: recentsURL, in: accountDir)
+        try writeAtomically(output, to: recentsURL, in: accountDir)
     }
 
     /// Convenience overload accepting an `ErasableBuffer` snapshot key.
@@ -1448,22 +1640,22 @@ public actor AutoFillSnapshotStore {
         }
 
         let minGeneration: UInt64 = if let watermarkStore {
-            await watermarkStore.minimumGeneration(for: accountID)
+            try await watermarkStore.minimumGeneration(for: accountID)
         } else {
             0
         }
-        guard pointer.generation >= minGeneration else {
+        guard pointer.generation > 0, pointer.generation >= minGeneration else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
-        // Overlay valid hot `recents.ovrec` if it targets this (or a newer) snapshot generation.
+        // Overlay valid hot `recents.ovrec` strictly when bound to this exact snapshot generation.
         let recentsOverride: [String]? = (try? snapshotKey.withLiveBytes { raw -> [String]? in
             var copy = Data(raw)
             defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
             guard let record = try readRecentsRecord(in: accountDir, accountTag: tagBytes, rawKey: copy) else {
                 return nil
             }
-            guard record.baseGeneration == 0 || record.baseGeneration >= pointer.generation else {
+            guard record.baseGeneration == pointer.generation else {
                 return nil
             }
             return record.recentCipherIDs
@@ -1518,7 +1710,7 @@ public actor AutoFillSnapshotStore {
             return nil
         }
 
-        let sealed: Data
+        let rawBytes: Data
         do {
             guard let bytes = try Self.readRegularFileNoFollow(
                 at: recentsURL,
@@ -1527,26 +1719,53 @@ public actor AutoFillSnapshotStore {
             ) else {
                 return nil
             }
-            sealed = bytes
+            rawBytes = bytes
         } catch SecurityBridgeError.invalidHandoffEnvelope {
             throw SecurityBridgeError.invalidHandoffEnvelope
         } catch {
             throw SecurityBridgeError.storageUnavailable
         }
+
+        guard rawBytes.count >= OVSnapFormat.recentsHeaderBytes + OVSnapFormat.gcmOverheadBytes else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let headerPrefix = rawBytes.subdata(in: 0..<OVSnapFormat.recentsHeaderBytes)
+        guard OVSnapFormat.readUInt32(headerPrefix, at: 0) == OVSnapFormat.recentsMagic,
+              OVSnapFormat.readUInt16(headerPrefix, at: 4) == OVSnapFormat.recentsVersion,
+              OVSnapFormat.readUInt16(headerPrefix, at: 6) == 0 else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let headerBaseGeneration = OVSnapFormat.readUInt64(headerPrefix, at: 8)
+        let headerSequence = OVSnapFormat.readUInt64(headerPrefix, at: 16)
+        guard headerBaseGeneration > 0, headerSequence > 0 else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        let recentsSalt = headerPrefix.subdata(in: 24..<OVSnapFormat.recentsHeaderBytes)
+        let recentsKey = try OVSnapFormat.deriveFileSubkey(
+            from: rawKey,
+            salt: recentsSalt,
+            info: OVSnapFormat.recentsKeyHKDFInfo
+        )
+        defer { recentsKey.erase() }
+
+        let sealed = rawBytes.subdata(in: OVSnapFormat.recentsHeaderBytes..<rawBytes.count)
         var plaintext = try OVSnapFormat.open(
             sealed,
-            rawKey: rawKey,
-            aad: OVSnapFormat.makeRecentsAAD(accountTag: accountTag)
+            key: recentsKey,
+            aad: OVSnapFormat.makeRecentsAAD(headerPrefix: headerPrefix, accountTag: accountTag)
         )
         defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let decoded = try JSONDecoder().decode(RecentsRecord.self, from: plaintext)
-        guard decoded.version == RecentsRecord.currentVersion else {
+        guard decoded.version == RecentsRecord.currentVersion,
+              decoded.baseGeneration == headerBaseGeneration,
+              decoded.sequence == headerSequence else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
         return RecentsRecord(
             version: decoded.version,
             baseGeneration: decoded.baseGeneration,
+            sequence: decoded.sequence,
             recentCipherIDs: Array(decoded.recentCipherIDs.prefix(100))
         )
     }

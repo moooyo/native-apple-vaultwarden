@@ -523,8 +523,11 @@ final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @un
             return
         }
 
-        let isSignRequest = (inspection.metadata.name == "signSSHRequest")
-        if isSignRequest {
+        let tracksActiveSSHRequest = (
+            inspection.metadata.name == "signSSHRequest"
+                || inspection.metadata.name == "fetchSSHIdentitySnapshot"
+        )
+        if tracksActiveSSHRequest {
             guard compositionRoot.beginSSHSignRequest() else {
                 Self.replyCoreError(.locked, opcode: inspection.metadata.opcode, to: reply)
                 return
@@ -537,7 +540,7 @@ final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @un
             let responseData = await dispatcher.dispatch(requestData)
             reply(responseData, nil)
 
-            if isSignRequest {
+            if tracksActiveSSHRequest {
                 let ended = OSAllocatedUnfairLock(initialState: false)
                 let finishOnce: @Sendable () -> Void = {
                     let shouldEnd = ended.withLock { already -> Bool in

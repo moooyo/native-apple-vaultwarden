@@ -81,3 +81,19 @@ public struct SSHBridgeSignResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Shared constants for the App-Group-free `OpenVaultSSHBridge` <-> `OpenVaultCore.app` (`core-ssh`) contract.
+public enum SSHBridgeRuntimeContract {
+    /// Primary home-relative Unix domain socket filename bound by `OpenVaultSSHBridge`.
+    public static let primarySocketFilename = ".openvault-ssh-agent.sock"
+
+    /// Bitwarden-compatible home-relative Unix domain symlink filename reconciled by `OpenVaultSSHBridge`.
+    public static let compatSocketFilename = ".bitwarden-ssh-agent.sock"
+
+    /// Zero-payload Darwin notification name posted by `OpenVaultCore.app` whenever SSH identity
+    /// or compatibility-symlink state changes so `OpenVaultSSHBridge` refreshes over `core-ssh`.
+    public static func configChangedNotificationName(bundleID: String) -> String {
+        "\(bundleID).ssh-bridge.config-changed"
+    }
+}
+
+

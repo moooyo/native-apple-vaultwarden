@@ -195,6 +195,8 @@ public protocol CoreUIService: Sendable {
 /// Dedicated SSH-signing RPC contract exported strictly on `core-ssh` to `OpenVaultSSHBridge`.
 @CoreRPC(name: "CoreSSH", schemaVersion: 1)
 public protocol CoreSSHService: Sendable {
+    @RPCMethod(idempotent: true)
+    func fetchSSHIdentitySnapshot() async throws -> SSHPublicIdentitySnapshot
     func signSSHRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse
     func cancelSSHRequest(requestID: UUID) async
 }
@@ -567,14 +569,32 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 /// Adapts any `VaultCoreServicing` implementation to the isolated `CoreSSHService` contract.
 public struct VaultCoreSSHServiceAdapter: CoreSSHService, Sendable {
     public let service: any VaultCoreServicing
+    public let identitySnapshotProvider: (@Sendable () async throws -> SSHPublicIdentitySnapshot)?
     public let onCancel: (@Sendable (UUID) async -> Void)?
 
     public init(
         service: any VaultCoreServicing,
+        identitySnapshotProvider: (@Sendable () async throws -> SSHPublicIdentitySnapshot)? = nil,
         onCancel: (@Sendable (UUID) async -> Void)? = nil
     ) {
         self.service = service
+        self.identitySnapshotProvider = identitySnapshotProvider
         self.onCancel = onCancel
+    }
+
+    public func fetchSSHIdentitySnapshot() async throws -> SSHPublicIdentitySnapshot {
+        if let identitySnapshotProvider {
+            return try await identitySnapshotProvider()
+        }
+        return SSHPublicIdentitySnapshot(
+            generation: 0,
+            lockEpoch: 0,
+            isEnabled: false,
+            useBitwardenCompatPath: false,
+            activeAccountID: nil,
+            identities: [],
+            isVaultUnlocked: false
+        )
     }
 
     public func signSSHRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {

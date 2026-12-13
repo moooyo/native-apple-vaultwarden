@@ -177,20 +177,44 @@ if mac_af_match and "SQLCipher" in mac_af_match.group(1):
 
 # 7c. Independent OpenVaultSSHBridge invariants:
 #   - OpenVaultCore.app no longer holds home-directory socket temporary exceptions.
-#   - OpenVaultSSHBridge holds zero network and zero Keychain entitlements, and never links
+#   - OpenVaultSSHBridge holds zero App Group, zero network, and zero Keychain entitlements,
+#     strictly allows only `core-ssh` Mach lookup + SSH socket paths, and never links
 #     VaultCore, VaultAutoFillEngine, VaultUI, or SQLCipher.
 core_ent = load_plist(repo / "Config/Entitlements/OpenVaultCore-xpc.entitlements")
 if "com.apple.security.temporary-exception.files.home-relative-path.read-write" in core_ent:
     fail("Config/Entitlements/OpenVaultCore-xpc.entitlements: home-dir SSH socket exception belongs on OpenVaultSSHBridge, not Core")
 
+allowed_ssh_bridge_entitlements = {
+    "com.apple.security.app-sandbox",
+    "com.apple.security.temporary-exception.mach-lookup.global-name",
+    "com.apple.security.temporary-exception.files.home-relative-path.read-write",
+}
+expected_ssh_bridge_mach_lookup = ["$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ssh"]
 ssh_bridge_ent = load_plist(repo / "Config/Entitlements/OpenVaultSSHBridge.entitlements")
-for forbidden_bridge_ent in (
-    "com.apple.security.network.client",
-    "com.apple.security.network.server",
-    "keychain-access-groups",
-):
-    if forbidden_bridge_ent in ssh_bridge_ent:
-        fail(f"Config/Entitlements/OpenVaultSSHBridge.entitlements: SSH bridge must not hold '{forbidden_bridge_ent}'")
+ssh_bridge_keys = set(ssh_bridge_ent.keys())
+extra_bridge_ent = sorted(ssh_bridge_keys - allowed_ssh_bridge_entitlements)
+missing_bridge_ent = sorted(allowed_ssh_bridge_entitlements - ssh_bridge_keys)
+if extra_bridge_ent:
+    fail(f"Config/Entitlements/OpenVaultSSHBridge.entitlements: forbidden entitlement key(s): {', '.join(extra_bridge_ent)}")
+if missing_bridge_ent:
+    fail(f"Config/Entitlements/OpenVaultSSHBridge.entitlements: missing required entitlement key(s): {', '.join(missing_bridge_ent)}")
+if ssh_bridge_ent.get("com.apple.security.app-sandbox") is not True:
+    fail("Config/Entitlements/OpenVaultSSHBridge.entitlements: com.apple.security.app-sandbox must be true")
+bridge_mach_lookup = ssh_bridge_ent.get("com.apple.security.temporary-exception.mach-lookup.global-name")
+if bridge_mach_lookup != expected_ssh_bridge_mach_lookup:
+    fail(
+        "Config/Entitlements/OpenVaultSSHBridge.entitlements: temporary-exception.mach-lookup.global-name "
+        f"must equal {expected_ssh_bridge_mach_lookup!r} (got {bridge_mach_lookup!r})"
+    )
+if isinstance(bridge_mach_lookup, list):
+    for entry in bridge_mach_lookup:
+        if not isinstance(entry, str) or "core-ui" in entry or "*" in entry:
+            fail(f"Config/Entitlements/OpenVaultSSHBridge.entitlements: forbidden Mach lookup entry '{entry}'")
+
+ssh_bridge_info = load_plist(repo / "App/macOS/SSHBridge/Info-SSHBridge.plist")
+for forbidden_bridge_info_key in ("OpenVaultAppGroupID", "OpenVaultKeychainAccessGroup", "OpenVaultPrivateKeychainAccessGroup"):
+    if forbidden_bridge_info_key in ssh_bridge_info:
+        fail(f"App/macOS/SSHBridge/Info-SSHBridge.plist: forbidden key '{forbidden_bridge_info_key}' on App-Group-free SSH bridge")
 
 ssh_bridge_match = re.search(r"  OpenVaultSSHBridge:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
 if not ssh_bridge_match:
@@ -352,6 +376,35 @@ if app_bundle is not None:
                 bridge_agent = load_plist(rendered_bridge_plist)
                 if "MachServices" in bridge_agent:
                     fail(f"{rendered_bridge_plist}: rendered SSHBridge LaunchAgent must have ZERO MachServices")
+
+            ssh_bridge_bin = app_bundle / "Contents/MacOS/OpenVaultSSHBridge"
+            if ssh_bridge_bin.is_file():
+                sb_proc = subprocess.run(
+                    ["codesign", "-d", "--entitlements", ":-", str(ssh_bridge_bin)],
+                    capture_output=True,
+                    text=False,
+                )
+                if sb_proc.returncode == 0:
+                    sb_xml = sb_proc.stdout
+                    sb_start = sb_xml.find(b"<?xml")
+                    if sb_start < 0:
+                        fail(f"{ssh_bridge_bin}: missing XML entitlements payload")
+                    else:
+                        sb_ent = plistlib.loads(sb_xml[sb_start:])
+                        for forbidden_key in (
+                            "com.apple.security.application-groups",
+                            "keychain-access-groups",
+                            "com.apple.security.network.client",
+                            "com.apple.security.network.server",
+                        ):
+                            if forbidden_key in sb_ent:
+                                fail(f"{ssh_bridge_bin}: live signed SSHBridge carries forbidden entitlement '{forbidden_key}'")
+                        sb_mach = sb_ent.get("com.apple.security.temporary-exception.mach-lookup.global-name")
+                        if sb_mach != [core_ssh_mach]:
+                            fail(
+                                f"{ssh_bridge_bin}: live SSHBridge mach-lookup exception must equal [{core_ssh_mach!r}] "
+                                f"(got {sb_mach!r})"
+                            )
 
         autofill_bundle = app_bundle / "Contents/PlugIns/OpenVaultAutoFill.appex"
         if autofill_bundle.exists():

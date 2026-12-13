@@ -633,6 +633,10 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
 struct CompositionRootSSHService: CoreSSHService, Sendable {
     let compositionRoot: CoreServiceCompositionRoot
 
+    func fetchSSHIdentitySnapshot() async throws -> SSHPublicIdentitySnapshot {
+        compositionRoot.fetchSSHIdentitySnapshot()
+    }
+
     func signSSHRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
         try await compositionRoot.performSSHSignRequest(request)
     }
@@ -929,7 +933,36 @@ actor CoreServiceCompositionRoot {
         return dispatcher
     }
 
-    // MARK: - Isolated SSH Signing + Ephemeral Unlock Cleanup
+    // MARK: - Isolated SSH Public Identities & Signing + Ephemeral Unlock Cleanup
+
+    /// Returns the latest Core-private public-key identity snapshot (`OpenVaultCore/ssh/identities.bin`)
+    /// over `core-ssh` without exposing the shared App Group to `OpenVaultSSHBridge` or forcing
+    /// SQLCipher initialization on cold `ssh-add -l` calls.
+    nonisolated func fetchSSHIdentitySnapshot() -> SSHPublicIdentitySnapshot {
+        if let appSupportURL = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) {
+            let identitiesURL = appSupportURL
+                .appendingPathComponent("OpenVaultCore", isDirectory: true)
+                .appendingPathComponent("ssh", isDirectory: true)
+                .appendingPathComponent(SSHPublicIdentitySnapshotStore.fileName, isDirectory: false)
+            if let snapshot = SSHPublicIdentitySnapshotStore.readSynchronously(from: identitiesURL) {
+                return snapshot
+            }
+        }
+        return SSHPublicIdentitySnapshot(
+            generation: 0,
+            lockEpoch: 0,
+            isEnabled: false,
+            useBitwardenCompatPath: false,
+            activeAccountID: nil,
+            identities: [],
+            isVaultUnlocked: false
+        )
+    }
 
     func performSSHSignRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
         let container = try await self.container()
@@ -1105,8 +1138,12 @@ actor CoreServiceCompositionRoot {
     private static func makeProfileDependencies(
         clientRegistry: XPCClientRegistry
     ) throws -> ProfileDependencies {
-        let compatSocketPath = resolveRealUserHomeDirectory()
-            .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
+        let homeDir = resolveRealUserHomeDirectory()
+        let primarySocketPath = homeDir
+            .appendingPathComponent(SSHBridgeRuntimeContract.primarySocketFilename, isDirectory: false)
+            .path
+        let compatSocketPath = homeDir
+            .appendingPathComponent(SSHBridgeRuntimeContract.compatSocketFilename, isDirectory: false)
             .path
 
         guard let groupURL = FileManager.default.containerURL(
@@ -1175,7 +1212,9 @@ actor CoreServiceCompositionRoot {
             directoryURL: snapshotsDirectory,
             watermarkStore: watermarkStore
         )
-        let sshDirectory = groupURL.appendingPathComponent("ssh", isDirectory: true)
+        // Store SSH public identity projections strictly inside Core's private container
+        // (never in the shared App Group) and serve them to `OpenVaultSSHBridge` over `core-ssh`.
+        let sshDirectory = privateDataDirectory.appendingPathComponent("ssh", isDirectory: true)
         let sshIdentitySnapshotStore = SSHPublicIdentitySnapshotStore(directoryURL: sshDirectory)
         let inboxDirectory = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let eventInbox = AutoFillEventInbox(
@@ -1183,11 +1222,8 @@ actor CoreServiceCompositionRoot {
             keychain: keychain
         )
 
-        let groupSocketPath = groupURL
-            .appendingPathComponent("ssh-agent.sock", isDirectory: false)
-            .path
-        let sshSocketPath = groupSocketPath.utf8.count <= 103
-            ? groupSocketPath
+        let sshSocketPath = primarySocketPath.utf8.count <= 103
+            ? primarySocketPath
             : VaultContainerConfiguration.defaultSSHAgentSocketPath()
 
         return ProfileDependencies(
