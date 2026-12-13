@@ -213,60 +213,42 @@ struct SendDetailContent: View {
 
                 ConcentricRectangleCard {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                        LabeledContent {
+                        metadataRow(label: Text("Access Count", bundle: .module)) {
                             if let maxAccess = send.maxAccessCount {
                                 Text("\(send.accessCount) / \(maxAccess)")
                                     .environment(\.layoutDirection, .leftToRight)
                             } else {
                                 Text("\(send.accessCount)")
                             }
-                        } label: {
-                            Text("Access Count", bundle: .module)
-                                .foregroundStyle(.secondary)
                         }
 
-                        LabeledContent {
+                        metadataRow(label: Text("Deletion Date", bundle: .module)) {
                             Text(send.deletionDate, format: .dateTime.year().month().day().hour().minute())
-                        } label: {
-                            Text("Deletion Date", bundle: .module)
-                                .foregroundStyle(.secondary)
                         }
 
                         if let expiration = send.expirationDate {
-                            LabeledContent {
+                            metadataRow(label: Text("Expiration Date", bundle: .module)) {
                                 if isExpired {
                                     Text("Expired", bundle: .module)
                                         .foregroundStyle(VaultTokens.Colors.fair)
                                 } else {
                                     Text(expiration, format: .dateTime.year().month().day().hour().minute())
                                 }
-                            } label: {
-                                Text("Expiration Date", bundle: .module)
-                                    .foregroundStyle(.secondary)
                             }
                         }
 
-                        LabeledContent {
+                        metadataRow(label: Text("Password", bundle: .module)) {
                             Text(send.hasPassword ? "Protected" : "None", bundle: .module)
-                        } label: {
-                            Text("Password", bundle: .module)
-                                .foregroundStyle(.secondary)
                         }
 
                         if send.type == .text {
-                            LabeledContent {
+                            metadataRow(label: Text("Display Mode", bundle: .module)) {
                                 Text(send.textHidden ? "Hidden by default" : "Visible", bundle: .module)
-                            } label: {
-                                Text("Display Mode", bundle: .module)
-                                    .foregroundStyle(.secondary)
                             }
                         }
 
-                        LabeledContent {
+                        metadataRow(label: Text("My Email", bundle: .module)) {
                             Text(send.hideEmail ? "Hidden" : "Visible", bundle: .module)
-                        } label: {
-                            Text("My Email", bundle: .module)
-                                .foregroundStyle(.secondary)
                         }
                     }
                     .font(VaultTokens.Typography.subheadline)
@@ -320,9 +302,11 @@ struct SendDetailContent: View {
                     } icon: {
                         Image(systemName: "trash")
                     }
+                    .foregroundStyle(VaultTokens.Colors.weak)
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                .tint(VaultTokens.Colors.weak)
                 .disabled(isSubmitting)
             }
             .frame(maxWidth: 540, alignment: .leading)
@@ -330,6 +314,31 @@ struct SendDetailContent: View {
             .padding(VaultTokens.Spacing.lg)
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
+    }
+
+    @ViewBuilder
+    private func metadataRow<Value: View>(
+        label: Text,
+        @ViewBuilder value: () -> Value
+    ) -> some View {
+        #if os(macOS)
+        HStack(alignment: .firstTextBaseline, spacing: VaultTokens.Spacing.md) {
+            label
+                .foregroundStyle(.secondary)
+                .frame(width: 108, alignment: .leading)
+            value()
+                .foregroundStyle(.primary)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+        #else
+        LabeledContent {
+            value()
+        } label: {
+            label
+                .foregroundStyle(.secondary)
+        }
+        #endif
     }
 }
 

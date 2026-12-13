@@ -546,10 +546,15 @@ public struct SendWorkspaceScreen: View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let hasPills = send.hasPassword || send.disabled || isExpired
         #if os(macOS)
-        let isSelectedAccentRow = false
+        let titleColor: Color = .primary
+        let subtitleColor: Color = .secondary
+        let badgeAccent: Color = isUnavailable ? .secondary : send.type.accentColor
+        let passwordPillTint: Color = .blue
+        let disabledPillTint: Color = .secondary
+        let expiredPillTint: Color = VaultTokens.Colors.fair
+        let linkIconColor: Color = Color.accentColor
         #else
         let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id
-        #endif
         let onAccent = VaultTokens.Colors.onAccentForeground(
             colorScheme: colorScheme,
             contrast: contrast
@@ -557,6 +562,11 @@ public struct SendWorkspaceScreen: View {
         let titleColor: Color = isSelectedAccentRow ? onAccent : .primary
         let subtitleColor: Color = isSelectedAccentRow ? onAccent.opacity(0.84) : .secondary
         let badgeAccent: Color = isSelectedAccentRow ? onAccent : (isUnavailable ? .secondary : send.type.accentColor)
+        let passwordPillTint: Color = isSelectedAccentRow ? onAccent : .blue
+        let disabledPillTint: Color = isSelectedAccentRow ? onAccent : .secondary
+        let expiredPillTint: Color = isSelectedAccentRow ? onAccent : VaultTokens.Colors.fair
+        let linkIconColor: Color = isSelectedAccentRow ? onAccent : Color.accentColor
+        #endif
 
         let useVerticalSubtitle = isAccessibility || usesSplitLayout
         let subtitleLayout = useVerticalSubtitle
@@ -604,21 +614,21 @@ public struct SendWorkspaceScreen: View {
                         StatusPillBadge(
                             text: Text("Password", bundle: .module),
                             systemImage: "lock.fill",
-                            tint: isSelectedAccentRow ? onAccent : .blue
+                            tint: passwordPillTint
                         )
                     }
                     if send.disabled {
                         StatusPillBadge(
                             text: Text("Disabled", bundle: .module),
                             systemImage: "nosign",
-                            tint: isSelectedAccentRow ? onAccent : .secondary
+                            tint: disabledPillTint
                         )
                     }
                     if isExpired {
                         StatusPillBadge(
                             text: Text("Expired", bundle: .module),
                             systemImage: "clock.badge.exclamationmark",
-                            tint: isSelectedAccentRow ? onAccent : VaultTokens.Colors.fair
+                            tint: expiredPillTint
                         )
                     }
                 }
@@ -708,7 +718,7 @@ public struct SendWorkspaceScreen: View {
                     copiedSendID = send.id
                 } label: {
                     Image(systemName: "link")
-                        .foregroundStyle(isSelectedAccentRow ? onAccent : Color.accentColor)
+                        .foregroundStyle(linkIconColor)
                         .frame(
                             minWidth: VaultTokens.Spacing.minTouchTarget,
                             minHeight: VaultTokens.Spacing.minTouchTarget

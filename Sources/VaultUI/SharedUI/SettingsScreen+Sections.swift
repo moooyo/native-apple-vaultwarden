@@ -490,15 +490,17 @@ extension SettingsScreen {
                                 .environment(\.layoutDirection, .leftToRight)
                         }
                         Spacer()
-                        InlineCopyBadge(isPresented: $copiedSocketPath)
+                        InlineCopyBadge(isPresented: $copiedSocketPath, trigger: copiedSocketTrigger)
                         Button {
                             platformBridge.copyPlaintext(status.socketPath)
+                            copiedSocketTrigger &+= 1
                             copiedSocketPath = true
                         } label: {
                             Image(systemName: "doc.on.doc")
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .help(Text("Copy socket path", bundle: .module))
                         .accessibilityLabel(Text("Copy socket path", bundle: .module))
                     }
                 }
@@ -635,8 +637,12 @@ extension SettingsScreen {
     var sessionSection: some View {
         Section {
             Button {
-                Task {
-                    await sessionModel.lock()
+                if let onLockVault {
+                    onLockVault()
+                } else {
+                    Task {
+                        await sessionModel.lock()
+                    }
                 }
             } label: {
                 Label {

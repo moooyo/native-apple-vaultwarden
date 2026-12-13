@@ -623,26 +623,35 @@ struct CopyableFieldRow: View {
     let value: String
     let isSecret: Bool
     let isRevealed: Bool
+    let requiresReprompt: Bool
     let monospaced: Bool
     let onCopy: () -> Void
     let onToggleReveal: (() -> Void)?
+    let onBeginHoverReveal: (() -> Void)?
+    let onEndHoverReveal: (() -> Void)?
 
     init(
         label: Text,
         value: String,
         isSecret: Bool = false,
         isRevealed: Bool = true,
+        requiresReprompt: Bool = false,
         monospaced: Bool = false,
         onCopy: @escaping () -> Void,
-        onToggleReveal: (() -> Void)? = nil
+        onToggleReveal: (() -> Void)? = nil,
+        onBeginHoverReveal: (() -> Void)? = nil,
+        onEndHoverReveal: (() -> Void)? = nil
     ) {
         self.label = label
         self.value = value
         self.isSecret = isSecret
         self.isRevealed = isRevealed
+        self.requiresReprompt = requiresReprompt
         self.monospaced = monospaced
         self.onCopy = onCopy
         self.onToggleReveal = onToggleReveal
+        self.onBeginHoverReveal = onBeginHoverReveal
+        self.onEndHoverReveal = onEndHoverReveal
     }
 
     private var isActiveHighlight: Bool {
@@ -658,7 +667,7 @@ struct CopyableFieldRow: View {
         if VaultAccessibility.isVoiceOverRunning {
             return isRevealed || macAccessibilityRevealed
         }
-        return isRevealed || (isSecret && isActiveHighlight)
+        return isRevealed
         #else
         return isRevealed
         #endif
@@ -704,6 +713,23 @@ struct CopyableFieldRow: View {
                 }
             }
 
+            if isSecret, requiresReprompt, let onToggleReveal {
+                Button(action: onToggleReveal) {
+                    Image(systemName: effectiveRevealed ? "eye.slash" : "eye")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(effectiveRevealed ? Text("Hide secret", bundle: .module) : Text("Reveal secret", bundle: .module))
+                .accessibilityLabel(
+                    effectiveRevealed
+                        ? Text("Hide secret", bundle: .module)
+                        : Text("Reveal secret", bundle: .module)
+                )
+            }
+
             InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
         }
         .padding(.horizontal, 8)
@@ -713,9 +739,15 @@ struct CopyableFieldRow: View {
             isActiveHighlight ? VaultTokens.Colors.subtleFill.opacity(0.65) : Color.clear,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
+        .overlay {
+            if isRowFocused {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+            }
+        }
         .popover(
             isPresented: Binding(
-                get: { isSecret && showLargeType },
+                get: { isSecret && effectiveRevealed && showLargeType },
                 set: { newValue in
                     if !newValue {
                         showLargeType = false
@@ -747,27 +779,35 @@ struct CopyableFieldRow: View {
                 isHovering = hovering
             }
             hoverDelayTask?.cancel()
-            if hovering && isSecret {
+            if hovering && isSecret && !requiresReprompt && !VaultAccessibility.isVoiceOverRunning {
+                onBeginHoverReveal?()
                 hoverDelayTask = Task {
                     try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
                     guard !Task.isCancelled else { return }
-                    if isActiveHighlight && isTruncated {
+                    if isActiveHighlight && effectiveRevealed && isTruncated {
                         showLargeType = true
                     }
                 }
             } else if !isRowFocused {
                 showLargeType = false
+                if isSecret && !requiresReprompt {
+                    onEndHoverReveal?()
+                }
             }
         }
         .onChange(of: isRowFocused) { _, focused in
             hoverDelayTask?.cancel()
-            if focused && isSecret && !VaultAccessibility.isVoiceOverRunning {
+            if focused && isSecret && !requiresReprompt && !VaultAccessibility.isVoiceOverRunning {
+                onBeginHoverReveal?()
                 // On keyboard focus, reveal non-focus-stealing large-type popover immediately when truncated (§7.4).
-                if isTruncated {
+                if effectiveRevealed && isTruncated {
                     showLargeType = true
                 }
             } else if !isHovering {
                 showLargeType = false
+                if isSecret && !requiresReprompt {
+                    onEndHoverReveal?()
+                }
             }
         }
         .onDisappear {
@@ -775,6 +815,9 @@ struct CopyableFieldRow: View {
             showLargeType = false
             isCopied = false
             macAccessibilityRevealed = false
+            if isSecret && !requiresReprompt {
+                onEndHoverReveal?()
+            }
         }
         .onChange(of: detailResetToken) { _, _ in
             hoverDelayTask?.cancel()
@@ -784,9 +827,17 @@ struct CopyableFieldRow: View {
         }
         .onChange(of: value) { _, _ in
             hoverDelayTask?.cancel()
-            showLargeType = false
-            isCopied = false
-            macAccessibilityRevealed = false
+            if isSecret && effectiveRevealed && isActiveHighlight && isTruncated {
+                hoverDelayTask = Task {
+                    try? await Task.sleep(for: VaultMotion.largeTypeHoverDelay)
+                    guard !Task.isCancelled else { return }
+                    if isActiveHighlight && effectiveRevealed && isTruncated {
+                        showLargeType = true
+                    }
+                }
+            } else {
+                showLargeType = false
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -816,8 +867,10 @@ struct CopyableFieldRow: View {
 
     private func triggerCopy() {
         onCopy()
-        copyTrigger &+= 1
-        isCopied = true
+        if !requiresReprompt || isRevealed {
+            copyTrigger &+= 1
+            isCopied = true
+        }
     }
     #endif
 
@@ -825,8 +878,10 @@ struct CopyableFieldRow: View {
         HStack(alignment: .center, spacing: VaultTokens.Spacing.sm) {
             Button {
                 onCopy()
-                copyTrigger &+= 1
-                isCopied = true
+                if !requiresReprompt || isRevealed {
+                    copyTrigger &+= 1
+                    isCopied = true
+                }
             } label: {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                     label

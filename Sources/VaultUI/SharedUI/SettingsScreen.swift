@@ -29,10 +29,14 @@ public struct SettingsScreen: View {
     let onDeleteFolder: ((String) async -> Void)?
     let onSelectAuditCipher: ((String) -> Void)?
     let onAddAccount: (() -> Void)?
+    let onLockVault: (() -> Void)?
 
     @State var showSignOutConfirmation = false
     @State var copiedSocketPath = false
-    #if os(iOS)
+    @State var copiedSocketTrigger = 0
+    #if os(macOS)
+    @State private var selectedMacTab: MacSettingsTab = .general
+    #elseif os(iOS)
     @State private var selectedPadCategory: PadSettingsCategory? = .account
     @State private var availableWidth: CGFloat = 0
     #endif
@@ -50,7 +54,8 @@ public struct SettingsScreen: View {
         onRenameFolder: ((String, String) async -> Void)? = nil,
         onDeleteFolder: ((String) async -> Void)? = nil,
         onSelectAuditCipher: ((String) -> Void)? = nil,
-        onAddAccount: (() -> Void)? = nil
+        onAddAccount: (() -> Void)? = nil,
+        onLockVault: (() -> Void)? = nil
     ) {
         self.settingsModel = settingsModel
         self.syncModel = syncModel
@@ -65,6 +70,7 @@ public struct SettingsScreen: View {
         self.onDeleteFolder = onDeleteFolder
         self.onSelectAuditCipher = onSelectAuditCipher
         self.onAddAccount = onAddAccount
+        self.onLockVault = onLockVault
     }
 
     #if os(iOS)
@@ -95,7 +101,9 @@ public struct SettingsScreen: View {
         @Bindable var settingsModel = settingsModel
 
         Group {
-            #if os(iOS)
+            #if os(macOS)
+            macTabbedSettings(settingsModel: settingsModel)
+            #elseif os(iOS)
             if usesPadSplitLayout {
                 padSplitSettings(settingsModel: settingsModel)
             } else {
@@ -163,6 +171,122 @@ public struct SettingsScreen: View {
         }
         .formStyle(.grouped)
     }
+
+    #if os(macOS)
+    private enum MacSettingsTab: String, CaseIterable, Identifiable {
+        case general
+        case account
+        case security
+        case sync
+        case autoFill
+
+        var id: String { rawValue }
+
+        var title: Text {
+            switch self {
+            case .general: Text("General", bundle: .module)
+            case .account: Text("Account", bundle: .module)
+            case .security: Text("Security", bundle: .module)
+            case .sync: Text("Sync", bundle: .module)
+            case .autoFill: Text("AutoFill", bundle: .module)
+            }
+        }
+
+        var systemImage: String {
+            switch self {
+            case .general: "gearshape"
+            case .account: "person.crop.circle"
+            case .security: "lock.shield"
+            case .sync: "arrow.triangle.2.circlepath"
+            case .autoFill: "key.viewfinder"
+            }
+        }
+    }
+
+    private func macTabbedSettings(settingsModel: SettingsViewModel) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                ForEach(MacSettingsTab.allCases) { tab in
+                    let isSelected = selectedMacTab == tab
+                    Button {
+                        selectedMacTab = tab
+                    } label: {
+                        VStack(spacing: 4) {
+                            Image(systemName: tab.systemImage)
+                                .font(.system(size: 17, weight: isSelected ? .semibold : .regular))
+                                .frame(height: 20)
+                            tab.title
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .frame(minWidth: 72)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
+            .padding(.vertical, VaultTokens.Spacing.sm)
+            .frame(maxWidth: .infinity)
+            .background(VaultTokens.Colors.groupedBackground)
+
+            Divider()
+
+            Group {
+                switch selectedMacTab {
+                case .general:
+                    Form {
+                        appearanceAndLanguageSection(settingsModel: settingsModel)
+                        aboutSection
+                    }
+                    .formStyle(.grouped)
+                case .account:
+                    Form {
+                        if let error = settingsModel.errorMessage ?? sessionModel.lastError {
+                            Section {
+                                ErrorBannerView(message: error)
+                            }
+                        }
+                        accountSection
+                        accountsSwitcherSection
+                        customEndpointsSection(settingsModel: settingsModel)
+                        sessionSection
+                    }
+                    .formStyle(.grouped)
+                case .security:
+                    Form {
+                        if let error = settingsModel.errorMessage {
+                            Section {
+                                ErrorBannerView(message: error)
+                            }
+                        }
+                        securitySection(settingsModel: settingsModel)
+                        if platformBridge.supportsSSHAgent {
+                            sshAgentSection(settingsModel: settingsModel)
+                        }
+                    }
+                    .formStyle(.grouped)
+                case .sync:
+                    SyncStatusScreen(viewModel: syncModel, accountID: account.id)
+                case .autoFill:
+                    Form {
+                        autoFillSection
+                    }
+                    .formStyle(.grouped)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+    #endif
 
     #if os(iOS)
     private func padSplitSettings(settingsModel: SettingsViewModel) -> some View {

@@ -171,6 +171,13 @@ public struct UnlockScreen: View {
             if newState == .key {
                 isMacStageFocused = !viewModel.showPasswordInput
                 localBiometricFailCount = 0
+                if !viewModel.didUnlock
+                    && !viewModel.showPasswordInput
+                    && viewModel.account.biometricEnabled
+                    && viewModel.canRetryBiometrics
+                    && !isBiometricScanning {
+                    startBiometricEvaluation(automatic: false)
+                }
             } else {
                 cancelBiometricScan()
             }
@@ -644,7 +651,7 @@ public struct UnlockScreen: View {
                     // Passive Touch ID glyph + shared status/password slot
                     VStack(spacing: 0) {
                         if viewModel.account.biometricEnabled {
-                            macTouchIDGlyph(isWindowActive: isWindowActive)
+                            macTouchIDGlyph
                                 .padding(.top, 36)
                                 .opacity(isWindowActive ? 1.0 : 0.32)
                                 .saturation(isWindowActive ? 1.0 : 0.0)
@@ -763,14 +770,14 @@ public struct UnlockScreen: View {
         return "Unlock with Touch ID"
     }
 
-    private func macTouchIDGlyph(isWindowActive: Bool) -> some View {
+    private var macTouchIDGlyph: some View {
         let isDone = viewModel.didUnlock
         let isBusy = viewModel.isVerifying || isBiometricScanning
 
         return ZStack {
             Image(systemName: "touchid")
-                .font(.system(size: 46, weight: .light))
-                .foregroundStyle(Color.pink)
+                .font(.system(size: 46, weight: .regular))
+                .foregroundStyle(colorScheme == .dark ? Color.pink.opacity(0.95) : Color.pink)
                 .opacity((isBusy || isDone) ? 0 : 1)
                 .scaleEffect((isBusy || isDone) && !reduceMotion ? 0.86 : 1)
                 .vaultShake(trigger: activeBiometricFailTrigger)
@@ -868,8 +875,10 @@ public struct UnlockScreen: View {
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isPasswordFieldFocused ? Color.accentColor.opacity(0.65) : VaultTokens.Colors.separator,
-                    lineWidth: isPasswordFieldFocused ? 1.5 : 0.5
+                    isPasswordFieldFocused
+                        ? Color.accentColor.opacity(0.85)
+                        : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
+                    lineWidth: isPasswordFieldFocused ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                 )
         }
         .vaultShake(trigger: viewModel.passwordFailureCount)

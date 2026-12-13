@@ -22,6 +22,7 @@ struct MacMenuBarPopoverView: View {
     @State private var copiedKey: String?
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var liveTOTPCodes: [String: CachedMenuBarTOTP] = [:]
+    @FocusState private var isSearchFocused: Bool
 
     private var statusPillTitle: LocalizedStringKey {
         switch appState.sessionModel.phase {
@@ -105,17 +106,19 @@ struct MacMenuBarPopoverView: View {
                     Text("Sign in to access your vault from the menu bar.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    Button("Open OpenVault") {
+                    ProminentActionButton(
+                        title: appState.localized("Open OpenVault"),
+                        fullWidth: true
+                    ) {
                         openMainWindow()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .frame(maxWidth: .infinity)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
             }
         }
         .frame(width: 380)
+        .macScreenCaptureProtected()
         .onChange(of: appState.sessionModel.contentGeneration) { _, _ in
             quickQuery = ""
             quickResults = []
@@ -136,11 +139,28 @@ struct MacMenuBarPopoverView: View {
             TextField("Search vault", text: $quickQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
+                .focused($isSearchFocused)
+                .onKeyPress(.downArrow) {
+                    moveSelection(delta: 1)
+                    return .handled
+                }
+                .onKeyPress(.upArrow) {
+                    moveSelection(delta: -1)
+                    return .handled
+                }
+                .onSubmit {
+                    copyActiveRowPrimarySecret(accountID: account.id)
+                }
         }
         .padding(.horizontal, 12)
         .frame(height: 32)
         .background(VaultTokens.Colors.subtleFill, in: Capsule())
         .padding(.horizontal, 10)
+        .onAppear {
+            Task { @MainActor in
+                isSearchFocused = true
+            }
+        }
         .task(id: quickQuery) {
             let trimmed = quickQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -178,6 +198,7 @@ struct MacMenuBarPopoverView: View {
             .padding(.horizontal, 8)
         }
         .frame(height: 338)
+        .scrollEdgeEffectStyle(.soft, for: .bottom)
 
         Divider()
             .padding(.top, 6)
@@ -304,8 +325,7 @@ struct MacMenuBarPopoverView: View {
             }
             .accessibilityAction(named: Text("Copy Password")) {
                 guard summary.type == .login else { return }
-                copySecretField(accountID: accountID, cipherID: summary.id, field: .password, key: "\(summary.id)-p")
-                VaultAccessibility.announce(appState.localized("Copied password"))
+                copySecretField(accountID: accountID, summary: summary, field: .password, key: "\(summary.id)-p")
             }
             .accessibilityAction(named: Text("Copy Verification Code")) {
                 guard summary.hasTOTP else { return }
@@ -344,8 +364,12 @@ struct MacMenuBarPopoverView: View {
                 if summary.type == .login {
                     let isCopied = copiedKey == "\(summary.id)-p"
                     Button {
-                        copySecretField(accountID: accountID, cipherID: summary.id, field: .password, key: "\(summary.id)-p")
-                        VaultAccessibility.announce(appState.localized("Copied password"))
+                        copySecretField(
+                            accountID: accountID,
+                            summary: summary,
+                            field: .password,
+                            key: "\(summary.id)-p"
+                        )
                     } label: {
                         Image(systemName: isCopied ? "checkmark" : "key.fill")
                             .font(.system(size: 12, weight: .medium))
@@ -434,26 +458,69 @@ struct MacMenuBarPopoverView: View {
         }
     }
 
+    private func moveSelection(delta: Int) {
+        let items = displayedQuickItems
+        guard !items.isEmpty else { return }
+        let currentIndex = items.firstIndex { $0.id == (selectedRowID ?? items.first?.id) } ?? 0
+        let nextIndex = max(0, min(items.count - 1, currentIndex + delta))
+        selectedRowID = items[nextIndex].id
+    }
+
+    private func copyActiveRowPrimarySecret(accountID: String) {
+        let items = displayedQuickItems
+        guard let target = items.first(where: { $0.id == (selectedRowID ?? items.first?.id) }) else {
+            return
+        }
+        if target.type == .login {
+            copySecretField(
+                accountID: accountID,
+                summary: target,
+                field: .password,
+                key: "\(target.id)-p"
+            )
+        } else if target.hasTOTP {
+            copyTOTP(accountID: accountID, cipherID: target.id, key: "\(target.id)-c")
+            VaultAccessibility.announce(appState.localized("Copied verification code"))
+        } else {
+            appState.navigateToCipher(id: target.id)
+            openMainWindow()
+        }
+    }
+
     private func copySecretField(
         accountID: String,
-        cipherID: String,
+        summary: CipherSummary,
         field: SecretFieldKind,
         key: String
     ) {
+        if summary.reprompt != 0 {
+            appState.navigateToCipher(id: summary.id)
+            openMainWindow()
+            appState.copySecretWithRepromptSupport(
+                accountID: accountID,
+                cipherID: summary.id,
+                reprompt: summary.reprompt,
+                field: field,
+                context: "menubar",
+                toastMessage: appState.localized("Copied password")
+            )
+            return
+        }
         let lifetime = appState.settingsModel.clipboardLifetime.timeInterval
         Task {
             if let value = try? await appState.core.revealSecret(
                 accountID: accountID,
-                cipherID: cipherID,
+                cipherID: summary.id,
                 field: field
             ) {
                 appState.platformBridge.copySecret(value, lifetime: lifetime)
                 try? await appState.core.recordUse(
                     accountID: accountID,
-                    cipherID: cipherID,
+                    cipherID: summary.id,
                     context: "menubar"
                 )
                 flashCopied(key)
+                VaultAccessibility.announce(appState.localized("Copied password"))
             }
         }
     }

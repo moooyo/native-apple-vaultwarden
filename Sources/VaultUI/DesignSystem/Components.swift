@@ -685,3 +685,42 @@ public struct ItemTileBadge: View {
         .accessibilityHidden(true)
     }
 }
+
+#if os(macOS)
+/// Attaches `window.sharingType = .none` to the hosting macOS `NSWindow` (including
+/// sheets, Settings windows, and `MenuBarExtra` popovers) so secrets and live TOTP codes
+/// are excluded from screen capture and screen sharing.
+public extension View {
+    func macScreenCaptureProtected() -> some View {
+        background(
+            MacWindowPrivacyConfigurator()
+                .allowsHitTesting(false)
+        )
+    }
+}
+
+private struct MacWindowPrivacyConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> PrivacyObserverNSView {
+        PrivacyObserverNSView()
+    }
+
+    func updateNSView(_ nsView: PrivacyObserverNSView, context: Context) {
+        nsView.applyWindowPrivacy()
+    }
+
+    final class PrivacyObserverNSView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyWindowPrivacy()
+        }
+
+        @MainActor
+        func applyWindowPrivacy() {
+            guard let window else { return }
+            if window.sharingType != .none {
+                window.sharingType = .none
+            }
+        }
+    }
+}
+#endif

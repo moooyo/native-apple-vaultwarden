@@ -224,8 +224,23 @@ public struct ItemDetailScreen: View {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
 
-            // Group 2: Archive, Move to Trash, Item Info popover
+            // Group 2: Pin, Archive, Move to Trash, Item Info popover
             ToolbarItemGroup(placement: .primaryAction) {
+                if let onToggleFavorite, cipher.deletedDate == nil {
+                    Button {
+                        pinHapticTrigger &+= 1
+                        onToggleFavorite()
+                    } label: {
+                        Label {
+                            Text(cipher.favorite ? "Unpin" : "Pin", bundle: .module)
+                        } icon: {
+                            Image(systemName: cipher.favorite ? "star.fill" : "star")
+                                .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
+                        }
+                    }
+                    .help(Text(cipher.favorite ? "Unpin" : "Pin", bundle: .module))
+                }
+
                 if cipher.deletedDate == nil {
                     Button {
                         onArchive()
@@ -381,7 +396,7 @@ public struct ItemDetailScreen: View {
                     }
 
                     if cipher.hasNotes {
-                        notesSection(isSecureNote: cipher.type == .secureNote)
+                        notesSection()
                     }
 
                     if !cipher.fields.isEmpty {
@@ -436,8 +451,10 @@ public struct ItemDetailScreen: View {
                 if let onDeletePermanently {
                     Button(role: .destructive, action: onDeletePermanently) {
                         Text("Delete Permanently…", bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.weak)
                     }
                     .buttonStyle(.bordered)
+                    .tint(VaultTokens.Colors.weak)
                     #if os(macOS)
                     .controlSize(.small)
                     #else
@@ -446,6 +463,19 @@ public struct ItemDetailScreen: View {
                     #endif
                 }
                 if let onRestore {
+                    #if os(macOS)
+                    let useDarkHighContrast = colorScheme == .dark && contrast == .increased
+                    Button(action: onRestore) {
+                        if useDarkHighContrast {
+                            Text("Restore", bundle: .module)
+                                .foregroundStyle(Color.black)
+                        } else {
+                            Text("Restore", bundle: .module)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    #else
                     let onAccent = VaultTokens.Colors.onAccentForeground(
                         colorScheme: colorScheme,
                         contrast: contrast
@@ -455,9 +485,6 @@ public struct ItemDetailScreen: View {
                             .foregroundStyle(onAccent)
                     }
                     .buttonStyle(.borderedProminent)
-                    #if os(macOS)
-                    .controlSize(.small)
-                    #else
                     .controlSize(.regular)
                     .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
                     #endif
@@ -678,6 +705,18 @@ public struct ItemDetailScreen: View {
                 }
             }
         }
+    }
+
+    func beginHoverReveal(_ field: SecretFieldKind) {
+        guard !viewModel.requiresReprompt, !viewModel.isRevealed(field) else { return }
+        Task {
+            _ = try? await viewModel.revealSecret(field)
+        }
+    }
+
+    func endHoverReveal(_ field: SecretFieldKind) {
+        guard !viewModel.requiresReprompt else { return }
+        viewModel.hideSecret(field)
     }
 
     func copySecretField(_ field: SecretFieldKind) {

@@ -51,39 +51,58 @@ public struct TransferScreen: View {
     public var body: some View {
         @Bindable var viewModel = viewModel
 
-        Form {
+        VStack(spacing: 0) {
+            #if os(macOS)
             if lockedMode == nil {
-                Section {
-                    Picker(selection: $selectedMode) {
-                        Text("Import", bundle: .module).tag(TransferWorkspaceMode.importVault)
-                        Text("Export", bundle: .module).tag(TransferWorkspaceMode.exportVault)
-                    } label: {
-                        Text("Transfer Mode", bundle: .module)
+                Picker(selection: $selectedMode) {
+                    Text("Import", bundle: .module).tag(TransferWorkspaceMode.importVault)
+                    Text("Export", bundle: .module).tag(TransferWorkspaceMode.exportVault)
+                } label: {
+                    Text("Transfer Mode", bundle: .module)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 260)
+                .padding(.top, VaultTokens.Spacing.lg)
+                .padding(.bottom, VaultTokens.Spacing.xs)
+            }
+            #endif
+
+            Form {
+                #if !os(macOS)
+                if lockedMode == nil {
+                    Section {
+                        Picker(selection: $selectedMode) {
+                            Text("Import", bundle: .module).tag(TransferWorkspaceMode.importVault)
+                            Text("Export", bundle: .module).tag(TransferWorkspaceMode.exportVault)
+                        } label: {
+                            Text("Transfer Mode", bundle: .module)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    #if !os(macOS)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    #endif
+                    .vaultHaptic(.selection, trigger: selectedMode)
                 }
-                .vaultHaptic(.selection, trigger: selectedMode)
-            }
+                #endif
 
-            if let error = fileOperationError ?? viewModel.errorMessage {
-                Section {
-                    ErrorBannerView(message: error)
+                if let error = fileOperationError ?? viewModel.errorMessage {
+                    Section {
+                        ErrorBannerView(message: error)
+                    }
+                }
+
+                switch activeMode {
+                case .importVault:
+                    importSection(viewModel: viewModel)
+                case .exportVault:
+                    exportSection(viewModel: viewModel)
                 }
             }
-
-            switch activeMode {
-            case .importVault:
-                importSection(viewModel: viewModel)
-            case .exportVault:
-                exportSection(viewModel: viewModel)
-            }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
+        .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(navigationTitleText)
         .onDisappear {
             // Release any imported plaintext ciphers or export bytes from UI memory once dismissed.

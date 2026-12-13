@@ -289,11 +289,16 @@ public struct CodesScreen: View {
                                         copiedCipherID = nil
                                     }
                                 }
-                            )
+                            ),
+                            copyTrigger: copyTrigger
                         )
                     }
                     .padding(.vertical, 4)
                     .contentShape(Rectangle())
+                    .onTapGesture {
+                        selectedEntryID = entry.id
+                        copyCode(entry)
+                    }
                     .accessibilityElement(children: .combine)
                     .accessibilityAction(named: Text("Copy Verification Code", bundle: .module)) {
                         copyCode(entry)
@@ -595,6 +600,7 @@ public struct CodesScreen: View {
 private struct MacCodeRowLiveCluster: View {
     let snapshot: TOTPCodeSnapshot
     @Binding var isCopied: Bool
+    let copyTrigger: Int
 
     var body: some View {
         TimelineView(.periodic(from: Date(timeIntervalSince1970: 0), by: 1)) { context in
@@ -605,7 +611,7 @@ private struct MacCodeRowLiveCluster: View {
 
             VStack(alignment: .trailing, spacing: 2) {
                 if isCopied {
-                    InlineCopyBadge(isPresented: $isCopied)
+                    InlineCopyBadge(isPresented: $isCopied, trigger: copyTrigger)
                 } else {
                     Text(formatted)
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
@@ -625,6 +631,9 @@ private struct MacCodeRowLiveCluster: View {
 }
 
 private struct MacSelectedCodeLiveCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     let snapshot: TOTPCodeSnapshot
     @Binding var copiedDetailCode: Bool
     @Binding var detailCopyTrigger: Int
@@ -653,11 +662,17 @@ private struct MacSelectedCodeLiveCard: View {
 
                         InlineCopyBadge(isPresented: $copiedDetailCode, trigger: detailCopyTrigger)
 
+                        let useDarkHighContrast = colorScheme == .dark && contrast == .increased
                         Button(action: onCopy) {
-                            Label {
+                            let label = Label {
                                 Text("Copy", bundle: .module)
                             } icon: {
                                 Image(systemName: "doc.on.doc")
+                            }
+                            if useDarkHighContrast {
+                                label.foregroundStyle(Color.black)
+                            } else {
+                                label
                             }
                         }
                         .buttonStyle(.borderedProminent)

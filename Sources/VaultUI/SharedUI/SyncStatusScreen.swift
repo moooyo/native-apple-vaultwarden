@@ -227,20 +227,41 @@ public struct SyncStatusScreen: View {
                             .buttonStyle(.bordered)
                             .disabled(viewModel.isResolvingOutbox)
 
+                            #if os(macOS)
+                            let useDarkHighContrast = colorScheme == .dark && contrast == .increased && !viewModel.isResolvingOutbox
+                            Button {
+                                resolve(row: row, action: .keepLocalCopy)
+                            } label: {
+                                Group {
+                                    if useDarkHighContrast {
+                                        Text("Keep Local Copy", bundle: .module)
+                                            .foregroundStyle(Color.black)
+                                    } else {
+                                        Text("Keep Local Copy", bundle: .module)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(viewModel.isResolvingOutbox)
+                            #else
                             Button {
                                 resolve(row: row, action: .keepLocalCopy)
                             } label: {
                                 Text("Keep Local Copy", bundle: .module)
                                     .foregroundStyle(
-                                        VaultTokens.Colors.onAccentForeground(
-                                            colorScheme: colorScheme,
-                                            contrast: contrast
-                                        )
+                                        viewModel.isResolvingOutbox
+                                            ? Color.secondary
+                                            : VaultTokens.Colors.onAccentForeground(
+                                                colorScheme: colorScheme,
+                                                contrast: contrast
+                                            )
                                     )
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(viewModel.isResolvingOutbox)
+                            #endif
                         }
                     }
                 }

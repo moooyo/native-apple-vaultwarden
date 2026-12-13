@@ -126,7 +126,12 @@ public enum VaultTokens: Sendable {
         // MARK: Adaptive surfaces
         public static var cardBackground: Color {
             #if os(macOS)
-            Color(nsColor: .controlBackgroundColor)
+            Color(nsColor: NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return isDark
+                    ? NSColor(calibratedWhite: 0.165, alpha: 1.0)
+                    : NSColor.white
+            })
             #else
             Color(uiColor: .secondarySystemGroupedBackground)
             #endif
@@ -134,7 +139,12 @@ public enum VaultTokens: Sendable {
 
         public static var groupedBackground: Color {
             #if os(macOS)
-            Color(nsColor: .windowBackgroundColor)
+            Color(nsColor: NSColor(name: nil) { appearance in
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return isDark
+                    ? NSColor(calibratedWhite: 0.11, alpha: 1.0)
+                    : NSColor(calibratedWhite: 0.955, alpha: 1.0)
+            })
             #else
             Color(uiColor: .systemGroupedBackground)
             #endif

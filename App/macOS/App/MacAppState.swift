@@ -114,6 +114,15 @@ enum MacTransferSheetMode: String, Identifiable {
     var id: String { rawValue }
 }
 
+struct MacPendingRepromptCopy: Identifiable {
+    let id = UUID()
+    let accountID: String
+    let cipherID: String
+    let field: SecretFieldKind
+    let context: String
+    let toastMessage: String
+}
+
 // MARK: - Shared App Composition Root
 
 @MainActor
@@ -137,6 +146,8 @@ final class MacAppState {
     let settingsModel: SettingsViewModel
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
+    let toastCoordinator = VaultToastCoordinator()
+    var pendingRepromptCopy: MacPendingRepromptCopy?
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
@@ -443,13 +454,6 @@ final class MacAppState {
         }
     }
 
-    func refreshHiddenCounts(accountID: String) async {
-        // Hidden-scope counts are delivered with every VaultSnapshot; only fetch if no snapshot is loaded yet.
-        if !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: vaultListModel.scope) {
-            await vaultListModel.load(accountID: accountID)
-        }
-    }
-
     func applySidebarSelection(
         _ destination: MacSidebarDestination,
         accountID: String,
@@ -581,10 +585,28 @@ final class MacAppState {
 
     func focusSearch() {
         guard case .unlocked = sessionModel.phase else { return }
-        if sidebarSelection?.isWorkspaceOnly == true {
+        if sidebarSelection == .generator || sidebarSelection == .audit || sidebarSelection == .sync {
             sidebarSelection = .allItems
         }
         isSearchPresented = true
+    }
+
+    var selectedSummary: CipherSummary? {
+        guard let selectedID = vaultListModel.selectedCipherID else { return nil }
+        return vaultListModel.summaries.first(where: { $0.id == selectedID })
+    }
+
+    func toggleSelectedFavorite() {
+        guard case .unlocked(let account) = sessionModel.phase,
+              let cipherID = vaultListModel.selectedCipherID else { return }
+        Task {
+            do {
+                try await vaultListModel.toggleFavorite(accountID: account.id, cipherID: cipherID)
+                await refreshRecentActiveSummaries(accountID: account.id)
+            } catch {
+                showResultToast(error.localizedDescription)
+            }
+        }
     }
 
     func lockVault() {
@@ -628,17 +650,64 @@ final class MacAppState {
     func copySelectedPassword() {
         guard case .unlocked(let account) = sessionModel.phase,
               let cipherID = vaultListModel.selectedCipherID else { return }
-        Task {
-            if let password = try? await core.revealSecret(
-                accountID: account.id,
+        copySecretWithRepromptSupport(
+            accountID: account.id,
+            cipherID: cipherID,
+            reprompt: selectedSummary?.reprompt ?? 0,
+            field: .password,
+            context: "command.password",
+            toastMessage: localized("Copied password")
+        )
+    }
+
+    func copySecretWithRepromptSupport(
+        accountID: String,
+        cipherID: String,
+        reprompt: Int,
+        field: SecretFieldKind,
+        context: String,
+        toastMessage: String
+    ) {
+        if reprompt != 0 {
+            pendingRepromptCopy = MacPendingRepromptCopy(
+                accountID: accountID,
                 cipherID: cipherID,
-                field: .password
-            ) {
-                platformBridge.copySecret(password, lifetime: settingsModel.clipboardLifetime.timeInterval)
-                try? await core.recordUse(accountID: account.id, cipherID: cipherID, context: "command.password")
-                showResultToast(localized("Copied password"))
+                field: field,
+                context: context,
+                toastMessage: toastMessage
+            )
+            return
+        }
+        Task {
+            do {
+                let secret = try await core.revealSecret(
+                    accountID: accountID,
+                    cipherID: cipherID,
+                    field: field
+                )
+                platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+                try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+                showResultToast(toastMessage)
+            } catch {
+                showResultToast(error.localizedDescription)
             }
         }
+    }
+
+    func performPendingRepromptCopy(
+        _ request: MacPendingRepromptCopy,
+        password: String
+    ) async throws {
+        let secret = try await core.revealSecret(
+            accountID: request.accountID,
+            cipherID: request.cipherID,
+            field: request.field,
+            repromptPassword: password
+        )
+        platformBridge.copySecret(secret, lifetime: settingsModel.clipboardLifetime.timeInterval)
+        try? await core.recordUse(accountID: request.accountID, cipherID: request.cipherID, context: request.context)
+        pendingRepromptCopy = nil
+        showResultToast(request.toastMessage)
     }
 
     func copySelectedTOTP() {
@@ -705,13 +774,7 @@ final class MacAppState {
     func showResultToast(_ message: String) {
         resultToastTask?.cancel()
         vaultListModel.dismissUndoBanner()
-        resultToastMessage = message
-        resultToastTask = Task {
-            try? await Task.sleep(for: VaultMotion.resultToastDuration)
-            guard !Task.isCancelled else { return }
-            if resultToastMessage == message {
-                resultToastMessage = nil
-            }
-        }
+        resultToastMessage = nil
+        toastCoordinator.show(message: message, duration: VaultMotion.resultToastDuration)
     }
 }

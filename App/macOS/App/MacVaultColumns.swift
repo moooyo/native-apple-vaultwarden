@@ -13,7 +13,7 @@ struct MacVaultListColumnView: View {
 
     var body: some View {
         @Bindable var vaultListModel = appState.vaultListModel
-        let folderNamesByID: [String: String] = appState.sidebarSelection == .trash
+        let folderNamesByID: [String: String] = (appState.sidebarSelection == .trash || appState.sidebarSelection == .archive)
             ? Dictionary(uniqueKeysWithValues: vaultListModel.folders.map { ($0.id, $0.name) })
             : [:]
 
@@ -21,9 +21,6 @@ struct MacVaultListColumnView: View {
             get: { vaultListModel.selectedCipherID },
             set: { newID in
                 vaultListModel.selectedCipherID = newID
-                if newID != nil, appState.sidebarSelection?.isWorkspaceOnly == true {
-                    appState.sidebarSelection = .allItems
-                }
             }
         )) {
             ForEach(vaultListModel.summaries) { summary in
@@ -31,7 +28,7 @@ struct MacVaultListColumnView: View {
                     summary: summary,
                     showUsername: appState.settingsModel.showUsernamesInList,
                     showWebsiteIcons: appState.settingsModel.showWebsiteIcons,
-                    subtitleOverride: trashSubtitle(for: summary, folderNamesByID: folderNamesByID)
+                    subtitleOverride: hiddenSubtitle(for: summary, folderNamesByID: folderNamesByID)
                 )
                     .tag(summary.id)
                     .contextMenu {
@@ -43,15 +40,19 @@ struct MacVaultListColumnView: View {
         .overlay {
             if (vaultListModel.isLoading || appState.syncModel.isSyncing) && vaultListModel.summaries.isEmpty {
                 ProgressView(appState.syncModel.isSyncing ? "Syncing vault…" : "Loading items…")
+            } else if let error = vaultListModel.errorMessage, vaultListModel.summaries.isEmpty {
+                VStack(spacing: VaultTokens.Spacing.md) {
+                    ErrorBannerView(message: error) {
+                        Task { await vaultListModel.load(accountID: account.id) }
+                    }
+                }
+                .padding(VaultTokens.Spacing.lg)
             } else if vaultListModel.summaries.isEmpty {
+                let empty = emptyStateContent(isSearching: !vaultListModel.searchQuery.isEmpty)
                 ContentUnavailableView(
-                    vaultListModel.searchQuery.isEmpty ? LocalizedStringKey("No Items") : LocalizedStringKey("No Matching Items"),
-                    systemImage: vaultListModel.searchQuery.isEmpty ? "tray" : "magnifyingglass",
-                    description: Text(
-                        vaultListModel.searchQuery.isEmpty
-                            ? LocalizedStringKey("Create a new item or sync your vault to see items here.")
-                            : LocalizedStringKey("Try a different search term or clear your filter.")
-                    )
+                    empty.title,
+                    systemImage: empty.symbol,
+                    description: Text(empty.description)
                 )
             }
         }
@@ -68,7 +69,9 @@ struct MacVaultListColumnView: View {
                         isConfirmingEmptyTrash = true
                     } label: {
                         Text("Empty Trash…")
+                            .foregroundStyle(vaultListModel.summaries.isEmpty ? Color.secondary : VaultTokens.Colors.weak)
                     }
+                    .tint(VaultTokens.Colors.weak)
                     .disabled(vaultListModel.summaries.isEmpty)
                     .help("Empty Trash")
                 }
@@ -96,16 +99,49 @@ struct MacVaultListColumnView: View {
         }
     }
 
-    private func trashSubtitle(for summary: CipherSummary, folderNamesByID: [String: String]) -> String? {
-        guard summary.isTrashed else { return nil }
-        let effectiveDate = summary.deletedDate ?? summary.revisionDate
+    private func hiddenSubtitle(for summary: CipherSummary, folderNamesByID: [String: String]) -> String? {
         let activeLocale = appState.localeOverride ?? .current
-        let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
-        if let folderID = summary.folderID,
-           let folderName = folderNamesByID[folderID] {
-            return appState.localized("Deleted \(dateText) · Was in \(folderName)")
+        if summary.isTrashed {
+            let effectiveDate = summary.deletedDate ?? summary.revisionDate
+            let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
+            if let folderID = summary.folderID,
+               let folderName = folderNamesByID[folderID] {
+                return appState.localized("Deleted \(dateText) · Was in \(folderName)")
+            }
+            return appState.localized("Deleted \(dateText)")
         }
-        return appState.localized("Deleted \(dateText)")
+        if summary.isArchived {
+            let effectiveDate = summary.archivedDate ?? summary.revisionDate
+            let dateText = effectiveDate.formatted(.dateTime.month(.abbreviated).day().locale(activeLocale))
+            if let folderID = summary.folderID,
+               let folderName = folderNamesByID[folderID] {
+                return appState.localized("Archived \(dateText) · \(folderName)")
+            }
+            return appState.localized("Archived \(dateText)")
+        }
+        return nil
+    }
+
+    private func emptyStateContent(isSearching: Bool) -> (title: LocalizedStringKey, symbol: String, description: LocalizedStringKey) {
+        if isSearching {
+            return (
+                "No Matching Items",
+                "magnifyingglass",
+                "Try a different search term or clear your filter."
+            )
+        }
+        switch appState.sidebarSelection {
+        case .trash:
+            return ("Trash Is Empty", "trash", "Deleted items appear here before permanent removal.")
+        case .archive:
+            return ("No Archived Items", "archivebox", "Archived items are hidden from your main vault list and search.")
+        case .favorites:
+            return ("No Pinned Items", "star", "Pin frequently used items to access them quickly here.")
+        case .folder:
+            return ("Folder Is Empty", "folder", "Create a new item in this folder or move existing items here.")
+        default:
+            return ("No Items", "tray", "Create a new item or sync your vault to see items here.")
+        }
     }
 
     private var listColumnTitle: Text {
@@ -146,23 +182,83 @@ struct MacVaultListColumnView: View {
                 pendingPermanentDeleteID = summary.id
             }
         } else {
-            if summary.type == .login {
-                Button("Copy Password") {
+            if summary.type == .login, let username = summary.subtitle, !username.isEmpty {
+                Button("Copy Username") {
+                    appState.platformBridge.copySecret(
+                        username,
+                        lifetime: appState.settingsModel.clipboardLifetime.timeInterval
+                    )
+                    appState.showResultToast(appState.localized("Copied username"))
                     Task {
-                        if let secret = try? await appState.core.revealSecret(
+                        try? await appState.core.recordUse(
                             accountID: account.id,
                             cipherID: summary.id,
-                            field: .password
+                            context: "list.context.username"
+                        )
+                    }
+                }
+            }
+
+            if summary.type == .login {
+                Button("Copy Password") {
+                    appState.copySecretWithRepromptSupport(
+                        accountID: account.id,
+                        cipherID: summary.id,
+                        reprompt: summary.reprompt,
+                        field: .password,
+                        context: "list.context.password",
+                        toastMessage: appState.localized("Copied password")
+                    )
+                }
+            }
+
+            if summary.hasTOTP {
+                Button("Copy Verification Code") {
+                    Task {
+                        if let snapshot = try? await appState.core.totpCode(
+                            accountID: account.id,
+                            cipherID: summary.id,
+                            at: Date()
                         ) {
                             appState.platformBridge.copySecret(
-                                secret,
+                                snapshot.code,
                                 lifetime: appState.settingsModel.clipboardLifetime.timeInterval
                             )
-                            appState.showResultToast(appState.localized("Copied password"))
+                            try? await appState.core.recordUse(
+                                accountID: account.id,
+                                cipherID: summary.id,
+                                context: "list.context.totp"
+                            )
+                            appState.showResultToast(appState.localized("Copied verification code"))
                         }
                     }
                 }
             }
+
+            Divider()
+
+            Button("Edit…") {
+                appState.vaultListModel.selectedCipherID = summary.id
+                Task { @MainActor in
+                    appState.editCommandTrigger &+= 1
+                }
+            }
+
+            Button(summary.favorite ? "Unpin" : "Pin") {
+                Task {
+                    do {
+                        try await appState.vaultListModel.toggleFavorite(
+                            accountID: account.id,
+                            cipherID: summary.id
+                        )
+                        await appState.refreshRecentActiveSummaries(accountID: account.id)
+                    } catch {
+                        appState.showResultToast(error.localizedDescription)
+                    }
+                }
+            }
+
+            Divider()
 
             Button("Move to Trash", role: .destructive) {
                 Task {
