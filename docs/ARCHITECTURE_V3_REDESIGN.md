@@ -2,6 +2,7 @@
 
 Status: Approved Target Design  
 Date: 2026-12-13  
+Execution Plan: [ARCHITECTURE_V3_PLAN.md](ARCHITECTURE_V3_PLAN.md)  
 Decision: **Minimal-Necessary-Complexity Native Architecture — `SMAppService` Mach Agent Core, Compile-Time `@CoreRPC` Swift Macro IPC, SQLCipher FTS5 Encrypted Search, Anti-Rollback `.ovsnap v2`, and 6-Module Convergence**
 
 ---

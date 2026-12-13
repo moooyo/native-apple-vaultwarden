@@ -2,7 +2,7 @@
 
 OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden-compatible servers across macOS, iOS, and iPadOS.
 
-> **Target Redesign Specification**: See [docs/ARCHITECTURE_V3_REDESIGN.md](ARCHITECTURE_V3_REDESIGN.md) for the approved v3 target architecture (`SMAppService` Mach Agent Core, compile-time `@CoreRPC` Swift Macro IPC, SQLCipher FTS5 encrypted search, anti-rollback `.ovsnap v2`, and 6-module convergence).
+> **Target Redesign Specification & Plan**: See [docs/ARCHITECTURE_V3_REDESIGN.md](ARCHITECTURE_V3_REDESIGN.md) for the approved v3 target architecture (`SMAppService` Mach Agent Core, compile-time `@CoreRPC` Swift Macro IPC, SQLCipher FTS5 encrypted search, anti-rollback `.ovsnap v2`, and 6-module convergence) and [docs/ARCHITECTURE_V3_PLAN.md](ARCHITECTURE_V3_PLAN.md) for the detailed Phase 0–4 implementation plan.
 >
 > **Historical Wave 1 / Option A Specs**: [docs/XPC_TRUST_BOUNDARY_DESIGN.md](XPC_TRUST_BOUNDARY_DESIGN.md) and [docs/SIGNED_ARCHITECTURE_REDESIGN.md](SIGNED_ARCHITECTURE_REDESIGN.md).
 
