@@ -29,7 +29,7 @@ struct Phase2SQLCipherFTS5Tests {
 
         let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
         #expect(await db.hasReadPool == true)
-        #expect(try await db.schemaVersion() == 6)
+        #expect(try await db.schemaVersion() == 7)
 
         // V6 main database must store ZERO plaintext search index tables (`cipher_fts` / `cipher_search_meta`).
         let legacyTableCount = try await db.inTransaction { isolatedDB -> Int in
@@ -567,5 +567,48 @@ struct Phase2SQLCipherFTS5Tests {
         }
 
         try await indexDB.suspendAndClose()
+    }
+
+    @Test("V7 vault_revision and projection_cursor advance atomically per target on cipher writes and recordUse")
+    func vaultRevisionAndProjectionCursorSemantics() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let dbURL = dir.appendingPathComponent("rev-cursor.sqlite")
+        let db = try VaultDatabase(databaseURL: dbURL, passphrase: TestDBFactory.makePassphrase(0x80))
+
+        try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-rev"))
+        #expect(try await db.pendingProjectionTargets(accountID: "acct-rev").isEmpty)
+
+        // 1. Upserting a login cipher advances autofillSnapshot & osCredentialStore, NOT sshIdentities or autofillRecents.
+        try await db.upsertCiphers([
+            TestDBFactory.makeCipher(id: "c-login", accountID: "acct-rev", type: .login),
+        ])
+        let afterLogin = try await db.vaultRevisionState(accountID: "acct-rev")
+        #expect(afterLogin.revision == 1)
+        #expect(afterLogin.autofillSnapshotRevision == 1)
+        #expect(afterLogin.osCredentialStoreRevision == 1)
+        #expect(afterLogin.sshIdentitiesRevision == 0)
+        #expect(afterLogin.autofillRecentsRevision == 0)
+
+        // Advance cursors for snapshot & OS store.
+        try await db.advanceProjectionCursor(accountID: "acct-rev", target: .autofillSnapshot, appliedRevision: 1)
+        try await db.advanceProjectionCursor(accountID: "acct-rev", target: .osCredentialStore, appliedRevision: 1)
+        #expect(try await db.pendingProjectionTargets(accountID: "acct-rev").isEmpty)
+
+        // 2. recordUse advances ONLY autofillRecents (never full autofillSnapshot or sshIdentities).
+        try await db.recordUse(of: "c-login", accountID: "acct-rev", context: "test")
+        let pendingAfterUse = try await db.pendingProjectionTargets(accountID: "acct-rev")
+        #expect(Set(pendingAfterUse.keys) == [.autofillRecents])
+        #expect(pendingAfterUse[.autofillRecents] == 2)
+
+        // 3. Upserting an SSH key cipher advances sshIdentities as well.
+        try await db.upsertCiphers([
+            TestDBFactory.makeCipher(id: "c-ssh", accountID: "acct-rev", type: .sshKey),
+        ])
+        let pendingAfterSSH = try await db.pendingProjectionTargets(accountID: "acct-rev")
+        #expect(pendingAfterSSH[.sshIdentities] == 3)
+        #expect(pendingAfterSSH[.autofillSnapshot] == 3)
+
+        try await db.suspendAndClose()
     }
 }

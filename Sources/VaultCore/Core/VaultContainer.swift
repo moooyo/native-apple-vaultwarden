@@ -110,6 +110,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let mutationCoordinator: VaultMutationCoordinator
     let configuration: VaultContainerConfiguration
     let apiClientFactory: VaultAPIClientFactory
+    let projectionCoordinator: ProjectionCoordinator
     let now: @Sendable () -> Date
 
     // MARK: - Actor State
@@ -208,6 +209,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 authMiddleware: auth
             )
         }
+        self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
     }
 

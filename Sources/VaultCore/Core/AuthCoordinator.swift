@@ -1260,7 +1260,17 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        await publishAutoFillSnapshotBestEffort(accountID: accountRow.id)
+        var unlockForceTargets: Set<ProjectionTarget> = []
+        if let snapshotStore, !(await snapshotStore.hasSnapshot(accountID: accountRow.id)) {
+            unlockForceTargets.insert(.autofillSnapshot)
+        }
+        if session.isActive, sshAgentEnabled {
+            unlockForceTargets.insert(.sshIdentities)
+        }
+        await reconcileProjections(
+            accountID: accountRow.id,
+            forceTargets: unlockForceTargets
+        )
 
         guard await sessionActor.isCurrent(epoch: epoch) else {
             throw VaultCoreError.locked
@@ -1277,12 +1287,6 @@ extension VaultContainer {
                     sessionID: session.sessionID
                 )
                 throw VaultCoreError.locked
-            }
-            if sshAgentEnabled {
-                await refreshSSHPublicIdentitiesBestEffort(accountID: accountRow.id)
-                guard await sessionActor.isCurrent(epoch: epoch) else {
-                    throw VaultCoreError.locked
-                }
             }
         }
 

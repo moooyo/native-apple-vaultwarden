@@ -319,10 +319,19 @@ extension VaultContainer {
             return
         }
         if !outcome.skippedUnchanged {
-            await publishAutoFillSnapshotBestEffort(accountID: accountID)
-        }
-        if sshAgentEnabled {
-            await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
+               rev > 0 {
+                try? await database.advanceProjectionCursor(
+                    accountID: accountID,
+                    target: .osCredentialStore,
+                    appliedRevision: rev,
+                    at: now()
+                )
+            }
+            await reconcileProjections(
+                accountID: accountID,
+                targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
+            )
         }
         emit(.syncCompleted(accountID: accountID, outcome: outcome))
         emit(.vaultChanged(accountID: accountID))

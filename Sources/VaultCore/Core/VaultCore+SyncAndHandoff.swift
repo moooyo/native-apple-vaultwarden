@@ -33,10 +33,21 @@ extension VaultContainer {
 
         if !outcome.skippedUnchanged {
             invalidateSummaryCache(accountID: accountID)
-            await publishAutoFillSnapshotBestEffort(accountID: accountID)
-            if sshAgentEnabled, await keyring.isUnlocked(accountID: accountID) {
-                await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+            // SyncEngine already published OS credential identities; reconcile remaining projections
+            // (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`) driven by `vault_revision`.
+            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
+               rev > 0 {
+                try? await database.advanceProjectionCursor(
+                    accountID: accountID,
+                    target: .osCredentialStore,
+                    appliedRevision: rev,
+                    at: now()
+                )
             }
+            await reconcileProjections(
+                accountID: accountID,
+                targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
+            )
             emit(.vaultChanged(accountID: accountID))
         }
         emit(.syncCompleted(accountID: accountID, outcome: outcome))

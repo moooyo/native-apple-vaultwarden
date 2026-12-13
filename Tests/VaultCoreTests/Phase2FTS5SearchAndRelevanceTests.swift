@@ -619,4 +619,133 @@ struct Phase2FTS5SearchAndRelevanceTests {
         #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
         #expect(FileManager.default.fileExists(atPath: indexURL.path) == false)
     }
+
+    @Test("ProjectionCoordinator self-heals pending revisions after simulated crash, keeps recordUse hot-only, and retries deferred targets")
+    func projectionCoordinatorCrashCatchUpSelectiveRecentsAndRetry() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-projection-test-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("main.sqlite")
+        let passphrase = Data("projection-test-passphrase-32b!!".utf8)
+        let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
+        let snapshotStore = AutoFillSnapshotStore(directoryURL: dir.appendingPathComponent("snapshots"))
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.group", service: "test.proj"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        let server = MockBitwardenServer()
+        let apiFactory: VaultAPIClientFactory = { env, auth in
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [VaultCoreStubURLProtocol.self]
+            return BitwardenAPIClient(
+                environment: env,
+                transport: HTTPTransport(pinnedSPKISHA256: env.pinnedSPKISHA256, baseConfiguration: cfg),
+                authMiddleware: auth
+            )
+        }
+
+        let keyring = VaultKeyring()
+        let container = VaultContainer(
+            database: db,
+            keyring: keyring,
+            keychain: keychain,
+            snapshotStore: snapshotStore,
+            apiClientFactory: apiFactory
+        )
+
+        let fixture = try server.addAccount(
+            email: "proj@example.com",
+            password: "ProjectionCoordinator!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let info) = try await container.signIn(
+            LoginRequest(
+                serverURL: server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Expected sign-in to succeed")
+            return
+        }
+
+        let created = try await container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "GitHub Main",
+                login: PlaintextLogin(username: "dev", password: "pw")
+            )
+        )
+
+        let snapKey1 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
+        defer { snapKey1.erase() }
+        let reader1 = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
+        let genBeforeUse = reader1.generation
+        #expect(reader1.cipherCount == 1)
+        reader1.close()
+
+        // 1. Selective hot path: `recordUse` updates `recents.ovrec` WITHOUT rewriting `.ovsnap` generation.
+        try await container.recordUse(accountID: info.id, cipherID: created.id, context: "test")
+        let readerAfterUse = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
+        #expect(readerAfterUse.generation == genBeforeUse)
+        #expect(readerAfterUse.metadata.recentCipherIDs == [created.id])
+        readerAfterUse.close()
+        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.autofillRecents] == nil)
+
+        // 2. Simulate crash after writing a new cipher directly to SQLCipher (before projections publish).
+        _ = await container.lock(accountID: info.id)
+        try await db.upsertCiphers([
+            CipherRow(
+                id: "crashed-cipher-2",
+                accountID: info.id,
+                type: CipherType.login.rawValue,
+                revisionDate: "2026-12-14T00:00:00Z",
+                creationDate: "2026-12-14T00:00:00Z",
+                encName: "2.iv|ct|mac"
+            ),
+        ])
+        let pendingBeforeUnlock = try await db.pendingProjectionTargets(accountID: info.id)
+        #expect(pendingBeforeUnlock[.autofillSnapshot] != nil)
+
+        // Unlocking automatically heals the stale `.ovsnap` projection and advances `projection_cursor`.
+        _ = try await container.unlockWithMasterPassword(accountID: info.id, password: fixture.password)
+        let snapKey2 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
+        defer { snapKey2.erase() }
+        let healedReader = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey2)
+        #expect(healedReader.generation == genBeforeUse + 1)
+        #expect(healedReader.cipherCount == 2)
+        healedReader.close()
+        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.autofillSnapshot] == nil)
+
+        // 3. Deferred failure retry: if a handler returns `false`, cursor stays behind and retries cleanly.
+        let coordinator = ProjectionCoordinator(database: db)
+        let targetRev = try await db.bumpVaultRevision(accountID: info.id, dirtyTargets: [.sshIdentities])
+        await coordinator.reconcile(
+            accountID: info.id,
+            targets: [.sshIdentities],
+            handlers: ProjectionCoordinator.Handlers(
+                publishAutoFillSnapshot: { _ in true },
+                publishAutoFillRecents: { _ in true },
+                publishSSHIdentities: { _ in false },
+                publishOSCredentialStore: { _ in true }
+            )
+        )
+        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.sshIdentities] == targetRev)
+
+        await coordinator.reconcile(
+            accountID: info.id,
+            targets: [.sshIdentities],
+            handlers: ProjectionCoordinator.Handlers(
+                publishAutoFillSnapshot: { _ in true },
+                publishAutoFillRecents: { _ in true },
+                publishSSHIdentities: { _ in true },
+                publishOSCredentialStore: { _ in true }
+            )
+        )
+        #expect(try await db.pendingProjectionTargets(accountID: info.id)[.sshIdentities] == nil)
+    }
 }

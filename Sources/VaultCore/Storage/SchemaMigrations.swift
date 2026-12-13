@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 6
+    public static let currentVersion: Int = 7
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -56,6 +56,8 @@ public enum SchemaMigrations {
                 try applyV5Schema(db)
             case 6:
                 try applyV6Schema(db)
+            case 7:
+                try applyV7Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -437,5 +439,31 @@ public enum SchemaMigrations {
         DROP TABLE IF EXISTS cipher_search_meta;
         """
         try VaultDatabase.exec(db, cleanupDDL)
+    }
+
+    /// V7 schema upgrade: adds durable per-account `vault_revision` and `projection_cursor`
+    /// control tables so all derived projections (`.ovsnap`, `recents.ovrec`, SSH `identities.bin`,
+    /// and `ASCredentialIdentityStore`) reconcile deterministically and self-heal after crashes.
+    private static func applyV7Schema(_ db: OpaquePointer) throws {
+        let projectionControlDDL = """
+        CREATE TABLE IF NOT EXISTS vault_revision (
+            account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0,
+            autofill_snapshot_rev INTEGER NOT NULL DEFAULT 0,
+            autofill_recents_rev INTEGER NOT NULL DEFAULT 0,
+            ssh_identities_rev INTEGER NOT NULL DEFAULT 0,
+            os_credential_store_rev INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS projection_cursor (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            target TEXT NOT NULL,
+            applied_revision INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY(account_id, target)
+        );
+        """
+        try VaultDatabase.exec(db, projectionControlDDL)
     }
 }
