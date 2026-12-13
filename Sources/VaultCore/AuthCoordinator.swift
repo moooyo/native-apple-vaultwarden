@@ -600,6 +600,8 @@ extension VaultContainer {
         await authMiddleware.revoke(accountID: accountID)
         sessionLeases.removeValue(forKey: accountID)
         await conditionalTicketStore.clear()
+        await sshBridgeApprovalCache.clear(accountID: accountID)
+        _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
         let keepIndependentLease: Bool
         if autoFillAccessMode == .independentBiometric {
             keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
@@ -622,6 +624,8 @@ extension VaultContainer {
         await authMiddleware.revokeAll()
         sessionLeases.removeAll(keepingCapacity: false)
         await conditionalTicketStore.clear()
+        await sshBridgeApprovalCache.clearAll()
+        _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
 
         var keepIndependentLease = false
         if autoFillAccessMode == .independentBiometric,
@@ -648,7 +652,7 @@ extension VaultContainer {
             accounts: currentAccounts,
             activeAccountID: activeID,
             anyAccountRemainsUnlocked: anyUnlocked,
-            sshAgentShouldStayListening: persistedSSH
+            sshAgentShouldStayListening: configuration.useExternalSSHBridge ? false : persistedSSH
         )
     }
 
@@ -672,6 +676,8 @@ extension VaultContainer {
         await conditionalTicketStore.clear()
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
+        await sshBridgeApprovalCache.clear(accountID: accountID)
+        try? await sshIdentitySnapshotStore?.clearAccount(accountID: accountID)
         await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)

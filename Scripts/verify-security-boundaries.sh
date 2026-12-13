@@ -170,6 +170,32 @@ mac_af_match = re.search(r"  OpenVaultAutoFill-macOS:\n(.*?)(?=\n  [A-Za-z0-9_-]
 if mac_af_match and "SQLCipher" in mac_af_match.group(1):
     fail("Config/project.yml: OpenVaultAutoFill-macOS must not embed SQLCipher.framework")
 
+# 7c. Independent OpenVaultSSHBridge invariants:
+#   - OpenVaultCore.xpc no longer holds home-directory socket temporary exceptions.
+#   - OpenVaultSSHBridge holds zero network and zero Keychain entitlements, and never links
+#     VaultStorage, SQLCipher, VaultKeyring, VaultNetwork, or VaultCore.
+core_ent = load_plist(repo / "Config/Entitlements/OpenVaultCore-xpc.entitlements")
+if "com.apple.security.temporary-exception.files.home-relative-path.read-write" in core_ent:
+    fail("Config/Entitlements/OpenVaultCore-xpc.entitlements: home-dir SSH socket exception belongs on OpenVaultSSHBridge, not Core")
+
+ssh_bridge_ent = load_plist(repo / "Config/Entitlements/OpenVaultSSHBridge.entitlements")
+for forbidden_bridge_ent in (
+    "com.apple.security.network.client",
+    "com.apple.security.network.server",
+    "keychain-access-groups",
+):
+    if forbidden_bridge_ent in ssh_bridge_ent:
+        fail(f"Config/Entitlements/OpenVaultSSHBridge.entitlements: SSH bridge must not hold '{forbidden_bridge_ent}'")
+
+ssh_bridge_match = re.search(r"  OpenVaultSSHBridge:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
+if not ssh_bridge_match:
+    fail("Config/project.yml: unable to locate OpenVaultSSHBridge target")
+else:
+    ssh_bridge_block = ssh_bridge_match.group(1)
+    for forbidden in ("VaultStorage", "SQLCipher", "VaultKeyring", "VaultNetwork", "VaultCore", "VaultSync"):
+        if re.search(rf"product:\s*{re.escape(forbidden)}\b", ssh_bridge_block):
+            fail(f"Config/project.yml: OpenVaultSSHBridge must not link '{forbidden}'")
+
 # 8. Optional live signed `.app` bundle entitlement verification.
 if app_bundle is not None:
     if not app_bundle.exists():

@@ -97,6 +97,29 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_AUTOFILL_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
 
+  OpenVaultSSHBridge:
+    type: tool
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: ../App/macOS/SSHBridge
+        excludes: [Info-SSHBridge.plist, dev.moooyo.openvault.ssh-bridge.plist]
+    dependencies:
+      - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultProtocol}
+      - {package: OpenVault, product: VaultCrypto}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).ssh-bridge
+        PRODUCT_NAME: OpenVaultSSHBridge
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/macOS/SSHBridge/Info-SSHBridge.plist
+        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultSSHBridge.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_DEBUG_DYLIB: NO
+        SKIP_INSTALL: YES
+
   OpenVault:
     type: application
     platform: macOS
@@ -105,6 +128,11 @@ targets:
       - path: ../App/macOS/App
         excludes: [Info-macOS.plist]
       - path: ../App/Resources
+      - path: ../App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
     dependencies:
       - {package: OpenVault, product: VaultSharedUI}
       - {package: OpenVault, product: VaultViewModels}
@@ -120,6 +148,11 @@ targets:
         embed: true
         codeSign: true
         removeHeaders: false
+      - target: OpenVaultSSHBridge
+        embed: true
+        codeSign: true
+        copy:
+          destination: executables
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)

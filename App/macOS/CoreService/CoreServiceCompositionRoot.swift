@@ -334,6 +334,7 @@ actor CoreServiceCompositionRoot {
         let databaseKeyProvider: DatabaseKeyProvider
         let identityPublisher: any CredentialIdentityPublishing
         let snapshotStore: AutoFillSnapshotStore
+        let sshIdentitySnapshotStore: SSHPublicIdentitySnapshotStore
         let eventInbox: AutoFillEventInbox
         let sshAgentSocketPath: String
         let sshAgentCompatSocketPath: String?
@@ -431,7 +432,7 @@ actor CoreServiceCompositionRoot {
             activeContainer = initialized
             bootstrapTask = nil
             await startEventForwarding(from: initialized)
-            await initialized.restoreSSHAgentListenerIfPersisted()
+            connectToExternalSSHBridge(container: initialized)
             logger.notice("OpenVaultCore container initialized.")
             return initialized
         } catch {
@@ -527,6 +528,7 @@ actor CoreServiceCompositionRoot {
             deviceMetadata: persistentDeviceMetadata(),
             sshAgentSocketPath: profile.sshAgentSocketPath,
             sshAgentCompatSocketPath: profile.sshAgentCompatSocketPath,
+            useExternalSSHBridge: true,
             autoFillAccessMode: initialAutoFillMode
         )
 
@@ -537,11 +539,62 @@ actor CoreServiceCompositionRoot {
             sessionTokenStore: sessionTokenStore,
             autoFillLease: autoFillLease,
             snapshotStore: profile.snapshotStore,
+            sshIdentitySnapshotStore: profile.sshIdentitySnapshotStore,
             eventInbox: profile.eventInbox,
             identityPublisher: profile.identityPublisher,
             sshApprovalPrompter: prompter,
             configuration: configuration
         )
+    }
+
+    /// Connects `OpenVaultCore.xpc` to the independent `OpenVaultSSHBridge` LaunchAgent Mach
+    /// service (code-signing verified) so incoming `SIGN_REQUEST`s execute JIT inside Core.
+    private func connectToExternalSSHBridge(container: VaultContainer) {
+        guard let machService = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeMachService") as? String,
+              let bridgeBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeBundleID") as? String,
+              let teamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String,
+              !machService.isEmpty,
+              !machService.contains("$("),
+              !bridgeBundleID.isEmpty,
+              !bridgeBundleID.contains("$("),
+              teamID.count == 10,
+              teamID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
+            return
+        }
+
+        final class BridgeCallback: NSObject, OpenVaultSSHBridgeHostCallbackXPCProtocol, @unchecked Sendable {
+            let container: VaultContainer
+            init(container: VaultContainer) { self.container = container }
+
+            func performSSHSign(_ requestData: Data, reply: @escaping @Sendable (Data) -> Void) {
+                guard let request = try? XPCWireCodec.decode(SSHBridgeSignRequest.self, from: requestData) else {
+                    let denied = (try? XPCWireCodec.encode(SSHBridgeSignResponse.denied("Invalid sign request."))) ?? Data()
+                    reply(denied)
+                    return
+                }
+                Task { [container] in
+                    let response: SSHBridgeSignResponse
+                    do {
+                        response = try await container.signSSHBridgeRequest(request)
+                    } catch {
+                        response = .denied(LogRedaction.redact(error.localizedDescription))
+                    }
+                    let encoded = (try? XPCWireCodec.encode(response)) ?? Data()
+                    reply(encoded)
+                }
+            }
+        }
+
+        let conn = NSXPCConnection(machServiceName: machService, options: [])
+        let requirement = "anchor apple generic and identifier \"\(bridgeBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
+        conn.setCodeSigningRequirement(requirement)
+        conn.remoteObjectInterface = NSXPCInterface(with: OpenVaultSSHBridgeXPCProtocol.self)
+        conn.exportedInterface = NSXPCInterface(with: OpenVaultSSHBridgeHostCallbackXPCProtocol.self)
+        conn.exportedObject = BridgeCallback(container: container)
+        conn.resume()
+
+        let proxy = conn.remoteObjectProxyWithErrorHandler { _ in } as? OpenVaultSSHBridgeXPCProtocol
+        proxy?.registerHostSigner { _ in }
     }
 
     private static func makeProfileDependencies(
@@ -609,6 +662,8 @@ actor CoreServiceCompositionRoot {
         )
         let snapshotsDirectory = groupURL.appendingPathComponent("snapshots", isDirectory: true)
         let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+        let sshDirectory = groupURL.appendingPathComponent("ssh", isDirectory: true)
+        let sshIdentitySnapshotStore = SSHPublicIdentitySnapshotStore(directoryURL: sshDirectory)
         let inboxDirectory = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let eventInbox = AutoFillEventInbox(
             directoryURL: inboxDirectory,
@@ -630,6 +685,7 @@ actor CoreServiceCompositionRoot {
             databaseKeyProvider: databaseKeyProvider,
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
             snapshotStore: snapshotStore,
+            sshIdentitySnapshotStore: sshIdentitySnapshotStore,
             eventInbox: eventInbox,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath

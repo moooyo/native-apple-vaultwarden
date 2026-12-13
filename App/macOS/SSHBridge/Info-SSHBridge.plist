@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>OpenVault SSH Bridge</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OpenVaultSSHBridge</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>OpenVaultAppGroupID</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared</string>
+	<key>OpenVaultCoreBundleID</key>
+	<string>$(OPENVAULT_BUNDLE_ID).core</string>
+	<key>OpenVaultHostBundleID</key>
+	<string>$(OPENVAULT_BUNDLE_ID)</string>
+	<key>OpenVaultDevelopmentTeam</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
+	<key>OpenVaultSSHBridgeMachService</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.ssh-bridge</string>
+</dict>
+</plist>

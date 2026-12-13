@@ -36,6 +36,10 @@
 	<string>$(OPENVAULT_BUNDLE_ID)</string>
 	<key>OpenVaultXPCServiceName</key>
 	<string>$(OPENVAULT_BUNDLE_ID).core</string>
+	<key>OpenVaultSSHBridgeBundleID</key>
+	<string>$(OPENVAULT_BUNDLE_ID).ssh-bridge</string>
+	<key>OpenVaultSSHBridgeMachService</key>
+	<string>$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.ssh-bridge</string>
 	<key>XPCService</key>
 	<dict>
 		<key>ServiceType</key>

@@ -1,13 +1,16 @@
 #if os(macOS)
+import CryptoKit
 import Darwin
 import Foundation
 import LocalAuthentication
 import os
+import SSHAgentCore
 import Testing
 import VaultCore
 import VaultCoreAPI
 import VaultCrypto
 import VaultKeyring
+import VaultNetwork
 import VaultProtocol
 import VaultSecurityBridge
 import VaultStorage
@@ -697,6 +700,154 @@ struct XPCTrustBoundaryContractTests {
         } else {
             Issue.record("Expected .invalidInput rejection for Pipe FileHandle, got \(response)")
         }
+    }
+
+    @Test("External SSH Bridge: publishes public-only identities.bin, signs JIT over XPC, bumps lockEpoch, and never respawns Core on lock")
+    func externalSSHBridgeSnapshotSigningAndLockLifecycle() async throws {
+        struct ApproveOncePrompter: SSHApprovalPrompter {
+            let allow: Bool
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                _ = request
+                return allow ? .approved(duration: .once) : .denied
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-ssh-bridge-test-\(UUID().uuidString.lowercased())")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let db = try VaultDatabase(
+            databaseURL: tempDir.appendingPathComponent("core-private.sqlite"),
+            passphrase: Data("bridge-test-passphrase-32bytes!!".utf8),
+            mode: .readWrite
+        )
+        let keychain = KeychainBridge(
+            configuration: .dataProtection(accessGroup: "test.group", service: "test.openvault"),
+            itemStore: InMemoryKeychainItemStore(),
+            secureEnclave: InMemorySecureEnclaveKeyStore()
+        )
+        let sshStore = SSHPublicIdentitySnapshotStore(directoryURL: tempDir.appendingPathComponent("ssh"))
+        let server = MockBitwardenServer()
+        let account = try server.addAccount(
+            email: "sshbridge@example.com",
+            password: "BridgeStrongPassword!42",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+
+        let apiFactory: VaultAPIClientFactory = { env, auth in
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [VaultCoreStubURLProtocol.self]
+            return BitwardenAPIClient(
+                environment: env,
+                transport: HTTPTransport(pinnedSPKISHA256: env.pinnedSPKISHA256, baseConfiguration: cfg),
+                authMiddleware: auth
+            )
+        }
+
+        let container = VaultContainer(
+            database: db,
+            keychain: keychain,
+            sshIdentitySnapshotStore: sshStore,
+            sshApprovalPrompter: ApproveOncePrompter(allow: true),
+            configuration: VaultContainerConfiguration(useExternalSSHBridge: true),
+            apiClientFactory: apiFactory
+        )
+
+        let outcome = try await container.signIn(
+            LoginRequest(serverURL: server.baseURLString, email: account.email, password: account.password)
+        )
+        guard case .authenticated(let info) = outcome else {
+            Issue.record("Expected authenticated outcome")
+            return
+        }
+
+        // Generate a real Ed25519 PKCS#8 PEM + OpenSSH public key string.
+        let edKey = Curve25519.Signing.PrivateKey()
+        let pkcs8Prefix = Data([
+            0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+            0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ])
+        let pkcs8DER = pkcs8Prefix + edKey.rawRepresentation
+        let privatePEM = "-----BEGIN PRIVATE KEY-----\n\(pkcs8DER.base64EncodedString())\n-----END PRIVATE KEY-----\n"
+        var pubBlob = Data()
+        func appendSSHStr(_ b: Data) {
+            var len = UInt32(b.count).bigEndian
+            withUnsafeBytes(of: &len) { pubBlob.append(contentsOf: $0) }
+            pubBlob.append(b)
+        }
+        appendSSHStr(Data("ssh-ed25519".utf8))
+        appendSSHStr(edKey.publicKey.rawRepresentation)
+        let publicKeyStr = "ssh-ed25519 \(pubBlob.base64EncodedString()) test@openvault"
+
+        let created = try await container.createCipher(
+            accountID: info.id,
+            draft: CipherCreateInput(
+                type: .sshKey,
+                name: "Prod Deploy Key",
+                sshKey: PlaintextSshKey(
+                    privateKey: privatePEM,
+                    publicKey: publicKeyStr,
+                    keyFingerprint: SSHKeyEncoding.fingerprint(forPublicKeyBlob: pubBlob)
+                )
+            )
+        )
+
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+
+        // Verify identities.bin exists, lists the public key, and contains ZERO private key bytes.
+        let snapshot = try #require(await sshStore.read())
+        #expect(snapshot.isEnabled == true)
+        #expect(snapshot.identities.count == 1)
+        #expect(snapshot.identities[0].cipherID == created.id)
+        #expect(snapshot.identities[0].publicKeyBlob == pubBlob)
+        let diskBytes = try Data(contentsOf: await sshStore.fileURL)
+        #expect(diskBytes.range(of: Data("BEGIN PRIVATE KEY".utf8)) == nil)
+
+        // Relay a sign request over real anonymous XPC -> JIT signing succeeds!
+        let host = AnonymousXPCHost(service: container)
+        let conn = SendableConnBox(host.makeConnection())
+        defer { conn.connection.invalidate() }
+
+        let signReq = SSHBridgeSignRequest(
+            accountID: info.id,
+            cipherID: created.id,
+            itemName: "Prod Deploy Key",
+            publicKeyBlob: pubBlob,
+            publicKeyFingerprint: snapshot.identities[0].fingerprint,
+            dataToSign: Data("git-commit-payload".utf8),
+            flags: 0,
+            peerUID: geteuid(),
+            peerPID: getpid(),
+            peerSigningIdentifier: "com.apple.openssh",
+            peerTeamIdentifier: nil,
+            peerExecutablePath: "/usr/bin/ssh",
+            peerDisplayName: "ssh",
+            peerIsCodeSigned: true,
+            verifiedHostKeyFingerprint: "SHA256:hostfp",
+            verifiedHostName: "github.com"
+        )
+        let replyData = try await sendRawXPC(
+            on: conn,
+            requestData: try XPCWireCodec.encode(XPCRequestEnvelope.signSSHBridgeRequest(request: signReq))
+        )
+        let decoded = try XPCWireCodec.decode(XPCResponseEnvelope.self, from: replyData)
+        guard case .sshBridgeSignResponse(let signResp) = decoded else {
+            Issue.record("Expected .sshBridgeSignResponse, got \(decoded)")
+            return
+        }
+        #expect(signResp.signatureBlob != nil)
+        #expect(signResp.signatureBlob?.isEmpty == false)
+
+        // Locking bumps lockEpoch and returns sshAgentShouldStayListening == false (Core never respawns!).
+        let prevEpoch = snapshot.lockEpoch
+        let lockResult = await container.lockAll()
+        #expect(lockResult.anyAccountRemainsUnlocked == false)
+        #expect(lockResult.sshAgentShouldStayListening == false)
+
+        let postLockSnap = try #require(await sshStore.read())
+        #expect(postLockSnap.lockEpoch == prevEpoch + 1)
+        #expect(postLockSnap.identities.count == 1)
     }
 }
 #endif

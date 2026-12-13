@@ -866,6 +866,7 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         _ enabled: Bool,
         useBitwardenCompatPath: Bool
     ) async throws -> SSHAgentStatus {
+        let result: SSHAgentStatus
         switch try await send(
             .setSSHAgentEnabled(
                 enabled: enabled,
@@ -873,9 +874,22 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             )
         ) {
         case .sshAgentStatus(let status):
-            return status
+            result = status
         default:
             throw Self.unexpectedResponseError("setSSHAgentEnabled")
+        }
+        await MacSSHBridgeServiceController.syncRegistration(enabled: enabled)
+        return result
+    }
+
+    func signSSHBridgeRequest(
+        _ request: SSHBridgeSignRequest
+    ) async throws -> SSHBridgeSignResponse {
+        switch try await send(.signSSHBridgeRequest(request: request)) {
+        case .sshBridgeSignResponse(let response):
+            return response
+        default:
+            throw Self.unexpectedResponseError("signSSHBridgeRequest")
         }
     }
 
@@ -1095,17 +1109,11 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         }
 
         // Invalidating immediately triggers `CoreServiceDelegate`'s invalidationHandler -> `_exit(0)`.
+        // Because `OpenVaultSSHBridge` LaunchAgent independently owns the SSH socket, Core never
+        // cold-respawns after lock.
+        _ = restoreSSHListener
+        _ = nextEpoch
         connectionBox.connection.invalidate()
-
-        if restoreSSHListener {
-            Task.detached(priority: .utility) { [weak self] in
-                try? await Task.sleep(for: .milliseconds(60))
-                guard let self else { return }
-                let stillSameEpoch = self.state.withLock { $0.connectionEpoch == nextEpoch }
-                guard stillSameEpoch else { return }
-                _ = await self.sshAgentStatus()
-            }
-        }
     }
 
     // MARK: - Incoming Push Callbacks

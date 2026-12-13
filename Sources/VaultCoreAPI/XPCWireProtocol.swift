@@ -118,6 +118,7 @@ public enum XPCRequestEnvelope: Codable, Sendable, Equatable {
     case updateCorePolicyPreferences(patch: CorePolicyPatch)
     case sshAgentStatus
     case setSSHAgentEnabled(enabled: Bool, useBitwardenCompatPath: Bool)
+    case signSSHBridgeRequest(request: SSHBridgeSignRequest)
 }
 
 // MARK: - XPC Response Envelope
@@ -151,6 +152,7 @@ public enum XPCResponseEnvelope: Codable, Sendable, Equatable {
     case corePolicy(CorePolicySnapshot)
     case lockResult(LockResult)
     case sshAgentStatus(SSHAgentStatus)
+    case sshBridgeSignResponse(SSHBridgeSignResponse)
     case event(VaultSessionEvent)
     case error(VaultCoreError)
 }
@@ -404,6 +406,10 @@ public enum XPCRequestDispatcher {
                         enabled,
                         useBitwardenCompatPath: useBitwardenCompatPath
                     )
+                )
+            case .signSSHBridgeRequest(let request):
+                return .sshBridgeSignResponse(
+                    try await service.signSSHBridgeRequest(request)
                 )
             }
         } catch let coreError as VaultCoreError {

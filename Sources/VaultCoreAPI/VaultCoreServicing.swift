@@ -115,10 +115,18 @@ public protocol VaultToolsServicing: Sendable {
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
 }
 
-/// Embedded OpenSSH agent control operations.
+/// Embedded & bridged OpenSSH agent control and JIT signing operations.
 public protocol VaultSSHAgentServicing: Sendable {
     func sshAgentStatus() async -> SSHAgentStatus
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus
+    func signSSHBridgeRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse
+}
+
+extension VaultSSHAgentServicing {
+    public func signSSHBridgeRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
+        _ = request
+        return .denied("SSH bridge signing is unavailable.")
+    }
 }
 
 /// Platform-local SQLCipher background suspension lifecycle (used exclusively by composition roots,

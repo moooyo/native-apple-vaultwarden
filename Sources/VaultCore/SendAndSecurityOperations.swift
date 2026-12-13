@@ -692,8 +692,18 @@ extension VaultContainer {
     // MARK: - SSH Agent Integration & Public Identity Indexing
 
     public func sshAgentStatus() async -> SSHAgentStatus {
+        let persisted = try? await corePolicyPreferences()
+        let effectiveEnabled = configuration.useExternalSSHBridge
+            ? (persisted?.sshAgentEnabled ?? sshAgentEnabled)
+            : sshAgentEnabled
+        let effectiveCompat = configuration.useExternalSSHBridge
+            ? (persisted?.sshAgentUseCompatPath ?? sshAgentUseBitwardenCompatPath)
+            : sshAgentUseBitwardenCompatPath
+
         let isRunning: Bool
-        if let server = sshAgentServer {
+        if configuration.useExternalSSHBridge {
+            isRunning = effectiveEnabled
+        } else if let server = sshAgentServer {
             isRunning = await server.isRunning
         } else {
             isRunning = false
@@ -708,10 +718,10 @@ extension VaultContainer {
         }
 
         return SSHAgentStatus(
-            isEnabled: sshAgentEnabled,
+            isEnabled: effectiveEnabled,
             isRunning: isRunning,
             socketPath: configuration.sshAgentSocketPath,
-            useBitwardenCompatPath: sshAgentUseBitwardenCompatPath,
+            useBitwardenCompatPath: effectiveCompat,
             indexedKeyCount: indexedCount
         )
     }
@@ -728,11 +738,137 @@ extension VaultContainer {
         )
     }
 
+    /// Executes an interactive-approval + single-item JIT SSH signature inside Core on behalf
+    /// of the zero-privilege `OpenVaultSSHBridge` LaunchAgent.
+    public func signSSHBridgeRequest(
+        _ request: SSHBridgeSignRequest
+    ) async throws -> SSHBridgeSignResponse {
+        let peer = SSHPeerIdentity(
+            uid: request.peerUID,
+            pid: request.peerPID,
+            signingIdentifier: request.peerSigningIdentifier,
+            teamIdentifier: request.peerTeamIdentifier,
+            executablePath: request.peerExecutablePath,
+            displayName: request.peerDisplayName,
+            isCodeSigned: request.peerIsCodeSigned
+        )
+
+        var isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
+        let alreadyApproved: Bool
+        if isUnlocked {
+            alreadyApproved = await sshBridgeApprovalCache.isApproved(
+                accountID: request.accountID,
+                cipherID: request.cipherID,
+                verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+                peer: peer
+            )
+        } else {
+            alreadyApproved = false
+        }
+
+        if !alreadyApproved {
+            let approvalRequest = SSHApprovalRequest(
+                requestID: request.requestID,
+                accountID: request.accountID,
+                cipherID: request.cipherID,
+                itemName: request.itemName,
+                publicKeyFingerprint: request.publicKeyFingerprint,
+                peer: peer,
+                verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+                verifiedHostName: request.verifiedHostName,
+                isVaultLocked: !isUnlocked,
+                deadline: ContinuousClock.now.advanced(by: .seconds(60))
+            )
+            let decision = await sshApprovalPrompter.requestApproval(approvalRequest)
+            switch decision {
+            case .denied:
+                return .denied("User denied SSH signing request.")
+            case .approved(let duration):
+                isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
+                guard isUnlocked else {
+                    return .denied("Vault remains locked.")
+                }
+                let effectiveDuration: SSHApprovalDuration = peer.isCodeSigned ? duration : .once
+                await sshBridgeApprovalCache.recordApproval(
+                    accountID: request.accountID,
+                    cipherID: request.cipherID,
+                    verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+                    peer: peer,
+                    duration: effectiveDuration
+                )
+            }
+        }
+
+        // JIT-decrypt ONLY the target SSH private key and erase immediately after signing.
+        guard let row = try? await database.cipher(id: request.cipherID, accountID: request.accountID),
+              row.type == CipherType.sshKey.rawValue,
+              row.deletedDate == nil,
+              row.archivedDate == nil,
+              row.viewPassword,
+              row.reprompt == 0,
+              let encBlob = row.encBlob,
+              let payload = try? CipherPayload.decode(from: encBlob),
+              let encPrivateKey = payload.sshKey?.privateKey else {
+            return .denied("SSH key is unavailable or restricted.")
+        }
+
+        let itemKey: SymmetricCryptoKey?
+        if let rawCipherKey = row.encCipherKey,
+           let parsedCipherKey = try? EncString(parsing: rawCipherKey) {
+            itemKey = try? await keyring.unwrapCipherKey(
+                parsedCipherKey,
+                accountID: request.accountID,
+                organizationID: row.organizationID
+            )
+        } else {
+            itemKey = nil
+        }
+        defer { itemKey?.erase() }
+
+        guard let privateKeyPEM = try? await keyring.decryptString(
+            encPrivateKey,
+            accountID: request.accountID,
+            organizationID: row.organizationID,
+            cipherKey: itemKey
+        ) else {
+            return .denied("Unable to decrypt SSH private key.")
+        }
+
+        do {
+            var signingKey = try SSHSigningKey.parse(privateKeyPEM: privateKeyPEM)
+            defer { signingKey.erase() }
+            guard signingKey.publicKeyBlob == request.publicKeyBlob else {
+                return .denied("Public key mismatch.")
+            }
+            let signature = try signingKey.sign(data: request.dataToSign, flags: request.flags)
+            return .approved(signature)
+        } catch {
+            return .denied("SSH signing failed.")
+        }
+    }
+
     private func applySSHAgentEnabled(
         _ enabled: Bool,
         useBitwardenCompatPath: Bool,
         persistPolicy: Bool
     ) async throws -> SSHAgentStatus {
+        if configuration.useExternalSSHBridge {
+            sshAgentEnabled = enabled
+            sshAgentUseBitwardenCompatPath = useBitwardenCompatPath
+            if persistPolicy {
+                _ = try? await applyCorePolicyPatch(
+                    CorePolicyPatch(sshAgentEnabled: enabled, sshAgentUseCompatPath: useBitwardenCompatPath)
+                )
+            }
+            if let activeID = try? await database.activeSession()?.accountID,
+               await keyring.isUnlocked(accountID: activeID) {
+                await refreshSSHPublicIdentitiesBestEffort(accountID: activeID)
+            } else {
+                await publishSSHIdentitySnapshotBestEffort(accountID: nil)
+            }
+            return await sshAgentStatus()
+        }
+
         if !enabled {
             if let server = sshAgentServer {
                 await server.stop()
@@ -887,5 +1023,48 @@ extension VaultContainer {
         }
 
         try? await database.replaceSSHPublicIdentities(entries, accountID: accountID)
+        await publishSSHIdentitySnapshotBestEffort(accountID: accountID)
+    }
+
+    /// Publishes `<AppGroup>/ssh/identities.bin` for the independent `OpenVaultSSHBridge`
+    /// LaunchAgent containing strictly public key blobs and item names (zero private keys).
+    func publishSSHIdentitySnapshotBestEffort(accountID: String?) async {
+        guard let store = sshIdentitySnapshotStore else { return }
+        let policy = try? await corePolicyPreferences()
+        let effectiveEnabled = policy?.sshAgentEnabled ?? sshAgentEnabled
+        let effectiveCompat = policy?.sshAgentUseCompatPath ?? sshAgentUseBitwardenCompatPath
+        let resolvedAccountID: String?
+        if let accountID {
+            resolvedAccountID = accountID
+        } else {
+            resolvedAccountID = try? await database.activeSession()?.accountID
+        }
+
+        var snapshotEntries: [SSHPublicIdentityEntry] = []
+        if effectiveEnabled,
+           let targetAccountID = resolvedAccountID,
+           let rows = try? await database.sshPublicIdentities(accountID: targetAccountID) {
+            for row in rows {
+                guard let parsed = try? SSHKeyEncoding.parseAuthorizedPublicKey(row.publicKey) else {
+                    continue
+                }
+                let fp = SSHKeyEncoding.fingerprint(forPublicKeyBlob: parsed.blob)
+                snapshotEntries.append(SSHPublicIdentityEntry(
+                    accountID: row.accountID,
+                    cipherID: row.cipherID,
+                    itemName: row.name,
+                    publicKey: row.publicKey,
+                    publicKeyBlob: parsed.blob,
+                    fingerprint: fp
+                ))
+            }
+        }
+
+        _ = try? await store.publish(
+            isEnabled: effectiveEnabled,
+            useBitwardenCompatPath: effectiveCompat,
+            activeAccountID: resolvedAccountID,
+            identities: snapshotEntries
+        )
     }
 }
