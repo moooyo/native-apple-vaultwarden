@@ -487,53 +487,51 @@ public struct SendWorkspaceScreen: View {
             : VaultTokens.Colors.cardBackground
 
         return ScrollView(.horizontal, showsIndicators: false) {
-            GlassEffectContainer(spacing: VaultTokens.Spacing.sm) {
-                HStack(spacing: VaultTokens.Spacing.sm) {
-                    ForEach(SendFilter.allCases, id: \.self) { filter in
-                        let isSelected = viewModel.filter == filter
-                        let count: Int = switch filter {
-                        case .all: allCount
-                        case .text: textCount
-                        case .file: fileCount
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                ForEach(SendFilter.allCases, id: \.self) { filter in
+                    let isSelected = viewModel.filter == filter
+                    let count: Int = switch filter {
+                    case .all: allCount
+                    case .text: textCount
+                    case .file: fileCount
+                    }
+                    Button {
+                        viewModel.filter = filter
+                    } label: {
+                        HStack(spacing: 5) {
+                            filter.labelText
+                                .font(VaultTokens.Typography.footnote.weight(.semibold))
+                            Text("\(count)")
+                                .font(VaultTokens.Typography.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .opacity(isSelected ? 0.85 : 0.65)
                         }
-                        Button {
-                            viewModel.filter = filter
-                        } label: {
-                            HStack(spacing: 5) {
-                                filter.labelText
-                                    .font(VaultTokens.Typography.footnote.weight(.semibold))
-                                Text("\(count)")
-                                    .font(VaultTokens.Typography.caption.weight(.semibold))
-                                    .monospacedDigit()
-                                    .opacity(isSelected ? 0.85 : 0.65)
-                            }
-                            .padding(.horizontal, VaultTokens.Spacing.md)
-                            .padding(.vertical, VaultTokens.Spacing.sm)
-                            .background(
-                                isSelected ? Color.accentColor : unselectedFill,
-                                in: Capsule()
-                            )
-                            .overlay {
-                                if !isSelected {
-                                    if contrast == .increased {
-                                        Capsule()
-                                            .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
-                                    } else if colorScheme == .dark {
-                                        Capsule()
-                                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                                    }
+                        .padding(.horizontal, VaultTokens.Spacing.md)
+                        .padding(.vertical, VaultTokens.Spacing.sm)
+                        .background(
+                            isSelected ? Color.accentColor : unselectedFill,
+                            in: Capsule()
+                        )
+                        .overlay {
+                            if !isSelected {
+                                if contrast == .increased {
+                                    Capsule()
+                                        .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                                } else if colorScheme == .dark {
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                                 }
                             }
-                            .foregroundStyle(isSelected ? selectedFg : Color.primary)
-                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
-                            .contentShape(Capsule())
                         }
-                        .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .foregroundStyle(isSelected ? selectedFg : Color.primary)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(VaultPressButtonStyle(pressedScale: 0.93))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
-                .padding(.horizontal, VaultTokens.Spacing.lg)
             }
+            .padding(.horizontal, VaultTokens.Spacing.lg)
         }
         .scrollEdgeEffectStyle(.soft, for: .horizontal)
     }

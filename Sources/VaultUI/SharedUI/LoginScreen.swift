@@ -242,26 +242,34 @@ public struct LoginScreen: View {
                 }
             }
         } label: {
-            GlassScrim(in: Capsule(), interactive: true) {
-                HStack(spacing: 6) {
-                    Image(systemName: "globe")
-                        .font(.caption.weight(.semibold))
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                    Text(displayHost.isEmpty ? "vault.example.com" : displayHost)
-                        .font(VaultTokens.Typography.footnote.weight(.medium))
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.75)
-                        .multilineTextAlignment(.center)
-                        .environment(\.layoutDirection, .leftToRight)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                        .accessibilityHidden(true)
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 16)
-                .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
+                    .font(.caption.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                Text(displayHost.isEmpty ? "vault.example.com" : displayHost)
+                    .font(VaultTokens.Typography.footnote.weight(.medium))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .multilineTextAlignment(.center)
+                    .environment(\.layoutDirection, .leftToRight)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .frame(minHeight: VaultTokens.Spacing.minTouchTarget)
+            .background(VaultTokens.Colors.cardBackground, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        colorSchemeContrast == .increased
+                            ? VaultTokens.Colors.highContrastBorder
+                            : VaultTokens.Colors.separator.opacity(0.6),
+                        lineWidth: colorSchemeContrast == .increased ? 1 : 0.5
+                    )
             }
         }
         .buttonStyle(.plain)
@@ -395,7 +403,7 @@ public struct LoginScreen: View {
                 Button {
                     submitLogin()
                 } label: {
-                    HStack(spacing: 6) {
+                    let buttonLabel = HStack(spacing: 6) {
                         if viewModel.isSubmitting {
                             ProgressView()
                                 .controlSize(.small)
@@ -403,8 +411,13 @@ public struct LoginScreen: View {
                         }
                         Text(isTwoFactor ? "Verify" : "Sign In", bundle: .module)
                     }
-                    .foregroundStyle(isActive ? (useDarkHCBlack ? Color.black : Color.white) : Color.secondary)
                     .frame(minWidth: 72)
+
+                    if isActive && useDarkHCBlack {
+                        buttonLabel.foregroundStyle(Color.black)
+                    } else {
+                        buttonLabel
+                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -747,6 +760,7 @@ public struct LoginScreen: View {
                             }
                             .textFieldStyle(.plain)
                             .textContentType(.password)
+                            .privacySensitive()
                             .autocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.never)

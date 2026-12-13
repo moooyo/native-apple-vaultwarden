@@ -145,6 +145,7 @@ public struct TransferScreen: View {
                 ) {
                     Text("Import Password", bundle: .module)
                 }
+                .privacySensitive()
             }
 
             Picker(selection: $viewModel.destinationFolderID) {
@@ -272,6 +273,7 @@ public struct TransferScreen: View {
                 ) {
                     Text("File Password", bundle: .module)
                 }
+                .privacySensitive()
 
                 SecureField(
                     text: $confirmExportPassword,
@@ -279,6 +281,7 @@ public struct TransferScreen: View {
                 ) {
                     Text("Confirm File Password", bundle: .module)
                 }
+                .privacySensitive()
 
                 if !confirmExportPassword.isEmpty && confirmExportPassword != viewModel.exportEncryptionPassword {
                     Text("File passwords do not match.", bundle: .module)
@@ -293,6 +296,7 @@ public struct TransferScreen: View {
             ) {
                 Text("Master Password", bundle: .module)
             }
+            .privacySensitive()
             .onSubmit {
                 if canExport(viewModel: viewModel) {
                     runExport()

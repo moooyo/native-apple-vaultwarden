@@ -403,7 +403,6 @@ public struct UnlockScreen: View {
                 .buttonStyle(.glass)
                 .controlSize(.large)
                 .buttonBorderShape(.capsule)
-                .opacity(isBusy ? 0.4 : 1.0)
                 .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
             } else {
                 Button {
@@ -419,7 +418,6 @@ public struct UnlockScreen: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.large)
-                .opacity(isBusy ? 0.4 : 1.0)
                 .animation(VaultMotion.smooth(reduceMotion: reduceMotion, duration: 0.22), value: isBusy)
             }
         }
@@ -454,6 +452,7 @@ public struct UnlockScreen: View {
                     }
                 }
                 .textContentType(.password)
+                .privacySensitive()
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .submitLabel(.go)
@@ -606,7 +605,11 @@ public struct UnlockScreen: View {
 
         return ZStack {
             if showsFrostedBackdrop {
-                if reduceTransparency {
+                let useOpaqueBackdrop = !GlassResolution.resolve(
+                    reduceTransparency: reduceTransparency,
+                    colorSchemeContrast: colorSchemeContrast
+                ).isTranslucent
+                if useOpaqueBackdrop {
                     Color(nsColor: .windowBackgroundColor)
                         .ignoresSafeArea()
                 } else {

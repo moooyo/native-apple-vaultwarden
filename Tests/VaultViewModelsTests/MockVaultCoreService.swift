@@ -93,6 +93,11 @@ actor MockVaultCoreService: VaultCoreServicing {
     var autoFillIndependentBiometricCalls: [(enabled: Bool, accountID: String?)] = []
     var autoFillIndependentBiometricError: Error?
     var storedCorePolicy = CorePolicySnapshot()
+    var revealSecretDelay: Duration = .zero
+
+    func setRevealSecretDelay(_ delay: Duration) {
+        revealSecretDelay = delay
+    }
 
     var signInRequests: [LoginRequest] = []
     var emailCodeRequests: [(serverURL: String, identityURL: String?, apiURL: String?, email: String, password: String)] = []
@@ -506,6 +511,9 @@ actor MockVaultCoreService: VaultCoreServicing {
         repromptPassword: String?
     ) async throws -> String {
         _ = repromptPassword
+        if revealSecretDelay > .zero {
+            try await Task.sleep(for: revealSecretDelay)
+        }
         if let value = secretsByKey["\(cipherID)|\(field)"] {
             return value
         }

@@ -247,6 +247,7 @@ private struct OpenVaultCommands: Commands {
 private struct MacRootSceneView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.controlActiveState) private var controlActiveState
     @Bindable var appState: MacAppState
 
@@ -313,8 +314,12 @@ private struct MacRootSceneView: View {
                 // Full-bleed frosted skeleton stays stationary while only the foreground lock controls
                 // scale down (0.96) and fade on unlock (§3.5). Under Reduce Transparency, render an
                 // opaque window backdrop instead of a translucent blur scrim.
+                let useOpaqueBackdrop = !GlassResolution.resolve(
+                    reduceTransparency: reduceTransparency,
+                    colorSchemeContrast: colorSchemeContrast
+                ).isTranslucent
                 ZStack {
-                    if reduceTransparency {
+                    if useOpaqueBackdrop {
                         Color(nsColor: .windowBackgroundColor)
                             .ignoresSafeArea()
                     } else {
@@ -357,8 +362,12 @@ private struct MacRootSceneView: View {
                     if isFrostingForLock {
                         // Swap to pure-shape frosted skeleton within 0.16s so cleared empty lists
                         // are never visible during the lock transition (§3.5).
+                        let useOpaqueLockFrost = !GlassResolution.resolve(
+                            reduceTransparency: reduceTransparency,
+                            colorSchemeContrast: colorSchemeContrast
+                        ).isTranslucent
                         ZStack {
-                            if reduceTransparency {
+                            if useOpaqueLockFrost {
                                 Color(nsColor: .windowBackgroundColor)
                                     .ignoresSafeArea()
                             } else {

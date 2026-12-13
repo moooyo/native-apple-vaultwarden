@@ -9,9 +9,9 @@ import VaultPrimitives
 public struct SettingsScreen: View {
     @Environment(\.platformBridge) var platformBridge
     @Environment(\.dynamicTypeSize) var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var contrast
     #if os(iOS)
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.openURL) var openURL
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -224,9 +224,15 @@ public struct SettingsScreen: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(
-                            isSelected ? Color.accentColor.opacity(0.14) : Color.clear,
+                            isSelected ? Color.accentColor.opacity(contrast == .increased ? 0.22 : 0.14) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                         )
+                        .overlay {
+                            if isSelected && contrast == .increased {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(VaultTokens.Colors.highContrastBorder, lineWidth: 1)
+                            }
+                        }
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)

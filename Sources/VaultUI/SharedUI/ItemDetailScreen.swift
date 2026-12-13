@@ -65,6 +65,7 @@ public struct ItemDetailScreen: View {
     @State var showItemInfoPopover = false
     @State private var isLoadingEditDraft = false
     @State private var pendingRepromptAction: PendingRepromptAction?
+    @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
 
@@ -173,6 +174,7 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = nil
             showItemInfoPopover = false
             copiedNoteBadge = false
+            cancelHoverRevealTasks()
             dismissToast()
             await viewModel.load(accountID: accountID, cipherID: cipherID)
         }
@@ -193,11 +195,13 @@ public struct ItemDetailScreen: View {
         .onDisappear {
             pendingRepromptAction = nil
             toastTask?.cancel()
+            cancelHoverRevealTasks()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 pendingRepromptAction = nil
+                cancelHoverRevealTasks()
                 viewModel.hideAllSecrets()
             }
         }
@@ -277,6 +281,7 @@ public struct ItemDetailScreen: View {
                 .help(Text("Item Info", bundle: .module))
                 .popover(isPresented: $showItemInfoPopover, arrowEdge: .bottom) {
                     macItemInfoPopover(cipher: cipher)
+                        .macScreenCaptureProtected()
                 }
             }
             #else
@@ -294,23 +299,23 @@ public struct ItemDetailScreen: View {
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                if let onToggleFavorite, cipher.deletedDate == nil {
-                    Button {
-                        pinHapticTrigger &+= 1
-                        onToggleFavorite()
-                    } label: {
-                        Image(systemName: cipher.favorite ? "star.fill" : "star")
-                            .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
+            if cipher.deletedDate == nil {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let onToggleFavorite {
+                        Button {
+                            pinHapticTrigger &+= 1
+                            onToggleFavorite()
+                        } label: {
+                            Image(systemName: cipher.favorite ? "star.fill" : "star")
+                                .foregroundStyle(cipher.favorite ? VaultTokens.Colors.pinned : .primary)
+                        }
+                        .accessibilityLabel(
+                            cipher.favorite
+                                ? Text("Unpin", bundle: .module)
+                                : Text("Pin", bundle: .module)
+                        )
                     }
-                    .accessibilityLabel(
-                        cipher.favorite
-                            ? Text("Unpin", bundle: .module)
-                            : Text("Pin", bundle: .module)
-                    )
-                }
 
-                if cipher.deletedDate == nil {
                     Menu {
                         if let firstURL = cipher.login?.uris.first?.uri, !firstURL.isEmpty {
                             Button {
@@ -709,14 +714,25 @@ public struct ItemDetailScreen: View {
 
     func beginHoverReveal(_ field: SecretFieldKind) {
         guard !viewModel.requiresReprompt, !viewModel.isRevealed(field) else { return }
-        Task {
+        hoverRevealTasks[field]?.cancel()
+        hoverRevealTasks[field] = Task {
+            defer { hoverRevealTasks.removeValue(forKey: field) }
+            guard !Task.isCancelled else { return }
             _ = try? await viewModel.revealSecret(field)
         }
     }
 
     func endHoverReveal(_ field: SecretFieldKind) {
         guard !viewModel.requiresReprompt else { return }
+        hoverRevealTasks.removeValue(forKey: field)?.cancel()
         viewModel.hideSecret(field)
+    }
+
+    private func cancelHoverRevealTasks() {
+        for task in hoverRevealTasks.values {
+            task.cancel()
+        }
+        hoverRevealTasks.removeAll()
     }
 
     func copySecretField(_ field: SecretFieldKind) {

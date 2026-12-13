@@ -500,28 +500,34 @@ private struct VaultToastHostModifier: ViewModifier {
     func body(content: Content) -> some View {
         let toast = isActive ? coordinator.activeToast : nil
         content
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if let toast {
-                    VaultToastBanner(
-                        message: toast.message,
-                        undoTitle: toast.undoTitle,
-                        onUndo: toast.onUndo.map { action in
-                            {
+            .overlay(alignment: .bottom) {
+                ZStack {
+                    if let toast {
+                        VaultToastBanner(
+                            message: toast.message,
+                            undoTitle: toast.undoTitle,
+                            onUndo: toast.onUndo.map { action in
+                                {
+                                    coordinator.dismiss(id: toast.id)
+                                    action()
+                                }
+                            },
+                            onDismiss: {
                                 coordinator.dismiss(id: toast.id)
-                                action()
                             }
-                        },
-                        onDismiss: {
-                            coordinator.dismiss(id: toast.id)
-                        }
-                    )
-                    .id(toast.id)
-                    .padding(.horizontal, VaultTokens.Spacing.lg)
-                    .padding(.bottom, VaultTokens.Spacing.sm)
-                    .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+                        )
+                        .id(toast.id)
+                        .padding(.horizontal, VaultTokens.Spacing.lg)
+                        #if os(macOS)
+                        .padding(.bottom, VaultTokens.Spacing.xl)
+                        #else
+                        .padding(.bottom, VaultTokens.Spacing.sm)
+                        #endif
+                        .transition(VaultMotion.toastTransition(reduceMotion: reduceMotion))
+                    }
                 }
+                .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast?.id)
             }
-            .animation(VaultMotion.feedback(reduceMotion: reduceMotion), value: toast?.id)
     }
 }
 
@@ -655,6 +661,9 @@ public struct LargeTypePasswordPopover: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
         .privacySensitive()
+        #if os(macOS)
+        .macScreenCaptureProtected()
+        #endif
     }
 
     private func color(for character: Character) -> Color {

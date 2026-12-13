@@ -9,6 +9,7 @@ import VaultPrimitives
 struct MacMainWorkspaceView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.layoutDirection) private var layoutDirection
     @Bindable var appState: MacAppState
     let account: AccountInfo
@@ -22,7 +23,11 @@ struct MacMainWorkspaceView: View {
 
     var body: some View {
         let isWorkspaceOnly = appState.sidebarSelection?.isWorkspaceOnly == true
-        let isBlurred = (!hasEntered || isFrostingForLock) && !reduceMotion && !reduceTransparency
+        let useOpaqueFrost = !GlassResolution.resolve(
+            reduceTransparency: reduceTransparency,
+            colorSchemeContrast: colorSchemeContrast
+        ).isTranslucent
+        let isBlurred = (!hasEntered || isFrostingForLock) && !reduceMotion && !useOpaqueFrost
         let showFrostScrim = !hasEntered || isFrostingForLock
         let sidebarEntryOffset: CGFloat = layoutDirection == .rightToLeft ? 18 : -18
         @Bindable var vaultListModel = appState.vaultListModel
@@ -105,7 +110,7 @@ struct MacMainWorkspaceView: View {
         .overlay {
             if showFrostScrim {
                 Color(nsColor: .windowBackgroundColor)
-                    .opacity(reduceTransparency ? 1.0 : 0.46)
+                    .opacity(useOpaqueFrost ? 1.0 : 0.46)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
             }

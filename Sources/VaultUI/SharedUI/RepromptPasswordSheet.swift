@@ -101,21 +101,24 @@ public struct RepromptPasswordSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     let isEnabled = !password.isEmpty && !isVerifying
                     #if os(macOS)
-                    let onAccent = VaultTokens.Colors.onAccentForeground(
-                        colorScheme: colorScheme,
-                        contrast: contrast
-                    )
+                    let useDarkHCBlack = isEnabled && colorScheme == .dark && contrast == .increased
                     Button {
                         submit()
                     } label: {
-                        if isVerifying {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(onAccent)
+                        let continueLabel = Group {
+                            if isVerifying {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(useDarkHCBlack ? Color.black : nil)
+                            } else {
+                                Text("Continue", bundle: .module)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        if useDarkHCBlack {
+                            continueLabel.foregroundStyle(Color.black)
                         } else {
-                            Text("Continue", bundle: .module)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(isEnabled ? onAccent : Color.secondary)
+                            continueLabel
                         }
                     }
                     .buttonStyle(.borderedProminent)
