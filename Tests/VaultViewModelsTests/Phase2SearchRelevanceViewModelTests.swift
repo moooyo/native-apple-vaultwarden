@@ -101,4 +101,47 @@ struct Phase2SearchRelevanceViewModelTests {
         vm.folderFilter = "f-work"
         #expect(vm.summaries.map(\.id) == ["c-filed-login"])
     }
+
+    @Test("VaultListViewModel streams multi-page cursor results via loadNextPageIfNeeded without duplicates")
+    func multiPageCursorPaginationInViewModel() async {
+        let mock = MockVaultCoreService()
+        let items = (0..<8).map { i in
+            MockFixtures.summary(
+                id: String(format: "c-%02d", i),
+                type: .login,
+                name: String(format: "Entry %02d", i)
+            )
+        }
+        await mock.setSnapshot(
+            VaultSnapshot(
+                accountID: "acct-1",
+                summaries: items,
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            ),
+            for: .active
+        )
+
+        let vm = VaultListViewModel(core: mock)
+        vm.pageSize = 3
+        await vm.load(accountID: "acct-1")
+
+        #expect(vm.totalMatchedCount == 8)
+        #expect(vm.totalActiveCount == 8)
+        #expect(vm.hasMorePages == true)
+        #expect(vm.summaries.map(\.id) == ["c-00", "c-01", "c-02"])
+
+        // Prefetch page 2 when approaching the tail of page 1.
+        await vm.loadNextPageIfNeeded(accountID: "acct-1", currentItemID: "c-02")
+        #expect(vm.summaries.map(\.id) == ["c-00", "c-01", "c-02", "c-03", "c-04", "c-05"])
+        #expect(vm.hasMorePages == true)
+
+        // Prefetch page 3 completes the list cleanly.
+        await vm.loadNextPageIfNeeded(accountID: "acct-1", currentItemID: "c-05")
+        #expect(vm.summaries.map(\.id) == items.map(\.id))
+        #expect(vm.hasMorePages == false)
+    }
 }

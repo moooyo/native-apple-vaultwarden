@@ -2,6 +2,7 @@ import Dispatch
 import Foundation
 import SQLCipher
 import Testing
+import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultCore
 
@@ -125,10 +126,21 @@ struct Phase2SQLCipherFTS5Tests {
         let writerTask = Task.detached {
             try await indexDB.inTransaction { isolatedDB in
                 let stmt = try isolatedDB.prepare("""
-                INSERT INTO cipher_search_meta (
-                    cipher_id, content_hash, scope_code, cipher_type, folder_id,
-                    favorite, collection_ids_json, name_folded, subtitle_folded, domains_folded
-                ) VALUES ('c-uncommitted', X'02', 0, 1, NULL, 0, NULL, 'tmp', '', '');
+                INSERT INTO cipher_summary (
+                    cipher_id, content_hash, scope_code, cipher_type,
+                    name, name_folded, subtitle, subtitle_folded,
+                    folder_id, organization_id, collection_ids_json,
+                    favorite, reprompt, has_totp, has_passkey, has_attachments,
+                    domains_json, domains_folded, icon_domain,
+                    revision_date, has_pending_changes
+                ) VALUES (
+                    'c-uncommitted', X'02', 0, 1,
+                    'Tmp', 'tmp', NULL, '',
+                    NULL, NULL, NULL,
+                    0, 0, 0, 0, 0,
+                    NULL, '', NULL,
+                    0, 0
+                );
                 """)
                 try stmt.stepDone()
                 enteredContinuation.yield(())
@@ -467,6 +479,92 @@ struct Phase2SQLCipherFTS5Tests {
 
         #expect(hits == ["bench-1337"])
         #expect(elapsed < .milliseconds(15))
+
+        try await indexDB.suspendAndClose()
+    }
+
+    @Test("Keyset cursor pagination traverses all sort orders without duplicates or gaps and overviewStats aggregates counts accurately")
+    func keysetCursorPaginationAndOverviewStats() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-page", in: dir)
+        let indexDB = try VaultSearchIndexDatabase(databaseURL: indexURL, key: TestDBFactory.makePassphrase(0x7F))
+
+        var entries: [CipherSearchIndexEntry] = []
+        for i in 0..<15 {
+            let id = String(format: "item-%02d", i)
+            let scope: VaultScope = i == 13 ? .archived : (i == 14 ? .trashed : .active)
+            let cipherType: CipherType = i % 3 == 0 ? .card : (i % 2 == 0 ? .secureNote : .login)
+            let folderID: String? = i < 5 ? "f-work" : nil
+            entries.append(
+                CipherSearchIndexEntry(
+                    cipherID: id,
+                    accountID: "acct-page",
+                    contentHash: Data([UInt8(i)]),
+                    scope: scope,
+                    cipherType: cipherType,
+                    folderID: folderID,
+                    favorite: i % 4 == 0,
+                    hasTOTP: i % 5 == 0,
+                    revisionDate: Date(timeIntervalSince1970: Double(1_000 + (i % 5) * 100)),
+                    name: i % 3 == 0 ? "SameName" : String(format: "Item-%02d", 15 - i)
+                )
+            )
+        }
+        try await indexDB.upsertEntries(entries)
+
+        // Verify SQL-aggregated overview counts.
+        let stats = try await indexDB.overviewStats(accountID: "acct-page", previewLimit: 20)
+        #expect(stats.totalActiveCount == 13)
+        #expect(stats.archivedCount == 1)
+        #expect(stats.trashedCount == 1)
+        #expect(stats.activeCountByFolder["f-work"] == 5)
+        #expect(stats.unfiledCount == 8)
+        #expect(stats.pinnedCount == 4) // 0, 4, 8, 12
+        #expect(stats.codesCount == 3) // 0, 5, 10
+        #expect(stats.pinnedSummaries.count == 4)
+
+        // Verify every (sortOrder, sortPinnedFirst) combination walks all 13 active items in
+        // page chunks of 4 with zero duplicates and exact parity with a single-page fetch.
+        for sortPinnedFirst in [false, true] {
+            for sortOrder in SummarySortOrder.allCases {
+                let full = try await indexDB.querySummaries(
+                    accountID: "acct-page",
+                    request: SummaryQueryRequest(
+                        scope: .active,
+                        sortOrder: sortOrder,
+                        sortPinnedFirst: sortPinnedFirst,
+                        limit: 100
+                    )
+                )
+                #expect(full.totalMatchedCount == 13)
+                #expect(full.nextCursor == nil)
+
+                var pagedIDs: [String] = []
+                var cursor: SummaryPageCursor?
+                var pageCount = 0
+                repeat {
+                    let page = try await indexDB.querySummaries(
+                        accountID: "acct-page",
+                        request: SummaryQueryRequest(
+                            scope: .active,
+                            sortOrder: sortOrder,
+                            sortPinnedFirst: sortPinnedFirst,
+                            cursor: cursor,
+                            limit: 4
+                        )
+                    )
+                    #expect(page.totalMatchedCount == 13)
+                    pagedIDs.append(contentsOf: page.items.map(\.id))
+                    cursor = page.nextCursor
+                    pageCount += 1
+                } while cursor != nil
+
+                #expect(pageCount == 4) // 4 + 4 + 4 + 1 = 13
+                #expect(pagedIDs == full.items.map(\.id))
+                #expect(Set(pagedIDs).count == 13)
+            }
+        }
 
         try await indexDB.suspendAndClose()
     }

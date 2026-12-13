@@ -2,9 +2,10 @@ import CryptoKit
 import Darwin
 import Foundation
 import SQLCipher
+import VaultCoreAPI
 import VaultPrimitives
 
-/// Shared deterministic text-folding helper for search indexing and short-token matching.
+/// Shared deterministic text-folding helper for search indexing, sorting, and short-token matching.
 public enum SearchTextFolding {
     private static let posixLocale = Locale(identifier: "en_US_POSIX")
 
@@ -14,22 +15,37 @@ public enum SearchTextFolding {
     }
 }
 
-/// Encrypted-at-rest full-field search document persisted into the per-account
-/// `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase` (`cipher_fts` + `cipher_search_meta`).
+/// Encrypted-at-rest full-field summary + search document persisted into the per-account
+/// `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase` (`cipher_summary` + `cipher_fts`).
 ///
 /// Only strictly allowlisted non-secret fields may populate this struct; passwords, TOTP seeds,
 /// CVVs, full card numbers, SSNs, passport/license numbers, private keys, hidden custom fields,
 /// password history, and `reprompt != 0` notes/fields MUST NEVER be included.
 public struct CipherSearchIndexEntry: Sendable, Equatable {
     public let cipherID: String
+    public let accountID: String
     public let contentHash: Data
     public let scope: VaultScope
     public let cipherType: CipherType
     public let folderID: String?
+    public let organizationID: String?
     public let favorite: Bool
+    public let reprompt: Int
+    public let hasTOTP: Bool
+    public let hasPasskey: Bool
+    public let hasAttachments: Bool
     public let collectionIDs: [String]
+    public let domains: [String]
+    public let iconDomain: String?
+    public let revisionDate: Date
+    public let creationDate: Date?
+    public let deletedDate: Date?
+    public let archivedDate: Date?
+    public let hasPendingChanges: Bool
+    public let pendingIssue: OutboxIssue?
     public let name: String
     public let subtitle: String
+    public let displaySubtitle: String?
     public let uris: String
     public let folder: String
     public let fields: String
@@ -40,14 +56,29 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
 
     public init(
         cipherID: String,
+        accountID: String = "",
         contentHash: Data,
         scope: VaultScope = .active,
         cipherType: CipherType = .login,
         folderID: String? = nil,
+        organizationID: String? = nil,
         favorite: Bool = false,
+        reprompt: Int = 0,
+        hasTOTP: Bool = false,
+        hasPasskey: Bool = false,
+        hasAttachments: Bool = false,
         collectionIDs: [String] = [],
+        domains: [String] = [],
+        iconDomain: String? = nil,
+        revisionDate: Date = Date(timeIntervalSince1970: 0),
+        creationDate: Date? = nil,
+        deletedDate: Date? = nil,
+        archivedDate: Date? = nil,
+        hasPendingChanges: Bool = false,
+        pendingIssue: OutboxIssue? = nil,
         name: String,
         subtitle: String = "",
+        displaySubtitle: String? = nil,
         uris: String = "",
         folder: String = "",
         fields: String = "",
@@ -57,14 +88,29 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         domainsFolded: String = ""
     ) {
         self.cipherID = cipherID
+        self.accountID = accountID
         self.contentHash = contentHash
         self.scope = scope
         self.cipherType = cipherType
         self.folderID = folderID
+        self.organizationID = organizationID
         self.favorite = favorite
+        self.reprompt = reprompt
+        self.hasTOTP = hasTOTP
+        self.hasPasskey = hasPasskey
+        self.hasAttachments = hasAttachments
         self.collectionIDs = collectionIDs
+        self.domains = domains
+        self.iconDomain = iconDomain
+        self.revisionDate = revisionDate
+        self.creationDate = creationDate
+        self.deletedDate = deletedDate
+        self.archivedDate = archivedDate
+        self.hasPendingChanges = hasPendingChanges
+        self.pendingIssue = pendingIssue
         self.name = name
         self.subtitle = subtitle
+        self.displaySubtitle = displaySubtitle ?? (subtitle.isEmpty ? nil : subtitle)
         self.uris = uris
         self.folder = folder
         self.fields = fields
@@ -75,18 +121,35 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     }
 }
 
+/// SQL-aggregated counts and top pinned/recent previews returned by `VaultSearchIndexDatabase`.
+public struct SearchIndexOverviewStats: Sendable, Equatable {
+    public let totalActiveCount: Int
+    public let pinnedCount: Int
+    public let codesCount: Int
+    public let unfiledCount: Int
+    public let archivedCount: Int
+    public let trashedCount: Int
+    public let typeCounts: [CipherType: Int]
+    public let activeCountByFolder: [String: Int]
+    public let pinnedSummaries: [CipherSummary]
+    public let recentActiveSummaries: [CipherSummary]
+}
+
 /// Per-account derived SQLCipher database (`index-<acctTag>.sqlite`) encrypted strictly under
 /// `HKDF(UserKey, "OpenVault.SearchIndexDB.v1")`.
+///
+/// Serves as the single encrypted query engine for:
+/// - Materialized UI-safe `CipherSummary` browsing with O(log N) keyset cursor pagination
+/// - Instant SQL-aggregated sidebar/overview counts (`overviewStats`)
+/// - Dual-path FTS5 trigram BM25 (`>= 3` chars) and folded short-token (`1–2` chars) search
 ///
 /// Security boundary:
 /// - Decrypted titles, usernames, normalized URIs, folder names, non-hidden fields, and
 ///   `reprompt == 0` notes NEVER reside in the device-Keychain-keyed main `openvault.sqlite`.
 /// - This database can only be opened after Master Password or biometric unlock unwraps `UserKey`,
 ///   and is closed immediately on lock or background suspension and deleted on sign-out.
-/// - Because it is a pure derived projection of `openvault.sqlite`, corrupt or schema-mismatched
-///   files can always be safely discarded and rebuilt from `content_hash`.
 public actor VaultSearchIndexDatabase {
-    public static let schemaVersion = 1
+    public static let schemaVersion = 2
 
     public let databaseURL: URL
 
@@ -276,13 +339,13 @@ public actor VaultSearchIndexDatabase {
         }
     }
 
-    // MARK: - Search Index Persistence
+    // MARK: - Materialized Summary & FTS5 Persistence
 
-    /// Returns all persisted `(cipherID -> contentHash)` pairs from `cipher_search_meta`.
+    /// Returns all persisted `(cipherID -> contentHash)` pairs from `cipher_summary`.
     public func contentHashes() throws -> [String: Data] {
         let stmt = try prepare("""
         SELECT cipher_id, content_hash
-        FROM cipher_search_meta;
+        FROM cipher_summary;
         """)
         var hashes: [String: Data] = [:]
         while try stmt.step() == .row {
@@ -293,8 +356,8 @@ public actor VaultSearchIndexDatabase {
         return hashes
     }
 
-    /// Atomically upserts `entries` and removes `removingCipherIDs` from both `cipher_fts` and
-    /// `cipher_search_meta` in a single transaction, synchronizing `rowid` across both tables.
+    /// Atomically upserts `entries` and removes `removingCipherIDs` from both `cipher_summary`
+    /// and `cipher_fts` in a single transaction, synchronizing `rowid` across both tables.
     public func upsertEntries(
         _ entries: [CipherSearchIndexEntry],
         removingCipherIDs: [String] = []
@@ -305,15 +368,15 @@ public actor VaultSearchIndexDatabase {
         try inTransaction { isolatedDB in
             let lookupRowID = try isolatedDB.prepare("""
             SELECT rowid
-            FROM cipher_search_meta
+            FROM cipher_summary
             WHERE cipher_id = ?1
             LIMIT 1;
             """)
             let deleteFTSByRowID = try isolatedDB.prepare("""
             DELETE FROM cipher_fts WHERE rowid = ?1;
             """)
-            let deleteMetaByRowID = try isolatedDB.prepare("""
-            DELETE FROM cipher_search_meta WHERE rowid = ?1;
+            let deleteSummaryByRowID = try isolatedDB.prepare("""
+            DELETE FROM cipher_summary WHERE rowid = ?1;
             """)
 
             for cipherID in removingCipherIDs {
@@ -331,29 +394,57 @@ public actor VaultSearchIndexDatabase {
                     try deleteFTSByRowID.stepDone()
                     try deleteFTSByRowID.reset()
 
-                    try deleteMetaByRowID.bind(existingRowID, at: 1)
-                    try deleteMetaByRowID.stepDone()
-                    try deleteMetaByRowID.reset()
+                    try deleteSummaryByRowID.bind(existingRowID, at: 1)
+                    try deleteSummaryByRowID.stepDone()
+                    try deleteSummaryByRowID.reset()
                 }
             }
 
             guard !entries.isEmpty else { return }
 
-            let upsertMeta = try isolatedDB.prepare("""
-            INSERT INTO cipher_search_meta (
-                cipher_id, content_hash, scope_code, cipher_type, folder_id,
-                favorite, collection_ids_json, name_folded, subtitle_folded, domains_folded
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            let upsertSummary = try isolatedDB.prepare("""
+            INSERT INTO cipher_summary (
+                cipher_id, content_hash, scope_code, cipher_type,
+                name, name_folded, subtitle, subtitle_folded,
+                folder_id, organization_id, collection_ids_json,
+                favorite, reprompt, has_totp, has_passkey, has_attachments,
+                domains_json, domains_folded, icon_domain,
+                revision_date, creation_date, deleted_date, archived_date,
+                has_pending_changes, pending_issue
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23,
+                ?24, ?25
+            )
             ON CONFLICT(cipher_id) DO UPDATE SET
                 content_hash = excluded.content_hash,
                 scope_code = excluded.scope_code,
                 cipher_type = excluded.cipher_type,
-                folder_id = excluded.folder_id,
-                favorite = excluded.favorite,
-                collection_ids_json = excluded.collection_ids_json,
+                name = excluded.name,
                 name_folded = excluded.name_folded,
+                subtitle = excluded.subtitle,
                 subtitle_folded = excluded.subtitle_folded,
-                domains_folded = excluded.domains_folded
+                folder_id = excluded.folder_id,
+                organization_id = excluded.organization_id,
+                collection_ids_json = excluded.collection_ids_json,
+                favorite = excluded.favorite,
+                reprompt = excluded.reprompt,
+                has_totp = excluded.has_totp,
+                has_passkey = excluded.has_passkey,
+                has_attachments = excluded.has_attachments,
+                domains_json = excluded.domains_json,
+                domains_folded = excluded.domains_folded,
+                icon_domain = excluded.icon_domain,
+                revision_date = excluded.revision_date,
+                creation_date = excluded.creation_date,
+                deleted_date = excluded.deleted_date,
+                archived_date = excluded.archived_date,
+                has_pending_changes = excluded.has_pending_changes,
+                pending_issue = excluded.pending_issue
             RETURNING rowid;
             """)
             let insertFTS = try isolatedDB.prepare("""
@@ -379,31 +470,40 @@ public actor VaultSearchIndexDatabase {
                     try deleteFTSByRowID.reset()
                 }
 
-                let collectionJSON: String?
-                if entry.collectionIDs.isEmpty {
-                    collectionJSON = nil
-                } else if let data = try? encoder.encode(entry.collectionIDs),
-                          let str = String(data: data, encoding: .utf8) {
-                    collectionJSON = str
-                } else {
-                    collectionJSON = nil
-                }
+                let collectionJSON = Self.encodeStringArrayJSON(entry.collectionIDs, encoder: encoder)
+                let domainsJSON = Self.encodeStringArrayJSON(entry.domains, encoder: encoder)
 
-                try upsertMeta.bind(entry.cipherID, at: 1)
-                try upsertMeta.bind(entry.contentHash, at: 2)
-                try upsertMeta.bind(Self.scopeCode(for: entry.scope), at: 3)
-                try upsertMeta.bind(entry.cipherType.rawValue, at: 4)
-                try upsertMeta.bind(entry.folderID, at: 5)
-                try upsertMeta.bind(entry.favorite, at: 6)
-                try upsertMeta.bind(collectionJSON, at: 7)
-                try upsertMeta.bind(entry.nameFolded, at: 8)
-                try upsertMeta.bind(entry.subtitleFolded, at: 9)
-                try upsertMeta.bind(entry.domainsFolded, at: 10)
-                guard try upsertMeta.step() == .row, let metaRowID = upsertMeta.int64(at: 0) else {
-                    try? upsertMeta.reset()
-                    throw VaultStorageError.stepFailed("Failed to obtain rowid for cipher_search_meta")
+                try upsertSummary.bind(entry.cipherID, at: 1)
+                try upsertSummary.bind(entry.contentHash, at: 2)
+                try upsertSummary.bind(Self.scopeCode(for: entry.scope), at: 3)
+                try upsertSummary.bind(entry.cipherType.rawValue, at: 4)
+                try upsertSummary.bind(entry.name, at: 5)
+                try upsertSummary.bind(entry.nameFolded, at: 6)
+                try upsertSummary.bind(entry.displaySubtitle, at: 7)
+                try upsertSummary.bind(entry.subtitleFolded, at: 8)
+                try upsertSummary.bind(entry.folderID, at: 9)
+                try upsertSummary.bind(entry.organizationID, at: 10)
+                try upsertSummary.bind(collectionJSON, at: 11)
+                try upsertSummary.bind(entry.favorite, at: 12)
+                try upsertSummary.bind(entry.reprompt, at: 13)
+                try upsertSummary.bind(entry.hasTOTP, at: 14)
+                try upsertSummary.bind(entry.hasPasskey, at: 15)
+                try upsertSummary.bind(entry.hasAttachments, at: 16)
+                try upsertSummary.bind(domainsJSON, at: 17)
+                try upsertSummary.bind(entry.domainsFolded, at: 18)
+                try upsertSummary.bind(entry.iconDomain, at: 19)
+                try upsertSummary.bind(entry.revisionDate.timeIntervalSince1970, at: 20)
+                try upsertSummary.bind(entry.creationDate?.timeIntervalSince1970, at: 21)
+                try upsertSummary.bind(entry.deletedDate?.timeIntervalSince1970, at: 22)
+                try upsertSummary.bind(entry.archivedDate?.timeIntervalSince1970, at: 23)
+                try upsertSummary.bind(entry.hasPendingChanges, at: 24)
+                try upsertSummary.bind(entry.pendingIssue?.rawValue, at: 25)
+
+                guard try upsertSummary.step() == .row, let metaRowID = upsertSummary.int64(at: 0) else {
+                    try? upsertSummary.reset()
+                    throw VaultStorageError.stepFailed("Failed to obtain rowid for cipher_summary")
                 }
-                try upsertMeta.reset()
+                try upsertSummary.reset()
 
                 if existingRowID == nil {
                     try deleteFTSByRowID.bind(metaRowID, at: 1)
@@ -425,23 +525,196 @@ public actor VaultSearchIndexDatabase {
         }
     }
 
-    /// Wipes all `cipher_fts` and `cipher_search_meta` rows inside a single atomic transaction
+    /// Wipes all `cipher_fts` and `cipher_summary` rows inside a single atomic transaction
     /// under `PRAGMA secure_delete = ON`.
     public func clear() throws {
         try inTransaction { isolatedDB in
             let deleteFTS = try isolatedDB.prepare("DELETE FROM cipher_fts;")
             try deleteFTS.stepDone()
-            let deleteMeta = try isolatedDB.prepare("DELETE FROM cipher_search_meta;")
-            try deleteMeta.stepDone()
+            let deleteSummary = try isolatedDB.prepare("DELETE FROM cipher_summary;")
+            try deleteSummary.stepDone()
         }
     }
 
-    // MARK: - Concurrent WAL Full-Field Search
+    // MARK: - Concurrent WAL Overview Aggregation & Cursor-Paginated Queries
 
-    /// Searches indexed ciphers using FTS5 trigram BM25 ranking (when all query tokens have
-    /// length >= 3) or folded `cipher_search_meta` fallback (when any token has length 1–2).
-    /// Executes on the concurrent WAL read-connection pool when available so searches never
-    /// block behind writer transactions.
+    /// Computes sidebar/overview counts plus top pinned & recent active summaries in one WAL read pass.
+    nonisolated public func overviewStats(
+        accountID: String,
+        previewLimit: Int = 20
+    ) async throws -> SearchIndexOverviewStats {
+        let boundedPreview = min(max(previewLimit, 1), 100)
+        return try await withReadConnection { _, stmtCache in
+            var totalActive = 0
+            var pinned = 0
+            var codes = 0
+            var unfiled = 0
+            var archived = 0
+            var trashed = 0
+
+            let summaryCountsStmt = try stmtCache.statement(for: """
+            SELECT
+                SUM(CASE WHEN scope_code = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN scope_code = 0 AND favorite != 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN scope_code = 0 AND has_totp != 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN scope_code = 0 AND (folder_id IS NULL OR folder_id = '') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN scope_code = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN scope_code = 2 THEN 1 ELSE 0 END)
+            FROM cipher_summary;
+            """)
+            if try summaryCountsStmt.step() == .row {
+                totalActive = summaryCountsStmt.int(at: 0) ?? 0
+                pinned = summaryCountsStmt.int(at: 1) ?? 0
+                codes = summaryCountsStmt.int(at: 2) ?? 0
+                unfiled = summaryCountsStmt.int(at: 3) ?? 0
+                archived = summaryCountsStmt.int(at: 4) ?? 0
+                trashed = summaryCountsStmt.int(at: 5) ?? 0
+            }
+
+            var typeCounts: [CipherType: Int] = [:]
+            let typeCountsStmt = try stmtCache.statement(for: """
+            SELECT cipher_type, count(*)
+            FROM cipher_summary
+            WHERE scope_code = 0
+            GROUP BY cipher_type;
+            """)
+            while try typeCountsStmt.step() == .row {
+                if let rawType = typeCountsStmt.int(at: 0),
+                   let cipherType = CipherType(rawValue: rawType),
+                   let count = typeCountsStmt.int(at: 1) {
+                    typeCounts[cipherType] = count
+                }
+            }
+
+            var activeCountByFolder: [String: Int] = [:]
+            let folderCountsStmt = try stmtCache.statement(for: """
+            SELECT folder_id, count(*)
+            FROM cipher_summary
+            WHERE scope_code = 0 AND folder_id IS NOT NULL AND folder_id != ''
+            GROUP BY folder_id;
+            """)
+            while try folderCountsStmt.step() == .row {
+                if let folderID = folderCountsStmt.text(at: 0),
+                   let count = folderCountsStmt.int(at: 1) {
+                    activeCountByFolder[folderID] = count
+                }
+            }
+
+            let pinnedStmt = try stmtCache.statement(for: """
+            SELECT \(Self.summarySelectColumns)
+            FROM cipher_summary AS m
+            WHERE m.scope_code = 0 AND m.favorite != 0
+            ORDER BY m.name_folded ASC, m.cipher_id ASC
+            LIMIT ?1;
+            """)
+            try pinnedStmt.bind(boundedPreview, at: 1)
+            var pinnedSummaries: [CipherSummary] = []
+            while try pinnedStmt.step() == .row {
+                if let summary = Self.readSummary(from: pinnedStmt, accountID: accountID) {
+                    pinnedSummaries.append(summary)
+                }
+            }
+
+            let recentStmt = try stmtCache.statement(for: """
+            SELECT \(Self.summarySelectColumns)
+            FROM cipher_summary AS m
+            WHERE m.scope_code = 0
+            ORDER BY m.revision_date DESC, m.name_folded ASC, m.cipher_id ASC
+            LIMIT ?1;
+            """)
+            try recentStmt.bind(boundedPreview, at: 1)
+            var recentSummaries: [CipherSummary] = []
+            while try recentStmt.step() == .row {
+                if let summary = Self.readSummary(from: recentStmt, accountID: accountID) {
+                    recentSummaries.append(summary)
+                }
+            }
+
+            return SearchIndexOverviewStats(
+                totalActiveCount: totalActive,
+                pinnedCount: pinned,
+                codesCount: codes,
+                unfiledCount: unfiled,
+                archivedCount: archived,
+                trashedCount: trashed,
+                typeCounts: typeCounts,
+                activeCountByFolder: activeCountByFolder,
+                pinnedSummaries: pinnedSummaries,
+                recentActiveSummaries: recentSummaries
+            )
+        }
+    }
+
+    /// Executes a bounded filter/sort/search query against `cipher_summary` (+ `cipher_fts` for
+    /// full-field search) on the concurrent WAL read pool, returning a cursor-paginated page of
+    /// `CipherSummary` values with zero plaintext re-decryption.
+    nonisolated public func querySummaries(
+        accountID: String,
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        let boundedLimit = min(max(request.limit, 1), SummaryQueryRequest.maximumPageSize)
+        let trimmedQuery = request.searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !trimmedQuery.isEmpty {
+            let rawTokens = trimmedQuery
+                .split(whereSeparator: \.isWhitespace)
+                .map { String($0).replacingOccurrences(of: "\0", with: "") }
+                .filter { !$0.isEmpty }
+            let foldedTokens = rawTokens
+                .map(SearchTextFolding.fold)
+                .filter { !$0.isEmpty }
+
+            if !rawTokens.isEmpty, !foldedTokens.isEmpty {
+                let offset: Int
+                if case .searchOffset(let rawOffset) = request.cursor {
+                    offset = max(0, rawOffset)
+                } else {
+                    offset = 0
+                }
+
+                let canUseFTS5Trigram = rawTokens.count == foldedTokens.count
+                    && zip(rawTokens, foldedTokens).allSatisfy { raw, folded in
+                        raw.count >= 3 && folded.count >= 3 && folded.unicodeScalars.count >= 3
+                    }
+                let foldedFullQuery = SearchTextFolding.fold(trimmedQuery)
+
+                return try await withReadConnection { _, stmtCache in
+                    if canUseFTS5Trigram {
+                        return try Self.executeFTS5TrigramSummarySearch(
+                            statementCache: stmtCache,
+                            accountID: accountID,
+                            rawTokens: rawTokens,
+                            request: request,
+                            offset: offset,
+                            limit: boundedLimit
+                        )
+                    } else {
+                        return try Self.executeShortTokenSummarySearch(
+                            statementCache: stmtCache,
+                            accountID: accountID,
+                            foldedTokens: foldedTokens,
+                            foldedFullQuery: foldedFullQuery,
+                            request: request,
+                            offset: offset,
+                            limit: boundedLimit
+                        )
+                    }
+                }
+            }
+        }
+
+        return try await withReadConnection { _, stmtCache in
+            try Self.executeKeysetBrowseQuery(
+                statementCache: stmtCache,
+                accountID: accountID,
+                request: request,
+                limit: boundedLimit
+            )
+        }
+    }
+
+    /// Searches indexed ciphers and returns ranked cipher IDs using FTS5 trigram BM25 (when all
+    /// query tokens have length >= 3) or folded `cipher_summary` fallback (1–2 chars).
     nonisolated public func searchCipherIDs(
         query: String,
         scope: VaultScope,
@@ -455,50 +728,21 @@ public actor VaultSearchIndexDatabase {
         guard boundedLimit > 0 else { return [] }
 
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawTokens = trimmed
-            .split(whereSeparator: \.isWhitespace)
-            .map { String($0).replacingOccurrences(of: "\0", with: "") }
-            .filter { !$0.isEmpty }
-        guard !rawTokens.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return [] }
 
-        let foldedTokens = rawTokens
-            .map(SearchTextFolding.fold)
-            .filter { !$0.isEmpty }
-        guard !foldedTokens.isEmpty else { return [] }
-
-        let canUseFTS5Trigram = rawTokens.count == foldedTokens.count
-            && zip(rawTokens, foldedTokens).allSatisfy { raw, folded in
-                raw.count >= 3 && folded.count >= 3 && folded.unicodeScalars.count >= 3
-            }
-
-        let foldedFullQuery = SearchTextFolding.fold(trimmed)
-
-        return try await withReadConnection { _, stmtCache in
-            if canUseFTS5Trigram {
-                return try Self.executeFTS5TrigramSearch(
-                    statementCache: stmtCache,
-                    rawTokens: rawTokens,
-                    scope: scope,
-                    typeFilter: typeFilter,
-                    folderID: folderID,
-                    unfiledOnly: unfiledOnly,
-                    collectionID: collectionID,
-                    limit: boundedLimit
-                )
-            } else {
-                return try Self.executeShortTokenMetaSearch(
-                    statementCache: stmtCache,
-                    foldedTokens: foldedTokens,
-                    foldedFullQuery: foldedFullQuery,
-                    scope: scope,
-                    typeFilter: typeFilter,
-                    folderID: folderID,
-                    unfiledOnly: unfiledOnly,
-                    collectionID: collectionID,
-                    limit: boundedLimit
-                )
-            }
-        }
+        let page = try await querySummaries(
+            accountID: "",
+            request: SummaryQueryRequest(
+                scope: scope,
+                typeFilter: typeFilter,
+                folderID: folderID,
+                unfiledOnly: unfiledOnly,
+                collectionID: collectionID,
+                searchQuery: trimmed,
+                limit: min(boundedLimit, SummaryQueryRequest.maximumPageSize)
+            )
+        )
+        return page.items.map(\.id)
     }
 
     // MARK: - Internal Helpers
@@ -614,21 +858,42 @@ public actor VaultSearchIndexDatabase {
         try VaultDatabase.exec(db, "BEGIN IMMEDIATE TRANSACTION;")
         do {
             try VaultDatabase.exec(db, """
-            CREATE TABLE IF NOT EXISTS cipher_search_meta (
+            CREATE TABLE IF NOT EXISTS cipher_summary (
                 cipher_id TEXT PRIMARY KEY NOT NULL,
                 content_hash BLOB NOT NULL,
                 scope_code INTEGER NOT NULL DEFAULT 0,
                 cipher_type INTEGER NOT NULL DEFAULT 1,
-                folder_id TEXT,
-                favorite INTEGER NOT NULL DEFAULT 0,
-                collection_ids_json TEXT,
+                name TEXT NOT NULL,
                 name_folded TEXT NOT NULL,
+                subtitle TEXT,
                 subtitle_folded TEXT NOT NULL,
-                domains_folded TEXT NOT NULL
+                folder_id TEXT,
+                organization_id TEXT,
+                collection_ids_json TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                reprompt INTEGER NOT NULL DEFAULT 0,
+                has_totp INTEGER NOT NULL DEFAULT 0,
+                has_passkey INTEGER NOT NULL DEFAULT 0,
+                has_attachments INTEGER NOT NULL DEFAULT 0,
+                domains_json TEXT,
+                domains_folded TEXT NOT NULL,
+                icon_domain TEXT,
+                revision_date REAL NOT NULL DEFAULT 0,
+                creation_date REAL,
+                deleted_date REAL,
+                archived_date REAL,
+                has_pending_changes INTEGER NOT NULL DEFAULT 0,
+                pending_issue TEXT
             );
 
-            CREATE INDEX IF NOT EXISTS idx_search_meta_scope_type_folder
-                ON cipher_search_meta(scope_code, cipher_type, folder_id);
+            CREATE INDEX IF NOT EXISTS idx_summary_scope_name
+                ON cipher_summary(scope_code, favorite DESC, name_folded ASC, cipher_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_summary_scope_rev
+                ON cipher_summary(scope_code, favorite DESC, revision_date DESC, name_folded ASC, cipher_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_summary_scope_type
+                ON cipher_summary(scope_code, cipher_type ASC, name_folded ASC, cipher_id ASC);
+            CREATE INDEX IF NOT EXISTS idx_summary_scope_folder
+                ON cipher_summary(scope_code, folder_id, name_folded ASC, cipher_id ASC);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS cipher_fts USING fts5(
                 cipher_id UNINDEXED,
@@ -649,11 +914,19 @@ public actor VaultSearchIndexDatabase {
         }
     }
 
-    // MARK: - Private Search Executors
+    // MARK: - Private Query & Decoding Helpers
+
+    private nonisolated static let summarySelectColumns = """
+    m.cipher_id, m.cipher_type, m.name, m.subtitle, m.folder_id, m.organization_id,
+    m.collection_ids_json, m.favorite, m.reprompt, m.has_totp, m.has_passkey, m.has_attachments,
+    m.domains_json, m.icon_domain, m.revision_date, m.creation_date, m.deleted_date, m.archived_date,
+    m.has_pending_changes, m.pending_issue, m.name_folded
+    """
 
     private enum BindValue {
         case text(String)
         case int(Int)
+        case double(Double)
     }
 
     nonisolated static func scopeCode(for scope: VaultScope) -> Int {
@@ -665,33 +938,107 @@ public actor VaultSearchIndexDatabase {
         }
     }
 
+    private nonisolated static func encodeStringArrayJSON(_ values: [String], encoder: JSONEncoder) -> String? {
+        guard !values.isEmpty,
+              let data = try? encoder.encode(values),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
+    }
+
+    private nonisolated static func decodeStringArrayJSON(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private nonisolated static func readSummary(
+        from stmt: SQLiteStatement,
+        accountID: String
+    ) -> CipherSummary? {
+        guard let cipherID = stmt.text(at: 0),
+              let rawType = stmt.int(at: 1),
+              let cipherType = CipherType(rawValue: rawType) else {
+            return nil
+        }
+        let name = stmt.text(at: 2) ?? ""
+        let subtitle = stmt.text(at: 3)
+        let folderID = stmt.text(at: 4)
+        let organizationID = stmt.text(at: 5)
+        let collectionIDs = decodeStringArrayJSON(stmt.text(at: 6))
+        let favorite = stmt.bool(at: 7) ?? false
+        let reprompt = stmt.int(at: 8) ?? 0
+        let hasTOTP = stmt.bool(at: 9) ?? false
+        let hasPasskey = stmt.bool(at: 10) ?? false
+        let hasAttachments = stmt.bool(at: 11) ?? false
+        let domains = decodeStringArrayJSON(stmt.text(at: 12))
+        let iconDomain = stmt.text(at: 13)
+        let revisionEpoch = stmt.double(at: 14) ?? 0
+        let creationDate = stmt.double(at: 15).map { Date(timeIntervalSince1970: $0) }
+        let deletedDate = stmt.double(at: 16).map { Date(timeIntervalSince1970: $0) }
+        let archivedDate = stmt.double(at: 17).map { Date(timeIntervalSince1970: $0) }
+        let hasPendingChanges = stmt.bool(at: 18) ?? false
+        let pendingIssue = stmt.text(at: 19).flatMap { OutboxIssue(rawValue: $0) }
+
+        return CipherSummary(
+            id: cipherID,
+            accountID: accountID,
+            type: cipherType,
+            name: name,
+            subtitle: subtitle,
+            folderID: folderID,
+            organizationID: organizationID,
+            collectionIDs: collectionIDs,
+            favorite: favorite,
+            reprompt: reprompt,
+            hasTOTP: hasTOTP,
+            hasPasskey: hasPasskey,
+            hasAttachments: hasAttachments,
+            domains: domains,
+            iconDomain: iconDomain,
+            revisionDate: Date(timeIntervalSince1970: revisionEpoch),
+            creationDate: creationDate,
+            deletedDate: deletedDate,
+            archivedDate: archivedDate,
+            hasPendingChanges: hasPendingChanges,
+            pendingIssue: pendingIssue
+        )
+    }
+
     private nonisolated static func appendFilterPredicates(
         to clauses: inout [String],
         bindings: inout [BindValue],
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?,
-        unfiledOnly: Bool,
-        collectionID: String?
+        request: SummaryQueryRequest
     ) {
-        if scope != .all {
+        if request.scope != .all {
             clauses.append("m.scope_code = ?")
-            bindings.append(.int(scopeCode(for: scope)))
+            bindings.append(.int(scopeCode(for: request.scope)))
         }
 
-        if let typeFilter {
+        if let typeFilter = request.typeFilter {
             clauses.append("m.cipher_type = ?")
             bindings.append(.int(typeFilter.rawValue))
         }
 
-        if let folderID {
+        if let folderID = request.folderID {
             clauses.append("m.folder_id = ?")
             bindings.append(.text(folderID))
-        } else if unfiledOnly {
+        } else if request.unfiledOnly {
             clauses.append("(m.folder_id IS NULL OR m.folder_id = '')")
         }
 
-        if let collectionID {
+        if request.favoritesOnly {
+            clauses.append("m.favorite != 0")
+        }
+
+        if request.codesOnly {
+            clauses.append("m.has_totp != 0")
+        }
+
+        if let collectionID = request.collectionID {
             clauses.append("""
             m.collection_ids_json IS NOT NULL
             AND json_valid(m.collection_ids_json)
@@ -716,6 +1063,8 @@ public actor VaultSearchIndexDatabase {
                 try stmt.bind(string, at: index)
             case .int(let intValue):
                 try stmt.bind(intValue, at: index)
+            case .double(let doubleValue):
+                try stmt.bind(doubleValue, at: index)
             }
         }
     }
@@ -727,16 +1076,126 @@ public actor VaultSearchIndexDatabase {
         }.joined(separator: " AND ")
     }
 
-    private nonisolated static func executeFTS5TrigramSearch(
+    private nonisolated static func executeKeysetBrowseQuery(
         statementCache: SQLiteStatementCache,
-        rawTokens: [String],
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?,
-        unfiledOnly: Bool,
-        collectionID: String?,
+        accountID: String,
+        request: SummaryQueryRequest,
         limit: Int
-    ) throws -> [String] {
+    ) throws -> SummaryPageResponse {
+        var filterClauses: [String] = []
+        var filterBindings: [BindValue] = []
+        appendFilterPredicates(to: &filterClauses, bindings: &filterBindings, request: request)
+
+        let baseWhere = filterClauses.isEmpty ? "1 = 1" : filterClauses.joined(separator: " AND ")
+        let countSQL = "SELECT count(*) FROM cipher_summary AS m WHERE \(baseWhere);"
+        let countStmt = try statementCache.statement(for: countSQL)
+        try bindValues(filterBindings, to: countStmt)
+        let totalCount: Int
+        if try countStmt.step() == .row {
+            totalCount = countStmt.int(at: 0) ?? 0
+        } else {
+            totalCount = 0
+        }
+        guard totalCount > 0 else {
+            return SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: 0, isSearchResult: false)
+        }
+
+        var pageClauses = filterClauses
+        var pageBindings = filterBindings
+
+        let orderBySQL: String
+        switch (request.sortPinnedFirst, request.sortOrder) {
+        case (false, .name):
+            orderBySQL = "m.name_folded ASC, m.cipher_id ASC"
+        case (true, .name):
+            orderBySQL = "m.favorite DESC, m.name_folded ASC, m.cipher_id ASC"
+        case (false, .modifiedDate):
+            orderBySQL = "m.revision_date DESC, m.name_folded ASC, m.cipher_id ASC"
+        case (true, .modifiedDate):
+            orderBySQL = "m.favorite DESC, m.revision_date DESC, m.name_folded ASC, m.cipher_id ASC"
+        case (false, .type):
+            orderBySQL = "m.cipher_type ASC, m.name_folded ASC, m.cipher_id ASC"
+        case (true, .type):
+            orderBySQL = "m.favorite DESC, m.cipher_type ASC, m.name_folded ASC, m.cipher_id ASC"
+        }
+
+        if case .keyset(let fav, let nameFolded, let revEpoch, let typeRaw, let cipherID) = request.cursor {
+            let favInt = fav ? 1 : 0
+            switch (request.sortPinnedFirst, request.sortOrder) {
+            case (false, .name):
+                pageClauses.append("(m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))")
+                pageBindings.append(contentsOf: [.text(nameFolded), .text(nameFolded), .text(cipherID)])
+            case (true, .name):
+                pageClauses.append("(m.favorite < ? OR (m.favorite = ? AND (m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))))")
+                pageBindings.append(contentsOf: [.int(favInt), .int(favInt), .text(nameFolded), .text(nameFolded), .text(cipherID)])
+            case (false, .modifiedDate):
+                pageClauses.append("(m.revision_date < ? OR (m.revision_date = ? AND (m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))))")
+                pageBindings.append(contentsOf: [.double(revEpoch), .double(revEpoch), .text(nameFolded), .text(nameFolded), .text(cipherID)])
+            case (true, .modifiedDate):
+                pageClauses.append("(m.favorite < ? OR (m.favorite = ? AND (m.revision_date < ? OR (m.revision_date = ? AND (m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))))))")
+                pageBindings.append(contentsOf: [.int(favInt), .int(favInt), .double(revEpoch), .double(revEpoch), .text(nameFolded), .text(nameFolded), .text(cipherID)])
+            case (false, .type):
+                pageClauses.append("(m.cipher_type > ? OR (m.cipher_type = ? AND (m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))))")
+                pageBindings.append(contentsOf: [.int(typeRaw), .int(typeRaw), .text(nameFolded), .text(nameFolded), .text(cipherID)])
+            case (true, .type):
+                pageClauses.append("(m.favorite < ? OR (m.favorite = ? AND (m.cipher_type > ? OR (m.cipher_type = ? AND (m.name_folded > ? OR (m.name_folded = ? AND m.cipher_id > ?))))))")
+                pageBindings.append(contentsOf: [.int(favInt), .int(favInt), .int(typeRaw), .int(typeRaw), .text(nameFolded), .text(nameFolded), .text(cipherID)])
+            }
+        }
+
+        pageBindings.append(.int(limit + 1))
+        let pageWhere = pageClauses.isEmpty ? "1 = 1" : pageClauses.joined(separator: " AND ")
+        let pageSQL = """
+        SELECT \(summarySelectColumns)
+        FROM cipher_summary AS m
+        WHERE \(pageWhere)
+        ORDER BY \(orderBySQL)
+        LIMIT ?;
+        """
+
+        let stmt = try statementCache.statement(for: pageSQL)
+        try bindValues(pageBindings, to: stmt)
+
+        var rows: [(summary: CipherSummary, nameFolded: String)] = []
+        rows.reserveCapacity(limit + 1)
+        while try stmt.step() == .row {
+            if let summary = readSummary(from: stmt, accountID: accountID) {
+                let nameFolded = stmt.text(at: 20) ?? SearchTextFolding.fold(summary.name)
+                rows.append((summary, nameFolded))
+            }
+        }
+
+        let hasMore = rows.count > limit
+        let pageRows = hasMore ? Array(rows.prefix(limit)) : rows
+        let nextCursor: SummaryPageCursor?
+        if hasMore, let last = pageRows.last {
+            nextCursor = .keyset(
+                favorite: last.summary.favorite,
+                nameFolded: last.nameFolded,
+                revisionEpoch: last.summary.revisionDate.timeIntervalSince1970,
+                cipherTypeRaw: last.summary.type.rawValue,
+                cipherID: last.summary.id
+            )
+        } else {
+            nextCursor = nil
+        }
+
+        return SummaryPageResponse(
+            items: pageRows.map(\.summary),
+            nextCursor: nextCursor,
+            totalMatchedCount: totalCount,
+            isSearchResult: false
+        )
+    }
+
+    private nonisolated static func executeFTS5TrigramSummarySearch(
+        statementCache: SQLiteStatementCache,
+        accountID: String,
+        rawTokens: [String],
+        request: SummaryQueryRequest,
+        offset: Int,
+        limit: Int
+    ) throws -> SummaryPageResponse {
         let ftsQuery = buildSafeFTS5Query(tokens: rawTokens)
 
         var clauses: [String] = [
@@ -746,65 +1205,81 @@ public actor VaultSearchIndexDatabase {
             .text(ftsQuery),
         ]
 
-        appendFilterPredicates(
-            to: &clauses,
-            bindings: &bindings,
-            scope: scope,
-            typeFilter: typeFilter,
-            folderID: folderID,
-            unfiledOnly: unfiledOnly,
-            collectionID: collectionID
-        )
-        bindings.append(.int(limit))
+        appendFilterPredicates(to: &clauses, bindings: &bindings, request: request)
+        let whereClause = clauses.joined(separator: " AND ")
+
+        let countSQL = """
+        SELECT count(*)
+        FROM cipher_fts
+        JOIN cipher_summary AS m
+          ON m.rowid = cipher_fts.rowid
+        WHERE \(whereClause);
+        """
+        let countStmt = try statementCache.statement(for: countSQL)
+        try bindValues(bindings, to: countStmt)
+        let totalCount: Int
+        if try countStmt.step() == .row {
+            totalCount = countStmt.int(at: 0) ?? 0
+        } else {
+            totalCount = 0
+        }
+        guard totalCount > 0 else {
+            return SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: 0, isSearchResult: true)
+        }
+
+        var pageBindings = bindings
+        pageBindings.append(.int(limit + 1))
+        pageBindings.append(.int(offset))
 
         // Column order in cipher_fts: (cipher_id, name, subtitle, uris, folder, fields, notes).
         let sql = """
-        SELECT m.cipher_id
+        SELECT \(summarySelectColumns)
         FROM cipher_fts
-        JOIN cipher_search_meta AS m
+        JOIN cipher_summary AS m
           ON m.rowid = cipher_fts.rowid
-        WHERE \(clauses.joined(separator: " AND "))
+        WHERE \(whereClause)
         ORDER BY (bm25(cipher_fts, 0.0, 10.0, 6.0, 5.0, 3.0, 2.0, 1.0)
                   - (CASE WHEN m.favorite != 0 THEN 2.0 ELSE 0.0 END)) ASC,
                  m.cipher_id ASC
-        LIMIT ?;
+        LIMIT ? OFFSET ?;
         """
 
         let stmt = try statementCache.statement(for: sql)
-        try bindValues(bindings, to: stmt)
+        try bindValues(pageBindings, to: stmt)
 
-        var ids: [String] = []
+        var items: [CipherSummary] = []
+        items.reserveCapacity(limit + 1)
         while try stmt.step() == .row {
-            if let id = stmt.text(at: 0) {
-                ids.append(id)
+            if let summary = readSummary(from: stmt, accountID: accountID) {
+                items.append(summary)
             }
         }
-        return ids
+
+        let hasMore = items.count > limit
+        let pageItems = hasMore ? Array(items.prefix(limit)) : items
+        let nextCursor: SummaryPageCursor? = hasMore ? .searchOffset(offset + pageItems.count) : nil
+
+        return SummaryPageResponse(
+            items: pageItems,
+            nextCursor: nextCursor,
+            totalMatchedCount: totalCount,
+            isSearchResult: true
+        )
     }
 
-    private nonisolated static func executeShortTokenMetaSearch(
+    private nonisolated static func executeShortTokenSummarySearch(
         statementCache: SQLiteStatementCache,
+        accountID: String,
         foldedTokens: [String],
         foldedFullQuery: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?,
-        unfiledOnly: Bool,
-        collectionID: String?,
+        request: SummaryQueryRequest,
+        offset: Int,
         limit: Int
-    ) throws -> [String] {
+    ) throws -> SummaryPageResponse {
         var clauses: [String] = []
         var bindings: [BindValue] = []
 
-        appendFilterPredicates(
-            to: &clauses,
-            bindings: &bindings,
-            scope: scope,
-            typeFilter: typeFilter,
-            folderID: folderID,
-            unfiledOnly: unfiledOnly,
-            collectionID: collectionID
-        )
+        appendFilterPredicates(to: &clauses, bindings: &bindings, request: request)
 
         for token in foldedTokens {
             clauses.append("(instr(m.name_folded, ?) > 0 OR instr(m.subtitle_folded, ?) > 0 OR instr(m.domains_folded, ?) > 0)")
@@ -815,21 +1290,20 @@ public actor VaultSearchIndexDatabase {
 
         let whereClause = clauses.isEmpty ? "1 = 1" : clauses.joined(separator: " AND ")
         let sql = """
-        SELECT m.cipher_id, m.name_folded, m.subtitle_folded, m.domains_folded, m.favorite
-        FROM cipher_search_meta AS m
+        SELECT \(summarySelectColumns), m.subtitle_folded, m.domains_folded
+        FROM cipher_summary AS m
         WHERE \(whereClause);
         """
 
         let stmt = try statementCache.statement(for: sql)
         try bindValues(bindings, to: stmt)
 
-        var scored: [(id: String, nameFolded: String, rank: Int)] = []
+        var scored: [(summary: CipherSummary, nameFolded: String, rank: Int)] = []
         while try stmt.step() == .row {
-            guard let cipherID = stmt.text(at: 0) else { continue }
-            let nameFolded = stmt.text(at: 1) ?? ""
-            let subtitleFolded = stmt.text(at: 2) ?? ""
-            let domainsFolded = stmt.text(at: 3) ?? ""
-            let favorite = stmt.bool(at: 4) ?? false
+            guard let summary = readSummary(from: stmt, accountID: accountID) else { continue }
+            let nameFolded = stmt.text(at: 20) ?? SearchTextFolding.fold(summary.name)
+            let subtitleFolded = stmt.text(at: 21) ?? ""
+            let domainsFolded = stmt.text(at: 22) ?? ""
 
             var rank = 0
             if nameFolded == foldedFullQuery {
@@ -859,11 +1333,11 @@ public actor VaultSearchIndexDatabase {
                 rank += 12
             }
 
-            if favorite {
+            if summary.favorite {
                 rank += 5
             }
 
-            scored.append((cipherID, nameFolded, rank))
+            scored.append((summary, nameFolded, rank))
         }
 
         scored.sort { lhs, rhs in
@@ -873,9 +1347,22 @@ public actor VaultSearchIndexDatabase {
             if lhs.nameFolded != rhs.nameFolded {
                 return lhs.nameFolded < rhs.nameFolded
             }
-            return lhs.id < rhs.id
+            return lhs.summary.id < rhs.summary.id
         }
 
-        return Array(scored.prefix(limit).map(\.id))
+        let totalCount = scored.count
+        guard offset < totalCount else {
+            return SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: totalCount, isSearchResult: true)
+        }
+        let end = min(offset + limit, totalCount)
+        let pageItems = Array(scored[offset..<end].map(\.summary))
+        let nextCursor: SummaryPageCursor? = end < totalCount ? .searchOffset(end) : nil
+
+        return SummaryPageResponse(
+            items: pageItems,
+            nextCursor: nextCursor,
+            totalMatchedCount: totalCount,
+            isSearchResult: true
+        )
     }
 }

@@ -787,6 +787,14 @@ struct IOSVaultTab: View {
                     ForEach(vaultListModel.summaries) { summary in
                         vaultItemRowLink(summary: summary, isSplitView: isSplitView)
                             .accessibilityIdentifier("vault-item-\(summary.id)")
+                            .onAppear {
+                                Task {
+                                    await vaultListModel.loadNextPageIfNeeded(
+                                        accountID: account.id,
+                                        currentItemID: summary.id
+                                    )
+                                }
+                            }
                             // Leading swipe: Copy Password (§1.1 #14)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 if summary.type == .login {
@@ -979,9 +987,9 @@ struct IOSVaultTab: View {
             trashedCount = vaultListModel.trashedCount
             return
         }
-        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
-            archivedCount = snapshot.archivedCount
-            trashedCount = snapshot.trashedCount
+        if let overview = try? await core.vaultOverview(accountID: account.id) {
+            archivedCount = overview.archivedCount
+            trashedCount = overview.trashedCount
         }
     }
 

@@ -143,8 +143,24 @@ extension VaultContainer {
     ) async throws -> [TOTPCodeSnapshot] {
         try await requireUnlocked(accountID: accountID)
 
-        let all = try await cachedAllSummaries(accountID: accountID)
-        let totpIDs = Set(all.lazy.filter { $0.isActive && $0.hasTOTP }.map(\.id))
+        var totpIDs = Set<String>()
+        var cursor: SummaryPageCursor?
+        repeat {
+            let page = try await querySummaries(
+                accountID: accountID,
+                request: SummaryQueryRequest(
+                    scope: .active,
+                    codesOnly: true,
+                    sortOrder: .name,
+                    cursor: cursor,
+                    limit: SummaryQueryRequest.maximumPageSize
+                )
+            )
+            for summary in page.items where summary.isActive && summary.hasTOTP {
+                totpIDs.insert(summary.id)
+            }
+            cursor = page.nextCursor
+        } while cursor != nil
         guard !totpIDs.isEmpty else { return [] }
 
         let activeRows: [CipherRow]

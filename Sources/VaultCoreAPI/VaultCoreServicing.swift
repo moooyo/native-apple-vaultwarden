@@ -35,14 +35,11 @@ public protocol VaultSessionServicing: Sendable {
 
 /// Summary-first vault browsing, redacted JIT item inspection, and cipher/folder mutations.
 public protocol VaultItemServicing: Sendable {
-    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot
-    func searchSummaries(
+    func vaultOverview(accountID: String) async throws -> VaultOverview
+    func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary]
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse
 
     func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView
     func cipherEditDraft(
@@ -153,10 +150,40 @@ extension VaultSessionServicing {
 }
 
 extension VaultItemServicing {
-    public func vaultSnapshot(accountID: String) async throws -> VaultSnapshot {
-        try await vaultSnapshot(accountID: accountID, scope: .active)
+    /// Convenience full-scope snapshot assembled via bounded `vaultOverview` + `querySummaries` pages.
+    /// Production UI should call `vaultOverview` and paginated `querySummaries` directly.
+    public func vaultSnapshot(accountID: String, scope: VaultScope = .active) async throws -> VaultSnapshot {
+        let overview = try await vaultOverview(accountID: accountID)
+        var allItems: [CipherSummary] = []
+        var cursor: SummaryPageCursor?
+        repeat {
+            let page = try await querySummaries(
+                accountID: accountID,
+                request: SummaryQueryRequest(
+                    scope: scope,
+                    sortOrder: .name,
+                    cursor: cursor,
+                    limit: SummaryQueryRequest.maximumPageSize
+                )
+            )
+            allItems.append(contentsOf: page.items)
+            cursor = page.nextCursor
+        } while cursor != nil
+
+        return VaultSnapshot(
+            accountID: overview.accountID,
+            summaries: allItems,
+            folders: overview.folders,
+            organizations: overview.organizations,
+            collections: overview.collections,
+            pendingOutboxCount: overview.pendingOutboxCount,
+            outboxIssuesCount: overview.outboxIssuesCount,
+            archivedCount: overview.archivedCount,
+            trashedCount: overview.trashedCount
+        )
     }
 
+    /// Convenience search helper backed directly by `querySummaries(accountID:request:)`.
     public func searchSummaries(
         accountID: String,
         query: String,
@@ -164,13 +191,19 @@ extension VaultItemServicing {
         typeFilter: CipherType? = nil,
         folderID: String? = nil
     ) async throws -> [CipherSummary] {
-        try await searchSummaries(
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let page = try await querySummaries(
             accountID: accountID,
-            query: query,
-            scope: scope,
-            typeFilter: typeFilter,
-            folderID: folderID
+            request: SummaryQueryRequest(
+                scope: scope,
+                typeFilter: typeFilter,
+                folderID: folderID,
+                searchQuery: trimmed.isEmpty ? nil : trimmed,
+                sortOrder: .name,
+                limit: 200
+            )
         )
+        return page.items
     }
 
     public func cipherEditDraft(

@@ -437,24 +437,15 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
 
     // MARK: - Summary-First Vault & Unified Search
 
-    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
-        try await rpcClient.vaultSnapshot(accountID: accountID, scope: scope)
+    func vaultOverview(accountID: String) async throws -> VaultOverview {
+        try await rpcClient.vaultOverview(accountID: accountID)
     }
 
-    func searchSummaries(
+    func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] {
-        try await rpcClient.searchSummaries(
-            accountID: accountID,
-            query: query,
-            scope: scope,
-            typeFilter: typeFilter,
-            folderID: folderID
-        )
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        try await rpcClient.querySummaries(accountID: accountID, request: request)
     }
 
     // MARK: - Redacted JIT Single-Item Inspection & Mutations

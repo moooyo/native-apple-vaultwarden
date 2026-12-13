@@ -71,15 +71,28 @@ public final class CodesViewModel {
         errorMessage = nil
 
         do {
-            let snapshot = try await core.vaultSnapshot(accountID: accountID, scope: .active)
+            var summaryMap: [String: CipherSummary] = [:]
+            var cursor: SummaryPageCursor?
+            repeat {
+                let page = try await core.querySummaries(
+                    accountID: accountID,
+                    request: SummaryQueryRequest(
+                        scope: .active,
+                        codesOnly: true,
+                        sortOrder: .name,
+                        cursor: cursor,
+                        limit: SummaryQueryRequest.maximumPageSize
+                    )
+                )
+                for summary in page.items where summary.hasTOTP {
+                    summaryMap[summary.id] = summary
+                }
+                cursor = page.nextCursor
+            } while cursor != nil
+
             let codes = try await core.activeTOTPCodes(accountID: accountID, at: date)
             guard currentRequestID == requestID else { return }
 
-            let summaryMap = Dictionary(
-                uniqueKeysWithValues: snapshot.summaries
-                    .filter(\.hasTOTP)
-                    .map { ($0.id, $0) }
-            )
             summariesByID = summaryMap
             let nextEntries = buildEntries(codes: codes, summariesByID: summaryMap)
             if entries != nextEntries {

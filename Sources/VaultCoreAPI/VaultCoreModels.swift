@@ -153,6 +153,148 @@ public struct VaultSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+/// Sort order for SQL-backed paginated summary queries.
+public enum SummarySortOrder: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case name
+    case modifiedDate
+    case type
+}
+
+/// Opaque pagination cursor returned by `querySummaries(accountID:request:)`.
+public enum SummaryPageCursor: Codable, Sendable, Equatable, Hashable {
+    /// Keyset cursor for O(log N) deterministic browse pagination without OFFSET drift.
+    case keyset(
+        favorite: Bool,
+        nameFolded: String,
+        revisionEpoch: Double,
+        cipherTypeRaw: Int,
+        cipherID: String
+    )
+    /// Ranked offset cursor for BM25 / short-token search result pagination.
+    case searchOffset(Int)
+}
+
+/// Bounded filter, sort, search, and pagination descriptor for `querySummaries(accountID:request:)`.
+public struct SummaryQueryRequest: Codable, Sendable, Equatable, Hashable {
+    public static let defaultPageSize = 100
+    public static let maximumPageSize = 500
+
+    public let scope: VaultScope
+    public let typeFilter: CipherType?
+    public let folderID: String?
+    public let unfiledOnly: Bool
+    public let favoritesOnly: Bool
+    public let codesOnly: Bool
+    public let collectionID: String?
+    public let searchQuery: String?
+    public let sortOrder: SummarySortOrder
+    public let sortPinnedFirst: Bool
+    public let cursor: SummaryPageCursor?
+    public let limit: Int
+
+    public init(
+        scope: VaultScope = .active,
+        typeFilter: CipherType? = nil,
+        folderID: String? = nil,
+        unfiledOnly: Bool = false,
+        favoritesOnly: Bool = false,
+        codesOnly: Bool = false,
+        collectionID: String? = nil,
+        searchQuery: String? = nil,
+        sortOrder: SummarySortOrder = .name,
+        sortPinnedFirst: Bool = false,
+        cursor: SummaryPageCursor? = nil,
+        limit: Int = SummaryQueryRequest.defaultPageSize
+    ) {
+        self.scope = scope
+        self.typeFilter = typeFilter
+        self.folderID = folderID
+        self.unfiledOnly = unfiledOnly
+        self.favoritesOnly = favoritesOnly
+        self.codesOnly = codesOnly
+        self.collectionID = collectionID
+        self.searchQuery = searchQuery
+        self.sortOrder = sortOrder
+        self.sortPinnedFirst = sortPinnedFirst
+        self.cursor = cursor
+        self.limit = min(max(limit, 1), Self.maximumPageSize)
+    }
+}
+
+/// Bounded page of UI-safe `CipherSummary` items returned by `querySummaries(accountID:request:)`.
+public struct SummaryPageResponse: Codable, Sendable, Equatable {
+    public let items: [CipherSummary]
+    public let nextCursor: SummaryPageCursor?
+    public let totalMatchedCount: Int
+    public let isSearchResult: Bool
+
+    public init(
+        items: [CipherSummary],
+        nextCursor: SummaryPageCursor? = nil,
+        totalMatchedCount: Int? = nil,
+        isSearchResult: Bool = false
+    ) {
+        self.items = items
+        self.nextCursor = nextCursor
+        self.totalMatchedCount = totalMatchedCount ?? items.count
+        self.isSearchResult = isSearchResult
+    }
+}
+
+/// Compact (~1–2 KiB) SQL-aggregated sidebar/overview snapshot for an unlocked account.
+/// Eliminates transferring the entire vault summary list across XPC on unlock and sync.
+public struct VaultOverview: Codable, Sendable, Equatable {
+    public let accountID: String
+    public let totalActiveCount: Int
+    public let pinnedCount: Int
+    public let codesCount: Int
+    public let unfiledCount: Int
+    public let archivedCount: Int
+    public let trashedCount: Int
+    public let typeCounts: [CipherType: Int]
+    public let folders: [FolderSummary]
+    public let organizations: [OrganizationSummary]
+    public let collections: [CollectionSummary]
+    public let pendingOutboxCount: Int
+    public let outboxIssuesCount: Int
+    public let pinnedSummaries: [CipherSummary]
+    public let recentActiveSummaries: [CipherSummary]
+
+    public init(
+        accountID: String,
+        totalActiveCount: Int = 0,
+        pinnedCount: Int = 0,
+        codesCount: Int = 0,
+        unfiledCount: Int = 0,
+        archivedCount: Int = 0,
+        trashedCount: Int = 0,
+        typeCounts: [CipherType: Int] = [:],
+        folders: [FolderSummary] = [],
+        organizations: [OrganizationSummary] = [],
+        collections: [CollectionSummary] = [],
+        pendingOutboxCount: Int = 0,
+        outboxIssuesCount: Int = 0,
+        pinnedSummaries: [CipherSummary] = [],
+        recentActiveSummaries: [CipherSummary] = []
+    ) {
+        self.accountID = accountID
+        self.totalActiveCount = totalActiveCount
+        self.pinnedCount = pinnedCount
+        self.codesCount = codesCount
+        self.unfiledCount = unfiledCount
+        self.archivedCount = archivedCount
+        self.trashedCount = trashedCount
+        self.typeCounts = typeCounts
+        self.folders = folders
+        self.organizations = organizations
+        self.collections = collections
+        self.pendingOutboxCount = pendingOutboxCount
+        self.outboxIssuesCount = outboxIssuesCount
+        self.pinnedSummaries = pinnedSummaries
+        self.recentActiveSummaries = recentActiveSummaries
+    }
+}
+
 /// Identifies a single secret field to decrypt just-in-time on explicit user request.
 public enum SecretFieldKind: Codable, Sendable, Equatable, Hashable {
     case password

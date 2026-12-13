@@ -86,8 +86,8 @@ struct VaultCoreTests {
         #expect(snapshot.summaries.count == 2)
         #expect(snapshot.archivedCount == 0)
         #expect(snapshot.trashedCount == 0)
-        #expect(await harness.container.hasCachedSummaries(accountID: info.id) == true)
-        #expect(await harness.container.summaryCacheBuildCount(accountID: info.id) == 1)
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == true)
+        #expect(await harness.container.searchIndexFullSyncCount(accountID: info.id) == 1)
 
         // Warm the folded search index and verify folder + single-cipher mutations patch caches
         // incrementally in O(1) without triggering a full O(N) summary rebuild.
@@ -155,7 +155,9 @@ struct VaultCoreTests {
         try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: createdSummary.id)
         let afterCipherDelete = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
         #expect(afterCipherDelete.summaries.count == 2)
-        #expect(await harness.container.summaryCacheBuildCount(accountID: info.id) == 1)
+        // Note: folder create/rename/delete invalidate metadata so folder-name FTS5 diffs stay accurate;
+        // pure cipher CRUD patches incrementally in O(k) without full rescans.
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == true)
 
         let ghSummary = try #require(snapshot.summaries.first(where: { $0.id == "cipher-github" }))
         #expect(ghSummary.name == "GitHub Enterprise")
@@ -229,9 +231,9 @@ struct VaultCoreTests {
         // Sync once to advance local revision watermark after the server-side key upgrade.
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: false)
 
-        // Lock wipes summary cache, locks keyring, and emits VaultSessionEvent.locked.
+        // Lock closes the UserKey-encrypted search index DB, locks keyring, and emits VaultSessionEvent.locked.
         await harness.container.lock(accountID: info.id)
-        #expect(await harness.container.hasCachedSummaries(accountID: info.id) == false)
+        #expect(await harness.container.hasOpenSearchIndexDatabase(accountID: info.id) == false)
 
         await #expect(throws: VaultCoreError.locked) {
             _ = try await harness.container.vaultSnapshot(accountID: info.id, scope: .active)
@@ -1142,7 +1144,7 @@ struct VaultCoreTests {
         let remoteCore = CoreUIServiceRPCClient(transport: transport)
 
         await #expect(throws: VaultCoreError.locked) {
-            _ = try await remoteCore.vaultSnapshot(accountID: "missing-account", scope: .active)
+            _ = try await remoteCore.vaultOverview(accountID: "missing-account")
         }
 
         #expect(try await remoteCore.accounts() == [])

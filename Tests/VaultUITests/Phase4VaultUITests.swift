@@ -124,25 +124,16 @@ private actor UIStubCoreService: VaultCoreServicing {
 
     // MARK: VaultItemServicing
 
-    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
-        VaultSnapshot(
-            accountID: accountID,
-            summaries: [],
-            folders: [],
-            organizations: [],
-            collections: [],
-            pendingOutboxCount: 0,
-            outboxIssuesCount: 0
-        )
+    func vaultOverview(accountID: String) async throws -> VaultOverview {
+        VaultOverview(accountID: accountID)
     }
 
-    func searchSummaries(
+    func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] { [] }
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: 0, isSearchResult: false)
+    }
 
     func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {
         throw VaultCoreError.storage("Not implemented in UIStubCoreService")

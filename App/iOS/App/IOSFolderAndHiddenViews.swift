@@ -168,18 +168,23 @@ struct IOSFolderDetailView: View {
     }
 
     private func loadFolderItems() async {
-        if vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
-            folderItems = sortFolderItems(
-                vaultListModel.recentActiveSummaries.filter { $0.folderID == folderID }
-            )
-            return
-        }
         isLoading = true
         defer { isLoading = false }
-        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
-            folderItems = sortFolderItems(
-                snapshot.summaries.filter { $0.folderID == folderID }
+        let sortOrder: SummarySortOrder = switch vaultListModel.sortOrder {
+        case .name: .name
+        case .modifiedDate: .modifiedDate
+        case .type: .type
+        }
+        if let page = try? await core.querySummaries(
+            accountID: account.id,
+            request: SummaryQueryRequest(
+                scope: .active,
+                folderID: folderID,
+                sortOrder: sortOrder,
+                limit: SummaryQueryRequest.maximumPageSize
             )
+        ) {
+            folderItems = sortFolderItems(page.items)
         }
     }
 }

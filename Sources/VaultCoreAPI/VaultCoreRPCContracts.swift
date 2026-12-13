@@ -56,19 +56,16 @@ public protocol CoreUIService: Sendable {
 
     func signOut(accountID: String) async throws
 
-    // MARK: - Summary-First Vault & Search
+    // MARK: - Summary-First Vault Overview & Paginated Search
 
     @RPCMethod(idempotent: true)
-    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot
+    func vaultOverview(accountID: String) async throws -> VaultOverview
 
     @RPCMethod(idempotent: true)
-    func searchSummaries(
+    func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary]
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse
 
     // MARK: - Redacted JIT Detail & Mutations
 
@@ -296,24 +293,15 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
         try await service.signOut(accountID: accountID)
     }
 
-    public func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
-        try await service.vaultSnapshot(accountID: accountID, scope: scope)
+    public func vaultOverview(accountID: String) async throws -> VaultOverview {
+        try await service.vaultOverview(accountID: accountID)
     }
 
-    public func searchSummaries(
+    public func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] {
-        try await service.searchSummaries(
-            accountID: accountID,
-            query: query,
-            scope: scope,
-            typeFilter: typeFilter,
-            folderID: folderID
-        )
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        try await service.querySummaries(accountID: accountID, request: request)
     }
 
     public func cipherDetail(accountID: String, cipherID: String) async throws -> CipherDetailView {

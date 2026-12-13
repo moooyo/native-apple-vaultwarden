@@ -918,7 +918,7 @@ struct XPCTrustBoundaryContractTests {
         #expect(try await remoteCore.activeAccount() == nil)
 
         await #expect(throws: VaultCoreError.locked) {
-            _ = try await remoteCore.vaultSnapshot(accountID: "missing-account", scope: .active)
+            _ = try await remoteCore.vaultOverview(accountID: "missing-account")
         }
 
         // 2. Sign in, create folder & cipher, fetch snapshot, update policy, and lock via @CoreRPC client.
@@ -958,9 +958,13 @@ struct XPCTrustBoundaryContractTests {
         #expect(created.name == "CoreRPC GitHub")
         #expect(created.folderID == folder.id)
 
-        let snapshot = try await remoteCore.vaultSnapshot(accountID: account.id, scope: .active)
-        #expect(snapshot.summaries.contains(where: { $0.id == created.id }))
-        #expect(snapshot.folders.contains(where: { $0.id == folder.id }))
+        let overview = try await remoteCore.vaultOverview(accountID: account.id)
+        let page = try await remoteCore.querySummaries(
+            accountID: account.id,
+            request: SummaryQueryRequest(scope: .active)
+        )
+        #expect(page.items.contains(where: { $0.id == created.id }))
+        #expect(overview.folders.contains(where: { $0.id == folder.id }))
 
         let totp = try await remoteCore.totpCode(
             accountID: account.id,
@@ -1000,7 +1004,7 @@ struct XPCTrustBoundaryContractTests {
         let lockResult = await remoteCore.lockAll()
         #expect(lockResult.anyAccountRemainsUnlocked == false)
         await #expect(throws: VaultCoreError.locked) {
-            _ = try await remoteCore.vaultSnapshot(accountID: account.id, scope: .active)
+            _ = try await remoteCore.vaultOverview(accountID: account.id)
         }
     }
 

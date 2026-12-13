@@ -248,15 +248,8 @@ extension VaultContainer {
         accountID: String,
         deletedFolderID: String
     ) async {
+        _ = deletedFolderID
         invalidateMetadataCache(accountID: accountID)
-        if let cached = summaryCache[accountID] {
-            let affectedCipherIDs = cached
-                .filter { $0.folderID == deletedFolderID }
-                .map(\.id)
-            if !affectedCipherIDs.isEmpty {
-                await patchSummaryCache(accountID: accountID, changedCipherIDs: affectedCipherIDs)
-            }
-        }
         emit(.vaultChanged(accountID: accountID))
     }
 

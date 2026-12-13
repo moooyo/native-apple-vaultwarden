@@ -116,6 +116,7 @@ let package = Package(
             name: "VaultStorageTests",
             dependencies: [
                 "VaultCore",
+                "VaultCoreAPI",
                 "VaultPrimitives",
                 .product(name: "SQLCipher", package: "SQLCipher.swift"),
             ],

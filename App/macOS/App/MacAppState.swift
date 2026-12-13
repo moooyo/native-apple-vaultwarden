@@ -891,15 +891,9 @@ final class MacAppState {
             recentActiveSummaries = vaultListModel.recentActiveSummaries
             return
         }
-        if let active = try? await core.vaultSnapshot(accountID: accountID, scope: .active) {
-            vaultListModel.updateActiveCounts(from: active.summaries)
-            recentActiveSummaries = active.summaries
-                .sorted { lhs, rhs in
-                    if lhs.revisionDate != rhs.revisionDate {
-                        return lhs.revisionDate > rhs.revisionDate
-                    }
-                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-                }
+        if let overview = try? await core.vaultOverview(accountID: accountID) {
+            vaultListModel.applyOverview(overview)
+            recentActiveSummaries = overview.recentActiveSummaries
         }
     }
 

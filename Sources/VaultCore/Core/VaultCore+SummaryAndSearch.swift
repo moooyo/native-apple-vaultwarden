@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import VaultCoreAPI
 import VaultPrimitives
 import VaultAutoFillEngine
 
@@ -18,17 +19,25 @@ import VaultAutoFillEngine
 ///   key body, `passkeys[].keyValue`, `type == .hidden` custom fields, `passwordHistory`, and
 ///   any `notes` or custom fields on `reprompt != 0` items.
 public enum SearchIndexDocumentBuilder {
-    private static let hashVersionTag = Data("ov-search-index-v2".utf8)
+    private static let hashVersionTag = Data("ov-search-index-v3".utf8)
 
-    /// Computes a deterministic SHA-256 content hash over all encrypted columns and metadata
-    /// that affect the derived search index document for `row`.
-    public static func contentHash(for row: CipherRow, folderName: String?) -> Data {
+    /// Computes a deterministic SHA-256 content hash over all encrypted columns, folder metadata,
+    /// and outbox state that affect the derived summary + search index document for `row`.
+    public static func contentHash(
+        for row: CipherRow,
+        folderName: String?,
+        hasPendingChanges: Bool = false,
+        pendingIssue: OutboxIssue? = nil
+    ) -> Data {
         var hasher = SHA256()
         hasher.update(data: hashVersionTag)
         var typeLE = Int64(row.type).littleEndian
         withUnsafeBytes(of: &typeLE) { hasher.update(bufferPointer: $0) }
         var favoriteByte: UInt8 = row.favorite ? 1 : 0
         withUnsafeBytes(of: &favoriteByte) { hasher.update(bufferPointer: $0) }
+        var pendingByte: UInt8 = hasPendingChanges ? 1 : 0
+        withUnsafeBytes(of: &pendingByte) { hasher.update(bufferPointer: $0) }
+        updateOptionalField(&hasher, pendingIssue?.rawValue)
         updateOptionalField(&hasher, row.encName)
         updateOptionalField(&hasher, row.encNotes)
         updateOptionalField(&hasher, row.encBlob)
@@ -37,17 +46,23 @@ public enum SearchIndexDocumentBuilder {
         updateOptionalField(&hasher, folderName)
         var repromptLE = Int64(row.reprompt).littleEndian
         withUnsafeBytes(of: &repromptLE) { hasher.update(bufferPointer: $0) }
+        updateOptionalField(&hasher, row.revisionDate)
+        updateOptionalField(&hasher, row.creationDate)
         updateOptionalField(&hasher, row.deletedDate)
         updateOptionalField(&hasher, row.archivedDate)
         return Data(hasher.finalize())
     }
 
-    /// Builds a `CipherSearchIndexEntry` strictly enforcing the search security allowlist.
+    /// Builds a `CipherSearchIndexEntry` strictly enforcing the search security allowlist
+    /// while populating all non-secret `CipherSummary` columns for SQL pagination.
     public static func build(
         cipherID: String,
+        accountID: String = "",
         cipher: PlaintextCipher,
         folderName: String?,
-        contentHash: Data
+        contentHash: Data,
+        hasPendingChanges: Bool = false,
+        pendingIssue: OutboxIssue? = nil
     ) -> CipherSearchIndexEntry {
         let name = cipher.name
         let subtitle = buildSubtitle(for: cipher)
@@ -153,16 +168,57 @@ public enum SearchIndexDocumentBuilder {
             resolvedScope = .active
         }
 
+        let summaryDomains: [String]
+        if let login = cipher.login {
+            var seen = Set<String>()
+            var ordered: [String] = []
+            for uriEntry in login.uris {
+                if let host = BlindIndex.normalizeDomain(uriEntry.uri)?.host,
+                   seen.insert(host).inserted {
+                    ordered.append(host)
+                }
+            }
+            summaryDomains = ordered
+        } else {
+            summaryDomains = []
+        }
+
+        let hasTOTP: Bool
+        let hasPasskey: Bool
+        if let login = cipher.login {
+            hasTOTP = !(login.totp?.isEmpty ?? true)
+            hasPasskey = !login.passkeys.isEmpty
+        } else {
+            hasTOTP = false
+            hasPasskey = false
+        }
+        let hasAttachments = !cipher.attachments.isEmpty
+
         return CipherSearchIndexEntry(
             cipherID: cipherID,
+            accountID: accountID,
             contentHash: contentHash,
             scope: resolvedScope,
             cipherType: cipher.type,
             folderID: cipher.folderID,
+            organizationID: cipher.organizationID,
             favorite: cipher.favorite,
+            reprompt: cipher.reprompt,
+            hasTOTP: hasTOTP,
+            hasPasskey: hasPasskey,
+            hasAttachments: hasAttachments,
             collectionIDs: cipher.collectionIDs,
+            domains: summaryDomains,
+            iconDomain: summaryDomains.first,
+            revisionDate: cipher.revisionDate ?? Date(timeIntervalSince1970: 0),
+            creationDate: cipher.creationDate,
+            deletedDate: cipher.deletedDate,
+            archivedDate: cipher.archivedDate,
+            hasPendingChanges: hasPendingChanges,
+            pendingIssue: pendingIssue,
             name: name,
             subtitle: subtitle,
+            displaySubtitle: subtitle.isEmpty ? nil : subtitle,
             uris: urisText,
             folder: folderText,
             fields: fieldsText,
@@ -170,6 +226,55 @@ public enum SearchIndexDocumentBuilder {
             nameFolded: SearchTextFolding.fold(name),
             subtitleFolded: SearchTextFolding.fold(subtitle),
             domainsFolded: SearchTextFolding.fold(domainsText)
+        )
+    }
+
+    /// Fallback summary-only entry when a cipher's organization key is temporarily unavailable.
+    public static func buildPlaceholder(
+        from summary: CipherSummary,
+        contentHash: Data
+    ) -> CipherSearchIndexEntry {
+        let resolvedScope: VaultScope
+        if summary.isTrashed {
+            resolvedScope = .trashed
+        } else if summary.isArchived {
+            resolvedScope = .archived
+        } else {
+            resolvedScope = .active
+        }
+        let subtitleText = summary.subtitle ?? ""
+        return CipherSearchIndexEntry(
+            cipherID: summary.id,
+            accountID: summary.accountID,
+            contentHash: contentHash,
+            scope: resolvedScope,
+            cipherType: summary.type,
+            folderID: summary.folderID,
+            organizationID: summary.organizationID,
+            favorite: summary.favorite,
+            reprompt: summary.reprompt,
+            hasTOTP: summary.hasTOTP,
+            hasPasskey: summary.hasPasskey,
+            hasAttachments: summary.hasAttachments,
+            collectionIDs: summary.collectionIDs,
+            domains: summary.domains,
+            iconDomain: summary.iconDomain,
+            revisionDate: summary.revisionDate,
+            creationDate: summary.creationDate,
+            deletedDate: summary.deletedDate,
+            archivedDate: summary.archivedDate,
+            hasPendingChanges: summary.hasPendingChanges,
+            pendingIssue: summary.pendingIssue,
+            name: summary.name,
+            subtitle: subtitleText,
+            displaySubtitle: summary.subtitle,
+            uris: "",
+            folder: "",
+            fields: "",
+            notes: "",
+            nameFolded: SearchTextFolding.fold(summary.name),
+            subtitleFolded: SearchTextFolding.fold(subtitleText),
+            domainsFolded: SearchTextFolding.fold(summary.domains.joined(separator: " "))
         )
     }
 
@@ -295,36 +400,19 @@ public enum SearchIndexDocumentBuilder {
 extension VaultContainer {
     private static let searchIndexBackfillBatchSize = 250
 
-    // MARK: - Summary-First Vault & Unified Search
+    // MARK: - SQL-Backed Overview & Cursor-Paginated Queries
 
-    public func vaultSnapshot(
-        accountID: String,
-        scope: VaultScope
-    ) async throws -> VaultSnapshot {
+    /// Returns a compact (~1–2 KiB) SQL-aggregated overview of sidebar badge counts, decrypted
+    /// folders/organizations/collections, outbox status, and top pinned/recent active items.
+    public func vaultOverview(accountID: String) async throws -> VaultOverview {
         try await requireUnlocked(accountID: accountID)
-
-        let all = try await cachedAllSummaries(accountID: accountID)
-        let scopedSummaries = Self.filterSummaries(all, by: scope)
-
-        // Compute active item count per folder and hidden-scope counts in one pass.
-        var activeCountByFolder: [String: Int] = [:]
-        var archivedCount = 0
-        var trashedCount = 0
-        for summary in all {
-            if summary.isActive {
-                if let folderID = summary.folderID {
-                    activeCountByFolder[folderID, default: 0] += 1
-                }
-            } else if summary.isArchived {
-                archivedCount += 1
-            } else if summary.isTrashed {
-                trashedCount += 1
-            }
-        }
-
+        let indexDB = try await ensureSearchIndexSynced(accountID: accountID)
         let metadata = try await cachedSnapshotMetadata(accountID: accountID)
+
+        let stats: SearchIndexOverviewStats
         let outboxRows: [OutboxRow]
         do {
+            stats = try await indexDB.overviewStats(accountID: accountID, previewLimit: 20)
             outboxRows = try await database.outbox(accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
@@ -335,7 +423,7 @@ extension VaultContainer {
                 id: folder.id,
                 accountID: folder.accountID,
                 name: folder.name,
-                itemCount: activeCountByFolder[folder.id] ?? 0,
+                itemCount: stats.activeCountByFolder[folder.id] ?? 0,
                 revisionDate: folder.revisionDate
             )
         }
@@ -343,17 +431,49 @@ extension VaultContainer {
         let pendingOutboxCount = outboxRows.count
         let outboxIssuesCount = outboxRows.filter { $0.issue != nil }.count
 
-        return VaultSnapshot(
+        return VaultOverview(
             accountID: accountID,
-            summaries: scopedSummaries,
+            totalActiveCount: stats.totalActiveCount,
+            pinnedCount: stats.pinnedCount,
+            codesCount: stats.codesCount,
+            unfiledCount: stats.unfiledCount,
+            archivedCount: stats.archivedCount,
+            trashedCount: stats.trashedCount,
+            typeCounts: stats.typeCounts,
             folders: folders,
             organizations: metadata.organizations,
             collections: metadata.collections,
             pendingOutboxCount: pendingOutboxCount,
             outboxIssuesCount: outboxIssuesCount,
-            archivedCount: archivedCount,
-            trashedCount: trashedCount
+            pinnedSummaries: stats.pinnedSummaries,
+            recentActiveSummaries: stats.recentActiveSummaries
         )
+    }
+
+    /// Executes a bounded filter/sort/search query against the per-account `HKDF(UserKey)`-encrypted
+    /// `VaultSearchIndexDatabase` WAL read pool with O(log N) keyset cursor pagination.
+    public func querySummaries(
+        accountID: String,
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        try await requireUnlocked(accountID: accountID)
+        let indexDB = try await ensureSearchIndexSynced(accountID: accountID)
+        do {
+            return try await indexDB.querySummaries(accountID: accountID, request: request)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    private func ensureSearchIndexSynced(accountID: String) async throws -> VaultSearchIndexDatabase {
+        let currentGen = summaryCacheGenerations[accountID] ?? 0
+        if searchIndexSyncedGenerations[accountID] == currentGen,
+           let existing = searchIndexDatabases[accountID],
+           await existing.isOpen {
+            return existing
+        }
+        try await syncSearchIndex(accountID: accountID)
+        return try await searchIndexDatabase(for: accountID)
     }
 
     private func cachedSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
@@ -435,15 +555,13 @@ extension VaultContainer {
         if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
             metadataCache[accountID] = metadata
-            // Folder metadata changed or freshly loaded: mark FTS5 index dirty so folder-name changes diff cleanly.
-            searchIndexCache.removeValue(forKey: accountID)
         }
         return metadata
     }
 
-    /// Incrementally synchronizes the encrypted SQLCipher FTS5 search index (`cipher_fts` and
-    /// `cipher_search_meta`) for `accountID`, decrypting ONLY ciphers whose `contentHash` changed
-    /// and committing backfills in 250-item batches so initial unlock is never stalled.
+    /// Incrementally synchronizes the `HKDF(UserKey)`-encrypted `VaultSearchIndexDatabase`
+    /// (`cipher_summary` + `cipher_fts`) for `accountID`, decrypting ONLY ciphers whose
+    /// `contentHash` changed and committing backfills in 250-item batches.
     public func syncSearchIndex(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
 
@@ -456,24 +574,48 @@ extension VaultContainer {
         let indexDB = try await searchIndexDatabase(for: accountID)
 
         let rows: [CipherRow]
+        let outboxRows: [OutboxRow]
         let existingHashes: [String: Data]
         do {
             rows = try await database.ciphers(accountID: accountID, scope: .all)
+            outboxRows = try await database.outbox(accountID: accountID)
             existingHashes = try await indexDB.contentHashes()
         } catch {
             throw VaultCoreError.map(error)
         }
 
+        var pendingIDs = Set<String>()
+        var issueByEntityID: [String: OutboxIssue] = [:]
+        for op in outboxRows where op.entityType == .cipher {
+            pendingIDs.insert(op.entityID)
+            if let issue = op.issue {
+                issueByEntityID[op.entityID] = issue
+            }
+        }
+
         var currentRowIDs = Set<String>()
         currentRowIDs.reserveCapacity(rows.count)
-        var changedRows: [(row: CipherRow, folderName: String?, hash: Data)] = []
+        var changedRows: [(
+            row: CipherRow,
+            folderName: String?,
+            hash: Data,
+            hasPending: Bool,
+            issue: OutboxIssue?
+        )] = []
 
         for row in rows {
             currentRowIDs.insert(row.id)
             let folderName = row.folderID.flatMap { folderNameByID[$0] }
-            let hash = SearchIndexDocumentBuilder.contentHash(for: row, folderName: folderName)
+            let hasPending = pendingIDs.contains(row.id)
+            let issue = issueByEntityID[row.id]
+            let hash = SearchIndexDocumentBuilder.contentHash(
+                for: row,
+                folderName: folderName,
+                hasPendingChanges: hasPending,
+                pendingIssue: issue
+            )
             if existingHashes[row.id] != hash {
-                changedRows.append((row, folderName, hash))
+                changedRows.append((row, folderName, hash, hasPending, issue))
             }
         }
 
@@ -489,7 +631,8 @@ extension VaultContainer {
             }
             if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
                await keyring.isUnlocked(accountID: accountID) {
-                searchIndexCache[accountID] = []
+                searchIndexSyncedGenerations[accountID] = capturedGeneration
+                searchIndexFullSyncCounts[accountID, default: 0] += 1
             }
             return
         }
@@ -514,7 +657,9 @@ extension VaultContainer {
                     accountID: accountID,
                     row: item.row,
                     folderName: item.folderName,
-                    contentHash: item.hash
+                    contentHash: item.hash,
+                    hasPendingChanges: item.hasPending,
+                    pendingIssue: item.issue
                 ) {
                     batchEntries.append(entry)
                 }
@@ -538,151 +683,27 @@ extension VaultContainer {
 
         if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
            await keyring.isUnlocked(accountID: accountID) {
-            searchIndexCache[accountID] = []
+            searchIndexSyncedGenerations[accountID] = capturedGeneration
+            searchIndexFullSyncCounts[accountID, default: 0] += 1
         }
     }
 
-    public func searchSummaries(
-        accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] {
-        try await requireUnlocked(accountID: accountID)
+    // MARK: - Incremental Index Patching Helpers
 
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tokens = trimmed
-            .split(whereSeparator: \.isWhitespace)
-            .map { Self.foldForSearch(String($0)) }
-            .filter { !$0.isEmpty }
-
-        guard !tokens.isEmpty else {
-            let all = try await cachedAllSummaries(accountID: accountID)
-            var filtered = Self.filterSummaries(all, by: scope)
-            if let typeFilter {
-                filtered = filtered.filter { $0.type == typeFilter }
-            }
-            if let folderID {
-                filtered = filtered.filter { $0.folderID == folderID }
-            }
-            return filtered.sorted(by: Self.defaultSummaryOrder)
-        }
-
-        let summaries = try await cachedAllSummaries(accountID: accountID)
-        if searchIndexCache[accountID] == nil || metadataCache[accountID] == nil {
-            try await syncSearchIndex(accountID: accountID)
-        }
-
-        let indexDB = try await searchIndexDatabase(for: accountID)
-        let orderedIDs: [String]
-        do {
-            orderedIDs = try await indexDB.searchCipherIDs(
-                query: trimmed,
-                scope: scope,
-                typeFilter: typeFilter,
-                folderID: folderID
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        guard !orderedIDs.isEmpty else { return [] }
-
-        let summaryByID = Dictionary(
-            summaries.map { ($0.id, $0) },
-            uniquingKeysWith: { _, latest in latest }
-        )
-
-        var results: [CipherSummary] = []
-        results.reserveCapacity(orderedIDs.count)
-        for id in orderedIDs {
-            if let summary = summaryByID[id] {
-                results.append(summary)
-            }
-        }
-        return results
-    }
-
-    // MARK: - Internal Helpers
-
-    func cachedAllSummaries(accountID: String) async throws -> [CipherSummary] {
-        if let cached = summaryCache[accountID] {
-            return cached
-        }
-
-        let capturedGeneration = summaryCacheGenerations[accountID] ?? 0
-        let rows: [CipherRow]
-        let outboxRows: [OutboxRow]
-        do {
-            rows = try await database.ciphers(accountID: accountID, scope: .all)
-            outboxRows = try await database.outbox(accountID: accountID)
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        var pendingIDs = Set<String>()
-        var issueByEntityID: [String: OutboxIssue] = [:]
-        for op in outboxRows where op.entityType == .cipher {
-            pendingIDs.insert(op.entityID)
-            if let issue = op.issue {
-                issueByEntityID[op.entityID] = issue
-            }
-        }
-
-        var inputs: [CipherRecordInput] = []
-        inputs.reserveCapacity(rows.count)
-        for row in rows {
-            if let input = try? Self.makeCipherRecordInput(
-                from: row,
-                hasPendingChanges: pendingIDs.contains(row.id),
-                pendingIssue: issueByEntityID[row.id]
-            ) {
-                inputs.append(input)
-            }
-        }
-
-        let summaries: [CipherSummary]
-        do {
-            summaries = try await keyring.decryptSummaries(
-                accountID: accountID,
-                records: inputs,
-                onMissingKey: .placeholder()
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        // Only populate cache if no concurrent lock/mutation invalidated this generation.
-        if (summaryCacheGenerations[accountID] ?? 0) == capturedGeneration,
-           await keyring.isUnlocked(accountID: accountID) {
-            summaryCache[accountID] = summaries
-            summaryCacheFullBuildCounts[accountID, default: 0] += 1
-            searchIndexCache.removeValue(forKey: accountID)
-        }
-        return summaries
-    }
-
-    /// Incrementally removes deleted cipher IDs from both `summaryCache` and the FTS5 search index.
+    /// Incrementally removes deleted cipher IDs from `VaultSearchIndexDatabase`.
     func removeSummaryFromCache(
         accountID: String,
         cipherIDs: [String]
     ) async {
         let removeSet = Set(cipherIDs)
         guard !removeSet.isEmpty else { return }
-
-        if var currentSummaries = summaryCache[accountID] {
-            currentSummaries.removeAll { removeSet.contains($0.id) }
-            summaryCache[accountID] = currentSummaries
-        }
         if let indexDB = try? await searchIndexDatabase(for: accountID) {
             try? await indexDB.upsertEntries([], removingCipherIDs: Array(removeSet))
         }
     }
 
-    /// Incrementally updates `summaryCache` and the encrypted FTS5 search index for a small set
-    /// of mutated cipher IDs in O(k) decryptions instead of rebuilding the entire vault summary
-    /// cache in O(N). Falls back safely to full invalidation on concurrent generation races or DB errors.
+    /// Incrementally updates `VaultSearchIndexDatabase` (`cipher_summary` + `cipher_fts`) for a
+    /// small set of mutated cipher IDs in O(k) decryptions without triggering a full index scan.
     func patchSummaryCache(
         accountID: String,
         changedCipherIDs: [String]
@@ -693,14 +714,16 @@ extension VaultContainer {
             return
         }
 
-        guard summaryCache[accountID] != nil else {
-            summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
-            searchIndexCache.removeValue(forKey: accountID)
+        let currentGen = summaryCacheGenerations[accountID] ?? 0
+        guard searchIndexSyncedGenerations[accountID] == currentGen,
+              let indexDB = searchIndexDatabases[accountID],
+              await indexDB.isOpen else {
+            summaryCacheGenerations[accountID] = currentGen &+ 1
+            searchIndexSyncedGenerations.removeValue(forKey: accountID)
             return
         }
 
-        // Bump generation immediately so any in-flight full rebuild won't overwrite this patch.
-        let patchGeneration = (summaryCacheGenerations[accountID] ?? 0) &+ 1
+        let patchGeneration = currentGen &+ 1
         summaryCacheGenerations[accountID] = patchGeneration
 
         do {
@@ -716,9 +739,7 @@ extension VaultContainer {
 
             var resolvedIDs = Set<String>()
             var updatedRows: [CipherRow] = []
-            var inputs: [CipherRecordInput] = []
             updatedRows.reserveCapacity(uniqueIDs.count)
-            inputs.reserveCapacity(uniqueIDs.count)
 
             for rawID in uniqueIDs {
                 let resolvedID = (try? await database.resolveCipherID(rawID, accountID: accountID)) ?? rawID
@@ -726,29 +747,9 @@ extension VaultContainer {
                 resolvedIDs.insert(resolvedID)
                 if let row = try await database.cipher(id: resolvedID, accountID: accountID) {
                     updatedRows.append(row)
-                    if let input = try? Self.makeCipherRecordInput(
-                        from: row,
-                        hasPendingChanges: pendingIDs.contains(row.id),
-                        pendingIssue: issueByEntityID[row.id]
-                    ) {
-                        inputs.append(input)
-                    }
                 }
             }
 
-            let updatedSummaries: [CipherSummary]
-            if inputs.isEmpty {
-                updatedSummaries = []
-            } else {
-                updatedSummaries = try await keyring.decryptSummaries(
-                    accountID: accountID,
-                    records: inputs,
-                    onMissingKey: .placeholder()
-                )
-            }
-
-            // Incrementally update FTS5 search index for mutated and removed cipher IDs.
-            let wasSearchIndexSynced = searchIndexCache[accountID] != nil
             var folderNameByID: [String: String] = [:]
             if updatedRows.contains(where: { $0.folderID != nil }) {
                 if let cachedMeta = metadataCache[accountID] {
@@ -766,12 +767,21 @@ extension VaultContainer {
             searchEntries.reserveCapacity(updatedRows.count)
             for row in updatedRows {
                 let folderName = row.folderID.flatMap { folderNameByID[$0] }
-                let hash = SearchIndexDocumentBuilder.contentHash(for: row, folderName: folderName)
+                let hasPending = pendingIDs.contains(row.id)
+                let issue = issueByEntityID[row.id]
+                let hash = SearchIndexDocumentBuilder.contentHash(
+                    for: row,
+                    folderName: folderName,
+                    hasPendingChanges: hasPending,
+                    pendingIssue: issue
+                )
                 if let entry = await buildSearchIndexEntryBestEffort(
                     accountID: accountID,
                     row: row,
                     folderName: folderName,
-                    contentHash: hash
+                    contentHash: hash,
+                    hasPendingChanges: hasPending,
+                    pendingIssue: issue
                 ) {
                     searchEntries.append(entry)
                 }
@@ -781,32 +791,18 @@ extension VaultContainer {
             let removedIDs = Array(resolvedIDs.subtracting(updatedRowIDs))
 
             if !searchEntries.isEmpty || !removedIDs.isEmpty {
-                let indexDB = try await searchIndexDatabase(for: accountID)
                 try await indexDB.upsertEntries(
                     searchEntries,
                     removingCipherIDs: removedIDs
                 )
             }
 
-            // Re-verify generation and lock state after async suspension points.
             guard (summaryCacheGenerations[accountID] ?? 0) == patchGeneration,
-                  await keyring.isUnlocked(accountID: accountID),
-                  var currentSummaries = summaryCache[accountID] else {
+                  await keyring.isUnlocked(accountID: accountID) else {
                 invalidateSummaryCache(accountID: accountID)
                 return
             }
-
-            // Remove old entries for changed IDs (including local -> server alias replacements)
-            // and append freshly decrypted summaries.
-            let updatedIDs = Set(updatedSummaries.map(\.id))
-            let removeSet = resolvedIDs.union(updatedIDs)
-            currentSummaries.removeAll { removeSet.contains($0.id) }
-            currentSummaries.append(contentsOf: updatedSummaries)
-            summaryCache[accountID] = currentSummaries
-
-            if wasSearchIndexSynced && metadataCache[accountID] != nil {
-                searchIndexCache[accountID] = []
-            }
+            searchIndexSyncedGenerations[accountID] = patchGeneration
         } catch {
             invalidateSummaryCache(accountID: accountID)
         }
@@ -816,49 +812,39 @@ extension VaultContainer {
         accountID: String,
         row: CipherRow,
         folderName: String?,
-        contentHash: Data
+        contentHash: Data,
+        hasPendingChanges: Bool,
+        pendingIssue: OutboxIssue?
     ) async -> CipherSearchIndexEntry? {
-        guard let input = try? Self.makeCipherRecordInput(from: row) else {
+        guard let input = try? Self.makeCipherRecordInput(
+            from: row,
+            hasPendingChanges: hasPendingChanges,
+            pendingIssue: pendingIssue
+        ) else {
             return nil
         }
-        guard let detail = try? await keyring.decryptDetail(accountID: accountID, record: input) else {
-            return nil
+        if let detail = try? await keyring.decryptDetail(accountID: accountID, record: input) {
+            return SearchIndexDocumentBuilder.build(
+                cipherID: row.id,
+                accountID: accountID,
+                cipher: detail,
+                folderName: folderName,
+                contentHash: contentHash,
+                hasPendingChanges: hasPendingChanges,
+                pendingIssue: pendingIssue
+            )
         }
-        return SearchIndexDocumentBuilder.build(
-            cipherID: row.id,
-            cipher: detail,
-            folderName: folderName,
-            contentHash: contentHash
-        )
-    }
-
-    // MARK: - Static Formatting & Filtering Helpers
-
-    static func filterSummaries(_ summaries: [CipherSummary], by scope: VaultScope) -> [CipherSummary] {
-        switch scope {
-        case .active:
-            return summaries.filter(\.isActive)
-        case .archived:
-            return summaries.filter(\.isArchived)
-        case .trashed:
-            return summaries.filter(\.isTrashed)
-        case .all:
-            return summaries
+        // Fallback for items whose organization key is missing so they remain visible as placeholders.
+        if let placeholder = try? await keyring.decryptSummaries(
+            accountID: accountID,
+            records: [input],
+            onMissingKey: .placeholder()
+        ).first {
+            return SearchIndexDocumentBuilder.buildPlaceholder(
+                from: placeholder,
+                contentHash: contentHash
+            )
         }
-    }
-
-    private static func foldForSearch(_ value: String) -> String {
-        SearchTextFolding.fold(value)
-    }
-
-    private static func defaultSummaryOrder(_ lhs: CipherSummary, _ rhs: CipherSummary) -> Bool {
-        if lhs.favorite != rhs.favorite {
-            return lhs.favorite && !rhs.favorite
-        }
-        let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
-        if cmp != .orderedSame {
-            return cmp == .orderedAscending
-        }
-        return lhs.id < rhs.id
+        return nil
     }
 }
