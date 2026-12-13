@@ -31,6 +31,14 @@ struct MacVaultListColumnView: View {
                     subtitleOverride: hiddenSubtitle(for: summary, folderNamesByID: folderNamesByID)
                 )
                     .tag(summary.id)
+                    .onAppear {
+                        Task {
+                            await vaultListModel.loadNextPageIfNeeded(
+                                accountID: account.id,
+                                currentItemID: summary.id
+                            )
+                        }
+                    }
                     .contextMenu {
                         rowContextMenu(for: summary)
                     }
@@ -60,7 +68,7 @@ struct MacVaultListColumnView: View {
         .toolbar {
             if appState.sidebarSelection == .trash {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Text("\(vaultListModel.summaries.count) items")
+                    Text("\(max(vaultListModel.totalMatchedCount, vaultListModel.summaries.count)) items")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)

@@ -647,9 +647,9 @@ struct IOSUnlockedWorkspace: View {
             sidebarTrashedCount = vaultListModel.trashedCount
             return
         }
-        if let snapshot = try? await core.vaultSnapshot(accountID: account.id, scope: .active) {
-            sidebarArchivedCount = snapshot.archivedCount
-            sidebarTrashedCount = snapshot.trashedCount
+        if let overview = try? await core.vaultOverview(accountID: account.id) {
+            sidebarArchivedCount = overview.archivedCount
+            sidebarTrashedCount = overview.trashedCount
         }
     }
 

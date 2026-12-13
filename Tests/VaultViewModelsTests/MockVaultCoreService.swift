@@ -449,35 +449,172 @@ actor MockVaultCoreService: VaultCoreServicing {
         emit(.signedOut(accountID: accountID))
     }
 
-    // MARK: - VaultCoreServicing: Summary-First Vault & Unified Search
+    // MARK: - VaultCoreServicing: SQL Overview & Paginated Summary Queries
 
-    func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
+    func vaultOverview(accountID: String) async throws -> VaultOverview {
+        let activeSnap: VaultSnapshot
         if let snapshotHandler {
-            return try await snapshotHandler(accountID, scope)
+            let fetched = try await snapshotHandler(accountID, .active)
+            snapshotsByScope[.active] = fetched
+            activeSnap = fetched
+        } else {
+            activeSnap = snapshotsByScope[.active] ?? VaultSnapshot(
+                accountID: accountID,
+                summaries: [],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
         }
-        return snapshotsByScope[scope] ?? VaultSnapshot(
+        let archivedSnap = snapshotsByScope[.archived]
+        let trashedSnap = snapshotsByScope[.trashed]
+
+        var typeCounts: [CipherType: Int] = [:]
+        var pinned: [CipherSummary] = []
+        var codesCount = 0
+        var unfiledCount = 0
+        for item in activeSnap.summaries {
+            typeCounts[item.type, default: 0] += 1
+            if item.favorite { pinned.append(item) }
+            if item.hasTOTP { codesCount += 1 }
+            if item.folderID == nil || item.folderID?.isEmpty == true { unfiledCount += 1 }
+        }
+        pinned.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let recent = activeSnap.summaries.sorted {
+            if $0.revisionDate != $1.revisionDate { return $0.revisionDate > $1.revisionDate }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
+        return VaultOverview(
             accountID: accountID,
-            summaries: [],
-            folders: [],
-            organizations: [],
-            collections: [],
-            pendingOutboxCount: 0,
-            outboxIssuesCount: 0
+            totalActiveCount: activeSnap.summaries.count,
+            pinnedCount: pinned.count,
+            codesCount: codesCount,
+            unfiledCount: unfiledCount,
+            archivedCount: max(activeSnap.archivedCount, archivedSnap?.summaries.count ?? 0),
+            trashedCount: max(activeSnap.trashedCount, trashedSnap?.summaries.count ?? 0),
+            typeCounts: typeCounts,
+            folders: activeSnap.folders,
+            organizations: activeSnap.organizations,
+            collections: activeSnap.collections,
+            pendingOutboxCount: activeSnap.pendingOutboxCount,
+            outboxIssuesCount: activeSnap.outboxIssuesCount,
+            pinnedSummaries: Array(pinned.prefix(20)),
+            recentActiveSummaries: Array(recent.prefix(20))
         )
     }
 
-    func searchSummaries(
+    func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] {
-        searchCalls.append((accountID, query, scope, typeFilter, folderID))
-        if let searchHandler {
-            return try await searchHandler(accountID, query, scope, typeFilter, folderID)
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        let trimmed = request.searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            searchCalls.append((accountID, trimmed, request.scope, request.typeFilter, request.folderID))
+            let results: [CipherSummary]
+            if let searchHandler {
+                results = try await searchHandler(accountID, trimmed, request.scope, request.typeFilter, request.folderID)
+            } else {
+                results = searchResults
+            }
+            let offset: Int
+            if case .searchOffset(let rawOffset) = request.cursor {
+                offset = max(0, rawOffset)
+            } else {
+                offset = 0
+            }
+            let total = results.count
+            guard offset < total else {
+                return SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: total, isSearchResult: true)
+            }
+            let end = min(offset + request.limit, total)
+            let pageItems = Array(results[offset..<end])
+            let next: SummaryPageCursor? = end < total ? .searchOffset(end) : nil
+            return SummaryPageResponse(items: pageItems, nextCursor: next, totalMatchedCount: total, isSearchResult: true)
         }
-        return searchResults
+
+        let snap: VaultSnapshot
+        if let cached = snapshotsByScope[request.scope] {
+            snap = cached
+        } else if let snapshotHandler {
+            let fetched = try await snapshotHandler(accountID, request.scope)
+            snapshotsByScope[request.scope] = fetched
+            snap = fetched
+        } else {
+            snap = VaultSnapshot(
+                accountID: accountID,
+                summaries: [],
+                folders: [],
+                organizations: [],
+                collections: [],
+                pendingOutboxCount: 0,
+                outboxIssuesCount: 0
+            )
+        }
+
+        var filtered = snap.summaries.filter { item in
+            if let typeFilter = request.typeFilter, item.type != typeFilter { return false }
+            if let folderID = request.folderID {
+                if item.folderID != folderID { return false }
+            } else if request.unfiledOnly {
+                if let fid = item.folderID, !fid.isEmpty { return false }
+            }
+            if request.favoritesOnly && !item.favorite { return false }
+            if request.codesOnly && !item.hasTOTP { return false }
+            if let colID = request.collectionID, !item.collectionIDs.contains(colID) { return false }
+            return true
+        }
+
+        filtered.sort { lhs, rhs in
+            if request.sortPinnedFirst && lhs.favorite != rhs.favorite {
+                return lhs.favorite && !rhs.favorite
+            }
+            switch request.sortOrder {
+            case .name:
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
+            case .modifiedDate:
+                if lhs.revisionDate != rhs.revisionDate { return lhs.revisionDate > rhs.revisionDate }
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
+            case .type:
+                if lhs.type.rawValue != rhs.type.rawValue { return lhs.type.rawValue < rhs.type.rawValue }
+                let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                return cmp != .orderedSame ? (cmp == .orderedAscending) : (lhs.id < rhs.id)
+            }
+        }
+
+        let total = filtered.count
+        var startIndex = 0
+        if case .keyset(_, _, _, _, let afterID) = request.cursor,
+           let idx = filtered.firstIndex(where: { $0.id == afterID }) {
+            startIndex = idx + 1
+        }
+        guard startIndex < total else {
+            return SummaryPageResponse(items: [], nextCursor: nil, totalMatchedCount: total, isSearchResult: false)
+        }
+        let end = min(startIndex + request.limit, total)
+        let pageItems = Array(filtered[startIndex..<end])
+        let nextCursor: SummaryPageCursor?
+        if end < total, let last = pageItems.last {
+            nextCursor = .keyset(
+                favorite: last.favorite,
+                nameFolded: last.name.lowercased(),
+                revisionEpoch: last.revisionDate.timeIntervalSince1970,
+                cipherTypeRaw: last.type.rawValue,
+                cipherID: last.id
+            )
+        } else {
+            nextCursor = nil
+        }
+        return SummaryPageResponse(
+            items: pageItems,
+            nextCursor: nextCursor,
+            totalMatchedCount: total,
+            isSearchResult: false
+        )
     }
 
     // MARK: - VaultCoreServicing: Redacted JIT Detail & Mutations

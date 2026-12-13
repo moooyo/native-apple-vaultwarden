@@ -564,8 +564,8 @@ final class CoreRPCMacroTests: XCTestCase {
         let expectedIdempotent = [
             "accounts",
             "activeAccount",
-            "vaultSnapshot",
-            "searchSummaries",
+            "vaultOverview",
+            "querySummaries",
             "cipherDetail",
             "totpCode",
             "activeTOTPCodes",

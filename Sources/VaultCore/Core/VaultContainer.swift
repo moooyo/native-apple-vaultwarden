@@ -124,15 +124,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     var apiClients: [String: (environment: ServerEnvironment, client: BitwardenAPIClient)] = [:]
     var syncEngines: [String: (environment: ServerEnvironment, engine: SyncEngine)] = [:]
 
-    /// Pre-folded UI-safe search index entry derived from `CipherSummary`.
-    struct FoldedSearchSummary: Sendable {
-        let summary: CipherSummary
-        let foldedName: String
-        let foldedSubtitle: String
-        let foldedDomains: [String]
-        let foldedIconDomain: String
-    }
-
     /// Cached decrypted folder, organization, and collection metadata per unlocked account.
     struct SnapshotMetadataCache: Sendable {
         let folders: [FolderSummary]
@@ -140,13 +131,13 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         let collections: [CollectionSummary]
     }
 
-    /// In-memory UI-safe summary cache (`VaultScope.all`) per unlocked account.
-    /// Strictly cleared on lock, sign-out, and mutated/invalidated via generation tokens.
-    var summaryCache: [String: [CipherSummary]] = [:]
-    var searchIndexCache: [String: [FoldedSearchSummary]] = [:]
+    /// Lightweight per-account generation fences for the SQLCipher-backed `VaultSearchIndexDatabase`
+    /// (`cipher_summary` + `cipher_fts`) and small folder/org/collection metadata cache.
+    /// Zero full-vault `[CipherSummary]` arrays are retained in Core RAM.
     var metadataCache: [String: SnapshotMetadataCache] = [:]
     var summaryCacheGenerations: [String: UInt64] = [:]
-    var summaryCacheFullBuildCounts: [String: Int] = [:]
+    var searchIndexSyncedGenerations: [String: UInt64] = [:]
+    var searchIndexFullSyncCounts: [String: Int] = [:]
 
     /// Embedded SSH agent server state (and approval cache for external SSH bridge signing).
     var sshAgentServer: SSHAgentServer?
@@ -253,7 +244,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
-    // MARK: - Summary Cache Management
+    // MARK: - Search Index & Metadata Cache Management
 
     func invalidateMetadataCache(accountID: String) {
         metadataCache.removeValue(forKey: accountID)
@@ -261,33 +252,25 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     func invalidateSummaryCache(accountID: String) {
-        summaryCache.removeValue(forKey: accountID)
-        searchIndexCache.removeValue(forKey: accountID)
+        searchIndexSyncedGenerations.removeValue(forKey: accountID)
         metadataCache.removeValue(forKey: accountID)
         summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
     }
 
     func clearAllSummaryCaches() {
-        let keys = Set(summaryCache.keys)
-            .union(searchIndexCache.keys)
+        let keys = Set(searchIndexSyncedGenerations.keys)
             .union(metadataCache.keys)
             .union(summaryCacheGenerations.keys)
-        summaryCache.removeAll(keepingCapacity: false)
-        searchIndexCache.removeAll(keepingCapacity: false)
+        searchIndexSyncedGenerations.removeAll(keepingCapacity: false)
         metadataCache.removeAll(keepingCapacity: false)
         for accountID in keys {
             summaryCacheGenerations[accountID] = (summaryCacheGenerations[accountID] ?? 0) &+ 1
         }
     }
 
-    /// Inspection helper verifying whether `summaryCache` currently holds entries for `accountID`.
-    package func hasCachedSummaries(accountID: String) -> Bool {
-        summaryCache[accountID] != nil
-    }
-
-    /// Inspection helper returning how many full O(N) summary cache builds ran for `accountID`.
-    package func summaryCacheBuildCount(accountID: String) -> Int {
-        summaryCacheFullBuildCounts[accountID] ?? 0
+    /// Inspection helper returning how many full `syncSearchIndex` passes ran for `accountID`.
+    package func searchIndexFullSyncCount(accountID: String) -> Int {
+        searchIndexFullSyncCounts[accountID] ?? 0
     }
 
     /// Inspection helper verifying whether a real-time SignalR push task is active for `accountID`.

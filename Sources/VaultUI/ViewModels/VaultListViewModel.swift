@@ -72,6 +72,7 @@ public final class VaultListViewModel {
         didSet {
             if oldValue != sortPinnedFirst {
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -85,6 +86,7 @@ public final class VaultListViewModel {
         didSet {
             if !isBatchUpdatingFilters && oldValue != typeFilter {
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -95,6 +97,7 @@ public final class VaultListViewModel {
                     unfiledOnly = false
                 }
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -105,6 +108,7 @@ public final class VaultListViewModel {
                     folderFilter = nil
                 }
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -112,6 +116,7 @@ public final class VaultListViewModel {
         didSet {
             if !isBatchUpdatingFilters && oldValue != favoritesOnly {
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -119,6 +124,7 @@ public final class VaultListViewModel {
         didSet {
             if !isBatchUpdatingFilters && oldValue != codesOnly {
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
@@ -126,18 +132,25 @@ public final class VaultListViewModel {
         didSet {
             if !isBatchUpdatingFilters && oldValue != sortOrder {
                 recomputeDisplayedSummaries()
+                scheduleReloadQueryIfPaginated()
             }
         }
     }
     public var searchQuery: String = ""
     public var selectedCipherID: String?
     public private(set) var isLoading: Bool = false
+    public private(set) var isLoadingNextPage: Bool = false
+    public private(set) var totalMatchedCount: Int = 0
+    public private(set) var hasMorePages: Bool = false
+    public var pageSize: Int = SummaryQueryRequest.defaultPageSize
     public var errorMessage: String?
     public private(set) var undoBanner: UndoBannerState?
 
+    private static let prefetchThreshold = 20
+
     private let core: any VaultCoreServicing
     private var rawSummaries: [CipherSummary] = []
-    private var cachedSnapshotSummaries: [CipherSummary] = []
+    private var nextCursor: SummaryPageCursor?
     private var loadedAccountID: String?
     private var loadedScope: VaultScope?
     private var isSearchResult: Bool = false
@@ -145,9 +158,38 @@ public final class VaultListViewModel {
     private var searchAppliedFolderFilter: String?
     private var isBatchUpdatingFilters: Bool = false
     private var requestID: UInt64 = 0
+    private var activeFilterReloadTask: Task<Void, Never>?
 
     public init(core: any VaultCoreServicing) {
         self.core = core
+    }
+
+    private func summarySortOrder(for order: VaultSortOrder) -> SummarySortOrder {
+        switch order {
+        case .name: return .name
+        case .modifiedDate: return .modifiedDate
+        case .type: return .type
+        }
+    }
+
+    private func makeQueryRequest(
+        cursor: SummaryPageCursor?,
+        limit: Int
+    ) -> SummaryQueryRequest {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return SummaryQueryRequest(
+            scope: scope,
+            typeFilter: typeFilter,
+            folderID: folderFilter,
+            unfiledOnly: unfiledOnly,
+            favoritesOnly: favoritesOnly,
+            codesOnly: codesOnly,
+            searchQuery: trimmed.isEmpty ? nil : trimmed,
+            sortOrder: summarySortOrder(for: sortOrder),
+            sortPinnedFirst: sortPinnedFirst,
+            cursor: cursor,
+            limit: limit
+        )
     }
 
     /// Updates scope and all list filters in one pass so displayed summaries are filtered and sorted once.
@@ -170,92 +212,84 @@ public final class VaultListViewModel {
         self.codesOnly = codesOnly
         isBatchUpdatingFilters = false
         recomputeDisplayedSummaries()
+        scheduleReloadQueryIfPaginated()
     }
 
-    /// Returns `true` when an in-memory snapshot for `(accountID, scope)` is already loaded.
+    /// Returns `true` when overview & first page for `(accountID, scope)` are already loaded.
     public func hasLoadedSnapshot(accountID: String, scope: VaultScope) -> Bool {
         loadedAccountID == accountID && loadedScope == scope
     }
 
-    /// Restores the locally cached snapshot for `(accountID, scope)` without an XPC roundtrip
-    /// (for example when clearing a search query back to empty), falling back to `load(accountID:)`.
+    /// Reloads the first non-search page for `(accountID, scope)` (for example when clearing a
+    /// search query back to empty) directly from the Core SQL query engine.
     public func restoreCachedSnapshotIfAvailable(accountID: String) async {
         if hasLoadedSnapshot(accountID: accountID, scope: scope) {
             guard isSearchResult else { return }
-            requestID &+= 1
-            rawSummaries = cachedSnapshotSummaries
-            isSearchResult = false
-            searchAppliedTypeFilter = nil
-            searchAppliedFolderFilter = nil
-            errorMessage = nil
-            isLoading = false
-            recomputeDisplayedSummaries()
+            await reloadQuery(accountID: accountID)
         } else {
             await load(accountID: accountID)
         }
     }
 
-    /// Updates active sidebar/filter badge counts from an externally fetched `.active` snapshot
-    /// (for example after restoring from Trash or unarchiving from Archive while in a non-active scope).
+    /// Updates active sidebar/filter badge counts from an externally fetched `.active` overview or list.
     public func updateActiveCounts(from activeSummaries: [CipherSummary]) {
         recomputeActiveCounts(from: activeSummaries)
     }
 
-    /// Loads the vault snapshot for `scope` and applies unified `core.searchSummaries(...)`
-    /// whenever a non-empty `searchQuery` is active.
+    /// Applies a `VaultOverview` returned by Core to sidebar badges and preview strips.
+    public func applyOverview(_ overview: VaultOverview) {
+        if folders != overview.folders { folders = overview.folders }
+        if organizations != overview.organizations { organizations = overview.organizations }
+        if collections != overview.collections { collections = overview.collections }
+        if pendingOutboxCount != overview.pendingOutboxCount { pendingOutboxCount = overview.pendingOutboxCount }
+        if outboxIssuesCount != overview.outboxIssuesCount { outboxIssuesCount = overview.outboxIssuesCount }
+        if totalActiveCount != overview.totalActiveCount { totalActiveCount = overview.totalActiveCount }
+        if pinnedCount != overview.pinnedCount { pinnedCount = overview.pinnedCount }
+        if codesCount != overview.codesCount { codesCount = overview.codesCount }
+        if unfiledCount != overview.unfiledCount { unfiledCount = overview.unfiledCount }
+        if archivedCount != overview.archivedCount { archivedCount = overview.archivedCount }
+        if trashedCount != overview.trashedCount { trashedCount = overview.trashedCount }
+        if typeCounts != overview.typeCounts { typeCounts = overview.typeCounts }
+        if pinnedSummaries != overview.pinnedSummaries { pinnedSummaries = overview.pinnedSummaries }
+        if recentActiveSummaries != overview.recentActiveSummaries { recentActiveSummaries = overview.recentActiveSummaries }
+    }
+
+    /// Loads compact `vaultOverview` + first bounded page of `querySummaries` for `accountID`.
     public func load(accountID: String) async {
+        activeFilterReloadTask?.cancel()
+        activeFilterReloadTask = nil
         requestID &+= 1
         let currentRequestID = requestID
         let requestedScope = scope
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
+        let effectiveLimit: Int
+        if loadedAccountID == accountID, loadedScope == requestedScope, summaries.count > pageSize {
+            effectiveLimit = min(summaries.count, SummaryQueryRequest.maximumPageSize)
+        } else {
+            effectiveLimit = pageSize
+        }
+        let queryRequest = makeQueryRequest(cursor: nil, limit: effectiveLimit)
         isLoading = true
+        isLoadingNextPage = false
         errorMessage = nil
 
         do {
-            let snapshot = try await core.vaultSnapshot(accountID: accountID, scope: requestedScope)
-            let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let loadedSummaries: [CipherSummary]
-            let fromSearch: Bool
-
-            if !trimmedQuery.isEmpty {
-                loadedSummaries = try await core.searchSummaries(
-                    accountID: accountID,
-                    query: trimmedQuery,
-                    scope: requestedScope,
-                    typeFilter: requestedTypeFilter,
-                    folderID: requestedFolderFilter
-                )
-                fromSearch = true
-            } else {
-                loadedSummaries = snapshot.summaries
-                fromSearch = false
-            }
-
+            let overview = try await core.vaultOverview(accountID: accountID)
+            guard currentRequestID == requestID else { return }
+            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
             guard currentRequestID == requestID else { return }
 
-            let sameActiveSnapshot = (requestedScope == .active)
-                && (loadedAccountID == accountID)
-                && (loadedScope == .active)
-                && (cachedSnapshotSummaries == snapshot.summaries)
-
-            if folders != snapshot.folders { folders = snapshot.folders }
-            if organizations != snapshot.organizations { organizations = snapshot.organizations }
-            if collections != snapshot.collections { collections = snapshot.collections }
-            if pendingOutboxCount != snapshot.pendingOutboxCount { pendingOutboxCount = snapshot.pendingOutboxCount }
-            if outboxIssuesCount != snapshot.outboxIssuesCount { outboxIssuesCount = snapshot.outboxIssuesCount }
-            if archivedCount != snapshot.archivedCount { archivedCount = snapshot.archivedCount }
-            if trashedCount != snapshot.trashedCount { trashedCount = snapshot.trashedCount }
-            cachedSnapshotSummaries = snapshot.summaries
+            applyOverview(overview)
             loadedAccountID = accountID
             loadedScope = requestedScope
-            if requestedScope == .active, !sameActiveSnapshot {
-                recomputeActiveCounts(from: snapshot.summaries)
-            }
-            rawSummaries = loadedSummaries
-            isSearchResult = fromSearch
-            searchAppliedTypeFilter = fromSearch ? requestedTypeFilter : nil
-            searchAppliedFolderFilter = fromSearch ? requestedFolderFilter : nil
+            rawSummaries = page.items
+            nextCursor = page.nextCursor
+            hasMorePages = page.nextCursor != nil
+            totalMatchedCount = page.totalMatchedCount
+            isSearchResult = page.isSearchResult
+            searchAppliedTypeFilter = page.isSearchResult ? requestedTypeFilter : nil
+            searchAppliedFolderFilter = page.isSearchResult ? requestedFolderFilter : nil
             recomputeDisplayedSummaries()
             isLoading = false
         } catch {
@@ -265,45 +299,96 @@ public final class VaultListViewModel {
         }
     }
 
-    /// Delegates search directly to `core.searchSummaries(...)` with monotonic `requestID` fencing.
-    public func search(accountID: String) async {
+    /// Reloads only the current filtered/sorted/searched summary page without re-fetching `vaultOverview`.
+    public func reloadQuery(accountID: String) async {
+        activeFilterReloadTask?.cancel()
+        activeFilterReloadTask = nil
         requestID &+= 1
         let currentRequestID = requestID
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
+        let queryRequest = makeQueryRequest(cursor: nil, limit: pageSize)
         isLoading = true
+        isLoadingNextPage = false
         errorMessage = nil
 
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            let results = try await core.searchSummaries(
-                accountID: accountID,
-                query: trimmedQuery,
-                scope: scope,
-                typeFilter: requestedTypeFilter,
-                folderID: requestedFolderFilter
-            )
+            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
             guard currentRequestID == requestID else { return }
 
-            rawSummaries = results
-            isSearchResult = true
-            searchAppliedTypeFilter = requestedTypeFilter
-            searchAppliedFolderFilter = requestedFolderFilter
+            loadedAccountID = accountID
+            loadedScope = scope
+            rawSummaries = page.items
+            nextCursor = page.nextCursor
+            hasMorePages = page.nextCursor != nil
+            totalMatchedCount = page.totalMatchedCount
+            isSearchResult = page.isSearchResult
+            searchAppliedTypeFilter = page.isSearchResult ? requestedTypeFilter : nil
+            searchAppliedFolderFilter = page.isSearchResult ? requestedFolderFilter : nil
             recomputeDisplayedSummaries()
             isLoading = false
         } catch {
             guard currentRequestID == requestID else { return }
             isLoading = false
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Delegates search directly to `core.querySummaries(...)` with monotonic `requestID` fencing.
+    public func search(accountID: String) async {
+        await reloadQuery(accountID: accountID)
+    }
+
+    /// Prefetches the next cursor page when `currentItemID` approaches the end of `summaries`.
+    public func loadNextPageIfNeeded(accountID: String, currentItemID: String) async {
+        guard let cursor = nextCursor,
+              !isLoading,
+              !isLoadingNextPage,
+              let index = summaries.firstIndex(where: { $0.id == currentItemID }),
+              index >= max(0, summaries.count - Self.prefetchThreshold) else {
+            return
+        }
+
+        let capturedRequestID = requestID
+        let queryRequest = makeQueryRequest(cursor: cursor, limit: pageSize)
+        isLoadingNextPage = true
+
+        do {
+            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
+            guard capturedRequestID == requestID else { return }
+
+            var seen = Set(rawSummaries.map(\.id))
+            let newItems = page.items.filter { seen.insert($0.id).inserted }
+            rawSummaries.append(contentsOf: newItems)
+            nextCursor = page.nextCursor
+            hasMorePages = page.nextCursor != nil
+            totalMatchedCount = page.totalMatchedCount
+            recomputeDisplayedSummaries()
+            isLoadingNextPage = false
+        } catch {
+            guard capturedRequestID == requestID else { return }
+            isLoadingNextPage = false
+        }
+    }
+
+    private func scheduleReloadQueryIfPaginated() {
+        guard let accountID = loadedAccountID, hasMorePages else { return }
+        activeFilterReloadTask?.cancel()
+        activeFilterReloadTask = Task { [weak self] in
+            await self?.reloadQuery(accountID: accountID)
         }
     }
 
     /// Immediately empties all cached summaries and invalidates any in-flight load/search requests.
     /// Must be called on lock, sign-out, and account switches.
     public func clear() {
+        activeFilterReloadTask?.cancel()
+        activeFilterReloadTask = nil
         requestID &+= 1
         rawSummaries = []
-        cachedSnapshotSummaries = []
+        nextCursor = nil
+        hasMorePages = false
+        totalMatchedCount = 0
         loadedAccountID = nil
         loadedScope = nil
         summaries = []
@@ -325,6 +410,7 @@ public final class VaultListViewModel {
         undoBanner = nil
         errorMessage = nil
         isLoading = false
+        isLoadingNextPage = false
         isSearchResult = false
         searchAppliedTypeFilter = nil
         searchAppliedFolderFilter = nil
@@ -336,7 +422,7 @@ public final class VaultListViewModel {
         do {
             let currentFavorite: Bool
             if let summary = rawSummaries.first(where: { $0.id == cipherID })
-                ?? cachedSnapshotSummaries.first(where: { $0.id == cipherID }) {
+                ?? pinnedSummaries.first(where: { $0.id == cipherID }) {
                 currentFavorite = summary.favorite
             } else {
                 currentFavorite = try await core.cipherDetail(accountID: accountID, cipherID: cipherID).favorite

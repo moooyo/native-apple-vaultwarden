@@ -516,43 +516,77 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         emit(.signedOut(accountID: accountID))
     }
 
-    // MARK: - Vault Snapshot & Search
+    // MARK: - Vault Overview & Paginated Queries
 
-    public func vaultSnapshot(accountID: String, scope: VaultScope) async throws -> VaultSnapshot {
-        let filtered = ciphers.values
-            .filter { $0.accountID == accountID && matchesScope($0.cipher, scope: scope) }
+    public func vaultOverview(accountID: String) async throws -> VaultOverview {
+        let all = ciphers.values
+            .filter { $0.accountID == accountID }
             .map(summary(from:))
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let active = all.filter(\.isActive)
+        var typeCounts: [CipherType: Int] = [:]
+        var pinned: [CipherSummary] = []
+        var codes = 0
+        var unfiled = 0
+        for item in active {
+            typeCounts[item.type, default: 0] += 1
+            if item.favorite { pinned.append(item) }
+            if item.hasTOTP { codes += 1 }
+            if item.folderID == nil || item.folderID?.isEmpty == true { unfiled += 1 }
+        }
+        pinned.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let recent = active.sorted { $0.revisionDate > $1.revisionDate }
         let pendingCount = outbox.filter { $0.accountID == accountID && $0.issue == nil }.count
         let issueCount = outbox.filter { $0.accountID == accountID && $0.issue != nil }.count
-        return VaultSnapshot(
+        return VaultOverview(
             accountID: accountID,
-            summaries: filtered,
+            totalActiveCount: active.count,
+            pinnedCount: pinned.count,
+            codesCount: codes,
+            unfiledCount: unfiled,
+            archivedCount: all.filter(\.isArchived).count,
+            trashedCount: all.filter(\.isTrashed).count,
+            typeCounts: typeCounts,
             folders: folders,
             organizations: [],
             collections: [],
             pendingOutboxCount: pendingCount,
-            outboxIssuesCount: issueCount
+            outboxIssuesCount: issueCount,
+            pinnedSummaries: Array(pinned.prefix(20)),
+            recentActiveSummaries: Array(recent.prefix(20))
         )
     }
 
-    public func searchSummaries(
+    public func querySummaries(
         accountID: String,
-        query: String,
-        scope: VaultScope,
-        typeFilter: CipherType?,
-        folderID: String?
-    ) async throws -> [CipherSummary] {
-        let snap = try await vaultSnapshot(accountID: accountID, scope: scope)
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return snap.summaries.filter { item in
-            if let typeFilter, item.type != typeFilter { return false }
-            if let folderID, item.folderID != folderID { return false }
-            if needle.isEmpty { return true }
-            return item.name.lowercased().contains(needle)
-                || (item.subtitle?.lowercased().contains(needle) ?? false)
-                || item.domains.contains { $0.lowercased().contains(needle) }
-        }
+        request: SummaryQueryRequest
+    ) async throws -> SummaryPageResponse {
+        let needle = request.searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        var filtered = ciphers.values
+            .filter { $0.accountID == accountID && matchesScope($0.cipher, scope: request.scope) }
+            .map(summary(from:))
+            .filter { item in
+                if let typeFilter = request.typeFilter, item.type != typeFilter { return false }
+                if let folderID = request.folderID {
+                    if item.folderID != folderID { return false }
+                } else if request.unfiledOnly {
+                    if let fid = item.folderID, !fid.isEmpty { return false }
+                }
+                if request.favoritesOnly && !item.favorite { return false }
+                if request.codesOnly && !item.hasTOTP { return false }
+                if needle.isEmpty { return true }
+                return item.name.lowercased().contains(needle)
+                    || (item.subtitle?.lowercased().contains(needle) ?? false)
+                    || item.domains.contains { $0.lowercased().contains(needle) }
+            }
+        filtered.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let total = filtered.count
+        let items = Array(filtered.prefix(request.limit))
+        return SummaryPageResponse(
+            items: items,
+            nextCursor: nil,
+            totalMatchedCount: total,
+            isSearchResult: !needle.isEmpty
+        )
     }
 
     // MARK: - Redacted JIT Detail & Mutations
