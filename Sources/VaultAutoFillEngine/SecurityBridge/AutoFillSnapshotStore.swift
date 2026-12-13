@@ -646,6 +646,16 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 ptCursor += OVSnapFormat.pageTableEntryBytes
             }
 
+            // Reject trailing unauthenticated bytes appended after the final section/page.
+            let expectedFileEnd: UInt64 = if let lastPage = parsedPages.last {
+                lastPage.fileOffset + UInt64(lastPage.byteLength)
+            } else {
+                ptOffset + UInt64(ptLen)
+            }
+            guard expectedFileEnd == fileSize else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+
             self.metadata = effectiveMeta
             self.generation = generation
             self.cipherCount = slotCount
