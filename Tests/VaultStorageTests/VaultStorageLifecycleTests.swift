@@ -61,7 +61,7 @@ struct VaultStorageLifecycleTests {
         do {
             let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
-            #expect(SchemaMigrations.currentVersion == 4)
+            #expect(SchemaMigrations.currentVersion == 5)
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mig"))
             try await db.suspendAndClose()
         }
@@ -72,9 +72,7 @@ struct VaultStorageLifecycleTests {
             #expect(sqlite3_open_v2(dbURL.path, &inspectHandle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
             if let inspectHandle {
                 defer { sqlite3_close_v2(inspectHandle) }
-                key.withUnsafeBytes { bytes in
-                    _ = sqlite3_key(inspectHandle, bytes.baseAddress, Int32(bytes.count))
-                }
+                try VaultDatabase.applySQLCipherKey(db: inspectHandle, passphrase: key)
                 let colsStmt = try SQLiteStatement(db: inspectHandle, sql: "PRAGMA table_info(account_session);")
                 var columnNames: [String] = []
                 while try colsStmt.step() == .row {
@@ -108,9 +106,7 @@ struct VaultStorageLifecycleTests {
             return
         }
         defer { sqlite3_close_v2(handle) }
-        key.withUnsafeBytes { bytes in
-            _ = sqlite3_key(handle, bytes.baseAddress, Int32(bytes.count))
-        }
+        try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
         #expect(sqlite3_exec(handle, "PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
         sqlite3_close_v2(handle)
         rawHandle = nil

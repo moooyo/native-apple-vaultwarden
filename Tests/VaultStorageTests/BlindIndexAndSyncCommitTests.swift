@@ -124,9 +124,7 @@ struct BlindIndexAndSyncCommitTests {
             return
         }
         defer { sqlite3_close_v2(handle) }
-        key.withUnsafeBytes { bytes in
-            _ = sqlite3_key(handle, bytes.baseAddress, Int32(bytes.count))
-        }
+        try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
         let explainSQL = """
         EXPLAIN QUERY PLAN
         SELECT DISTINCT cipher_id

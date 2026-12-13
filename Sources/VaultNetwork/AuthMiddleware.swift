@@ -56,7 +56,8 @@ public typealias TokenRefreshHandler = @Sendable (
 public actor AuthMiddleware {
     private struct InFlightRefresh {
         let id: UUID
-        let task: Task<AccessGrant, Error>
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<AccessGrant, Error>]
     }
 
     private struct AccountAuthState {
@@ -66,10 +67,22 @@ public actor AuthMiddleware {
     }
 
     private var grants: [String: AccountAuthState] = [:]
+    private var pendingWaiters: Set<UUID> = []
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
 
     public init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.nowProvider = now
+    }
+
+    deinit {
+        for state in grants.values {
+            if let active = state.inFlightRefresh {
+                active.task.cancel()
+                for continuation in active.waiters.values {
+                    continuation.resume(throwing: NetworkingError.cancelled)
+                }
+            }
+        }
     }
 
     /// Registers a session lease for `accountID` without an initial access grant,
@@ -83,32 +96,59 @@ public actor AuthMiddleware {
             if existing.lease.matches(lease) {
                 return
             }
-            existing.inFlightRefresh?.task.cancel()
+            let oldInFlight = existing.inFlightRefresh
+            grants[accountID] = AccountAuthState(lease: lease, grant: nil, inFlightRefresh: nil)
+            if let oldInFlight {
+                oldInFlight.task.cancel()
+                for continuation in oldInFlight.waiters.values {
+                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+                }
+            }
+            return
         }
         grants[accountID] = AccountAuthState(lease: lease, grant: nil, inFlightRefresh: nil)
     }
 
     /// Installs an access grant bound to a specific account session lease.
+    ///
+    /// If a single-flight refresh is in flight for the same lease, waiters receive the newly
+    /// installed grant; if the lease rotated, stale waiters fail with `.accessTokenUnavailable`.
     public func installGrant(
         accountID: String,
         lease: AccountSessionLease,
         grant: AccessGrant
     ) {
         guard lease.accountID == accountID else { return }
-        if let existing = grants[accountID] {
-            existing.inFlightRefresh?.task.cancel()
-        }
+        let existing = grants[accountID]
+        let sameLease = existing?.lease.matches(lease) ?? false
+        let oldInFlight = existing?.inFlightRefresh
+
         grants[accountID] = AccountAuthState(
             lease: lease,
             grant: grant,
             inFlightRefresh: nil
         )
+
+        if let oldInFlight {
+            oldInFlight.task.cancel()
+            for continuation in oldInFlight.waiters.values {
+                if sameLease {
+                    continuation.resume(returning: grant)
+                } else {
+                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+                }
+            }
+        }
     }
 
     /// Revokes the active grant and cancels any in-flight refresh for `accountID`.
     public func revoke(accountID: String) {
-        if let existing = grants.removeValue(forKey: accountID) {
-            existing.inFlightRefresh?.task.cancel()
+        if let existing = grants.removeValue(forKey: accountID),
+           let active = existing.inFlightRefresh {
+            active.task.cancel()
+            for continuation in active.waiters.values {
+                continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+            }
         }
     }
 
@@ -117,7 +157,12 @@ public actor AuthMiddleware {
         let existing = grants
         grants.removeAll()
         for state in existing.values {
-            state.inFlightRefresh?.task.cancel()
+            if let active = state.inFlightRefresh {
+                active.task.cancel()
+                for continuation in active.waiters.values {
+                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+                }
+            }
         }
     }
 
@@ -130,13 +175,16 @@ public actor AuthMiddleware {
     /// refresh if the grant is missing, past `renewAt`, or `forceRefresh` is `true`.
     ///
     /// Enforces ABA session-lease matching both before and after any async refresh suspension
-    /// so a revoked or rotated session can never install a stale token.
+    /// so a revoked or rotated session can never install a stale token, and propagates caller
+    /// cancellation immediately without stalling on an in-flight network refresh.
     public func validBearer(
         accountID: String,
         expectedLease: AccountSessionLease,
         forceRefresh: Bool = false,
         refreshHandler: @escaping TokenRefreshHandler
     ) async throws -> String {
+        try Task.checkCancellation()
+
         guard expectedLease.accountID == accountID,
               var state = grants[accountID],
               state.lease.matches(expectedLease) else {
@@ -150,47 +198,163 @@ public actor AuthMiddleware {
             return grant.token
         }
 
-        let inFlight: InFlightRefresh
+        let refreshID: UUID
         if let existing = state.inFlightRefresh {
-            inFlight = existing
+            refreshID = existing.id
         } else {
-            let task = Task<AccessGrant, Error> {
-                try await refreshHandler(accountID, expectedLease)
+            let newID = UUID()
+            let task = Task<Void, Never> { [weak self] in
+                do {
+                    let grant = try await refreshHandler(accountID, expectedLease)
+                    await self?.completeRefresh(
+                        accountID: accountID,
+                        refreshID: newID,
+                        expectedLease: expectedLease,
+                        result: .success(grant)
+                    )
+                } catch {
+                    await self?.completeRefresh(
+                        accountID: accountID,
+                        refreshID: newID,
+                        expectedLease: expectedLease,
+                        result: .failure(error)
+                    )
+                }
             }
-            let created = InFlightRefresh(id: UUID(), task: task)
-            state.inFlightRefresh = created
+            state.inFlightRefresh = InFlightRefresh(id: newID, task: task, waiters: [:])
             grants[accountID] = state
-            inFlight = created
+            refreshID = newID
         }
 
-        let refreshedGrant: AccessGrant
-        do {
-            refreshedGrant = try await inFlight.task.value
-        } catch {
-            if var current = grants[accountID],
-               current.inFlightRefresh?.id == inFlight.id {
-                current.inFlightRefresh = nil
-                grants[accountID] = current
+        let waiterID = UUID()
+        pendingWaiters.insert(waiterID)
+
+        let refreshedGrant: AccessGrant = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.attachWaiter(
+                    accountID: accountID,
+                    refreshID: refreshID,
+                    expectedLease: expectedLease,
+                    waiterID: waiterID,
+                    continuation: continuation
+                )
             }
-            if error is CancellationError {
-                throw NetworkingError.cancelled
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelWaiter(
+                    accountID: accountID,
+                    refreshID: refreshID,
+                    waiterID: waiterID
+                )
             }
-            throw error
         }
 
-        // Post-await ABA lease check: reject stale refresh if account was revoked or rotated.
-        guard var current = grants[accountID],
+        // Post-await ABA lease check: reject stale refresh if account was revoked or rotated,
+        // and prefer any newer grant concurrently installed for the same lease.
+        guard let current = grants[accountID],
               current.lease.matches(expectedLease) else {
             throw NetworkingError.accessTokenUnavailable
         }
 
-        if current.inFlightRefresh?.id == inFlight.id {
+        return current.grant?.token ?? refreshedGrant.token
+    }
+
+    private func attachWaiter(
+        accountID: String,
+        refreshID: UUID,
+        expectedLease: AccountSessionLease,
+        waiterID: UUID,
+        continuation: CheckedContinuation<AccessGrant, Error>
+    ) {
+        let wasPending = pendingWaiters.remove(waiterID) != nil
+        guard wasPending, !Task.isCancelled else {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        guard var current = grants[accountID],
+              current.lease.matches(expectedLease) else {
+            continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+            return
+        }
+
+        if var active = current.inFlightRefresh, active.id == refreshID {
+            active.waiters[waiterID] = continuation
+            current.inFlightRefresh = active
+            grants[accountID] = current
+            return
+        }
+
+        if let grant = current.grant {
+            continuation.resume(returning: grant)
+        } else {
+            continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+        }
+    }
+
+    private func cancelWaiter(
+        accountID: String,
+        refreshID: UUID,
+        waiterID: UUID
+    ) {
+        if pendingWaiters.remove(waiterID) != nil {
+            return
+        }
+        guard var current = grants[accountID],
+              var active = current.inFlightRefresh,
+              active.id == refreshID,
+              let continuation = active.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+
+        if active.waiters.isEmpty {
             current.inFlightRefresh = nil
-            current.grant = refreshedGrant
+            grants[accountID] = current
+            active.task.cancel()
+        } else {
+            current.inFlightRefresh = active
             grants[accountID] = current
         }
 
-        return refreshedGrant.token
+        continuation.resume(throwing: CancellationError())
+    }
+
+    private func completeRefresh(
+        accountID: String,
+        refreshID: UUID,
+        expectedLease: AccountSessionLease,
+        result: Result<AccessGrant, Error>
+    ) {
+        guard var current = grants[accountID],
+              let active = current.inFlightRefresh,
+              active.id == refreshID else {
+            return
+        }
+
+        current.inFlightRefresh = nil
+
+        switch result {
+        case .success(let refreshedGrant):
+            guard current.lease.matches(expectedLease) else {
+                grants[accountID] = current
+                for continuation in active.waiters.values {
+                    continuation.resume(throwing: NetworkingError.accessTokenUnavailable)
+                }
+                return
+            }
+            current.grant = refreshedGrant
+            grants[accountID] = current
+            for continuation in active.waiters.values {
+                continuation.resume(returning: refreshedGrant)
+            }
+
+        case .failure(let error):
+            grants[accountID] = current
+            let mappedError: Error = (error is CancellationError) ? NetworkingError.cancelled : error
+            for continuation in active.waiters.values {
+                continuation.resume(throwing: mappedError)
+            }
+        }
     }
 
     /// Executes an authenticated operation with automatic proactive bearer refresh and

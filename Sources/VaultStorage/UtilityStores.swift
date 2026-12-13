@@ -254,7 +254,7 @@ extension VaultDatabase {
             """)
             try stmt.bind(key, at: 1)
             try stmt.bind(valueJSON, at: 2)
-            try stmt.bind(updatedAt, at: 3)
+            try stmt.bind(BitwardenJSON.formatISO8601Date(updatedAt), at: 3)
             try stmt.stepDone()
         }
     }

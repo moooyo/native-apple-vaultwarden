@@ -93,6 +93,12 @@ public enum MessagePackValue: Sendable, Equatable {
     }
 }
 
+/// Errors raised when LEB128 SignalR MessagePack framing is invalid or corrupted.
+public enum SignalRMessagePackError: Error, Sendable, Equatable {
+    /// VarInt frame length prefix is malformed (>5 bytes), zero, or exceeds `maximumFrameBytes`.
+    case invalidFrameLength
+}
+
 public enum SignalRMessagePack {
     /// Maximum single SignalR MessagePack frame accepted from the server (1 MiB).
     public static let maximumFrameBytes = 1_048_576
@@ -123,22 +129,25 @@ public enum SignalRMessagePack {
     }
 
     /// Drains all complete LEB128-framed MessagePack values from `buffer`.
-    /// Incomplete trailing frames remain in `buffer`. Invalid frames clear the buffer.
-    public static func drainFrames(from buffer: inout Data) -> [MessagePackValue] {
+    /// Incomplete trailing frames remain in `buffer`. Invalid or oversized varint frame lengths
+    /// clear `buffer` and throw `SignalRMessagePackError.invalidFrameLength` so the caller can
+    /// terminate and reconnect a desynchronized stream instead of silently dropping frames.
+    public static func drainFrames(from buffer: inout Data) throws -> [MessagePackValue] {
         var values: [MessagePackValue] = []
         var offset = 0
 
         while offset < buffer.count {
             guard let (frameLength, lengthByteCount) = readVarInt(in: buffer, at: offset) else {
-                // Need more bytes for varint length (or invalid >5-byte varint).
+                // Need more bytes for varint length, or invalid >5-byte / overflowing varint.
                 if buffer.count - offset >= 5 {
                     buffer.removeAll(keepingCapacity: false)
+                    throw SignalRMessagePackError.invalidFrameLength
                 }
                 break
             }
             guard frameLength > 0, frameLength <= maximumFrameBytes else {
                 buffer.removeAll(keepingCapacity: false)
-                break
+                throw SignalRMessagePackError.invalidFrameLength
             }
 
             let payloadStart = offset + lengthByteCount

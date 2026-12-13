@@ -141,6 +141,8 @@ public final class VaultListViewModel {
     private var loadedAccountID: String?
     private var loadedScope: VaultScope?
     private var isSearchResult: Bool = false
+    private var searchAppliedTypeFilter: CipherType?
+    private var searchAppliedFolderFilter: String?
     private var isBatchUpdatingFilters: Bool = false
     private var requestID: UInt64 = 0
 
@@ -183,6 +185,8 @@ public final class VaultListViewModel {
             requestID &+= 1
             rawSummaries = cachedSnapshotSummaries
             isSearchResult = false
+            searchAppliedTypeFilter = nil
+            searchAppliedFolderFilter = nil
             errorMessage = nil
             isLoading = false
             recomputeDisplayedSummaries()
@@ -197,6 +201,8 @@ public final class VaultListViewModel {
         requestID &+= 1
         let currentRequestID = requestID
         let requestedScope = scope
+        let requestedTypeFilter = typeFilter
+        let requestedFolderFilter = folderFilter
         isLoading = true
         errorMessage = nil
 
@@ -211,8 +217,8 @@ public final class VaultListViewModel {
                     accountID: accountID,
                     query: trimmedQuery,
                     scope: requestedScope,
-                    typeFilter: typeFilter,
-                    folderID: folderFilter
+                    typeFilter: requestedTypeFilter,
+                    folderID: requestedFolderFilter
                 )
                 fromSearch = true
             } else {
@@ -242,6 +248,8 @@ public final class VaultListViewModel {
             }
             rawSummaries = loadedSummaries
             isSearchResult = fromSearch
+            searchAppliedTypeFilter = fromSearch ? requestedTypeFilter : nil
+            searchAppliedFolderFilter = fromSearch ? requestedFolderFilter : nil
             recomputeDisplayedSummaries()
             isLoading = false
         } catch {
@@ -255,6 +263,8 @@ public final class VaultListViewModel {
     public func search(accountID: String) async {
         requestID &+= 1
         let currentRequestID = requestID
+        let requestedTypeFilter = typeFilter
+        let requestedFolderFilter = folderFilter
         isLoading = true
         errorMessage = nil
 
@@ -264,13 +274,15 @@ public final class VaultListViewModel {
                 accountID: accountID,
                 query: trimmedQuery,
                 scope: scope,
-                typeFilter: typeFilter,
-                folderID: folderFilter
+                typeFilter: requestedTypeFilter,
+                folderID: requestedFolderFilter
             )
             guard currentRequestID == requestID else { return }
 
             rawSummaries = results
             isSearchResult = true
+            searchAppliedTypeFilter = requestedTypeFilter
+            searchAppliedFolderFilter = requestedFolderFilter
             recomputeDisplayedSummaries()
             isLoading = false
         } catch {
@@ -308,6 +320,8 @@ public final class VaultListViewModel {
         errorMessage = nil
         isLoading = false
         isSearchResult = false
+        searchAppliedTypeFilter = nil
+        searchAppliedFolderFilter = nil
     }
 
     /// Toggles the pinned (`favorite`) flag on `cipherID` via a minimal `CipherPatch` and reloads.
@@ -575,23 +589,23 @@ public final class VaultListViewModel {
     }
 
     private func recomputeDisplayedSummaries() {
-        let applyCoreFilters = !isSearchResult
+        let applyTypeFilter = !isSearchResult || typeFilter != searchAppliedTypeFilter
+        let applyFolderFilter = !isSearchResult || folderFilter != searchAppliedFolderFilter
         var filtered: [CipherSummary] = []
         filtered.reserveCapacity(rawSummaries.count)
 
         for summary in rawSummaries {
-            if applyCoreFilters {
-                if let typeFilter, summary.type != typeFilter {
+            if applyTypeFilter, let typeFilter, summary.type != typeFilter {
+                continue
+            }
+            if let folderFilter {
+                if applyFolderFilter && summary.folderID != folderFilter {
                     continue
                 }
-                if let folderFilter {
-                    if summary.folderID != folderFilter {
-                        continue
-                    }
-                } else if unfiledOnly {
-                    if let fid = summary.folderID, !fid.isEmpty {
-                        continue
-                    }
+            } else if unfiledOnly {
+                // `core.searchSummaries(...)` does not take `unfiledOnly`, so always enforce it client-side.
+                if let fid = summary.folderID, !fid.isEmpty {
+                    continue
                 }
             }
             if favoritesOnly && !summary.favorite {
@@ -603,37 +617,40 @@ public final class VaultListViewModel {
             filtered.append(summary)
         }
 
-        switch sortOrder {
-        case .name:
-            filtered.sort { lhs, rhs in
-                if sortPinnedFirst && lhs.favorite != rhs.favorite {
-                    return lhs.favorite && !rhs.favorite
+        // Preserve Core's BM25 relevance order when displaying active search results.
+        if !isSearchResult {
+            switch sortOrder {
+            case .name:
+                filtered.sort { lhs, rhs in
+                    if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                        return lhs.favorite && !rhs.favorite
+                    }
+                    let cmp = lhs.name.localizedStandardCompare(rhs.name)
+                    if cmp != .orderedSame {
+                        return cmp == .orderedAscending
+                    }
+                    return lhs.id < rhs.id
                 }
-                let cmp = lhs.name.localizedStandardCompare(rhs.name)
-                if cmp != .orderedSame {
-                    return cmp == .orderedAscending
+            case .modifiedDate:
+                filtered.sort { lhs, rhs in
+                    if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                        return lhs.favorite && !rhs.favorite
+                    }
+                    if lhs.revisionDate != rhs.revisionDate {
+                        return lhs.revisionDate > rhs.revisionDate
+                    }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
                 }
-                return lhs.id < rhs.id
-            }
-        case .modifiedDate:
-            filtered.sort { lhs, rhs in
-                if sortPinnedFirst && lhs.favorite != rhs.favorite {
-                    return lhs.favorite && !rhs.favorite
+            case .type:
+                filtered.sort { lhs, rhs in
+                    if sortPinnedFirst && lhs.favorite != rhs.favorite {
+                        return lhs.favorite && !rhs.favorite
+                    }
+                    if lhs.type.rawValue != rhs.type.rawValue {
+                        return lhs.type.rawValue < rhs.type.rawValue
+                    }
+                    return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
                 }
-                if lhs.revisionDate != rhs.revisionDate {
-                    return lhs.revisionDate > rhs.revisionDate
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
-        case .type:
-            filtered.sort { lhs, rhs in
-                if sortPinnedFirst && lhs.favorite != rhs.favorite {
-                    return lhs.favorite && !rhs.favorite
-                }
-                if lhs.type.rawValue != rhs.type.rawValue {
-                    return lhs.type.rawValue < rhs.type.rawValue
-                }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
         }
 

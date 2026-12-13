@@ -4,7 +4,9 @@ import os
 import Security
 
 /// Strict `URLSession` delegate enforcing zero redirects, zero caching,
-/// optional SPKI SHA-256 certificate pinning, and cancellation of all non-server-trust challenges.
+/// optional SPKI SHA-256 certificate pinning (including self-signed homelab leaves),
+/// optional private Root CA anchors, optional mTLS client certificates, and cancellation
+/// of all other authentication challenges.
 public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate, Sendable {
     private struct Flags: Sendable {
         var pinningDidFail: Bool = false
@@ -12,6 +14,9 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
     }
 
     public let pinnedSPKISHA256: Set<Data>
+    public let customRootCADER: [Data]
+    public let clientCertificatePKCS12: Data?
+    public let clientCertificatePassword: String?
     private let flags = OSAllocatedUnfairLock(initialState: Flags())
 
     public var pinningDidFail: Bool {
@@ -22,8 +27,16 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
         flags.withLock { $0.redirectWasBlocked }
     }
 
-    public init(pinnedSPKISHA256: Set<Data> = []) {
+    public init(
+        pinnedSPKISHA256: Set<Data> = [],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
+    ) {
         self.pinnedSPKISHA256 = pinnedSPKISHA256
+        self.customRootCADER = customRootCADER
+        self.clientCertificatePKCS12 = clientCertificatePKCS12
+        self.clientCertificatePassword = clientCertificatePassword
         super.init()
     }
 
@@ -57,12 +70,27 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+        let method = challenge.protectionSpace.authenticationMethod
+
+        if method == NSURLAuthenticationMethodClientCertificate {
+            guard let pkcs12 = clientCertificatePKCS12,
+                  let credential = Self.importClientCredential(
+                      pkcs12: pkcs12,
+                      password: clientCertificatePassword ?? ""
+                  ) else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            completionHandler(.useCredential, credential)
+            return
+        }
+
+        guard method == NSURLAuthenticationMethodServerTrust else {
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
 
-        if pinnedSPKISHA256.isEmpty {
+        if pinnedSPKISHA256.isEmpty && customRootCADER.isEmpty {
             completionHandler(.performDefaultHandling, nil)
             return
         }
@@ -73,7 +101,11 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
             return
         }
 
-        guard Self.evaluatePinnedTrust(serverTrust, against: pinnedSPKISHA256) else {
+        guard Self.evaluateServerTrust(
+            serverTrust,
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER
+        ) else {
             flags.withLock { $0.pinningDidFail = true }
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
@@ -82,28 +114,86 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
         completionHandler(.useCredential, URLCredential(trust: serverTrust))
     }
 
-    // MARK: - SPKI SHA-256 Pinning Helpers
+    // MARK: - SPKI SHA-256 Pinning, Private Root CA & mTLS Helpers
 
-    /// Evaluates standard system trust and verifies that at least one certificate in the
-    /// verified chain matches one of the pinned SPKI SHA-256 digests.
-    public static func evaluatePinnedTrust(_ trust: SecTrust, against pins: Set<Data>) -> Bool {
-        guard !pins.isEmpty else { return true }
-
-        var trustError: CFError?
-        guard SecTrustEvaluateWithError(trust, &trustError) else {
-            return false
-        }
-
-        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
-            return false
-        }
-
-        for certificate in chain {
-            if let digest = spkiSHA256(for: certificate), pins.contains(digest) {
-                return true
+    /// Evaluates server TLS trust against optional explicit SPKI SHA-256 pins and/or custom
+    /// DER-encoded Root CA certificates.
+    ///
+    /// - When `pinnedSPKISHA256` is non-empty, the presented certificate chain is checked first:
+    ///   an explicit SPKI pin match accepts the connection even if the leaf certificate is
+    ///   self-signed (supporting homelab Vaultwarden deployments), while a non-matching chain is
+    ///   always rejected.
+    /// - When `customRootCADER` is non-empty without explicit pins, the parsed certificates are
+    ///   installed as additional trust anchors (`SecTrustSetAnchorCertificatesOnly(trust, false)`)
+    ///   before running `SecTrustEvaluateWithError`.
+    public static func evaluateServerTrust(
+        _ trust: SecTrust,
+        pinnedSPKISHA256: Set<Data>,
+        customRootCADER: [Data]
+    ) -> Bool {
+        if !customRootCADER.isEmpty {
+            let anchors = customRootCADER.compactMap { der in
+                SecCertificateCreateWithData(nil, der as CFData)
+            }
+            if anchors.isEmpty && pinnedSPKISHA256.isEmpty {
+                return false
+            }
+            if !anchors.isEmpty {
+                let setStatus = SecTrustSetAnchorCertificates(trust, anchors as CFArray)
+                let onlyStatus = SecTrustSetAnchorCertificatesOnly(trust, false)
+                if (setStatus != errSecSuccess || onlyStatus != errSecSuccess) && pinnedSPKISHA256.isEmpty {
+                    return false
+                }
             }
         }
-        return false
+
+        if !pinnedSPKISHA256.isEmpty {
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
+                return false
+            }
+            for certificate in chain {
+                if let digest = spkiSHA256(for: certificate), pinnedSPKISHA256.contains(digest) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var trustError: CFError?
+        return SecTrustEvaluateWithError(trust, &trustError)
+    }
+
+    /// Verifies that at least one certificate in the presented chain matches one of the pinned
+    /// SPKI SHA-256 digests (accepting explicitly pinned self-signed leaves, rejecting mismatches).
+    public static func evaluatePinnedTrust(_ trust: SecTrust, against pins: Set<Data>) -> Bool {
+        guard !pins.isEmpty else { return true }
+        return evaluateServerTrust(trust, pinnedSPKISHA256: pins, customRootCADER: [])
+    }
+
+    /// Imports a PKCS#12 client identity for mutual TLS (mTLS) authentication.
+    public static func importClientCredential(
+        pkcs12: Data,
+        password: String = ""
+    ) -> URLCredential? {
+        let options: [CFString: Any] = [
+            kSecImportExportPassphrase: password,
+        ]
+        var rawItems: CFArray?
+        let status = SecPKCS12Import(pkcs12 as CFData, options as CFDictionary, &rawItems)
+        guard status == errSecSuccess,
+              let items = rawItems as? [[CFString: Any]],
+              let first = items.first,
+              let rawIdentity = first[kSecImportItemIdentity] else {
+            return nil
+        }
+        // CoreFoundation toll-free cast: kSecImportItemIdentity is guaranteed to be SecIdentity.
+        let identity = rawIdentity as! SecIdentity
+        let certChain = first[kSecImportItemCertChain] as? [SecCertificate]
+        return URLCredential(
+            identity: identity,
+            certificates: certChain,
+            persistence: .forSession
+        )
     }
 
     /// Computes the SHA-256 digest of the DER-encoded SubjectPublicKeyInfo (SPKI) for a certificate.
@@ -211,6 +301,10 @@ public final class HTTPTransport: Sendable {
     public static let defaultUploadMaximumResponseBytes = 4 * 1024 * 1024
 
     public let pinnedSPKISHA256: Set<Data>
+    public let customHeaders: [String: String]
+    public let customRootCADER: [Data]
+    public let clientCertificatePKCS12: Data?
+    public let clientCertificatePassword: String?
     private let session: URLSession
     private let sessionDelegate: DirectHTTPDelegate
 
@@ -223,17 +317,50 @@ public final class HTTPTransport: Sendable {
     ///
     /// - Parameters:
     ///   - pinnedSPKISHA256: Optional set of SHA-256 digests of pinned SPKI certificates.
+    ///   - customHeaders: Optional sanitized custom HTTP headers injected onto outgoing requests.
+    ///   - customRootCADER: Optional DER-encoded private Root CA certificates trusted alongside system roots.
+    ///   - clientCertificatePKCS12: Optional PKCS#12 identity archive for mTLS client authentication.
+    ///   - clientCertificatePassword: Optional passphrase for `clientCertificatePKCS12`.
     ///   - baseConfiguration: Optional configuration (e.g. with `protocolClasses` for unit testing).
     ///     Ephemeral security invariants (no cookies, no cache, no credential storage) are always enforced.
     public init(
         pinnedSPKISHA256: Set<Data> = [],
+        customHeaders: [String: String] = [:],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil,
         baseConfiguration: URLSessionConfiguration? = nil
     ) {
         self.pinnedSPKISHA256 = pinnedSPKISHA256
-        let delegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
+        self.customHeaders = ServerEnvironment.sanitizeCustomHeaders(customHeaders)
+        self.customRootCADER = customRootCADER
+        self.clientCertificatePKCS12 = clientCertificatePKCS12
+        self.clientCertificatePassword = clientCertificatePassword
+        let delegate = DirectHTTPDelegate(
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
+        )
         self.sessionDelegate = delegate
         let config = Self.makeEphemeralConfiguration(basedOn: baseConfiguration)
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    /// Convenience initializer adopting all TLS pinning, private CA, mTLS, and custom header
+    /// settings from `environment`.
+    public convenience init(
+        environment: ServerEnvironment,
+        baseConfiguration: URLSessionConfiguration? = nil
+    ) {
+        self.init(
+            pinnedSPKISHA256: environment.pinnedSPKISHA256,
+            customHeaders: environment.customHeaders,
+            customRootCADER: environment.customRootCADER,
+            clientCertificatePKCS12: environment.clientCertificatePKCS12,
+            clientCertificatePassword: environment.clientCertificatePassword,
+            baseConfiguration: baseConfiguration
+        )
     }
 
     deinit {
@@ -287,6 +414,7 @@ public final class HTTPTransport: Sendable {
         var sanitizedRequest = request
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        ServerEnvironment.applyCustomHeaders(customHeaders, to: &sanitizedRequest)
 
         let dataTask = session.dataTask(with: sanitizedRequest)
         return try await executeBoundedTask(
@@ -294,6 +422,9 @@ public final class HTTPTransport: Sendable {
             expectedURL: expectedURL,
             isCipherCreate: isCipherCreate,
             pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword,
             maximumResponseBytes: maximumResponseBytes
         )
     }
@@ -314,6 +445,9 @@ public final class HTTPTransport: Sendable {
         var sanitizedRequest = request
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        if applyServerPin {
+            ServerEnvironment.applyCustomHeaders(customHeaders, to: &sanitizedRequest)
+        }
 
         let uploadTask = session.uploadTask(with: sanitizedRequest, fromFile: fileURL)
         return try await executeBoundedTask(
@@ -321,6 +455,9 @@ public final class HTTPTransport: Sendable {
             expectedURL: expectedURL,
             isCipherCreate: false,
             pinnedSPKISHA256: applyServerPin ? pinnedSPKISHA256 : [],
+            customRootCADER: applyServerPin ? customRootCADER : [],
+            clientCertificatePKCS12: applyServerPin ? clientCertificatePKCS12 : nil,
+            clientCertificatePassword: applyServerPin ? clientCertificatePassword : nil,
             maximumResponseBytes: maximumResponseBytes
         )
     }
@@ -330,13 +467,19 @@ public final class HTTPTransport: Sendable {
         expectedURL: URL,
         isCipherCreate: Bool,
         pinnedSPKISHA256: Set<Data>,
+        customRootCADER: [Data],
+        clientCertificatePKCS12: Data?,
+        clientCertificatePassword: String?,
         maximumResponseBytes: Int
     ) async throws -> (Data, HTTPURLResponse) {
         let delegate = BoundedHTTPDelegate(
             expectedURL: expectedURL,
             maximumResponseBytes: max(0, maximumResponseBytes),
             isCipherCreate: isCipherCreate,
-            pinnedSPKISHA256: pinnedSPKISHA256
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
         )
         task.delegate = delegate
 
@@ -475,12 +618,20 @@ private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSe
         expectedURL: URL,
         maximumResponseBytes: Int,
         isCipherCreate: Bool,
-        pinnedSPKISHA256: Set<Data>
+        pinnedSPKISHA256: Set<Data>,
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
     ) {
         self.expectedURL = expectedURL
         self.maximumResponseBytes = maximumResponseBytes
         self.isCipherCreate = isCipherCreate
-        self.securityDelegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
+        self.securityDelegate = DirectHTTPDelegate(
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
+        )
         super.init()
     }
 

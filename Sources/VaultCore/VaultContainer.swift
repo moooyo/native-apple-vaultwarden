@@ -119,7 +119,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     // MARK: - Actor State
 
+    internal let computePool = NonCooperativeWorkerPool()
+    private var sessionActors: [String: AccountSessionActor] = [:]
+
     var autoFillAccessMode: AutoFillAccessMode
+    var autoFillAccessModesByAccount: [String: AutoFillAccessMode] = [:]
     var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
     var sessionLeases: [String: AccountSessionLease] = [:]
     var apiClients: [String: (environment: ServerEnvironment, client: BitwardenAPIClient)] = [:]
@@ -281,6 +285,81 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Inspection helper verifying whether a real-time SignalR push task is active for `accountID`.
     package func hasActivePushTask(accountID: String) -> Bool {
         pushTasks[accountID] != nil
+    }
+
+    // MARK: - Per-Account Session FSM & AutoFill Access Mode
+
+    static let autoFillAccessModePreferenceKeyPrefix = "autoFillAccessMode."
+
+    static func autoFillAccessModePreferenceKey(for accountID: String) -> String {
+        "\(autoFillAccessModePreferenceKeyPrefix)\(accountID)"
+    }
+
+    /// Returns the dedicated per-account finite-state-machine actor for `accountID`,
+    /// creating it lazily on first access.
+    package func sessionActor(for accountID: String) -> AccountSessionActor {
+        if let existing = sessionActors[accountID] {
+            return existing
+        }
+        let actor = AccountSessionActor(accountID: accountID)
+        sessionActors[accountID] = actor
+        return actor
+    }
+
+    func allKnownSessionAccountIDs() -> [String] {
+        Array(sessionActors.keys)
+    }
+
+    /// Resolves the AutoFill access mode strictly scoped to `accountID`.
+    ///
+    /// Lookup order:
+    /// 1. In-memory cache `autoFillAccessModesByAccount[accountID]`.
+    /// 2. Persisted per-account preference `"autoFillAccessMode.\(accountID)"` in `app_preference`.
+    /// 3. Legacy global `openvault.core.policy.v1.autoFillIndependentBiometric` fallback only when
+    ///    no per-account preference keys exist yet in `app_preference`.
+    /// 4. Container default `autoFillAccessMode` (`configuration.autoFillAccessMode`).
+    package func autoFillAccessMode(for accountID: String) async -> AutoFillAccessMode {
+        if let cached = autoFillAccessModesByAccount[accountID] {
+            return cached
+        }
+        let key = Self.autoFillAccessModePreferenceKey(for: accountID)
+        if let raw = try? await database.preferenceJSON(forKey: key),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(AutoFillAccessMode.self, from: data) {
+            autoFillAccessModesByAccount[accountID] = decoded
+            return decoded
+        }
+
+        let resolved: AutoFillAccessMode
+        if let allPrefs = try? await database.allPreferences(),
+           !allPrefs.keys.contains(where: { $0.hasPrefix(Self.autoFillAccessModePreferenceKeyPrefix) }),
+           let legacyRaw = allPrefs["openvault.core.policy.v1"],
+           let legacyData = legacyRaw.data(using: .utf8),
+           let legacyPolicy = try? JSONDecoder().decode(CorePolicySnapshot.self, from: legacyData) {
+            resolved = legacyPolicy.autoFillIndependentBiometric ? .independentBiometric : .activeAppSession
+        } else {
+            resolved = autoFillAccessMode
+        }
+        autoFillAccessModesByAccount[accountID] = resolved
+        return resolved
+    }
+
+    func setAutoFillAccessMode(_ mode: AutoFillAccessMode, for accountID: String) async {
+        autoFillAccessModesByAccount[accountID] = mode
+        let key = Self.autoFillAccessModePreferenceKey(for: accountID)
+        if let encoded = try? JSONEncoder().encode(mode),
+           let json = String(data: encoded, encoding: .utf8) {
+            try? await database.setPreferenceJSON(json, forKey: key, at: now())
+        }
+    }
+
+    func resetAutoFillAccessModeOnSignOut(for accountID: String) async {
+        autoFillAccessModesByAccount.removeValue(forKey: accountID)
+        let key = Self.autoFillAccessModePreferenceKey(for: accountID)
+        if let encoded = try? JSONEncoder().encode(configuration.autoFillAccessMode),
+           let json = String(data: encoded, encoding: .utf8) {
+            try? await database.setPreferenceJSON(json, forKey: key, at: now())
+        }
     }
 
     // MARK: - Background Lifecycle

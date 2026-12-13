@@ -114,7 +114,7 @@ struct Phase0StorageFixesTests {
         // 1. Fresh database: two ciphers in the same account share attachment ID "att-dup".
         let freshURL = dir.appendingPathComponent("fresh-v4.sqlite")
         let freshDB = try VaultDatabase(databaseURL: freshURL, passphrase: key, mode: .readWrite)
-        #expect(try await freshDB.schemaVersion() == 4)
+        #expect(try await freshDB.schemaVersion() == SchemaMigrations.currentVersion)
         try await freshDB.upsertAccount(TestDBFactory.makeAccount(id: "acct-1"))
         try await freshDB.upsertCiphers([
             TestDBFactory.makeCipher(id: "cipher-1", accountID: "acct-1"),
@@ -181,9 +181,7 @@ struct Phase0StorageFixesTests {
             #expect(sqlite3_open_v2(legacyURL.path, &rawHandle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
             let handle = try #require(rawHandle)
             defer { sqlite3_close_v2(handle) }
-            key.withUnsafeBytes { raw in
-                _ = sqlite3_key(handle, raw.baseAddress, Int32(raw.count))
-            }
+            try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
             let legacySQL = """
             PRAGMA foreign_keys = ON;
             DROP TABLE attachment;
@@ -206,7 +204,7 @@ struct Phase0StorageFixesTests {
         }
 
         let migratedDB = try VaultDatabase(databaseURL: legacyURL, passphrase: key, mode: .readWrite)
-        #expect(try await migratedDB.schemaVersion() == 4)
+        #expect(try await migratedDB.schemaVersion() == SchemaMigrations.currentVersion)
         #expect(try await migratedDB.attachments(accountID: "acct-mig", cipherID: "c-a").first?.fileSize == 42)
 
         // After V4 migration, inserting the same attachment ID on another cipher must succeed without collision.

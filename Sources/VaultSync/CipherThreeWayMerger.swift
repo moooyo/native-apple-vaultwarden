@@ -41,12 +41,19 @@ public enum CipherThreeWayMerger {
         if base.organizationID != local.organizationID || base.organizationID != remote.organizationID {
             return .conflict(fields: ["organizationID"])
         }
-        if (remote.deletedDate != nil && base.deletedDate == nil)
-            || (local.deletedDate != nil && base.deletedDate == nil) {
+        if !remote.edit {
+            return .conflict(fields: ["edit"])
+        }
+        if (remote.deletedDate != nil) != (base.deletedDate != nil)
+            || (local.deletedDate != nil) != (base.deletedDate != nil)
+            || (local.deletedDate != nil && remote.deletedDate == nil)
+            || (local.deletedDate == nil && remote.deletedDate != nil) {
             return .conflict(fields: ["deletedDate"])
         }
-        if (remote.archivedDate != nil && base.archivedDate == nil)
-            || (local.archivedDate != nil && base.archivedDate == nil) {
+        if (remote.archivedDate != nil) != (base.archivedDate != nil)
+            || (local.archivedDate != nil) != (base.archivedDate != nil)
+            || (local.archivedDate != nil && remote.archivedDate == nil)
+            || (local.archivedDate == nil && remote.archivedDate != nil) {
             return .conflict(fields: ["archivedDate"])
         }
 

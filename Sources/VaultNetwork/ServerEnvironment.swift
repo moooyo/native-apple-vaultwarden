@@ -13,6 +13,21 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public let iconsBaseURL: URL
     public let pinnedSPKISHA256: Set<Data>
     public let allowLoopbackHTTPPort: Int?
+    /// Per-account sanitized custom HTTP headers injected onto outgoing server requests
+    /// (for example, Cloudflare Access or homelab reverse-proxy headers). Never overrides
+    /// `Authorization` or `Content-Type`.
+    public let customHeaders: [String: String]
+    /// Additional DER-encoded private/homelab Root CA certificates trusted alongside system roots.
+    public let customRootCADER: [Data]
+    /// Optional PKCS#12 identity archive used for mutual TLS (mTLS) client certificate auth.
+    public let clientCertificatePKCS12: Data?
+    /// Optional passphrase unlocking `clientCertificatePKCS12`.
+    public let clientCertificatePassword: String?
+
+    /// Base64-encoded view of `pinnedSPKISHA256` digests.
+    public var pinnedSPKISHA256Strings: Set<String> {
+        Set(pinnedSPKISHA256.map { $0.base64EncodedString() })
+    }
 
     /// Initializes a single-origin Vaultwarden / self-hosted Bitwarden environment.
     ///
@@ -24,7 +39,11 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     public init(
         baseURL: URL,
         pinnedSPKISHA256: Set<Data> = [],
-        allowLoopbackHTTPPort: Int? = nil
+        allowLoopbackHTTPPort: Int? = nil,
+        customHeaders: [String: String] = [:],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
     ) throws {
         try self.init(
             baseURL: baseURL,
@@ -33,7 +52,37 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             notificationsURL: nil,
             iconsURL: nil,
             pinnedSPKISHA256: pinnedSPKISHA256,
-            allowLoopbackHTTPPort: allowLoopbackHTTPPort
+            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
+            customHeaders: customHeaders,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
+        )
+    }
+
+    /// Convenience single-origin initializer accepting Base64 (optional `sha256/` prefix) or
+    /// 64-character hex SPKI SHA-256 pin strings.
+    public init(
+        baseURL: URL,
+        pinnedSPKISHA256: Set<String>,
+        allowLoopbackHTTPPort: Int? = nil,
+        customHeaders: [String: String] = [:],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
+    ) throws {
+        try self.init(
+            baseURL: baseURL,
+            identityURL: nil,
+            apiURL: nil,
+            notificationsURL: nil,
+            iconsURL: nil,
+            pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
+            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
+            customHeaders: customHeaders,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
         )
     }
 
@@ -47,7 +96,11 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         notificationsURL: URL?,
         iconsURL: URL?,
         pinnedSPKISHA256: Set<Data> = [],
-        allowLoopbackHTTPPort: Int? = nil
+        allowLoopbackHTTPPort: Int? = nil,
+        customHeaders: [String: String] = [:],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
     ) throws {
         if let port = allowLoopbackHTTPPort, !(1...65535).contains(port) {
             throw NetworkingError.invalidServerURL
@@ -105,6 +158,134 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         self.iconsBaseURL = normalizedIcons
         self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
+        self.customHeaders = Self.sanitizeCustomHeaders(customHeaders)
+        self.customRootCADER = customRootCADER
+        self.clientCertificatePKCS12 = clientCertificatePKCS12
+        self.clientCertificatePassword = clientCertificatePassword
+    }
+
+    /// Convenience split-origin initializer accepting Base64 (optional `sha256/` prefix) or
+    /// 64-character hex SPKI SHA-256 pin strings.
+    public init(
+        baseURL: URL,
+        identityURL: URL?,
+        apiURL: URL?,
+        notificationsURL: URL?,
+        iconsURL: URL?,
+        pinnedSPKISHA256: Set<String>,
+        allowLoopbackHTTPPort: Int? = nil,
+        customHeaders: [String: String] = [:],
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
+    ) throws {
+        try self.init(
+            baseURL: baseURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            notificationsURL: notificationsURL,
+            iconsURL: iconsURL,
+            pinnedSPKISHA256: Self.decodeSPKIPins(pinnedSPKISHA256),
+            allowLoopbackHTTPPort: allowLoopbackHTTPPort,
+            customHeaders: customHeaders,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
+        )
+    }
+
+    // MARK: - Homelab Header & SPKI Pin Helpers
+
+    private static let forbiddenCustomHeaderNames: Set<String> = [
+        "authorization",
+        "content-type",
+    ]
+
+    /// Sanitizes user-configured custom headers by trimming names, skipping empty or malformed
+    /// names/values (including CR/LF header-injection attempts), and stripping protected headers
+    /// (`Authorization`, `Content-Type`).
+    public static func sanitizeCustomHeaders(_ headers: [String: String]) -> [String: String] {
+        var sanitized: [String: String] = [:]
+        sanitized.reserveCapacity(headers.count)
+        var seenLower = Set<String>()
+        for (rawName, rawValue) in headers {
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+            let lower = name.lowercased()
+            guard !forbiddenCustomHeaderNames.contains(lower) else { continue }
+            guard isValidHeaderName(name), isValidHeaderValue(rawValue) else { continue }
+            if seenLower.insert(lower).inserted {
+                sanitized[name] = rawValue
+            }
+        }
+        return sanitized
+    }
+
+    /// Injects sanitized custom headers onto `request` without overwriting headers already set
+    /// explicitly on the request and never overriding `Authorization` or `Content-Type`.
+    public static func applyCustomHeaders(_ headers: [String: String], to request: inout URLRequest) {
+        guard !headers.isEmpty else { return }
+        for (name, value) in sanitizeCustomHeaders(headers) {
+            if request.value(forHTTPHeaderField: name) == nil {
+                request.setValue(value, forHTTPHeaderField: name)
+            }
+        }
+    }
+
+    /// Decodes a single Base64 (with optional `sha256/` prefix) or 64-char hex SPKI SHA-256 pin.
+    public static func decodeSPKIPin(_ raw: String) -> Data? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("sha256/") {
+            trimmed = String(trimmed.dropFirst("sha256/".count))
+        }
+        if let decoded = Data(base64Encoded: trimmed), decoded.count == 32 {
+            return decoded
+        }
+        let hexClean = trimmed.replacingOccurrences(of: ":", with: "")
+        if hexClean.count == 64 {
+            var bytes = Data()
+            bytes.reserveCapacity(32)
+            var index = hexClean.startIndex
+            while index < hexClean.endIndex {
+                let next = hexClean.index(index, offsetBy: 2)
+                guard let byte = UInt8(hexClean[index..<next], radix: 16) else { return nil }
+                bytes.append(byte)
+                index = next
+            }
+            return bytes
+        }
+        return nil
+    }
+
+    /// Decodes a set of string SPKI SHA-256 pins into 32-byte `Data` digests.
+    public static func decodeSPKIPins(_ pins: Set<String>) -> Set<Data> {
+        Set(pins.compactMap(decodeSPKIPin))
+    }
+
+    private static func isValidHeaderName(_ name: String) -> Bool {
+        for scalar in name.unicodeScalars {
+            // RFC 7230 token characters: visible ASCII excluding delimiters and whitespace/control.
+            if scalar.value <= 0x20 || scalar.value >= 0x7F {
+                return false
+            }
+            switch scalar {
+            case ":", "\r", "\n":
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    }
+
+    private static func isValidHeaderValue(_ value: String) -> Bool {
+        for scalar in value.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" || scalar.value == 0x00 {
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: - Safe URL Builders
@@ -132,8 +313,18 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
 
     /// Builds the SignalR notifications WebSocket URL (`wss://.../hub`, or `ws://` for an
     /// explicit loopback HTTP test override) without embedding credentials in the query string.
-    public func notificationsWebSocketURL() throws -> URL {
-        let httpHub = try Self.appendValidatedComponents(["hub"], to: notificationsBaseURL)
+    public func notificationsWebSocketURL(connectionToken: String? = nil) throws -> URL {
+        let queryItems: [URLQueryItem]
+        if let connectionToken, !connectionToken.isEmpty {
+            queryItems = [URLQueryItem(name: "id", value: connectionToken)]
+        } else {
+            queryItems = []
+        }
+        let httpHub = try Self.appendValidatedComponents(
+            ["hub"],
+            queryItems: queryItems,
+            to: notificationsBaseURL
+        )
         guard var components = URLComponents(url: httpHub, resolvingAgainstBaseURL: false) else {
             throw NetworkingError.invalidServerURL
         }
@@ -152,6 +343,16 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             throw NetworkingError.invalidServerURL
         }
         return url
+    }
+
+    /// Builds the SignalR `/negotiate` endpoint URL (`https://.../hub/negotiate?negotiateVersion=1`,
+    /// or `http://` for an explicit loopback HTTP test override).
+    public func notificationsNegotiateURL() throws -> URL {
+        try Self.appendValidatedComponents(
+            ["hub", "negotiate"],
+            queryItems: [URLQueryItem(name: "negotiateVersion", value: "1")],
+            to: notificationsBaseURL
+        )
     }
 
     /// Builds a website icon URL (`<iconsBaseURL>/<domain>/icon.png`) after validating `domain`.

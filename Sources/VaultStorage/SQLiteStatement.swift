@@ -26,6 +26,104 @@ enum SQLiteError {
     }
 }
 
+/// Per-connection LRU cache of prepared `sqlite3_stmt` handles keyed by SQL text.
+///
+/// Strictly owned by a single SQLite connection handle (never shared across concurrent callers).
+/// Callers MUST invoke `finalizeAll()` before closing the owning `sqlite3` connection handle.
+final class SQLiteStatementCache: @unchecked Sendable {
+    static let defaultCapacity = 128
+
+    private let db: OpaquePointer
+    private let capacity: Int
+    private var entries: [String: OpaquePointer] = [:]
+    private var lruOrder: [String] = []
+    private var checkedOut: Set<OpaquePointer> = []
+
+    init(db: OpaquePointer, capacity: Int = SQLiteStatementCache.defaultCapacity) {
+        self.db = db
+        self.capacity = max(1, capacity)
+    }
+
+    deinit {
+        finalizeAll()
+    }
+
+    var count: Int {
+        entries.count
+    }
+
+    /// Returns a reset, binding-cleared cached `sqlite3_stmt` for `sql`, preparing and caching it
+    /// on miss (evicting the least-recently-used idle statement when at capacity).
+    func prepare(sql: String) throws -> OpaquePointer {
+        if let cached = entries[sql] {
+            _ = sqlite3_reset(cached)
+            _ = sqlite3_clear_bindings(cached)
+            touchLRU(sql)
+            return cached
+        }
+
+        evictIfNeeded()
+
+        var raw: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, sql, -1, &raw, nil)
+        guard rc == SQLITE_OK, let raw else {
+            throw VaultStorageError.prepareFailed(SQLiteError.message(db))
+        }
+
+        entries[sql] = raw
+        lruOrder.append(sql)
+        return raw
+    }
+
+    /// Checks out a `SQLiteStatement` backed by this cache. If the identical SQL statement is
+    /// already checked out on this connection (nested query), returns an owned uncached statement
+    /// so the active cursor is never disturbed.
+    func statement(for sql: String) throws -> SQLiteStatement {
+        if let cached = entries[sql], checkedOut.contains(cached) {
+            return try SQLiteStatement(db: db, sql: sql)
+        }
+        let raw = try prepare(sql: sql)
+        checkedOut.insert(raw)
+        return SQLiteStatement(cachedStatement: raw, db: db) { [weak self] ptr in
+            self?.checkedOut.remove(ptr)
+        }
+    }
+
+    /// Finalizes every cached prepared statement. Must be called before `sqlite3_close_v2`.
+    func finalizeAll() {
+        for stmt in entries.values {
+            _ = sqlite3_reset(stmt)
+            sqlite3_finalize(stmt)
+        }
+        entries.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+        checkedOut.removeAll(keepingCapacity: false)
+    }
+
+    private func touchLRU(_ sql: String) {
+        if let index = lruOrder.firstIndex(of: sql) {
+            lruOrder.remove(at: index)
+        }
+        lruOrder.append(sql)
+    }
+
+    private func evictIfNeeded() {
+        while entries.count >= capacity {
+            guard let evictIndex = lruOrder.firstIndex(where: { key in
+                guard let ptr = entries[key] else { return true }
+                return !checkedOut.contains(ptr) && sqlite3_stmt_busy(ptr) == 0
+            }) else {
+                break
+            }
+            let key = lruOrder.remove(at: evictIndex)
+            if let ptr = entries.removeValue(forKey: key) {
+                _ = sqlite3_reset(ptr)
+                sqlite3_finalize(ptr)
+            }
+        }
+    }
+}
+
 /// Safe RAII wrapper over a prepared `sqlite3_stmt` with checked parameter bindings
 /// and typed column accessors.
 final class SQLiteStatement {
@@ -36,6 +134,8 @@ final class SQLiteStatement {
 
     private let db: OpaquePointer
     private let stmt: OpaquePointer
+    private let ownsStatement: Bool
+    private let onRelease: ((OpaquePointer) -> Void)?
 
     init(db: OpaquePointer, sql: String) throws {
         var raw: OpaquePointer?
@@ -45,10 +145,31 @@ final class SQLiteStatement {
         }
         self.db = db
         self.stmt = raw
+        self.ownsStatement = true
+        self.onRelease = nil
+    }
+
+    /// Wraps a cached `sqlite3_stmt` borrowed from `SQLiteStatementCache`.
+    /// Resets and clears bindings in `deinit` instead of finalizing.
+    init(
+        cachedStatement: OpaquePointer,
+        db: OpaquePointer,
+        onRelease: ((OpaquePointer) -> Void)? = nil
+    ) {
+        self.db = db
+        self.stmt = cachedStatement
+        self.ownsStatement = false
+        self.onRelease = onRelease
     }
 
     deinit {
-        sqlite3_finalize(stmt)
+        if ownsStatement {
+            sqlite3_finalize(stmt)
+        } else {
+            _ = sqlite3_reset(stmt)
+            _ = sqlite3_clear_bindings(stmt)
+            onRelease?(stmt)
+        }
     }
 
     // MARK: - Bindings (1-based parameter index)

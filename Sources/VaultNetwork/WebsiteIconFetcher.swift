@@ -5,45 +5,38 @@ import os
 import UniformTypeIdentifiers
 
 /// Hardened website icon fetcher with:
-/// - Ephemeral `URLSession` + `DirectHTTPDelegate` (zero cookies, zero redirects, optional SPKI pinning),
-/// - Private/internal TLD and IP-literal domain filter,
+/// - Privacy-first default (`enabled == false`),
+/// - Ephemeral `URLSession` + `DirectHTTPDelegate` (zero cookies, zero redirects, optional SPKI pinning / custom CA / mTLS),
+/// - Private/internal TLD, homelab/wildcard DNS suffix, and IP-literal domain filter,
+/// - Bounded concurrency limiter (default max 6 concurrent downloads),
+/// - Negative caching (10-minute TTL for 404/failed domains),
 /// - Chunked download capped at 256 KB (no byte-by-byte loop),
 /// - True `withTaskCancellationHandler` per-waiter cancellation and single-flight coalescing,
-/// - Strict `CGImageSource` raster validation (<= 1024 px, <= 16 frames, downsampled to 128 px PNG),
-/// - Bounded LRU cache (max 128 entries) and privacy `enabled` toggle.
+/// - Strict `CGImageSource` raster validation (PNG/JPEG/WebP/ICO only, <= 1024 px, <= 16 frames, downsampled to 128 px PNG),
+/// - Bounded LRU cache (max 128 entries).
 public actor WebsiteIconFetcher {
     public static let maxDownloadBytes = 256 * 1024
     public static let maxImageDimension = 1024
     public static let maxFrameCount = 16
     public static let targetMaxPixelSize = 128
     public static let defaultMaxCacheEntries = 128
+    public static let defaultMaxConcurrentFetches = 6
+    public static let defaultNegativeCacheTTL: Duration = .seconds(600)
 
     private static let allowedRasterUTIs: Set<String> = [
         "public.png",
         "public.jpeg",
-        "com.compuserve.gif",
-        "com.microsoft.ico",
-        "com.microsoft.cur",
         "org.webmproject.webp",
-        "com.microsoft.bmp",
-        "public.tiff",
-        "public.heic",
-        "public.avif",
+        "com.microsoft.ico",
     ]
 
     private static let allowedRasterMIMETypes: Set<String> = [
         "image/png",
         "image/jpeg",
         "image/jpg",
-        "image/gif",
         "image/webp",
         "image/x-icon",
         "image/vnd.microsoft.icon",
-        "image/bmp",
-        "image/x-ms-bmp",
-        "image/tiff",
-        "image/heic",
-        "image/avif",
         "application/octet-stream",
     ]
 
@@ -64,6 +57,15 @@ public actor WebsiteIconFetcher {
         "i2p",
         "private",
         "workgroup",
+        "box",
+    ]
+
+    private static let blockedSuffixes: [String] = [
+        "ts.net",
+        "fritz.box",
+        "nip.io",
+        "sslip.io",
+        "xip.io",
     ]
 
     private struct InFlightFetch {
@@ -72,18 +74,34 @@ public actor WebsiteIconFetcher {
         var waiters: [UUID: CheckedContinuation<Data?, Never>]
     }
 
+    private struct SlotWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     public let environment: ServerEnvironment
     public let maxCacheEntries: Int
+    public let maxConcurrentFetches: Int
+    public let negativeCacheTTL: Duration
     public private(set) var enabled: Bool
 
+    private let nowProvider: @Sendable () -> ContinuousClock.Instant
     private let session: URLSession
     private let sessionDelegate: DirectHTTPDelegate
     private let pinnedSPKISHA256: Set<Data>
+    private let customRootCADER: [Data]
+    private let clientCertificatePKCS12: Data?
+    private let clientCertificatePassword: String?
 
     private var cache: [String: Data] = [:]
     private var lruOrder: [String] = []
+    private var negativeCache: [String: ContinuousClock.Instant] = [:]
+    private var negativeLRUOrder: [String] = []
     private var pendingWaiters: Set<UUID> = []
     private var inFlight: [String: InFlightFetch] = [:]
+    private var activeDownloadCount: Int = 0
+    private var pendingSlotWaiters: Set<UUID> = []
+    private var slotWaiters: [SlotWaiter] = []
 
     public var cachedCount: Int {
         cache.count
@@ -96,22 +114,39 @@ public actor WebsiteIconFetcher {
 
     public init(
         environment: ServerEnvironment,
-        enabled: Bool = true,
+        enabled: Bool = false,
         maxCacheEntries: Int = WebsiteIconFetcher.defaultMaxCacheEntries,
-        baseConfiguration: URLSessionConfiguration? = nil
+        maxConcurrentFetches: Int = WebsiteIconFetcher.defaultMaxConcurrentFetches,
+        negativeCacheTTL: Duration = WebsiteIconFetcher.defaultNegativeCacheTTL,
+        baseConfiguration: URLSessionConfiguration? = nil,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
         self.environment = environment
         self.enabled = enabled
         self.maxCacheEntries = max(1, maxCacheEntries)
+        self.maxConcurrentFetches = max(1, maxConcurrentFetches)
+        self.negativeCacheTTL = negativeCacheTTL
+        self.nowProvider = now
         self.pinnedSPKISHA256 = environment.pinnedSPKISHA256
+        self.customRootCADER = environment.customRootCADER
+        self.clientCertificatePKCS12 = environment.clientCertificatePKCS12
+        self.clientCertificatePassword = environment.clientCertificatePassword
 
-        let delegate = DirectHTTPDelegate(pinnedSPKISHA256: environment.pinnedSPKISHA256)
+        let delegate = DirectHTTPDelegate(
+            pinnedSPKISHA256: environment.pinnedSPKISHA256,
+            customRootCADER: environment.customRootCADER,
+            clientCertificatePKCS12: environment.clientCertificatePKCS12,
+            clientCertificatePassword: environment.clientCertificatePassword
+        )
         self.sessionDelegate = delegate
         let config = HTTPTransport.makeEphemeralConfiguration(basedOn: baseConfiguration)
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     deinit {
+        for waiter in slotWaiters {
+            waiter.continuation.resume(returning: false)
+        }
         for entry in inFlight.values {
             entry.downloadTask.cancel()
             for continuation in entry.waiters.values {
@@ -130,22 +165,28 @@ public actor WebsiteIconFetcher {
         }
     }
 
-    /// Clears the in-memory LRU icon cache.
+    /// Clears the in-memory positive and negative LRU icon caches.
     public func clearCache() {
         cache.removeAll()
         lruOrder.removeAll()
+        negativeCache.removeAll()
+        negativeLRUOrder.removeAll()
     }
 
     /// Fetches, validates, downsamples, and caches the icon for `domain` (or a URI containing a domain).
     ///
-    /// Returns `nil` with zero network requests if `enabled == false` or if `domain` is private,
-    /// internal, an IP literal, or malformed. Supports true per-waiter task cancellation.
+    /// Returns `nil` with zero network requests if `enabled == false`, if `domain` is negatively cached,
+    /// or if `domain` is private, internal, an IP literal, or malformed. Supports true per-waiter task cancellation.
     public func iconData(for domain: String) async -> Data? {
         guard enabled else { return nil }
         guard let host = Self.normalizedAllowedHost(from: domain) else { return nil }
 
         if let cached = cacheLookup(host) {
             return cached
+        }
+
+        if isNegativelyCached(host) {
+            return nil
         }
 
         if Task.isCancelled {
@@ -257,6 +298,10 @@ public actor WebsiteIconFetcher {
             return nil
         }
 
+        if blockedSuffixes.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            return nil
+        }
+
         return host
     }
 
@@ -345,6 +390,11 @@ public actor WebsiteIconFetcher {
             return
         }
 
+        if isNegativelyCached(host) {
+            continuation.resume(returning: nil)
+            return
+        }
+
         if var existing = inFlight[host] {
             existing.waiters[waiterID] = continuation
             inFlight[host] = existing
@@ -354,8 +404,15 @@ public actor WebsiteIconFetcher {
         let fetchID = UUID()
         let downloadTask = Task<Void, Never> { [weak self] in
             guard let self else { return }
+            let acquired = await self.acquireDownloadSlot()
+            guard acquired else {
+                await self.finishInFlight(host: host, fetchID: fetchID, result: nil, wasCancelled: true)
+                return
+            }
             let result = await self.performDownloadAndSanitize(host: host)
-            await self.finishInFlight(host: host, fetchID: fetchID, result: result)
+            let wasCancelled = Task.isCancelled
+            await self.releaseDownloadSlot()
+            await self.finishInFlight(host: host, fetchID: fetchID, result: result, wasCancelled: wasCancelled)
         }
 
         inFlight[host] = InFlightFetch(
@@ -384,13 +441,26 @@ public actor WebsiteIconFetcher {
         continuation.resume(returning: nil)
     }
 
-    private func finishInFlight(host: String, fetchID: UUID, result: Data?) {
+    private func finishInFlight(
+        host: String,
+        fetchID: UUID,
+        result: Data?,
+        wasCancelled: Bool
+    ) {
         guard let current = inFlight[host], current.id == fetchID else {
             return
         }
         let entry = inFlight.removeValue(forKey: host) ?? current
-        if let result, enabled {
-            cacheInsert(host: host, data: result)
+        if enabled {
+            if let result {
+                negativeCache.removeValue(forKey: host)
+                if let idx = negativeLRUOrder.firstIndex(of: host) {
+                    negativeLRUOrder.remove(at: idx)
+                }
+                cacheInsert(host: host, data: result)
+            } else if !wasCancelled {
+                recordNegativeCache(host: host)
+            }
         }
         for continuation in entry.waiters.values {
             continuation.resume(returning: enabled ? result : nil)
@@ -401,12 +471,78 @@ public actor WebsiteIconFetcher {
         let active = inFlight
         inFlight.removeAll()
         pendingWaiters.removeAll()
+        pendingSlotWaiters.removeAll()
+        let queuedSlots = slotWaiters
+        slotWaiters.removeAll()
+        for waiter in queuedSlots {
+            waiter.continuation.resume(returning: false)
+        }
         for entry in active.values {
             entry.downloadTask.cancel()
             for continuation in entry.waiters.values {
                 continuation.resume(returning: nil)
             }
         }
+    }
+
+    // MARK: - Bounded Concurrency Limiter
+
+    private func acquireDownloadSlot() async -> Bool {
+        guard enabled, !Task.isCancelled else { return false }
+        if activeDownloadCount < maxConcurrentFetches {
+            activeDownloadCount += 1
+            return true
+        }
+
+        let slotWaiterID = UUID()
+        pendingSlotWaiters.insert(slotWaiterID)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.attachSlotWaiter(id: slotWaiterID, continuation: continuation)
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelSlotWaiter(id: slotWaiterID)
+            }
+        }
+    }
+
+    private func attachSlotWaiter(id: UUID, continuation: CheckedContinuation<Bool, Never>) {
+        let wasPending = pendingSlotWaiters.remove(id) != nil
+        guard wasPending, enabled, !Task.isCancelled else {
+            continuation.resume(returning: false)
+            return
+        }
+        if activeDownloadCount < maxConcurrentFetches {
+            activeDownloadCount += 1
+            continuation.resume(returning: true)
+            return
+        }
+        slotWaiters.append(SlotWaiter(id: id, continuation: continuation))
+    }
+
+    private func cancelSlotWaiter(id: UUID) {
+        if pendingSlotWaiters.remove(id) != nil {
+            return
+        }
+        if let index = slotWaiters.firstIndex(where: { $0.id == id }) {
+            let removed = slotWaiters.remove(at: index)
+            removed.continuation.resume(returning: false)
+        }
+    }
+
+    private func releaseDownloadSlot() {
+        while !slotWaiters.isEmpty {
+            let next = slotWaiters.removeFirst()
+            if enabled {
+                next.continuation.resume(returning: true)
+                return
+            } else {
+                next.continuation.resume(returning: false)
+            }
+        }
+        activeDownloadCount = max(0, activeDownloadCount - 1)
     }
 
     // MARK: - Chunked Download (Capped at 256 KB)
@@ -420,6 +556,7 @@ public actor WebsiteIconFetcher {
         request.httpMethod = "GET"
         request.httpShouldHandleCookies = false
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        ServerEnvironment.applyCustomHeaders(environment.customHeaders, to: &request)
 
         let rawData = await downloadChunked(
             request: request,
@@ -441,7 +578,10 @@ public actor WebsiteIconFetcher {
             expectedURL: expectedURL,
             maxBytes: maxBytes,
             allowedMIMETypes: Self.allowedRasterMIMETypes,
-            pinnedSPKISHA256: pinnedSPKISHA256
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
         )
         let dataTask = session.dataTask(with: request)
         dataTask.delegate = delegate
@@ -455,7 +595,7 @@ public actor WebsiteIconFetcher {
         }
     }
 
-    // MARK: - Bounded LRU Cache
+    // MARK: - Bounded LRU Cache & Negative Cache
 
     private func cacheLookup(_ host: String) -> Data? {
         guard let data = cache[host] else { return nil }
@@ -476,6 +616,33 @@ public actor WebsiteIconFetcher {
         while lruOrder.count > maxCacheEntries {
             let evicted = lruOrder.removeFirst()
             cache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func isNegativelyCached(_ host: String) -> Bool {
+        guard let expiresAt = negativeCache[host] else { return false }
+        if nowProvider() < expiresAt {
+            return true
+        }
+        negativeCache.removeValue(forKey: host)
+        if let idx = negativeLRUOrder.firstIndex(of: host) {
+            negativeLRUOrder.remove(at: idx)
+        }
+        return false
+    }
+
+    private func recordNegativeCache(host: String) {
+        let expiresAt = nowProvider().advanced(by: negativeCacheTTL)
+        if negativeCache[host] != nil, let idx = negativeLRUOrder.firstIndex(of: host) {
+            negativeLRUOrder.remove(at: idx)
+        }
+        negativeCache[host] = expiresAt
+        negativeLRUOrder.append(host)
+
+        let maxNegativeEntries = max(maxCacheEntries * 2, 256)
+        while negativeLRUOrder.count > maxNegativeEntries {
+            let evicted = negativeLRUOrder.removeFirst()
+            negativeCache.removeValue(forKey: evicted)
         }
     }
 }
@@ -502,12 +669,20 @@ private final class ChunkedIconDownloadDelegate: NSObject, URLSessionDataDelegat
         expectedURL: URL,
         maxBytes: Int,
         allowedMIMETypes: Set<String>,
-        pinnedSPKISHA256: Set<Data>
+        pinnedSPKISHA256: Set<Data>,
+        customRootCADER: [Data] = [],
+        clientCertificatePKCS12: Data? = nil,
+        clientCertificatePassword: String? = nil
     ) {
         self.expectedURL = expectedURL
         self.maxBytes = maxBytes
         self.allowedMIMETypes = allowedMIMETypes
-        self.securityDelegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
+        self.securityDelegate = DirectHTTPDelegate(
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            customRootCADER: customRootCADER,
+            clientCertificatePKCS12: clientCertificatePKCS12,
+            clientCertificatePassword: clientCertificatePassword
+        )
         super.init()
     }
 

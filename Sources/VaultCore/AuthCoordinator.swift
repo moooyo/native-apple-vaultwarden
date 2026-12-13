@@ -1,4 +1,5 @@
 import Foundation
+import os
 import VaultCrypto
 import VaultKeyring
 import VaultNetwork
@@ -7,6 +8,11 @@ import VaultSecurityBridge
 import VaultStorage
 
 extension VaultContainer {
+    private static let authLogger = Logger(
+        subsystem: "dev.moooyo.openvault.core",
+        category: "AuthCoordinator"
+    )
+
     // MARK: - Accounts
 
     public func accounts() async throws -> [AccountInfo] {
@@ -58,14 +64,26 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        // Update AutoFill lease to reflect the newly active account when unlocked.
-        if await keyring.isUnlocked(accountID: accountID) {
+        // Update AutoFill lease and SSH public identity snapshot to reflect the newly active account.
+        // Always refresh the SSH snapshot even when the newly active account is locked so the
+        // previous active account's SSH keys are never left advertised.
+        let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+        let accountMode = await autoFillAccessMode(for: accountID)
+        if isUnlocked {
             try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
             if sshAgentEnabled {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+            } else {
+                await publishSSHIdentitySnapshotBestEffort(accountID: accountID)
             }
         } else {
-            try? await autoFillLease.revoke()
+            if accountMode == .independentBiometric,
+               await hasSharedKeychainBiometricUnlock(accountID: accountID) {
+                try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
+            } else {
+                try? await autoFillLease.revoke()
+            }
+            await publishSSHIdentitySnapshotBestEffort(accountID: accountID)
         }
 
         emit(.activeAccountChanged(accountID: accountID))
@@ -106,18 +124,21 @@ extension VaultContainer {
             parallelism: prelogin.kdfParallelism
         )
 
+        let password = request.password
         let masterPasswordHash: String
         do {
-            let masterKey = try KDF.deriveMasterKey(
-                password: request.password,
-                email: normalizedEmail,
-                parameters: kdfParameters
-            )
-            masterPasswordHash = try KDF.masterPasswordHash(
-                masterKey: masterKey,
-                password: request.password,
-                purpose: .serverAuthorization
-            )
+            masterPasswordHash = try await computePool.run {
+                let masterKey = try KDF.deriveMasterKey(
+                    password: password,
+                    email: normalizedEmail,
+                    parameters: kdfParameters
+                )
+                return try KDF.masterPasswordHash(
+                    masterKey: masterKey,
+                    password: password,
+                    purpose: .serverAuthorization
+                )
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -226,121 +247,241 @@ extension VaultContainer {
                 }
             }
         }
+        let immutableOrgKeys = protectedOrgKeys
 
-        // Unlock keyring first to verify master password against protectedUserKey before persisting.
-        let generation: UInt64
-        do {
-            generation = try await keyring.unlock(
+        let actor = sessionActor(for: accountID)
+        return try await actor.runSerializedTransition { [self] _ in
+            try await self.performSignInCommit(
                 accountID: accountID,
-                password: request.password,
-                email: profile?.email ?? normalizedEmail,
-                parameters: effectiveKdfParameters,
+                request: request,
+                normalizedEmail: normalizedEmail,
+                environment: environment,
+                client: client,
+                tokenResponse: tokenResponse,
+                accessGrant: accessGrant,
+                profile: profile,
                 protectedUserKey: protectedUserKey,
                 protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: protectedOrgKeys
+                protectedOrgKeys: immutableOrgKeys,
+                effectiveKdfType: effectiveKdfType,
+                effectiveIterations: effectiveIterations,
+                effectiveMemory: effectiveMemory,
+                effectiveParallelism: effectiveParallelism,
+                effectiveKdfParameters: effectiveKdfParameters,
+                sessionActor: actor
             )
-        } catch {
-            throw VaultCoreError.map(error)
         }
+    }
 
-        let sessionID = UUID()
-        let accountRow = AccountRow(
-            id: accountID,
-            email: profile?.email ?? normalizedEmail,
-            serverURL: environment.baseURL.absoluteString,
-            identityURL: request.identityURL,
-            apiURL: request.apiURL,
-            kdfType: effectiveKdfType,
-            kdfIterations: effectiveIterations,
-            kdfMemory: effectiveMemory,
-            kdfParallelism: effectiveParallelism,
-            revisionDate: nil,
-            securityStamp: profile?.securityStamp,
-            encUserKey: protectedUserKey.stringValue,
-            encPrivateKey: protectedPrivateKey?.stringValue
-        )
-        let sessionRow = AccountSessionRow(
-            accountID: accountID,
-            sessionID: sessionID,
-            isActive: true,
-            updatedAt: now()
-        )
-
+    private func performSignInCommit(
+        accountID: String,
+        request: LoginRequest,
+        normalizedEmail: String,
+        environment: ServerEnvironment,
+        client: BitwardenAPIClient,
+        tokenResponse: TokenResponse,
+        accessGrant: AccessGrant,
+        profile: ProfileResponse?,
+        protectedUserKey: EncString,
+        protectedPrivateKey: EncString?,
+        protectedOrgKeys: [String: EncString],
+        effectiveKdfType: Int,
+        effectiveIterations: Int,
+        effectiveMemory: Int?,
+        effectiveParallelism: Int?,
+        effectiveKdfParameters: KdfParameters,
+        sessionActor: AccountSessionActor
+    ) async throws -> LoginOutcome {
+        let epoch = await sessionActor.setState(.unlocking)
         do {
-            try await mutationCoordinator.run { [database, profile] in
-                try await database.upsertAccount(accountRow)
-                try await database.upsertSession(sessionRow)
-                if let organizations = profile?.organizations, !organizations.isEmpty {
-                    let orgRows = organizations.map { org in
-                        OrganizationRow(
-                            id: org.id,
-                            accountID: accountID,
-                            name: org.name,
-                            encOrgKey: org.key?.stringValue,
-                            status: org.status,
-                            enabled: org.enabled
-                        )
-                    }
-                    try await database.upsertOrganizations(orgRows)
-                }
-            }
-        } catch {
-            await keyring.lock(accountID: accountID)
-            await authMiddleware.revoke(accountID: accountID)
-            throw VaultCoreError.map(error)
-        }
+            let effectiveEmail = profile?.email ?? normalizedEmail
+            let password = request.password
 
-        // Clear any stale Secure Enclave biometric wrap from a prior session/key rotation
-        // so re-signing in never leaves an outdated biometric key active.
-        await keychain.disableBiometricUnlock(accountID: accountID)
-
-        // Store OAuth refresh token and 2FA remembered-device token exclusively in Core-private
-        // SessionTokenStoring (NEVER in SQLCipher or the shared AutoFill Keychain access group).
-        if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
+            // Offload master key derivation + user key unwrap onto the non-cooperative worker pool
+            // before installing into VaultKeyring.
+            let userKey: SymmetricCryptoKey
             do {
-                try await sessionTokenStore.setRefreshToken(
-                    refreshToken,
+                userKey = try await computePool.run {
+                    try Self.deriveAndUnwrapUserKey(
+                        password: password,
+                        email: effectiveEmail,
+                        parameters: effectiveKdfParameters,
+                        protectedUserKey: protectedUserKey
+                    )
+                }
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            defer { userKey.erase() }
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                throw VaultCoreError.locked
+            }
+
+            let generation: UInt64
+            do {
+                generation = try await keyring.unlock(
                     accountID: accountID,
-                    sessionID: sessionID
+                    userKey: userKey,
+                    protectedPrivateKey: protectedPrivateKey,
+                    protectedOrgKeys: protectedOrgKeys
                 )
             } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                await keyring.lock(accountID: accountID)
+                throw VaultCoreError.locked
+            }
+
+            let sessionID = UUID()
+            let accountRow = AccountRow(
+                id: accountID,
+                email: effectiveEmail,
+                serverURL: environment.baseURL.absoluteString,
+                identityURL: request.identityURL,
+                apiURL: request.apiURL,
+                kdfType: effectiveKdfType,
+                kdfIterations: effectiveIterations,
+                kdfMemory: effectiveMemory,
+                kdfParallelism: effectiveParallelism,
+                revisionDate: nil,
+                securityStamp: profile?.securityStamp,
+                encUserKey: protectedUserKey.stringValue,
+                encPrivateKey: protectedPrivateKey?.stringValue
+            )
+            let sessionRow = AccountSessionRow(
+                accountID: accountID,
+                sessionID: sessionID,
+                isActive: true,
+                updatedAt: now()
+            )
+
+            do {
+                try await mutationCoordinator.run { [database, profile] in
+                    try await database.upsertAccount(accountRow)
+                    try await database.upsertSession(sessionRow)
+                    if let organizations = profile?.organizations, !organizations.isEmpty {
+                        let orgRows = organizations.map { org in
+                            OrganizationRow(
+                                id: org.id,
+                                accountID: accountID,
+                                name: org.name,
+                                encOrgKey: org.key?.stringValue,
+                                status: org.status,
+                                enabled: org.enabled
+                            )
+                        }
+                        try await database.upsertOrganizations(orgRows)
+                    }
+                }
+            } catch {
+                await keyring.lock(accountID: accountID)
+                await authMiddleware.revoke(accountID: accountID)
+                throw VaultCoreError.map(error)
+            }
+
+            // Clear any stale Secure Enclave biometric wrap from a prior session/key rotation
+            // so re-signing in never leaves an outdated biometric key active.
+            await keychain.disableBiometricUnlock(accountID: accountID)
+
+            // Store OAuth refresh token and 2FA remembered-device token exclusively in Core-private
+            // SessionTokenStoring (NEVER in SQLCipher or the shared AutoFill Keychain access group).
+            if let refreshToken = tokenResponse.refreshToken, !refreshToken.isEmpty {
+                do {
+                    try await sessionTokenStore.setRefreshToken(
+                        refreshToken,
+                        accountID: accountID,
+                        sessionID: sessionID
+                    )
+                } catch {
+                    try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+                }
+            } else {
                 try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
             }
-        } else {
-            try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+            if let rememberedToken = tokenResponse.twoFactorToken,
+               !rememberedToken.isEmpty,
+               request.rememberTwoFactor {
+                try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
+            }
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                await keyring.lock(accountID: accountID)
+                await authMiddleware.revoke(accountID: accountID)
+                throw VaultCoreError.locked
+            }
+
+            let finalLease = AccountSessionLease(
+                accountID: accountID,
+                sessionID: sessionID,
+                generation: generation,
+                issuedAt: now()
+            )
+            sessionLeases[accountID] = finalLease
+            await authMiddleware.installGrant(
+                accountID: accountID,
+                lease: finalLease,
+                grant: accessGrant
+            )
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                await keyring.lock(accountID: accountID)
+                await authMiddleware.revoke(accountID: accountID)
+                sessionLeases.removeValue(forKey: accountID)
+                throw VaultCoreError.locked
+            }
+
+            apiClients[accountID] = (environment, client)
+            syncEngines.removeValue(forKey: accountID)
+            invalidateSummaryCache(accountID: accountID)
+
+            _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                throw VaultCoreError.locked
+            }
+
+            try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: sessionID)
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                try? await autoFillLease.revokeIfMatching(accountID: accountID, sessionID: sessionID)
+                throw VaultCoreError.locked
+            }
+
+            let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: sessionRow)
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                try? await autoFillLease.revokeIfMatching(accountID: accountID, sessionID: sessionID)
+                throw VaultCoreError.locked
+            }
+
+            let unlockedEpoch = await sessionActor.setState(.unlocked)
+            guard await sessionActor.isCurrent(epoch: unlockedEpoch) else {
+                throw VaultCoreError.locked
+            }
+
+            startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
+            emit(.signedIn(info))
+            emit(.unlocked(accountID: accountID))
+            emit(.activeAccountChanged(accountID: accountID))
+            return .authenticated(info)
+        } catch {
+            if await sessionActor.isCurrent(epoch: epoch) {
+                let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+                let fallbackState: AccountSessionActor.State
+                if isUnlocked {
+                    fallbackState = .unlocked
+                } else if (try? await database.account(id: accountID)) != nil {
+                    fallbackState = .locked
+                } else {
+                    fallbackState = .signedOut
+                }
+                _ = await sessionActor.setState(fallbackState)
+            }
+            throw error
         }
-        if let rememberedToken = tokenResponse.twoFactorToken,
-           !rememberedToken.isEmpty,
-           request.rememberTwoFactor {
-            try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
-        }
-
-        let finalLease = AccountSessionLease(
-            accountID: accountID,
-            sessionID: sessionID,
-            generation: generation,
-            issuedAt: now()
-        )
-        sessionLeases[accountID] = finalLease
-        await authMiddleware.installGrant(
-            accountID: accountID,
-            lease: finalLease,
-            grant: accessGrant
-        )
-
-        apiClients[accountID] = (environment, client)
-        syncEngines.removeValue(forKey: accountID)
-        invalidateSummaryCache(accountID: accountID)
-
-        _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
-        try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: sessionID)
-        startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
-
-        let info = try await buildAccountInfo(accountRow: accountRow, sessionRow: sessionRow)
-        emit(.signedIn(info))
-        emit(.unlocked(accountID: accountID))
-        emit(.activeAccountChanged(accountID: accountID))
-        return .authenticated(info)
     }
 
     public func sendTwoFactorEmailCode(
@@ -378,16 +519,18 @@ extension VaultContainer {
 
         let hash: String
         do {
-            let masterKey = try KDF.deriveMasterKey(
-                password: password,
-                email: normalizedEmail,
-                parameters: kdfParameters
-            )
-            hash = try KDF.masterPasswordHash(
-                masterKey: masterKey,
-                password: password,
-                purpose: .serverAuthorization
-            )
+            hash = try await computePool.run {
+                let masterKey = try KDF.deriveMasterKey(
+                    password: password,
+                    email: normalizedEmail,
+                    parameters: kdfParameters
+                )
+                return try KDF.masterPasswordHash(
+                    masterKey: masterKey,
+                    password: password,
+                    purpose: .serverAuthorization
+                )
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -437,31 +580,73 @@ extension VaultContainer {
             throw VaultCoreError.invalidCredentials
         }
 
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let session = try await requireSessionRow(accountID: accountID)
-        let (kdfParameters, email, protectedUserKey, protectedPrivateKey, protectedOrgKeys) =
-            try await loadUnlockMaterials(for: accountRow)
-
-        let generation: UInt64
-        do {
-            generation = try await keyring.unlock(
+        let actor = sessionActor(for: accountID)
+        return try await actor.runSerializedTransition { [self] _ in
+            try await self.performUnlockWithMasterPassword(
                 accountID: accountID,
                 password: password,
-                email: email,
-                parameters: kdfParameters,
-                protectedUserKey: protectedUserKey,
-                protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: protectedOrgKeys
+                sessionActor: actor
+            )
+        }
+    }
+
+    private func performUnlockWithMasterPassword(
+        accountID: String,
+        password: String,
+        sessionActor: AccountSessionActor
+    ) async throws -> AccountInfo {
+        let epoch = await sessionActor.setState(.unlocking)
+        do {
+            let accountRow = try await requireAccountRow(accountID: accountID)
+            let session = try await requireSessionRow(accountID: accountID)
+            let (kdfParameters, email, protectedUserKey, protectedPrivateKey, protectedOrgKeys) =
+                try await loadUnlockMaterials(for: accountRow)
+
+            let userKey: SymmetricCryptoKey
+            do {
+                userKey = try await computePool.run {
+                    try Self.deriveAndUnwrapUserKey(
+                        password: password,
+                        email: email,
+                        parameters: kdfParameters,
+                        protectedUserKey: protectedUserKey
+                    )
+                }
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            defer { userKey.erase() }
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                throw VaultCoreError.locked
+            }
+
+            let generation: UInt64
+            do {
+                generation = try await keyring.unlock(
+                    accountID: accountID,
+                    userKey: userKey,
+                    protectedPrivateKey: protectedPrivateKey,
+                    protectedOrgKeys: protectedOrgKeys
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            return try await finishUnlock(
+                accountRow: accountRow,
+                session: session,
+                generation: generation,
+                sessionActor: sessionActor,
+                epoch: epoch
             )
         } catch {
-            throw VaultCoreError.map(error)
+            if await sessionActor.isCurrent(epoch: epoch) {
+                let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
+                _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
+            }
+            throw error
         }
-
-        return try await finishUnlock(
-            accountRow: accountRow,
-            session: session,
-            generation: generation
-        )
     }
 
     public func unlockWithBiometrics(
@@ -469,39 +654,78 @@ extension VaultContainer {
         reason: String,
         externalizedContext: Data?
     ) async throws -> AccountInfo {
-        let accountRow = try await requireAccountRow(accountID: accountID)
-        let session = try await requireSessionRow(accountID: accountID)
-        let (_, _, _, protectedPrivateKey, protectedOrgKeys) =
-            try await loadUnlockMaterials(for: accountRow)
-
-        let userKey = try await unwrapBiometricUserKey(
-            accountID: accountID,
-            sessionID: session.sessionID,
-            reason: reason,
-            externalizedContext: externalizedContext
-        )
-        defer { userKey.erase() }
-
-        let generation: UInt64
-        do {
-            generation = try await keyring.unlock(
+        let actor = sessionActor(for: accountID)
+        return try await actor.runSerializedTransition { [self] _ in
+            try await self.performUnlockWithBiometrics(
                 accountID: accountID,
-                userKey: userKey,
-                protectedPrivateKey: protectedPrivateKey,
-                protectedOrgKeys: protectedOrgKeys
+                reason: reason,
+                externalizedContext: externalizedContext,
+                sessionActor: actor
+            )
+        }
+    }
+
+    private func performUnlockWithBiometrics(
+        accountID: String,
+        reason: String,
+        externalizedContext: Data?,
+        sessionActor: AccountSessionActor
+    ) async throws -> AccountInfo {
+        let epoch = await sessionActor.setState(.unlocking)
+        do {
+            let accountRow = try await requireAccountRow(accountID: accountID)
+            let session = try await requireSessionRow(accountID: accountID)
+            let (_, _, _, protectedPrivateKey, protectedOrgKeys) =
+                try await loadUnlockMaterials(for: accountRow)
+
+            let userKey = try await unwrapBiometricUserKey(
+                accountID: accountID,
+                sessionID: session.sessionID,
+                reason: reason,
+                externalizedContext: externalizedContext
+            )
+            defer { userKey.erase() }
+
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                throw VaultCoreError.locked
+            }
+
+            let generation: UInt64
+            do {
+                generation = try await keyring.unlock(
+                    accountID: accountID,
+                    userKey: userKey,
+                    protectedPrivateKey: protectedPrivateKey,
+                    protectedOrgKeys: protectedOrgKeys
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            return try await finishUnlock(
+                accountRow: accountRow,
+                session: session,
+                generation: generation,
+                sessionActor: sessionActor,
+                epoch: epoch
             )
         } catch {
-            throw VaultCoreError.map(error)
+            if await sessionActor.isCurrent(epoch: epoch) {
+                let isStillUnlocked = await keyring.isUnlocked(accountID: accountID)
+                _ = await sessionActor.setState(isStillUnlocked ? .unlocked : .locked)
+            }
+            throw error
         }
-
-        return try await finishUnlock(
-            accountRow: accountRow,
-            session: session,
-            generation: generation
-        )
     }
 
     public func enableBiometricUnlock(accountID: String) async throws {
+        let actor = sessionActor(for: accountID)
+        try await actor.runSerializedTransition { [self] _ in
+            try await self.performEnableBiometricUnlock(accountID: accountID)
+        }
+    }
+
+    private func performEnableBiometricUnlock(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let session = try await requireSessionRow(accountID: accountID)
 
@@ -519,26 +743,37 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        if session.isActive, autoFillAccessMode == .independentBiometric {
+        if session.isActive, await autoFillAccessMode(for: accountID) == .independentBiometric {
             try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
         }
     }
 
     public func disableBiometricUnlock(accountID: String) async throws {
+        let actor = sessionActor(for: accountID)
+        try await actor.runSerializedTransition { [self] _ in
+            try await self.performDisableBiometricUnlock(accountID: accountID)
+        }
+    }
+
+    private func performDisableBiometricUnlock(accountID: String) async throws {
         try await requireUnlocked(accountID: accountID)
         let session = try await requireSessionRow(accountID: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
-        await conditionalTicketStore.clear()
+        await conditionalTicketStore.clear(accountID: accountID)
 
-        if autoFillAccessMode == .independentBiometric {
-            autoFillAccessMode = .activeAppSession
-            _ = try? await applyCorePolicyPatch(CorePolicyPatch(autoFillIndependentBiometric: false))
-            if session.isActive, await keyring.isUnlocked(accountID: accountID) {
-                try? await publishAutoFillLeaseIfAvailable(
-                    accountID: accountID,
-                    sessionID: session.sessionID
-                )
+        if await autoFillAccessMode(for: accountID) == .independentBiometric {
+            await setAutoFillAccessMode(.activeAppSession, for: accountID)
+            if session.isActive {
+                _ = try? await applyCorePolicyPatch(CorePolicyPatch(autoFillIndependentBiometric: false))
+                if await keyring.isUnlocked(accountID: accountID) {
+                    try? await publishAutoFillLeaseIfAvailable(
+                        accountID: accountID,
+                        sessionID: session.sessionID
+                    )
+                } else {
+                    try? await autoFillLease.revokeIfMatching(accountID: accountID)
+                }
             } else {
                 try? await autoFillLease.revokeIfMatching(accountID: accountID)
             }
@@ -553,57 +788,91 @@ extension VaultContainer {
             targetAccountID = try? await database.activeSession()?.accountID
         }
 
-        if enabled {
-            if let targetAccountID {
-                try await requireUnlocked(accountID: targetAccountID)
-                let hasBio = await hasSharedKeychainBiometricUnlock(accountID: targetAccountID)
-                guard hasBio else {
-                    throw VaultCoreError.biometricUnavailable
-                }
-                autoFillAccessMode = .independentBiometric
-                if let session = try? await database.session(accountID: targetAccountID),
-                   session.isActive {
-                    _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
-                    try? await publishAutoFillLeaseIfAvailable(
-                        accountID: targetAccountID,
-                        sessionID: session.sessionID
-                    )
-                }
-            } else {
-                try await requireAnyUnlockedAccount()
-                autoFillAccessMode = .independentBiometric
+        if let targetAccountID {
+            let actor = sessionActor(for: targetAccountID)
+            try await actor.runSerializedTransition { [self] _ in
+                try await self.performSetAutoFillIndependentBiometric(
+                    enabled,
+                    accountID: targetAccountID
+                )
             }
         } else {
-            autoFillAccessMode = .activeAppSession
-            if let targetAccountID,
-               await keyring.isUnlocked(accountID: targetAccountID),
-               let session = try? await database.session(accountID: targetAccountID),
-               session.isActive {
+            if enabled {
+                try await requireAnyUnlockedAccount()
+                autoFillAccessMode = .independentBiometric
+            } else {
+                autoFillAccessMode = .activeAppSession
+                try? await autoFillLease.revoke()
+            }
+            _ = try? await applyCorePolicyPatch(
+                CorePolicyPatch(autoFillIndependentBiometric: enabled)
+            )
+        }
+    }
+
+    private func performSetAutoFillIndependentBiometric(
+        _ enabled: Bool,
+        accountID targetAccountID: String
+    ) async throws {
+        let session = try? await database.session(accountID: targetAccountID)
+        let isActive = session?.isActive ?? false
+
+        if enabled {
+            try await requireUnlocked(accountID: targetAccountID)
+            let hasBio = await hasSharedKeychainBiometricUnlock(accountID: targetAccountID)
+            guard hasBio else {
+                throw VaultCoreError.biometricUnavailable
+            }
+            await setAutoFillAccessMode(.independentBiometric, for: targetAccountID)
+            if let session, isActive {
+                _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
+                try? await publishAutoFillLeaseIfAvailable(
+                    accountID: targetAccountID,
+                    sessionID: session.sessionID
+                )
+            }
+        } else {
+            await setAutoFillAccessMode(.activeAppSession, for: targetAccountID)
+            if let session, isActive, await keyring.isUnlocked(accountID: targetAccountID) {
                 try? await publishAutoFillLeaseIfAvailable(
                     accountID: targetAccountID,
                     sessionID: session.sessionID
                 )
             } else {
-                try? await autoFillLease.revoke()
+                try? await autoFillLease.revokeIfMatching(accountID: targetAccountID)
             }
         }
-        _ = try? await applyCorePolicyPatch(
-            CorePolicyPatch(autoFillIndependentBiometric: enabled)
-        )
+
+        if isActive {
+            _ = try? await applyCorePolicyPatch(
+                CorePolicyPatch(autoFillIndependentBiometric: enabled)
+            )
+        }
     }
 
     @discardableResult
     public func lock(accountID: String) async -> LockResult {
+        let actor = sessionActor(for: accountID)
+        return await actor.runSerializedNonThrowingTransition { [self] _ in
+            await self.performLock(accountID: accountID, sessionActor: actor)
+        }
+    }
+
+    private func performLock(
+        accountID: String,
+        sessionActor: AccountSessionActor
+    ) async -> LockResult {
+        _ = await sessionActor.setState(.locking)
         stopRealtimePush(accountID: accountID)
         await keyring.lock(accountID: accountID)
         invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         sessionLeases.removeValue(forKey: accountID)
-        await conditionalTicketStore.clear()
+        await conditionalTicketStore.clear(accountID: accountID)
         await sshBridgeApprovalCache.clear(accountID: accountID)
         _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
         let keepIndependentLease: Bool
-        if autoFillAccessMode == .independentBiometric {
+        if await autoFillAccessMode(for: accountID) == .independentBiometric {
             keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
         } else {
             keepIndependentLease = false
@@ -611,12 +880,47 @@ extension VaultContainer {
         if !keepIndependentLease {
             try? await autoFillLease.revokeIfMatching(accountID: accountID)
         }
+        _ = await sessionActor.setState(.locked)
         emit(.locked(accountID: accountID))
         return await buildLockResult()
     }
 
     @discardableResult
     public func lockAll() async -> LockResult {
+        let actors = await sortedSessionActorsForAllAccounts()
+        return await runAcrossSessionActors(actors) { [self] in
+            await self.performLockAll(sessionActors: actors)
+        }
+    }
+
+    private func sortedSessionActorsForAllAccounts() async -> [AccountSessionActor] {
+        var ids = Set(allKnownSessionAccountIDs())
+        ids.formUnion(sessionLeases.keys)
+        ids.formUnion(await keyring.unlockedAccountIDs())
+        if let rows = try? await database.allAccounts() {
+            ids.formUnion(rows.map(\.id))
+        }
+        return ids.sorted().map { sessionActor(for: $0) }
+    }
+
+    private func runAcrossSessionActors<T: Sendable>(
+        _ actors: [AccountSessionActor],
+        index: Int = 0,
+        body: @escaping @Sendable () async -> T
+    ) async -> T {
+        guard index < actors.count else {
+            return await body()
+        }
+        let actor = actors[index]
+        return await actor.runSerializedNonThrowingTransition { _ in
+            await self.runAcrossSessionActors(actors, index: index + 1, body: body)
+        }
+    }
+
+    private func performLockAll(sessionActors: [AccountSessionActor]) async -> LockResult {
+        for actor in sessionActors {
+            _ = await actor.setState(.locking)
+        }
         stopAllRealtimePush()
         let unlockedIDs = await keyring.unlockedAccountIDs()
         await keyring.lockAll()
@@ -628,15 +932,18 @@ extension VaultContainer {
         _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
 
         var keepIndependentLease = false
-        if autoFillAccessMode == .independentBiometric,
-           let current = try? await autoFillLease.currentRecord(),
-           current.mode == .independentBiometric {
+        if let current = try? await autoFillLease.currentRecord(),
+           current.mode == .independentBiometric,
+           await autoFillAccessMode(for: current.accountID) == .independentBiometric {
             keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: current.accountID)
         }
         if !keepIndependentLease {
             try? await autoFillLease.revoke()
         }
 
+        for actor in sessionActors {
+            _ = await actor.setState(.locked)
+        }
         for accountID in unlockedIDs {
             emit(.locked(accountID: accountID))
         }
@@ -657,6 +964,17 @@ extension VaultContainer {
     }
 
     public func signOut(accountID: String) async throws {
+        let actor = sessionActor(for: accountID)
+        try await actor.runSerializedTransition { [self] _ in
+            try await self.performSignOut(accountID: accountID, sessionActor: actor)
+        }
+    }
+
+    private func performSignOut(
+        accountID: String,
+        sessionActor: AccountSessionActor
+    ) async throws {
+        _ = await sessionActor.setState(.locking)
         stopRealtimePush(accountID: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
@@ -673,7 +991,7 @@ extension VaultContainer {
         apiClients.removeValue(forKey: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
-        await conditionalTicketStore.clear()
+        await conditionalTicketStore.clear(accountID: accountID)
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         await sshBridgeApprovalCache.clear(accountID: accountID)
@@ -681,21 +999,49 @@ extension VaultContainer {
         await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
+        await resetAutoFillAccessModeOnSignOut(for: accountID)
 
         do {
             try await database.deleteAccount(id: accountID)
         } catch VaultStorageError.notFound {
+            _ = await sessionActor.setState(.signedOut)
             throw VaultCoreError.accountNotFound
         } catch {
+            _ = await sessionActor.setState(.locked)
             throw VaultCoreError.map(error)
         }
+
+        _ = await sessionActor.setState(.signedOut)
 
         if wasActive {
             let remaining = (try? await database.allSessions()) ?? []
             if let next = remaining.first {
                 try? await database.setActiveAccount(accountID: next.accountID)
+                let nextUnlocked = await keyring.isUnlocked(accountID: next.accountID)
+                let nextMode = await autoFillAccessMode(for: next.accountID)
+                if nextUnlocked {
+                    try? await publishAutoFillLeaseIfAvailable(
+                        accountID: next.accountID,
+                        sessionID: next.sessionID
+                    )
+                    if sshAgentEnabled {
+                        await refreshSSHPublicIdentitiesBestEffort(accountID: next.accountID)
+                    } else {
+                        await publishSSHIdentitySnapshotBestEffort(accountID: next.accountID)
+                    }
+                } else {
+                    if nextMode == .independentBiometric,
+                       await hasSharedKeychainBiometricUnlock(accountID: next.accountID) {
+                        try? await publishAutoFillLeaseIfAvailable(
+                            accountID: next.accountID,
+                            sessionID: next.sessionID
+                        )
+                    }
+                    await publishSSHIdentitySnapshotBestEffort(accountID: next.accountID)
+                }
                 emit(.activeAccountChanged(accountID: next.accountID))
             } else {
+                await publishSSHIdentitySnapshotBestEffort(accountID: nil)
                 emit(.activeAccountChanged(accountID: nil))
             }
         }
@@ -740,12 +1086,49 @@ extension VaultContainer {
         )
 
         if let rotated = tokenResponse.refreshToken, !rotated.isEmpty, rotated != activeRefreshToken {
-            _ = try? await sessionTokenStore.rotateRefreshToken(
-                rotated,
-                accountID: accountID,
-                sessionID: lease.sessionID,
-                expectedToken: activeRefreshToken
-            )
+            do {
+                let persisted = try await sessionTokenStore.rotateRefreshToken(
+                    rotated,
+                    accountID: accountID,
+                    sessionID: lease.sessionID,
+                    expectedToken: activeRefreshToken
+                )
+                if !persisted {
+                    Self.authLogger.error(
+                        "Rotated refresh token rejected due to session/token fence mismatch for account \(LogRedaction.redact(accountID), privacy: .public)."
+                    )
+                    throw NetworkingError.accessTokenUnavailable
+                }
+            } catch let error as NetworkingError {
+                throw error
+            } catch {
+                // Retry once before failing so transient Keychain errors do not drop a single-use
+                // rotated refresh token; log and propagate explicitly if persistence still fails.
+                Self.authLogger.error(
+                    "Failed to persist rotated refresh token for account \(LogRedaction.redact(accountID), privacy: .public): \(LogRedaction.redact(String(describing: error)), privacy: .public). Retrying once."
+                )
+                do {
+                    let retried = try await sessionTokenStore.rotateRefreshToken(
+                        rotated,
+                        accountID: accountID,
+                        sessionID: lease.sessionID,
+                        expectedToken: activeRefreshToken
+                    )
+                    if !retried {
+                        Self.authLogger.error(
+                            "Retry of rotated refresh token rejected due to session/token fence mismatch for account \(LogRedaction.redact(accountID), privacy: .public)."
+                        )
+                        throw NetworkingError.accessTokenUnavailable
+                    }
+                } catch let retryNetError as NetworkingError {
+                    throw retryNetError
+                } catch {
+                    Self.authLogger.fault(
+                        "Failed to persist rotated refresh token after retry for account \(LogRedaction.redact(accountID), privacy: .public): \(LogRedaction.redact(String(describing: error)), privacy: .public)."
+                    )
+                    throw VaultCoreError.map(error)
+                }
+            }
         }
 
         return AccessGrant(
@@ -799,38 +1182,46 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let (kdfParameters, email, protectedUserKey, _, _) = try await loadUnlockMaterials(for: accountRow)
 
-        let masterKey: SecretBox
-        do {
-            masterKey = try KDF.deriveMasterKey(
-                password: password,
-                email: email,
-                parameters: kdfParameters
-            )
-        } catch {
-            throw VaultCoreError.invalidCredentials
-        }
+        try await computePool.run {
+            let masterKey: SecretBox
+            do {
+                masterKey = try KDF.deriveMasterKey(
+                    password: password,
+                    email: email,
+                    parameters: kdfParameters
+                )
+            } catch {
+                throw VaultCoreError.invalidCredentials
+            }
 
-        let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
-        defer { stretchedKey.erase() }
+            let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
+            defer { stretchedKey.erase() }
 
-        var decryptedUserKey: Data
-        do {
-            decryptedUserKey = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
-        } catch {
-            throw VaultCoreError.invalidCredentials
-        }
-        defer { decryptedUserKey.withUnsafeMutableBytes(SecureBytes.erase) }
+            var decryptedUserKey: Data
+            do {
+                decryptedUserKey = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+            } catch {
+                throw VaultCoreError.invalidCredentials
+            }
+            defer { decryptedUserKey.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        guard decryptedUserKey.count == 64, !decryptedUserKey.allSatisfy({ $0 == 0 }) else {
-            throw VaultCoreError.invalidCredentials
+            guard decryptedUserKey.count == 64, !decryptedUserKey.allSatisfy({ $0 == 0 }) else {
+                throw VaultCoreError.invalidCredentials
+            }
         }
     }
 
     private func finishUnlock(
         accountRow: AccountRow,
         session: AccountSessionRow,
-        generation: UInt64
+        generation: UInt64,
+        sessionActor: AccountSessionActor,
+        epoch: UInt64
     ) async throws -> AccountInfo {
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            throw VaultCoreError.locked
+        }
+
         let lease = AccountSessionLease(
             accountID: accountRow.id,
             sessionID: session.sessionID,
@@ -840,21 +1231,57 @@ extension VaultContainer {
         sessionLeases[accountRow.id] = lease
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            throw VaultCoreError.locked
+        }
+
         invalidateSummaryCache(accountID: accountRow.id)
         _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
+
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            throw VaultCoreError.locked
+        }
+
         await publishAutoFillSnapshotBestEffort(accountID: accountRow.id)
+
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            throw VaultCoreError.locked
+        }
+
         if session.isActive {
             try? await publishAutoFillLeaseIfAvailable(
                 accountID: accountRow.id,
                 sessionID: session.sessionID
             )
+            guard await sessionActor.isCurrent(epoch: epoch) else {
+                try? await autoFillLease.revokeIfMatching(
+                    accountID: accountRow.id,
+                    sessionID: session.sessionID
+                )
+                throw VaultCoreError.locked
+            }
             if sshAgentEnabled {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountRow.id)
+                guard await sessionActor.isCurrent(epoch: epoch) else {
+                    throw VaultCoreError.locked
+                }
             }
         }
 
-        startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
+        guard await sessionActor.isCurrent(epoch: epoch) else {
+            try? await autoFillLease.revokeIfMatching(
+                accountID: accountRow.id,
+                sessionID: session.sessionID
+            )
+            throw VaultCoreError.locked
+        }
 
+        let unlockedEpoch = await sessionActor.setState(.unlocked)
+        guard await sessionActor.isCurrent(epoch: unlockedEpoch) else {
+            throw VaultCoreError.locked
+        }
+
+        startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
     }
@@ -937,7 +1364,7 @@ extension VaultContainer {
     ) async throws {
         let effectiveMode: AutoFillAccessMode
         let effectiveLifetime: TimeInterval?
-        if autoFillAccessMode == .independentBiometric,
+        if await autoFillAccessMode(for: accountID) == .independentBiometric,
            await hasSharedKeychainBiometricUnlock(accountID: accountID) {
             effectiveMode = .independentBiometric
             effectiveLifetime = nil
@@ -952,6 +1379,54 @@ extension VaultContainer {
             mode: effectiveMode,
             lifetime: effectiveLifetime
         )
+    }
+
+    /// Derives the master key via KDF, stretches it, and unwraps the 64-byte user key off
+    /// Swift's cooperative thread pool with error classification identical to `VaultKeyring`.
+    private static func deriveAndUnwrapUserKey(
+        password: String,
+        email: String,
+        parameters: KdfParameters,
+        protectedUserKey: EncString
+    ) throws -> SymmetricCryptoKey {
+        let masterKey: SecretBox
+        do {
+            masterKey = try KDF.deriveMasterKey(
+                password: password,
+                email: email,
+                parameters: parameters
+            )
+        } catch {
+            throw VaultKeyringError.unlockFailed
+        }
+
+        let stretchedKey = KeyStretch.stretchMasterKey(masterKey)
+        defer { stretchedKey.erase() }
+
+        var userKeyData: Data
+        do {
+            userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
+        } catch let cryptoError as CryptoError {
+            switch cryptoError {
+            case .unsupportedEncStringType(let raw):
+                throw VaultKeyringError.unsupportedEncryptionType(raw)
+            default:
+                throw VaultKeyringError.unlockFailed
+            }
+        } catch {
+            throw VaultKeyringError.unlockFailed
+        }
+        defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        guard userKeyData.count == 64 else {
+            throw VaultKeyringError.invalidUserKey
+        }
+
+        do {
+            return try SymmetricCryptoKey(combined: userKeyData)
+        } catch {
+            throw VaultKeyringError.invalidUserKey
+        }
     }
 
     static func biometricBinding(accountID: String, sessionID: UUID) -> Data {

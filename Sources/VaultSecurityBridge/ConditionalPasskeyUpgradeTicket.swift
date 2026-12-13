@@ -126,8 +126,20 @@ public actor ConditionalPasskeyUpgradeTicketStore {
         return ticket
     }
 
-    /// Clears any stored conditional upgrade ticket (called on lock or sign-out).
+    /// Clears any stored conditional upgrade ticket (called on global `lockAll()` or full teardown).
     public func clear() async {
+        try? await keychain.removeSecret(account: keychainAccount)
+    }
+
+    /// Clears the stored conditional upgrade ticket only if its decoded `accountID` matches
+    /// `accountID`, leaving another account's pending upgrade ticket untouched.
+    public func clear(accountID: String) async {
+        guard !accountID.isEmpty,
+              let data = try? await keychain.getSecret(account: keychainAccount),
+              let ticket = try? JSONDecoder().decode(ConditionalPasskeyUpgradeTicket.self, from: data),
+              ticket.accountID == accountID else {
+            return
+        }
         try? await keychain.removeSecret(account: keychainAccount)
     }
 

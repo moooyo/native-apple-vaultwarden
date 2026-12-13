@@ -5,6 +5,205 @@ import VaultNetwork
 import VaultProtocol
 import VaultStorage
 
+/// Optional capability protocol for API clients supporting single-cipher incremental fetch
+/// (`GET /api/ciphers/{id}`). `BitwardenAPIClient` conforms automatically.
+public protocol SingleCipherFetchingAPI: Sendable {
+    func fetchCipher(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> CipherResponse
+}
+
+extension BitwardenAPIClient: SingleCipherFetchingAPI {}
+
+/// Coalesced SignalR sync work item emitted by `PushNotificationCoalescer` after its debounce window.
+public enum CoalescedPushAction: Sendable, Equatable {
+    /// Incremental sync for `1...maxIncrementalCipherCount` unique cipher IDs.
+    case incrementalCiphers([String])
+    /// Single collapsed full sync for bursts exceeding `maxIncrementalCipherCount` or non-cipher events.
+    case fullSync
+}
+
+/// Debounced SignalR push notification coalescer collapsing rapid push bursts into either
+/// incremental single-cipher fetches (1...8 unique cipher IDs) or one single full sync.
+public actor PushNotificationCoalescer {
+    public static let defaultDebounceDuration: Duration = .milliseconds(300)
+    public static let defaultMaxIncrementalCipherCount = 8
+
+    private let debounceDuration: Duration
+    private let maxIncrementalCipherCount: Int
+    private let onFlush: @Sendable (CoalescedPushAction) async -> Void
+
+    private var orderedCipherIDs: [String] = []
+    private var seenCipherIDs: Set<String> = []
+    private var requiresFullSync: Bool = false
+    private var debounceTask: Task<Void, Never>?
+    private var inFlightFlushTask: Task<Void, Never>?
+
+    public init(
+        debounceDuration: Duration = PushNotificationCoalescer.defaultDebounceDuration,
+        maxIncrementalCipherCount: Int = PushNotificationCoalescer.defaultMaxIncrementalCipherCount,
+        onFlush: @escaping @Sendable (CoalescedPushAction) async -> Void
+    ) {
+        self.debounceDuration = debounceDuration
+        self.maxIncrementalCipherCount = max(1, maxIncrementalCipherCount)
+        self.onFlush = onFlush
+    }
+
+    deinit {
+        debounceTask?.cancel()
+    }
+
+    /// Records a sync-triggering push notification and resets the trailing debounce timer.
+    public func enqueue(_ notification: PushNotification) {
+        switch notification {
+        case .syncCipherCreate(let id), .syncCipherUpdate(let id):
+            if !requiresFullSync {
+                if seenCipherIDs.insert(id).inserted {
+                    orderedCipherIDs.append(id)
+                }
+                if orderedCipherIDs.count > maxIncrementalCipherCount {
+                    requiresFullSync = true
+                    orderedCipherIDs.removeAll(keepingCapacity: false)
+                    seenCipherIDs.removeAll(keepingCapacity: false)
+                }
+            }
+
+        case .syncCipherDelete,
+             .syncFolderUpdate,
+             .syncFolderDelete,
+             .syncVault,
+             .syncCiphers,
+             .syncSettings:
+            requiresFullSync = true
+            orderedCipherIDs.removeAll(keepingCapacity: false)
+            seenCipherIDs.removeAll(keepingCapacity: false)
+
+        case .logOut, .authRequest, .syncSendCreate, .syncSendUpdate, .syncSendDelete:
+            return
+        }
+
+        scheduleDebounce()
+    }
+
+    /// Cancels any pending debounce timer without flushing buffered notifications.
+    public func cancel() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        orderedCipherIDs.removeAll(keepingCapacity: false)
+        seenCipherIDs.removeAll(keepingCapacity: false)
+        requiresFullSync = false
+    }
+
+    /// Flushes any pending coalesced action immediately and awaits completion of in-flight flushes.
+    public func flushNow() async {
+        debounceTask?.cancel()
+        debounceTask = nil
+        await triggerFlush()
+    }
+
+    private func scheduleDebounce() {
+        debounceTask?.cancel()
+        let delay = debounceDuration
+        debounceTask = Task<Void, Never> { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.triggerFlush()
+        }
+    }
+
+    private func triggerFlush() async {
+        debounceTask = nil
+        let action: CoalescedPushAction?
+        if requiresFullSync {
+            action = .fullSync
+        } else if !orderedCipherIDs.isEmpty {
+            action = .incrementalCiphers(orderedCipherIDs)
+        } else {
+            action = nil
+        }
+
+        orderedCipherIDs.removeAll(keepingCapacity: false)
+        seenCipherIDs.removeAll(keepingCapacity: false)
+        requiresFullSync = false
+
+        guard let action else {
+            if let existing = inFlightFlushTask {
+                await existing.value
+            }
+            return
+        }
+
+        let previous = inFlightFlushTask
+        let callback = onFlush
+        let flushTask = Task<Void, Never> {
+            if let previous {
+                await previous.value
+            }
+            guard !Task.isCancelled else { return }
+            await callback(action)
+        }
+        inFlightFlushTask = flushTask
+        await flushTask.value
+    }
+}
+
+/// Circuit breaker stopping SignalR reconnect loops cleanly when permanent authentication
+/// failures (HTTP 401 / revoked refresh grant / missing session lease) are observed.
+public struct PushAuthCircuitBreaker: Sendable, Equatable {
+    public private(set) var consecutiveUnauthorizedDisconnects: Int = 0
+    public private(set) var isTripped: Bool = false
+
+    public init() {}
+
+    /// Returns `true` when `error` indicates a permanent authentication failure that should
+    /// not be retried indefinitely.
+    public static func isPermanentAuthError(_ error: Error) -> Bool {
+        if let netError = error as? NetworkingError {
+            switch netError {
+            case .unauthorized, .accessTokenUnavailable:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    /// Records an error from `AuthMiddleware.validBearer` (token fetch / refresh).
+    /// Any permanent auth failure immediately trips the circuit breaker.
+    @discardableResult
+    public mutating func recordTokenFetchFailure(_ error: Error) -> Bool {
+        if Self.isPermanentAuthError(error) {
+            isTripped = true
+            return true
+        }
+        return false
+    }
+
+    /// Records an HTTP 401 rejection from SignalR `/negotiate` or WebSocket upgrade.
+    /// Allows at most one forced token refresh retry before tripping permanently.
+    @discardableResult
+    public mutating func recordSignalRUnauthorized() -> Bool {
+        consecutiveUnauthorizedDisconnects += 1
+        if consecutiveUnauthorizedDisconnects >= 2 {
+            isTripped = true
+            return true
+        }
+        return false
+    }
+
+    /// Resets transient unauthorized count once a SignalR connection establishes and receives frames.
+    public mutating func recordHealthyActivity() {
+        consecutiveUnauthorizedDisconnects = 0
+    }
+}
+
 /// Multi-account vault synchronization, outbox flushing, SignalR push handling,
 /// and incremental AutoFill credential identity publishing engine.
 public actor SyncEngine {
@@ -242,6 +441,14 @@ public actor SyncEngine {
 
         // Prepare storage rows, attachments, and blind indexes in memory outside DB locks.
         var isUnlocked = await keyring.isUnlocked(accountID: accountID)
+        let existingCiphersByID: [String: CipherRow]
+        if isUnlocked {
+            let existingRows = (try? await database.ciphers(accountID: accountID, scope: .all)) ?? []
+            existingCiphersByID = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.id, $0) })
+        } else {
+            existingCiphersByID = [:]
+        }
+
         var preparedCiphersByID: [String: (response: CipherResponse, row: CipherRow, payload: CipherPayload)] = [:]
         preparedCiphersByID.reserveCapacity(validCiphers.count)
         var attachmentsByCipherID: [String: [AttachmentRow]] = [:]
@@ -264,7 +471,13 @@ public actor SyncEngine {
             preparedCiphersByID[cipher.id] = (cipher, row, payload)
             attachmentsByCipherID[cipher.id] = Self.makeAttachmentRows(from: cipher, accountID: accountID)
 
-            if isUnlocked {
+            // Skip blind-index recomputation when all indexed encrypted fields and revisionDate
+            // match the existing SQLCipher row, avoiding redundant decryption on large vaults.
+            let unchanged = Self.isCipherUnchangedForBlindIndex(
+                existing: existingCiphersByID[cipher.id],
+                incoming: row
+            )
+            if isUnlocked && !unchanged {
                 do {
                     let entries = try await keyring.computeCipherBlindIndexes(
                         accountID: accountID,
@@ -376,6 +589,7 @@ public actor SyncEngine {
             cleanCipherListing,
             suppressOmissionDeletes,
             isUnlocked,
+            existingSyncState,
             remoteKey = syncResponse.profile.key?.stringValue
         ] () async throws -> (
             accountKeyChanged: Bool,
@@ -501,34 +715,39 @@ public actor SyncEngine {
 
             try await database.applySyncBatch(batch)
 
-            // Detect concurrent remote edits, remote trash/archive, or remote deletion BEFORE
-            // flushing queued updates. Vaultwarden does not always enforce `lastKnownRevisionDate`
+            // Detect concurrent remote edits, revoked edit permissions, lifecycle transitions
+            // (trash/restore or archive/unarchive), or remote deletion BEFORE flushing queued
+            // updates or deletes. Vaultwarden does not always enforce `lastKnownRevisionDate`
             // server-side, so comparing against the fresh `/api/sync` snapshot prevents silent
-            // last-write-wins overwrites of another device's newer changes.
+            // last-write-wins overwrites or destructive deletes of another device's newer changes.
             //
             // When the vault is unlocked and a common-ancestor `basePayloadJSON` was captured,
             // defer pure revision-advance conflicts to field-level 3-way merge outside the DB lock.
             var mergeCandidates: [MergeCandidate] = []
             for row in liveOutbox where row.entityType == .cipher && row.opType == .update && row.issue == nil {
+                let authoritativeFolderID = try? await database.outboxFolderID(
+                    id: row.id,
+                    accountID: accountID
+                )
                 if let remote = preparedCiphersByID[row.entityID] {
                     let remoteAdvanced = Self.isRemoteAdvanced(
                         lastKnownRevisionDate: row.lastKnownRevisionDate,
                         remoteRevisionDate: remote.response.revisionDate
                     )
-                    // Only treat remote trash/archive as a conflict when the cipher was NOT already
-                    // trashed/archived locally before the offline edit.
                     let localRow = try? await database.cipher(id: row.entityID, accountID: accountID)
-                    let remoteBecameDeleted = remote.response.deletedDate != nil && localRow?.deletedDate == nil
-                    let remoteBecameArchived = remote.response.archivedDate != nil && localRow?.archivedDate == nil
+                    let mustFailClosed = Self.mustFailClosedOnRemoteState(
+                        localRow: localRow,
+                        remoteResponse: remote.response
+                    )
 
-                    if remoteBecameDeleted || remoteBecameArchived {
-                        _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                    if mustFailClosed {
+                        _ = try await database.setOutboxIssue(
+                            expected: row,
+                            expectedFolderID: authoritativeFolderID,
+                            issue: .updateConflict
+                        )
                     } else if remoteAdvanced {
                         if isUnlocked, row.basePayloadJSON != nil {
-                            let authoritativeFolderID = try? await database.outboxFolderID(
-                                id: row.id,
-                                accountID: accountID
-                            )
                             mergeCandidates.append(
                                 MergeCandidate(
                                     row: row,
@@ -541,11 +760,35 @@ public actor SyncEngine {
                                 )
                             )
                         } else {
-                            _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                            _ = try await database.setOutboxIssue(
+                                expected: row,
+                                expectedFolderID: authoritativeFolderID,
+                                issue: .updateConflict
+                            )
                         }
                     }
                 } else if !suppressOmissionDeletes {
-                    _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                    _ = try await database.setOutboxIssue(
+                        expected: row,
+                        expectedFolderID: authoritativeFolderID,
+                        issue: .updateConflict
+                    )
+                }
+            }
+
+            // Guard queued `.delete` operations: if another device edited the cipher while we
+            // deleted it offline (`remoteAdvanced == true`), park `.updateConflict` instead of
+            // silently destroying the remote edits.
+            for row in liveOutbox where row.entityType == .cipher && row.opType == .delete && row.issue == nil {
+                if let remote = preparedCiphersByID[row.entityID] {
+                    let referenceRevision = row.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
+                    if let referenceRevision,
+                       Self.isRemoteAdvanced(
+                           lastKnownRevisionDate: referenceRevision,
+                           remoteRevisionDate: remote.response.revisionDate
+                       ) {
+                        _ = try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                    }
                 }
             }
 
@@ -624,6 +867,216 @@ public actor SyncEngine {
         )
     }
 
+    /// Incrementally fetches and commits a single cipher (`GET /api/ciphers/{id}`) along with
+    /// its attachments and blind indexes in one atomic SQLCipher transaction, respecting any
+    /// pending local outbox mutation via the same conflict/merge checks as full sync, and
+    /// publishes an incremental AutoFill identity diff for that single cipher.
+    ///
+    /// - Returns: `true` if the single cipher was fetched and processed; `false` if the API client
+    ///   does not support single-cipher fetch or the remote cipher uses an unsupported encryption
+    ///   type (signaling callers to fall back to a full sync).
+    public func syncSingleCipher(
+        accountID: String,
+        lease: AccountSessionLease,
+        cipherID: String
+    ) async throws -> Bool {
+        try validateLease(lease, for: accountID)
+        try Task.checkCancellation()
+        let coordinator = syncCoordinator(for: accountID)
+        return try await coordinator.run {
+            try await self.performSyncSingleCipher(
+                accountID: accountID,
+                lease: lease,
+                cipherID: cipherID
+            )
+        }
+    }
+
+    private func performSyncSingleCipher(
+        accountID: String,
+        lease: AccountSessionLease,
+        cipherID: String
+    ) async throws -> Bool {
+        try validateLease(lease, for: accountID)
+        try Task.checkCancellation()
+
+        guard let fetcher = api as? any SingleCipherFetchingAPI else {
+            return false
+        }
+
+        let cipher = try await fetcher.fetchCipher(
+            id: cipherID,
+            accountID: accountID,
+            lease: lease
+        )
+        try Task.checkCancellation()
+
+        if Self.firstNonType2EncryptionType(in: cipher) != nil {
+            return false
+        }
+
+        let payload = CipherPayload(from: cipher)
+        let row = try Self.makeCipherRow(from: cipher, payload: payload, accountID: accountID)
+        let attachments = Self.makeAttachmentRows(from: cipher, accountID: accountID)
+
+        let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+        let existingRow = try? await database.cipher(id: cipher.id, accountID: accountID)
+        let existingSyncState = try? await database.syncState(accountID: accountID)
+
+        let blindIndexes: [BlindIndexEntry]?
+        if isUnlocked && !Self.isCipherUnchangedForBlindIndex(existing: existingRow, incoming: row) {
+            blindIndexes = await computeBlindIndexesIfUnlocked(
+                accountID: accountID,
+                payload: payload,
+                encCipherKey: cipher.key,
+                organizationID: cipher.organizationId
+            )
+        } else {
+            blindIndexes = nil
+        }
+
+        struct SingleMergeCandidate: Sendable {
+            let row: OutboxRow
+            let authoritativeFolderID: String?
+            let localDeletedDate: Date?
+            let localArchivedDate: Date?
+        }
+
+        let mergeCandidate: SingleMergeCandidate? = try await mutationCoordinator.run { [
+            database,
+            row,
+            attachments,
+            blindIndexes,
+            isUnlocked,
+            existingSyncState
+        ] () async throws -> SingleMergeCandidate? in
+            let liveOutbox = try await database.outbox(accountID: accountID)
+            let pendingForCipher = liveOutbox.filter {
+                $0.entityType == .cipher && $0.entityID == cipher.id
+            }
+
+            if pendingForCipher.isEmpty {
+                let batch = SyncBatch(
+                    accountID: accountID,
+                    upsertCiphers: [row],
+                    attachmentsByCipherID: [cipher.id: attachments],
+                    blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
+                )
+                try await database.applySyncBatch(batch)
+                return nil
+            }
+
+            // Preserve pending local mutations while applying the same fail-closed conflict /
+            // 3-way merge detection used during full sync.
+            let localRow = try? await database.cipher(id: cipher.id, accountID: accountID)
+            for outboxRow in pendingForCipher where outboxRow.issue == nil {
+                if outboxRow.opType == .update {
+                    let authoritativeFolderID = try? await database.outboxFolderID(
+                        id: outboxRow.id,
+                        accountID: accountID
+                    )
+                    let mustFailClosed = Self.mustFailClosedOnRemoteState(
+                        localRow: localRow,
+                        remoteResponse: cipher
+                    )
+                    if mustFailClosed {
+                        _ = try await database.setOutboxIssue(
+                            expected: outboxRow,
+                            expectedFolderID: authoritativeFolderID,
+                            issue: .updateConflict
+                        )
+                    } else if Self.isRemoteAdvanced(
+                        lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
+                        remoteRevisionDate: cipher.revisionDate
+                    ) {
+                        if isUnlocked, outboxRow.basePayloadJSON != nil {
+                            return SingleMergeCandidate(
+                                row: outboxRow,
+                                authoritativeFolderID: authoritativeFolderID,
+                                localDeletedDate: localRow?.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+                                localArchivedDate: localRow?.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+                            )
+                        } else {
+                            _ = try await database.setOutboxIssue(
+                                expected: outboxRow,
+                                expectedFolderID: authoritativeFolderID,
+                                issue: .updateConflict
+                            )
+                        }
+                    }
+                } else if outboxRow.opType == .delete {
+                    let referenceRevision = outboxRow.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
+                    if let referenceRevision,
+                       Self.isRemoteAdvanced(
+                           lastKnownRevisionDate: referenceRevision,
+                           remoteRevisionDate: cipher.revisionDate
+                       ) {
+                        _ = try await database.setOutboxIssue(expected: outboxRow, issue: .updateConflict)
+                    }
+                }
+            }
+            return nil
+        }
+
+        if let candidate = mergeCandidate {
+            _ = try await attemptThreeWayMerge(
+                accountID: accountID,
+                row: candidate.row,
+                authoritativeFolderID: candidate.authoritativeFolderID,
+                localDeletedDate: candidate.localDeletedDate,
+                localArchivedDate: candidate.localArchivedDate,
+                remoteResponse: cipher,
+                remotePayload: payload,
+                remoteRow: row
+            )
+        }
+
+        await publishIncrementalDiff(
+            accountID: accountID,
+            changedCipherIDs: [cipher.id]
+        )
+
+        return true
+    }
+
+    /// Returns `true` when all blind-indexed encrypted fields and `revisionDate` are identical
+    /// to the persisted SQLCipher row, allowing full sync to skip redundant decryption & HMAC work.
+    static func isCipherUnchangedForBlindIndex(
+        existing: CipherRow?,
+        incoming: CipherRow
+    ) -> Bool {
+        guard let existing else { return false }
+        return existing.revisionDate == incoming.revisionDate
+            && existing.encName == incoming.encName
+            && existing.encNotes == incoming.encNotes
+            && existing.encBlob == incoming.encBlob
+            && existing.encCipherKey == incoming.encCipherKey
+            && existing.organizationID == incoming.organizationID
+    }
+
+    /// Returns `true` when a remote cipher state cannot be safely merged automatically:
+    /// revoked edit permission (`remote.edit == false`) or any forward/reverse trash or archive
+    /// lifecycle divergence between local and remote states.
+    private static func mustFailClosedOnRemoteState(
+        localRow: CipherRow?,
+        remoteResponse: CipherResponse
+    ) -> Bool {
+        if remoteResponse.edit == false {
+            return true
+        }
+        let localDeleted = (localRow?.deletedDate != nil)
+        let remoteDeleted = (remoteResponse.deletedDate != nil)
+        if localDeleted != remoteDeleted {
+            return true
+        }
+        let localArchived = (localRow?.archivedDate != nil)
+        let remoteArchived = (remoteResponse.archivedDate != nil)
+        if localArchived != remoteArchived {
+            return true
+        }
+        return false
+    }
+
     /// Compares a queued outbox row's `lastKnownRevisionDate` against the fresh remote cipher's
     /// `revisionDate`. Fails closed (`true`) when `lastKnownRevisionDate` is missing or unparseable
     /// so stale updates can never silently overwrite newer remote edits.
@@ -680,21 +1133,22 @@ public actor SyncEngine {
                 }
 
                 let localRow = try? await database.cipher(id: liveRow.entityID, accountID: accountID)
-                let remoteBecameDeleted = remoteResponse.deletedDate != nil && localRow?.deletedDate == nil
-                let remoteBecameArchived = remoteResponse.archivedDate != nil && localRow?.archivedDate == nil
+                let mustFailClosed = Self.mustFailClosedOnRemoteState(
+                    localRow: localRow,
+                    remoteResponse: remoteResponse
+                )
+                let liveFolderID = try? await database.outboxFolderID(
+                    id: liveRow.id,
+                    accountID: accountID
+                )
 
                 let isUnlocked = await keyring.isUnlocked(accountID: accountID)
                 let canRetry = attempt + 1 < maxAttempts
-                    && !remoteBecameDeleted
-                    && !remoteBecameArchived
+                    && !mustFailClosed
                     && liveRow.basePayloadJSON != nil
                     && isUnlocked
 
                 if canRetry {
-                    let liveFolderID = try? await database.outboxFolderID(
-                        id: liveRow.id,
-                        accountID: accountID
-                    )
                     return ReloadedMergeRow(
                         row: liveRow,
                         folderID: liveFolderID,
@@ -705,7 +1159,11 @@ public actor SyncEngine {
 
                 // Fail closed: park the live unblocked update row so `flushOutboxInternal`
                 // cannot overwrite newer remote changes with a stale local payload.
-                let parked = try await database.setOutboxIssue(expected: liveRow, issue: .updateConflict)
+                let parked = try await database.setOutboxIssue(
+                    expected: liveRow,
+                    expectedFolderID: liveFolderID,
+                    issue: .updateConflict
+                )
                 if !parked {
                     try? await database.setOutboxIssue(
                         id: liveRow.id,
@@ -717,9 +1175,17 @@ public actor SyncEngine {
             }
         }
 
-        func parkOrReload(expectedRow: OutboxRow, attempt: Int) async throws -> ReloadedMergeRow? {
-            let parked = try await mutationCoordinator.run { [database, expectedRow] in
-                try await database.setOutboxIssue(expected: expectedRow, issue: .updateConflict)
+        func parkOrReload(
+            expectedRow: OutboxRow,
+            expectedFolderID: String?,
+            attempt: Int
+        ) async throws -> ReloadedMergeRow? {
+            let parked = try await mutationCoordinator.run { [database, expectedRow, expectedFolderID] in
+                try await database.setOutboxIssue(
+                    expected: expectedRow,
+                    expectedFolderID: expectedFolderID,
+                    issue: .updateConflict
+                )
             }
             if parked {
                 return nil
@@ -733,7 +1199,7 @@ public actor SyncEngine {
             guard let basePayloadJSON = currentRow.basePayloadJSON,
                   let baseOutbox = try? OutboxCipherPayload.decode(from: basePayloadJSON),
                   var localOutbox = try? OutboxCipherPayload.decode(from: currentRow.payloadJSON) else {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -774,7 +1240,7 @@ public actor SyncEngine {
                 )
                 remoteRecord = try CipherRecordInput(accountID: accountID, response: remoteResponse)
             } catch {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -792,7 +1258,7 @@ public actor SyncEngine {
                 localPlaintext = try await keyring.decryptDetail(accountID: accountID, record: localRecord)
                 remotePlaintext = try await keyring.decryptDetail(accountID: accountID, record: remoteRecord)
             } catch {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -809,7 +1275,7 @@ public actor SyncEngine {
             )
 
             guard case .merged(let mergedPlaintext) = mergeResult else {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -838,7 +1304,7 @@ public actor SyncEngine {
                     organizationID: mergedPlaintext.organizationID
                 )
             } catch {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -879,7 +1345,7 @@ public actor SyncEngine {
                 remoteBasePayloadJSON = try remoteBasePayload.encodedJSON()
                 mergedBlob = try encrypted.payload.encodedJSON()
             } catch {
-                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, expectedFolderID: currentFolderID, attempt: attempt) {
                     currentRow = reloaded.row
                     currentFolderID = reloaded.folderID
                     currentLocalDeletedDate = reloaded.localDeletedDate
@@ -914,9 +1380,11 @@ public actor SyncEngine {
             }
 
             let rowSnapshot = currentRow
-            let applied = try await mutationCoordinator.run { [database, rowSnapshot] in
+            let folderSnapshot = currentFolderID
+            let applied = try await mutationCoordinator.run { [database, rowSnapshot, folderSnapshot] in
                 try await database.applyMergedCipherOutbox(
                     expected: rowSnapshot,
+                    expectedFolderID: folderSnapshot,
                     mergedPayloadJSON: mergedPayloadJSON,
                     mergedFolderID: mergedPlaintext.folderID,
                     newLastKnownRevisionDate: remoteRow.revisionDate,

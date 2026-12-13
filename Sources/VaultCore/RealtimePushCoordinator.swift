@@ -48,12 +48,20 @@ extension VaultContainer {
     }
 
     private func runRealtimePushLoop(accountID: String, lease: AccountSessionLease) async {
+        defer {
+            if !Task.isCancelled {
+                pushTasks.removeValue(forKey: accountID)
+            }
+        }
+
         var backoffSeconds: UInt64 = 1
         let maxBackoffSeconds: UInt64 = 60
         var consecutiveQuickDisconnects = 0
+        var circuitBreaker = PushAuthCircuitBreaker()
 
         while !Task.isCancelled {
-            guard let activeLease = sessionLeases[accountID],
+            guard !circuitBreaker.isTripped,
+                  let activeLease = sessionLeases[accountID],
                   activeLease.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
                 return
@@ -67,18 +75,25 @@ extension VaultContainer {
                 return
             }
 
+            let shouldForceRefresh = consecutiveQuickDisconnects >= 2
+                || circuitBreaker.consecutiveUnauthorizedDisconnects > 0
             let bearer: String
             do {
                 bearer = try await authMiddleware.validBearer(
                     accountID: accountID,
                     expectedLease: lease,
-                    forceRefresh: consecutiveQuickDisconnects >= 2,
+                    forceRefresh: shouldForceRefresh,
                     refreshHandler: { [weak self] accID, expected in
                         guard let self else { throw NetworkingError.accessTokenUnavailable }
                         return try await self.refreshAccessGrant(accountID: accID, lease: expected)
                     }
                 )
             } catch {
+                // 401 / revoked refresh token / missing lease circuit breaker: stop cleanly
+                // instead of spinning every 60 seconds indefinitely.
+                if circuitBreaker.recordTokenFetchFailure(error) {
+                    return
+                }
                 try? await Task.sleep(for: .milliseconds(Self.jitteredBackoffMilliseconds(baseSeconds: backoffSeconds)))
                 backoffSeconds = min(backoffSeconds * 2, maxBackoffSeconds)
                 continue
@@ -101,19 +116,45 @@ extension VaultContainer {
                     signalRClients.removeValue(forKey: accountID)
                 }
                 await client.disconnect()
+
+                if PushAuthCircuitBreaker.isPermanentAuthError(error) {
+                    if circuitBreaker.recordSignalRUnauthorized() {
+                        return
+                    }
+                    // Allow one immediate forced token refresh retry before tripping.
+                    continue
+                }
+
                 consecutiveQuickDisconnects += 1
                 try? await Task.sleep(for: .milliseconds(Self.jitteredBackoffMilliseconds(baseSeconds: backoffSeconds)))
                 backoffSeconds = min(backoffSeconds * 2, maxBackoffSeconds)
                 continue
             }
 
+            // 300 ms debounced coalescer collapsing rapid push bursts into incremental single-cipher
+            // fetches (1...8 unique cipher IDs) or one single full sync (>8 IDs or non-cipher events).
+            let coalescer = PushNotificationCoalescer(
+                debounceDuration: PushNotificationCoalescer.defaultDebounceDuration,
+                maxIncrementalCipherCount: PushNotificationCoalescer.defaultMaxIncrementalCipherCount
+            ) { [weak self] action in
+                guard let self else { return }
+                await self.executeCoalescedPushAction(
+                    action,
+                    accountID: accountID,
+                    expectedLease: lease
+                )
+            }
+
             let connectedAt = ContinuousClock.now
             var receivedAnyNotification = false
+            var loggedOut = false
+
             for await notification in stream {
                 if Task.isCancelled { break }
                 receivedAnyNotification = true
                 consecutiveQuickDisconnects = 0
                 backoffSeconds = 1
+                circuitBreaker.recordHealthyActivity()
 
                 guard let currentLease = sessionLeases[accountID],
                       currentLease.matches(lease),
@@ -121,19 +162,57 @@ extension VaultContainer {
                     break
                 }
 
-                await processRealtimeNotification(
-                    notification,
-                    accountID: accountID,
-                    lease: currentLease
-                )
+                switch notification {
+                case .logOut:
+                    loggedOut = true
+                    await coalescer.cancel()
+                    await lock(accountID: accountID)
+
+                case .syncSendCreate, .syncSendUpdate, .syncSendDelete:
+                    try? await database.clearSendCache(accountID: accountID)
+                    emit(.vaultChanged(accountID: accountID))
+
+                case .authRequest:
+                    emit(.vaultChanged(accountID: accountID))
+
+                case .syncCipherCreate,
+                     .syncCipherUpdate,
+                     .syncCipherDelete,
+                     .syncFolderUpdate,
+                     .syncFolderDelete,
+                     .syncVault,
+                     .syncCiphers,
+                     .syncSettings:
+                    await coalescer.enqueue(notification)
+                }
+
+                if loggedOut {
+                    break
+                }
             }
+
+            if Task.isCancelled || loggedOut {
+                await coalescer.cancel()
+            } else {
+                await coalescer.flushNow()
+            }
+
+            let wasUnauthorizedDisconnect = await client.lastDisconnectWasUnauthorized
 
             if signalRClients[accountID] === client {
                 signalRClients.removeValue(forKey: accountID)
             }
             await client.disconnect()
 
-            if Task.isCancelled { return }
+            if Task.isCancelled || loggedOut { return }
+
+            if wasUnauthorizedDisconnect {
+                if circuitBreaker.recordSignalRUnauthorized() {
+                    return
+                }
+                continue
+            }
+
             guard let stillActive = sessionLeases[accountID],
                   stillActive.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
@@ -145,6 +224,7 @@ extension VaultContainer {
             if stayedAlive {
                 consecutiveQuickDisconnects = 0
                 backoffSeconds = 1
+                circuitBreaker.recordHealthyActivity()
             } else {
                 consecutiveQuickDisconnects += 1
             }
@@ -163,48 +243,84 @@ extension VaultContainer {
         return baseMS + UInt64.random(in: 0...jitterCap)
     }
 
-    private func processRealtimeNotification(
-        _ notification: PushNotification,
+    private func executeCoalescedPushAction(
+        _ action: CoalescedPushAction,
         accountID: String,
-        lease: AccountSessionLease
+        expectedLease: AccountSessionLease
     ) async {
-        switch notification {
-        case .logOut:
-            await lock(accountID: accountID)
+        guard !Task.isCancelled,
+              let currentLease = sessionLeases[accountID],
+              currentLease.matches(expectedLease),
+              await keyring.isUnlocked(accountID: accountID) else {
             return
-
-        case .syncSendCreate, .syncSendUpdate, .syncSendDelete:
-            try? await database.clearSendCache(accountID: accountID)
-            emit(.vaultChanged(accountID: accountID))
-            return
-
-        case .authRequest:
-            emit(.vaultChanged(accountID: accountID))
-            return
-
-        default:
-            break
         }
 
         do {
             let engine = try await syncEngine(for: accountID)
-            if let outcome = try await engine.handlePushNotification(
-                notification,
-                accountID: accountID,
-                lease: lease
-            ) {
-                invalidateSummaryCache(accountID: accountID)
-                if !outcome.skippedUnchanged && !outcome.accountKeyChanged {
-                    await publishAutoFillSnapshotBestEffort(accountID: accountID)
+
+            switch action {
+            case .incrementalCiphers(let cipherIDs):
+                var syncedCount = 0
+                var shouldFallbackToFullSync = false
+                for cipherID in cipherIDs {
+                    if Task.isCancelled { return }
+                    do {
+                        let applied = try await engine.syncSingleCipher(
+                            accountID: accountID,
+                            lease: currentLease,
+                            cipherID: cipherID
+                        )
+                        if applied {
+                            syncedCount += 1
+                        } else {
+                            shouldFallbackToFullSync = true
+                            break
+                        }
+                    } catch {
+                        // Fall back to a full sync on HTTP 404 or any incremental fetch failure.
+                        shouldFallbackToFullSync = true
+                        break
+                    }
                 }
-                if sshAgentEnabled {
-                    await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+
+                if !shouldFallbackToFullSync {
+                    let outcome = SyncOutcome(
+                        skippedUnchanged: false,
+                        syncedCiphers: syncedCount
+                    )
+                    await finalizeRealtimeSyncOutcome(outcome, accountID: accountID)
+                    return
                 }
-                emit(.syncCompleted(accountID: accountID, outcome: outcome))
-                emit(.vaultChanged(accountID: accountID))
+
+                let fallbackOutcome = try await engine.syncIfNeeded(
+                    accountID: accountID,
+                    lease: currentLease,
+                    forceFullSync: true
+                )
+                await finalizeRealtimeSyncOutcome(fallbackOutcome, accountID: accountID)
+
+            case .fullSync:
+                let outcome = try await engine.syncIfNeeded(
+                    accountID: accountID,
+                    lease: currentLease,
+                    forceFullSync: true
+                )
+                await finalizeRealtimeSyncOutcome(outcome, accountID: accountID)
             }
         } catch {
             // Transient sync failures during push handling are retried on the next push or manual sync.
         }
+    }
+
+    private func finalizeRealtimeSyncOutcome(_ outcome: SyncOutcome, accountID: String) async {
+        invalidateSummaryCache(accountID: accountID)
+        if !outcome.skippedUnchanged && !outcome.accountKeyChanged {
+            await publishAutoFillSnapshotBestEffort(accountID: accountID)
+        }
+        if sshAgentEnabled {
+            await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
+        }
+        emit(.syncCompleted(accountID: accountID, outcome: outcome))
+        emit(.vaultChanged(accountID: accountID))
     }
 }

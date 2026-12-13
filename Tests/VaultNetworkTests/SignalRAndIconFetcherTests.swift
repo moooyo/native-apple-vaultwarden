@@ -148,6 +148,31 @@ struct SignalRAndIconFetcherTests {
 
     // MARK: - WebsiteIconFetcher Tests
 
+    @Test("WebsiteIconFetcher defaults to disabled (privacy-first opt-in)")
+    func iconFetcherDefaultsToDisabled() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let networkCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host) { _, _ in
+            networkCalls.withLock { $0 += 1 }
+            return .response(
+                statusCode: 200,
+                headers: ["Content-Type": "image/png"],
+                body: TestFixtures.makePNG(width: 64, height: 64)
+            )
+        }
+
+        let env = try ServerEnvironment(baseURL: URL(string: "https://\(host)")!)
+        let fetcher = WebsiteIconFetcher(
+            environment: env,
+            baseConfiguration: StubURLProtocol.makeStubSessionConfiguration()
+        )
+        #expect(await fetcher.enabled == false)
+        #expect(await fetcher.iconData(for: "github.com") == nil)
+        #expect(networkCalls.withLock { $0 } == 0)
+    }
+
     @Test("Privacy toggle disabled performs zero network requests")
     func iconFetcherPrivacyToggle() async throws {
         let host = TestFixtures.uniqueHost()
@@ -262,7 +287,8 @@ struct SignalRAndIconFetcherTests {
 
         #expect(WebsiteIconFetcher.sanitizeImageData(pngOversizedDim) == nil)
         #expect(WebsiteIconFetcher.sanitizeImageData(gifTooManyFrames) == nil)
-        #expect(WebsiteIconFetcher.sanitizeImageData(gifValid) != nil)
+        // GIF is excluded from the hardened ImageIO allowlist (PNG/JPEG/WebP/ICO only).
+        #expect(WebsiteIconFetcher.sanitizeImageData(gifValid) == nil)
         #expect(WebsiteIconFetcher.sanitizeImageData(svgData) == nil)
 
         // Wire-level MIME / SVG / chunked >256KB enforcement
@@ -421,7 +447,7 @@ struct SignalRAndIconFetcherTests {
     }
 
     @Test("SignalR JSON parser survives case-colliding keys and MessagePack handles non-zero startIndex slices")
-    func signalRCaseCollisionAndMessagePackSlice() {
+    func signalRCaseCollisionAndMessagePackSlice() throws {
         let collidingJSON = #"{"type":1,"Type":99,"target":"ReceiveMessage","arguments":[{"type":5,"Type":0,"payload":{"id":"a","ID":"b"}}]}"# + "\u{1E}"
         let parsed = SignalRClient.parseFrames(collidingJSON)
         #expect(parsed.count <= 1)
@@ -432,7 +458,7 @@ struct SignalRAndIconFetcherTests {
         framed.append(payload)
         var slice = framed.dropFirst(3)
         #expect(slice.startIndex == 3)
-        let drained = SignalRMessagePack.drainFrames(from: &slice)
+        let drained = try SignalRMessagePack.drainFrames(from: &slice)
         #expect(drained == [.array([.uint(6)])])
         #expect(slice.isEmpty)
     }

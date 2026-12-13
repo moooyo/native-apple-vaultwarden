@@ -5,6 +5,7 @@ import VaultCrypto
 import VaultKeyring
 import VaultNetwork
 import VaultProtocol
+import VaultSecurityBridge
 import VaultStorage
 import VaultTransfer
 
@@ -238,18 +239,22 @@ extension VaultContainer {
             }
 
             let encryptedByteCount: Int
+            let contentKey = encrypted.contentKey
+            let maximumSendFileBytes = configuration.maximumSendFileBytes
             do {
-                let inputHandle = try FileHandle(forReadingFrom: sourceURL)
-                defer { try? inputHandle.close() }
-                let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
-                defer { try? outputHandle.close() }
+                encryptedByteCount = try await computePool.run {
+                    let inputHandle = try FileHandle(forReadingFrom: sourceURL)
+                    defer { try? inputHandle.close() }
+                    let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
+                    defer { try? outputHandle.close() }
 
-                encryptedByteCount = try SendCryptography.writeEncryptedFile(
-                    from: inputHandle,
-                    to: outputHandle,
-                    using: encrypted.contentKey,
-                    maximumBytes: configuration.maximumSendFileBytes
-                )
+                    return try SendCryptography.writeEncryptedFile(
+                        from: inputHandle,
+                        to: outputHandle,
+                        using: contentKey,
+                        maximumBytes: maximumSendFileBytes
+                    )
+                }
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -478,12 +483,14 @@ extension VaultContainer {
 
         let parsed: TransferImportResult
         do {
-            parsed = try TransferEngine.importData(
-                data,
-                format: format,
-                password: password,
-                destinationFolderID: destinationFolderID
-            )
+            parsed = try await computePool.run {
+                try TransferEngine.importData(
+                    data,
+                    format: format,
+                    password: password,
+                    destinationFolderID: destinationFolderID
+                )
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -572,13 +579,17 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
+        let exportCiphers = decryptedCiphers
+        let exportFolders = decryptedFolders
         do {
-            return try TransferEngine.exportVault(
-                ciphers: decryptedCiphers,
-                folders: decryptedFolders,
-                format: format,
-                password: exportPassword
-            )
+            return try await computePool.run {
+                try TransferEngine.exportVault(
+                    ciphers: exportCiphers,
+                    folders: exportFolders,
+                    format: format,
+                    password: exportPassword
+                )
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -687,8 +698,14 @@ extension VaultContainer {
                let decoded = try? JSONDecoder().decode(CorePolicySnapshot.self, from: data) {
                 return decoded
             }
+            let activeMode: AutoFillAccessMode
+            if let activeID = try? await database.activeSession()?.accountID {
+                activeMode = await autoFillAccessMode(for: activeID)
+            } else {
+                activeMode = autoFillAccessMode
+            }
             return CorePolicySnapshot(
-                autoFillIndependentBiometric: autoFillAccessMode == .independentBiometric,
+                autoFillIndependentBiometric: activeMode == .independentBiometric,
                 conditionalPasskeyUpgradeEnabled: true,
                 copyCodeAfterFill: true,
                 sshAgentEnabled: sshAgentEnabled,

@@ -48,6 +48,14 @@ extension SyncEngine {
 
         var flushedCount = 0
         var changedCipherIDs = Set<String>()
+        // Track both previously blocked and newly failed offline folder creates so dependent
+        // cipher creates/updates referencing those unmapped local folder UUIDs are skipped
+        // instead of failing server validation with spurious `.validationRejected`.
+        var failedFolderCreateIDs = Set<String>(
+            orderedRows
+                .filter { $0.entityType == .folder && $0.opType == .create && $0.issue != nil }
+                .map(\.entityID)
+        )
 
         for row in orderedRows {
             try Task.checkCancellation()
@@ -58,7 +66,8 @@ extension SyncEngine {
                 if let affectedIDs = try await flushCipherCreate(
                     row: row,
                     accountID: accountID,
-                    lease: lease
+                    lease: lease,
+                    failedFolderCreateIDs: failedFolderCreateIDs
                 ) {
                     flushedCount += 1
                     changedCipherIDs.formUnion(affectedIDs)
@@ -68,7 +77,8 @@ extension SyncEngine {
                 if let affectedID = try await flushCipherUpdate(
                     row: row,
                     accountID: accountID,
-                    lease: lease
+                    lease: lease,
+                    failedFolderCreateIDs: failedFolderCreateIDs
                 ) {
                     flushedCount += 1
                     changedCipherIDs.insert(affectedID)
@@ -85,8 +95,15 @@ extension SyncEngine {
                 }
 
             case (.folder, .create):
-                if try await flushFolderCreate(row: row, accountID: accountID, lease: lease) {
-                    flushedCount += 1
+                do {
+                    if try await flushFolderCreate(row: row, accountID: accountID, lease: lease) {
+                        flushedCount += 1
+                    } else {
+                        failedFolderCreateIDs.insert(row.entityID)
+                    }
+                } catch {
+                    failedFolderCreateIDs.insert(row.entityID)
+                    throw error
                 }
 
             case (.folder, .update):
@@ -114,18 +131,9 @@ extension SyncEngine {
     private func flushCipherCreate(
         row: OutboxRow,
         accountID: String,
-        lease: AccountSessionLease
+        lease: AccountSessionLease,
+        failedFolderCreateIDs: Set<String>
     ) async throws -> [String]? {
-        let decodedPayload: OutboxCipherPayload
-        do {
-            decodedPayload = try OutboxCipherPayload.decode(from: row.payloadJSON)
-        } catch {
-            _ = try await mutationCoordinator.run { [database] in
-                try await database.setOutboxIssue(expected: row, issue: .validationRejected)
-            }
-            return nil
-        }
-
         let authoritativeFolderID: String?
         do {
             authoritativeFolderID = try await database.outboxFolderID(
@@ -135,6 +143,25 @@ extension SyncEngine {
         } catch VaultStorageError.notFound {
             return nil
         }
+
+        if let folderID = authoritativeFolderID, failedFolderCreateIDs.contains(folderID) {
+            return nil
+        }
+
+        let decodedPayload: OutboxCipherPayload
+        do {
+            decodedPayload = try OutboxCipherPayload.decode(from: row.payloadJSON)
+        } catch {
+            _ = try await mutationCoordinator.run { [database] in
+                try await database.setOutboxIssue(
+                    expected: row,
+                    expectedFolderID: authoritativeFolderID,
+                    issue: .validationRejected
+                )
+            }
+            return nil
+        }
+
         var effectivePayload = decodedPayload
         effectivePayload.folderId = authoritativeFolderID
 
@@ -146,7 +173,11 @@ extension SyncEngine {
 
         // Claim-before-POST: mark `.unconfirmedCreate` atomically before any network I/O.
         let claimed = try await mutationCoordinator.run { [database] in
-            try await database.setOutboxIssue(expected: row, issue: .unconfirmedCreate)
+            try await database.setOutboxIssue(
+                expected: row,
+                expectedFolderID: authoritativeFolderID,
+                issue: .unconfirmedCreate
+            )
         }
         guard claimed else {
             return nil
@@ -160,6 +191,7 @@ extension SyncEngine {
             entityID: row.entityID,
             payloadJSON: row.payloadJSON,
             lastKnownRevisionDate: row.lastKnownRevisionDate,
+            basePayloadJSON: row.basePayloadJSON,
             issue: .unconfirmedCreate,
             createdAt: row.createdAt
         )
@@ -188,7 +220,11 @@ extension SyncEngine {
             if Self.isPreConnectError(error) {
                 // Request never reached the server: safely revert `.unconfirmedCreate` -> `nil`.
                 _ = try? await mutationCoordinator.run { [database] in
-                    try await database.setOutboxIssue(expected: claimedRow, issue: nil)
+                    try await database.setOutboxIssue(
+                        expected: claimedRow,
+                        expectedFolderID: authoritativeFolderID,
+                        issue: nil
+                    )
                 }
                 throw error
             }
@@ -196,7 +232,11 @@ extension SyncEngine {
                code == 400 || code == 403 || code == 404 || code == 422 {
                 // Server explicitly rejected creation; no remote cipher was created.
                 _ = try? await mutationCoordinator.run { [database] in
-                    try await database.setOutboxIssue(expected: claimedRow, issue: .validationRejected)
+                    try await database.setOutboxIssue(
+                        expected: claimedRow,
+                        expectedFolderID: authoritativeFolderID,
+                        issue: .validationRejected
+                    )
                 }
                 return nil
             }
@@ -238,18 +278,9 @@ extension SyncEngine {
     private func flushCipherUpdate(
         row: OutboxRow,
         accountID: String,
-        lease: AccountSessionLease
+        lease: AccountSessionLease,
+        failedFolderCreateIDs: Set<String>
     ) async throws -> String? {
-        let decodedPayload: OutboxCipherPayload
-        do {
-            decodedPayload = try OutboxCipherPayload.decode(from: row.payloadJSON)
-        } catch {
-            _ = try await mutationCoordinator.run { [database] in
-                try await database.setOutboxIssue(expected: row, issue: .validationRejected)
-            }
-            return nil
-        }
-
         let authoritativeFolderID: String?
         do {
             authoritativeFolderID = try await database.outboxFolderID(
@@ -259,6 +290,25 @@ extension SyncEngine {
         } catch VaultStorageError.notFound {
             return nil
         }
+
+        if let folderID = authoritativeFolderID, failedFolderCreateIDs.contains(folderID) {
+            return nil
+        }
+
+        let decodedPayload: OutboxCipherPayload
+        do {
+            decodedPayload = try OutboxCipherPayload.decode(from: row.payloadJSON)
+        } catch {
+            _ = try await mutationCoordinator.run { [database] in
+                try await database.setOutboxIssue(
+                    expected: row,
+                    expectedFolderID: authoritativeFolderID,
+                    issue: .validationRejected
+                )
+            }
+            return nil
+        }
+
         var effectivePayload = decodedPayload
         effectivePayload.folderId = authoritativeFolderID
 
@@ -282,18 +332,30 @@ extension SyncEngine {
                 switch code {
                 case 404, 409:
                     _ = try await mutationCoordinator.run { [database] in
-                        try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+                        try await database.setOutboxIssue(
+                            expected: row,
+                            expectedFolderID: authoritativeFolderID,
+                            issue: .updateConflict
+                        )
                     }
                     return nil
                 case 400:
                     let issue = Self.classifyUpdateHTTP400(message: message)
                     _ = try await mutationCoordinator.run { [database] in
-                        try await database.setOutboxIssue(expected: row, issue: issue)
+                        try await database.setOutboxIssue(
+                            expected: row,
+                            expectedFolderID: authoritativeFolderID,
+                            issue: issue
+                        )
                     }
                     return nil
                 case 403, 422:
                     _ = try await mutationCoordinator.run { [database] in
-                        try await database.setOutboxIssue(expected: row, issue: .validationRejected)
+                        try await database.setOutboxIssue(
+                            expected: row,
+                            expectedFolderID: authoritativeFolderID,
+                            issue: .validationRejected
+                        )
                     }
                     return nil
                 default:

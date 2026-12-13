@@ -1,4 +1,5 @@
 import Foundation
+import VaultCrypto
 import VaultProtocol
 
 extension VaultDatabase {
@@ -182,7 +183,39 @@ extension VaultDatabase {
     /// expected row snapshot still matches before mutating.
     @discardableResult
     public func setOutboxIssue(expected: OutboxRow, issue: OutboxIssue?) throws -> Bool {
+        try setOutboxIssueInternal(
+            expected: expected,
+            checkFolderID: false,
+            expectedFolderID: nil,
+            issue: issue
+        )
+    }
+
+    /// Compare-and-swap update of an outbox row's `issue` field, also verifying the relational
+    /// `folder_id` column (`folder_id IS ?`) so a concurrent folder deletion clearing `folder_id`
+    /// is detected by CAS.
+    @discardableResult
+    public func setOutboxIssue(
+        expected: OutboxRow,
+        expectedFolderID: String?,
+        issue: OutboxIssue?
+    ) throws -> Bool {
+        try setOutboxIssueInternal(
+            expected: expected,
+            checkFolderID: true,
+            expectedFolderID: expectedFolderID,
+            issue: issue
+        )
+    }
+
+    private func setOutboxIssueInternal(
+        expected: OutboxRow,
+        checkFolderID: Bool,
+        expectedFolderID: String?,
+        issue: OutboxIssue?
+    ) throws -> Bool {
         try transaction {
+            let folderPredicate = checkFolderID ? "\n              AND folder_id IS ?11" : ""
             let stmt = try prepareWrite("""
             UPDATE outbox
             SET issue = ?10
@@ -194,7 +227,7 @@ extension VaultDatabase {
               AND payload_json = ?6
               AND last_known_revision_date IS ?7
               AND base_payload_json IS ?8
-              AND issue IS ?9;
+              AND issue IS ?9\(folderPredicate);
             """)
             try stmt.bind(expected.id, at: 1)
             try stmt.bind(expected.accountID, at: 2)
@@ -206,6 +239,9 @@ extension VaultDatabase {
             try stmt.bind(expected.basePayloadJSON, at: 8)
             try stmt.bind(expected.issue?.rawValue, at: 9)
             try stmt.bind(issue?.rawValue, at: 10)
+            if checkFolderID {
+                try stmt.bind(expectedFolderID, at: 11)
+            }
             try stmt.stepDone()
             return try changes() == 1
         }
@@ -228,6 +264,57 @@ extension VaultDatabase {
         mergedCipherRow: CipherRow,
         blindIndexes: [BlindIndexEntry]? = nil
     ) throws -> Bool {
+        try applyMergedCipherOutboxInternal(
+            expected: expected,
+            checkFolderID: false,
+            expectedFolderID: nil,
+            mergedPayloadJSON: mergedPayloadJSON,
+            mergedFolderID: mergedFolderID,
+            newLastKnownRevisionDate: newLastKnownRevisionDate,
+            newBasePayloadJSON: newBasePayloadJSON,
+            mergedCipherRow: mergedCipherRow,
+            blindIndexes: blindIndexes
+        )
+    }
+
+    /// Atomically applies a field-level 3-way merge onto a queued cipher update outbox row
+    /// while also checking the relational `folder_id` column (`folder_id IS ?`) via CAS so a
+    /// concurrent folder deletion clearing `folder_id` fails CAS cleanly.
+    @discardableResult
+    public func applyMergedCipherOutbox(
+        expected: OutboxRow,
+        expectedFolderID: String?,
+        mergedPayloadJSON: String,
+        mergedFolderID: String?,
+        newLastKnownRevisionDate: String,
+        newBasePayloadJSON: String,
+        mergedCipherRow: CipherRow,
+        blindIndexes: [BlindIndexEntry]? = nil
+    ) throws -> Bool {
+        try applyMergedCipherOutboxInternal(
+            expected: expected,
+            checkFolderID: true,
+            expectedFolderID: expectedFolderID,
+            mergedPayloadJSON: mergedPayloadJSON,
+            mergedFolderID: mergedFolderID,
+            newLastKnownRevisionDate: newLastKnownRevisionDate,
+            newBasePayloadJSON: newBasePayloadJSON,
+            mergedCipherRow: mergedCipherRow,
+            blindIndexes: blindIndexes
+        )
+    }
+
+    private func applyMergedCipherOutboxInternal(
+        expected: OutboxRow,
+        checkFolderID: Bool,
+        expectedFolderID: String?,
+        mergedPayloadJSON: String,
+        mergedFolderID: String?,
+        newLastKnownRevisionDate: String,
+        newBasePayloadJSON: String,
+        mergedCipherRow: CipherRow,
+        blindIndexes: [BlindIndexEntry]?
+    ) throws -> Bool {
         guard expected.entityType == .cipher,
               expected.opType == .update,
               mergedCipherRow.accountID == expected.accountID,
@@ -236,6 +323,7 @@ extension VaultDatabase {
         }
 
         return try transaction {
+            let folderPredicate = checkFolderID ? "\n              AND folder_id IS ?14" : ""
             let updateStmt = try prepareWrite("""
             UPDATE outbox
             SET payload_json = ?10,
@@ -251,7 +339,7 @@ extension VaultDatabase {
               AND payload_json = ?6
               AND last_known_revision_date IS ?7
               AND base_payload_json IS ?8
-              AND issue IS ?9;
+              AND issue IS ?9\(folderPredicate);
             """)
             try updateStmt.bind(expected.id, at: 1)
             try updateStmt.bind(expected.accountID, at: 2)
@@ -266,6 +354,9 @@ extension VaultDatabase {
             try updateStmt.bind(mergedFolderID, at: 11)
             try updateStmt.bind(newLastKnownRevisionDate, at: 12)
             try updateStmt.bind(newBasePayloadJSON, at: 13)
+            if checkFolderID {
+                try updateStmt.bind(expectedFolderID, at: 14)
+            }
             try updateStmt.stepDone()
 
             guard try changes() == 1 else {
@@ -531,19 +622,21 @@ extension VaultDatabase {
         try remapOutbox.stepDone()
 
         if supersededInPlace {
+            let serverBasePayloadJSON = Self.makeBasePayloadJSON(from: serverCipher)
             let advanceRow = try prepareWrite("""
             UPDATE outbox
             SET op_type = 'update',
                 entity_id = ?1,
                 last_known_revision_date = ?2,
-                base_payload_json = NULL,
+                base_payload_json = ?3,
                 issue = NULL
-            WHERE id = ?3 AND account_id = ?4;
+            WHERE id = ?4 AND account_id = ?5;
             """)
             try advanceRow.bind(serverCipher.id, at: 1)
             try advanceRow.bind(serverCipher.revisionDate, at: 2)
-            try advanceRow.bind(id, at: 3)
-            try advanceRow.bind(accountID, at: 4)
+            try advanceRow.bind(serverBasePayloadJSON, at: 3)
+            try advanceRow.bind(id, at: 4)
+            try advanceRow.bind(accountID, at: 5)
             try advanceRow.stepDone()
             return
         }
@@ -805,6 +898,51 @@ extension VaultDatabase {
 
     // MARK: - Internal Helpers
 
+    private static func makeBasePayloadJSON(from serverCipher: CipherRow) -> String? {
+        guard let cipherType = CipherType(rawValue: serverCipher.type),
+              let rawName = serverCipher.encName,
+              let encName = try? EncString(parsing: rawName) else {
+            return nil
+        }
+
+        let encNotes: EncString?
+        if let rawNotes = serverCipher.encNotes {
+            guard let parsed = try? EncString(parsing: rawNotes) else { return nil }
+            encNotes = parsed
+        } else {
+            encNotes = nil
+        }
+
+        let encKey: EncString?
+        if let rawKey = serverCipher.encCipherKey {
+            guard let parsed = try? EncString(parsing: rawKey) else { return nil }
+            encKey = parsed
+        } else {
+            encKey = nil
+        }
+
+        let payload: CipherPayload
+        if let rawBlob = serverCipher.encBlob, !rawBlob.isEmpty {
+            guard let decoded = try? CipherPayload.decode(from: rawBlob) else { return nil }
+            payload = decoded
+        } else {
+            payload = CipherPayload()
+        }
+
+        let base = OutboxCipherPayload(
+            type: cipherType,
+            name: encName,
+            notes: encNotes,
+            folderId: serverCipher.folderID,
+            organizationId: serverCipher.organizationID,
+            favorite: serverCipher.favorite,
+            reprompt: serverCipher.reprompt,
+            key: encKey,
+            payload: payload
+        )
+        return try? base.encodedJSON()
+    }
+
     func resolveOutboxFolderID(
         explicit: String?,
         localCipher: CipherRow?,
@@ -939,7 +1077,7 @@ extension VaultDatabase {
                 opType: .delete,
                 folderID: nil,
                 payloadJSON: deletion.row.payloadJSON,
-                lastKnownRevisionDate: nil,
+                lastKnownRevisionDate: deletion.row.lastKnownRevisionDate,
                 basePayloadJSON: nil
             )
         } else if let latest = rows.last {

@@ -264,6 +264,10 @@ private struct PasswordHintRequest: Encodable, Sendable {
     let email: String
 }
 
+private struct CipherCollectionsRequest: Encodable, Sendable {
+    let collectionIds: [String]
+}
+
 // MARK: - BitwardenAPIClient
 
 /// Complete Bitwarden / Vaultwarden REST API client routing every authenticated request
@@ -282,7 +286,7 @@ public actor BitwardenAPIClient {
         refreshHandler: TokenRefreshHandler? = nil
     ) {
         self.environment = environment
-        self.transport = transport ?? HTTPTransport(pinnedSPKISHA256: environment.pinnedSPKISHA256)
+        self.transport = transport ?? HTTPTransport(environment: environment)
         self.authMiddleware = authMiddleware
         self.refreshHandler = refreshHandler ?? { _, _ in
             throw NetworkingError.accessTokenUnavailable
@@ -318,7 +322,7 @@ public actor BitwardenAPIClient {
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
         try validateHTTPStatus(response, data: data)
-        return try decodeJSON(ServerConfigResponse.self, from: data)
+        return try await decodeJSON(ServerConfigResponse.self, from: data)
     }
 
     /// Prelogin KDF discovery (`POST /identity/accounts/prelogin`).
@@ -331,7 +335,7 @@ public actor BitwardenAPIClient {
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
         try validateHTTPStatus(response, data: data)
-        return try decodeJSON(PreloginResponse.self, from: data)
+        return try await decodeJSON(PreloginResponse.self, from: data)
     }
 
     /// Master password OAuth token exchange (`POST /identity/connect/token`).
@@ -373,7 +377,7 @@ public actor BitwardenAPIClient {
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
         try validateHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
-        return try decodeJSON(TokenResponse.self, from: data)
+        return try await decodeJSON(TokenResponse.self, from: data)
     }
 
     /// OAuth refresh token exchange (`POST /identity/connect/token`).
@@ -399,7 +403,7 @@ public actor BitwardenAPIClient {
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
         try validateHTTPStatus(response, data: data, treatInvalidGrantAsUnauthorized: true)
-        return try decodeJSON(TokenResponse.self, from: data)
+        return try await decodeJSON(TokenResponse.self, from: data)
     }
 
     /// Login-with-device token exchange (`POST /identity/connect/token`).
@@ -436,7 +440,7 @@ public actor BitwardenAPIClient {
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
         )
         try validateHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
-        return try decodeJSON(TokenResponse.self, from: data)
+        return try await decodeJSON(TokenResponse.self, from: data)
     }
 
     /// Requests a login email verification code (`POST /api/two-factor/send-email-login`).
@@ -527,6 +531,39 @@ public actor BitwardenAPIClient {
     }
 
     // MARK: - Ciphers
+
+    /// Fetches a single cipher by ID (`GET /api/ciphers/{id}`) for incremental sync.
+    public func fetchCipher(
+        id: String,
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws -> CipherResponse {
+        let url = try environment.apiURL(pathComponents: ["ciphers", id])
+        return try await performAuthenticatedJSON(
+            url: url,
+            method: "GET",
+            accountID: accountID,
+            lease: lease
+        )
+    }
+
+    /// Updates collection assignments for an existing organization cipher (`PUT /api/ciphers/{id}/collections`).
+    public func updateCipherCollections(
+        id: String,
+        collectionIDs: [String],
+        accountID: String,
+        lease: AccountSessionLease
+    ) async throws {
+        let url = try environment.apiURL(pathComponents: ["ciphers", id, "collections"])
+        let body = try encodeJSON(CipherCollectionsRequest(collectionIds: collectionIDs))
+        try await performAuthenticatedVoid(
+            url: url,
+            method: "PUT",
+            body: body,
+            accountID: accountID,
+            lease: lease
+        )
+    }
 
     /// Creates a personal cipher (`POST /api/ciphers`).
     ///
@@ -806,11 +843,17 @@ public actor BitwardenAPIClient {
                 throw NetworkingError.invalidServerURL
             }
             let validated = try environment.validateExternalURL(uploadURL)
-            var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
-            request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            // Keep server SPKI pinning when the upload target shares a host with the configured
-            // Bitwarden server; external storage hosts (e.g. Azure Blob Storage) present their own chain.
+            // Keep server SPKI pinning and custom headers only when the upload target shares a host
+            // with the configured Bitwarden server; external storage hosts (e.g. Azure Blob Storage)
+            // present their own TLS chain and must never receive private homelab proxy headers.
             let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
+            var request = makeRequest(
+                url: validated,
+                method: "PUT",
+                contentType: "application/octet-stream",
+                includeCustomHeaders: applyPin
+            )
+            request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
@@ -913,11 +956,17 @@ public actor BitwardenAPIClient {
                 throw NetworkingError.invalidServerURL
             }
             let validated = try environment.validateExternalURL(uploadURL)
-            var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
-            request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            // Keep server SPKI pinning when the upload target shares a host with the configured
-            // Bitwarden server; external storage hosts (e.g. Azure Blob Storage) present their own chain.
+            // Keep server SPKI pinning and custom headers only when the upload target shares a host
+            // with the configured Bitwarden server; external storage hosts (e.g. Azure Blob Storage)
+            // present their own TLS chain and must never receive private homelab proxy headers.
             let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
+            var request = makeRequest(
+                url: validated,
+                method: "PUT",
+                contentType: "application/octet-stream",
+                includeCustomHeaders: applyPin
+            )
+            request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
@@ -1127,6 +1176,7 @@ public actor BitwardenAPIClient {
     ) async throws -> Response {
         let transport = self.transport
         let handler = self.refreshHandler
+        let customHeaders = self.environment.customHeaders
         let data = try await authMiddleware.executeAuthenticated(
             accountID: accountID,
             expectedLease: lease,
@@ -1137,14 +1187,15 @@ public actor BitwardenAPIClient {
                 url: url,
                 method: method,
                 contentType: body != nil ? "application/json" : nil,
-                body: body
+                body: body,
+                customHeaders: customHeaders
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await transport.perform(request, isCipherCreate: isCipherCreate)
             try Self.checkHTTPStatus(response, data: data)
             return data
         }
-        return try decodeJSON(Response.self, from: data)
+        return try await decodeJSON(Response.self, from: data)
     }
 
     private func performAuthenticatedList<Element: Decodable & Sendable>(
@@ -1173,6 +1224,7 @@ public actor BitwardenAPIClient {
     ) async throws {
         let transport = self.transport
         let handler = self.refreshHandler
+        let customHeaders = self.environment.customHeaders
         _ = try await authMiddleware.executeAuthenticated(
             accountID: accountID,
             expectedLease: lease,
@@ -1183,7 +1235,8 @@ public actor BitwardenAPIClient {
                 url: url,
                 method: method,
                 contentType: body != nil ? "application/json" : nil,
-                body: body
+                body: body,
+                customHeaders: customHeaders
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await transport.perform(request)
@@ -1210,6 +1263,7 @@ public actor BitwardenAPIClient {
 
         let transport = self.transport
         let handler = self.refreshHandler
+        let customHeaders = self.environment.customHeaders
         _ = try await authMiddleware.executeAuthenticated(
             accountID: accountID,
             expectedLease: lease,
@@ -1219,7 +1273,8 @@ public actor BitwardenAPIClient {
             var request = Self.buildRequest(
                 url: url,
                 method: "POST",
-                contentType: "multipart/form-data; boundary=\(boundary)"
+                contentType: "multipart/form-data; boundary=\(boundary)",
+                customHeaders: customHeaders
             )
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
             let (data, response) = try await transport.uploadFile(request, fileURL: multipartURL)
@@ -1249,16 +1304,24 @@ public actor BitwardenAPIClient {
         url: URL,
         method: String,
         contentType: String? = nil,
-        body: Data? = nil
+        body: Data? = nil,
+        includeCustomHeaders: Bool = true
     ) -> URLRequest {
-        Self.buildRequest(url: url, method: method, contentType: contentType, body: body)
+        Self.buildRequest(
+            url: url,
+            method: method,
+            contentType: contentType,
+            body: body,
+            customHeaders: includeCustomHeaders ? environment.customHeaders : [:]
+        )
     }
 
     private static func buildRequest(
         url: URL,
         method: String,
         contentType: String? = nil,
-        body: Data? = nil
+        body: Data? = nil,
+        customHeaders: [String: String] = [:]
     ) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -1274,6 +1337,7 @@ public actor BitwardenAPIClient {
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
+        ServerEnvironment.applyCustomHeaders(customHeaders, to: &request)
         request.httpBody = body
         return request
     }
@@ -1286,7 +1350,9 @@ public actor BitwardenAPIClient {
         }
     }
 
-    private func decodeJSON<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    /// Decodes JSON off `BitwardenAPIClient`'s actor executor on the cooperative concurrent pool
+    /// so parsing multi-MB `SyncResponse` payloads never blocks concurrent API calls.
+    private nonisolated func decodeJSON<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
         do {
             return try BitwardenJSON.decoder().decode(T.self, from: data)
         } catch {
@@ -1471,9 +1537,17 @@ public actor BitwardenAPIClient {
     ) throws -> URL {
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-upload-\(UUID().uuidString).multipart")
-        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+        let restrictedAttributes: [FileAttributeKey: Any] = [
+            .posixPermissions: NSNumber(value: Int16(0o600)),
+        ]
+        guard FileManager.default.createFile(
+            atPath: tempURL.path,
+            contents: nil,
+            attributes: restrictedAttributes
+        ) else {
             throw NetworkingError.encodingFailed("Unable to create temporary multipart upload file.")
         }
+        try? FileManager.default.setAttributes(restrictedAttributes, ofItemAtPath: tempURL.path)
 
         do {
             let output = try FileHandle(forWritingTo: tempURL)
