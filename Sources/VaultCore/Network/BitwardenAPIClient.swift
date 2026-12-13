@@ -407,7 +407,8 @@ public actor BitwardenAPIClient {
 
     /// Initiates an unauthenticated login-with-device request (`POST /api/auth-requests`).
     public func createDeviceApprovalRequest(
-        _ requestBody: DeviceApprovalCreateRequest
+        _ requestBody: DeviceApprovalCreateRequest,
+        deviceType: Int? = nil
     ) async throws -> DeviceApprovalResponse {
         let url = try environment.apiURL(pathComponents: ["auth-requests"])
         let body = try encodeJSON(requestBody)
@@ -418,6 +419,9 @@ public actor BitwardenAPIClient {
             body: body
         )
         request.setValue(requestBody.deviceIdentifier, forHTTPHeaderField: "Device-Identifier")
+        if let deviceType {
+            request.setValue(String(deviceType), forHTTPHeaderField: "Device-Type")
+        }
         let (data, response) = try await transport.perform(
             request,
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
@@ -429,13 +433,18 @@ public actor BitwardenAPIClient {
     /// Polls an unauthenticated login-with-device request for approval (`GET /api/auth-requests/{id}/response?code={accessCode}`).
     public func deviceApprovalResponse(
         id: String,
-        accessCode: String
+        accessCode: String,
+        device: DeviceMetadata? = nil
     ) async throws -> DeviceApprovalResponse {
         let url = try environment.apiURL(
             pathComponents: ["auth-requests", id, "response"],
             queryItems: [URLQueryItem(name: "code", value: accessCode)]
         )
-        let request = makeRequest(url: url, method: "GET")
+        var request = makeRequest(url: url, method: "GET")
+        if let device {
+            request.setValue(device.identifier, forHTTPHeaderField: "Device-Identifier")
+            request.setValue(String(device.type), forHTTPHeaderField: "Device-Type")
+        }
         let (data, response) = try await transport.perform(
             request,
             maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
