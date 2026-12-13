@@ -241,7 +241,7 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
   ditto "$VERIFY_DIR/OpenVault.app" "$DEST_APP"
   codesign --verify --deep --strict "$DEST_APP"
   /System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister -f -R "$DEST_APP" >/dev/null 2>&1 || true
-  if [[ "$PROFILE" == "signed" && -d "$DEST_APP/Contents/PlugIns/OpenVaultAutoFill.appex" ]]; then
+  if [[ -d "$DEST_APP/Contents/PlugIns/OpenVaultAutoFill.appex" ]]; then
     pluginkit -a "$DEST_APP/Contents/PlugIns/OpenVaultAutoFill.appex" >/dev/null 2>&1 || true
   fi
   echo "==> Installed verified app: $DEST_APP"
