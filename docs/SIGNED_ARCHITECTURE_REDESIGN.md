@@ -250,12 +250,12 @@ Decouple the OpenSSH Unix-domain socket listener from `OpenVaultCore.xpc` so SSH
 
 ---
 
-## 8. Deferred Wave 2 Roadmap (Out of Scope for Wave 1)
+## 8. Wave 2 Roadmap
 
-Kept strictly independent so Wave 1 finishes cleanly with minimal blast radius:
-1. **Swift `distributed actor` + compact binary XPC transport** replacing the 50-case `XPCRequestEnvelope` / `XPCResponseEnvelope` JSON layer.
-2. **Swift 6.2 `Span` / `InlineArray` / `Mutex` deepening** inside `VaultCrypto` and `VaultKeyring` (zero-allocation `EncString`/CBOR parsing, stack-allocated IV/MAC blocks, concurrent batch decryption).
-3. **Field-level 3-way sync merge** in `VaultSync` for offline cipher conflict resolution.
+Kept strictly independent from Wave 1 so each track lands cleanly with minimal blast radius:
+1. **Swift `distributed actor` + compact binary XPC transport** *(Implemented)*: Replaced the 50-case JSON `XPCRequestEnvelope` / `XPCResponseEnvelope` / `XPCRequestDispatcher` layer with `XPCDistributedActorSystem`, `VaultCoreDistributedActor`, and the bounded `"OVXB"` v1 `XPCBinaryCodec` (`XPCWireCodec`) while preserving out-of-band `FileHandle` staging (C-2/M-14), biometric cancellation, structured `VaultCoreError` propagation, and lock-exit memory reclamation.
+2. **Swift 6.2 `Span` / `InlineArray` / `Mutex` deepening** *(Implemented)*: Migrated `ErasableBuffer` onto `Synchronization.Mutex`, added `Span`/`MutableSpan`/`RawSpan` APIs across `SecureBytes`/`SecretBox`/`SymmetricCryptoKey`, eliminated `iv + ciphertext` heap copies via streaming HMAC and stack `InlineArray` IV/MAC/Base64 lookup tables in `SymmetricCrypto`/`EncString`/`Base64URL`/`BlindIndex`/`PublicSuffixList`, and enabled lock-generation-fenced concurrent chunked `VaultKeyring.decryptSummaries`.
+3. **Field-level 3-way sync merge** *(Deferred)*: Offline cipher conflict resolution in `VaultSync`.
 
 ---
 
