@@ -20,7 +20,6 @@ public struct DenyAllSSHApprovalPrompter: SSHApprovalPrompter {
 
 /// Static runtime configuration for `VaultContainer`.
 public struct VaultContainerConfiguration: Sendable {
-    public let runtimeProfile: CoreRuntimeProfile
     public let deviceMetadata: DeviceMetadata
     public let pinnedSPKISHA256: Set<Data>
     public let allowLoopbackHTTPPort: Int?
@@ -33,7 +32,6 @@ public struct VaultContainerConfiguration: Sendable {
     public let enableRealtimePush: Bool
 
     public init(
-        runtimeProfile: CoreRuntimeProfile = .local,
         deviceMetadata: DeviceMetadata = VaultContainerConfiguration.defaultDeviceMetadata(),
         pinnedSPKISHA256: Set<Data> = [],
         allowLoopbackHTTPPort: Int? = nil,
@@ -45,7 +43,6 @@ public struct VaultContainerConfiguration: Sendable {
         generatorHistoryLimit: Int = 100,
         enableRealtimePush: Bool = true
     ) {
-        self.runtimeProfile = runtimeProfile
         self.deviceMetadata = deviceMetadata
         self.pinnedSPKISHA256 = pinnedSPKISHA256
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
@@ -105,7 +102,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
     let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
-    let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
     let identityPublisher: any CredentialIdentityPublishing
     let identityCoordinator: MultiAccountIdentityCoordinator
     let sshApprovalPrompter: any SSHApprovalPrompter
@@ -169,7 +165,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         credentialUpdateQueue: AutoFillCredentialUpdateQueue? = nil,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
-        localBiometricWrapper: (any LocalBiometricKeyWrapping)? = nil,
         identityPublisher: any CredentialIdentityPublishing = NoopCredentialIdentityPublisher(),
         sshApprovalPrompter: any SSHApprovalPrompter = DenyAllSSHApprovalPrompter(),
         authMiddleware: AuthMiddleware = AuthMiddleware(),
@@ -189,7 +184,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.credentialUpdateQueue = credentialUpdateQueue
         self.conditionalTicketStore = conditionalTicketStore
             ?? ConditionalPasskeyUpgradeTicketStore(keychain: keychain)
-        self.localBiometricWrapper = localBiometricWrapper
         self.identityPublisher = identityPublisher
         self.identityCoordinator = MultiAccountIdentityCoordinator(underlying: identityPublisher)
         self.sshApprovalPrompter = sshApprovalPrompter

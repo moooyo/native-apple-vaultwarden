@@ -51,8 +51,7 @@ final class MacBoardSnapshots {
         self.renderer = renderer
         self.bridge = PreviewPlatformBridge(
             supportsSSHAgent: true,
-            supportsSystemAutoFill: true,
-            runtimeProfile: .local
+            supportsSystemAutoFill: true
         )
     }
 

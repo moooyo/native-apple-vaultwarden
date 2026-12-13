@@ -468,100 +468,6 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
 
 // MARK: - Local macOS Login Keychain Store (Unsigned / Local Profile)
 
-#if os(macOS)
-/// Legacy Login Keychain generic-password store for unsigned or locally signed macOS builds
-/// that lack the Data Protection Keychain / shared access-group entitlements.
-///
-/// Uses `SecItemUpdate`-first semantics in `set` to replace values atomically without a delete gap.
-public struct LocalMacLoginKeychainStore: KeychainItemStore {
-    public init() {}
-
-    package static func itemQuery(account: String, service: String) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-    }
-
-    public func set(_ data: Data, account: String, accessGroup service: String, biometryGated: Bool) throws {
-        guard !biometryGated else { throw SecurityBridgeError.unavailable }
-        let query = Self.itemQuery(account: account, service: service)
-        let update: [String: Any] = [kSecValueData as String: data]
-
-        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        switch status {
-        case errSecSuccess:
-            return
-        case errSecItemNotFound:
-            var attributes = query
-            attributes[kSecValueData as String] = data
-            let addStatus = SecItemAdd(attributes as CFDictionary, nil)
-            if addStatus == errSecSuccess {
-                return
-            }
-            if addStatus == errSecDuplicateItem {
-                let retryStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-                guard retryStatus == errSecSuccess else {
-                    throw SecurityBridgeError.unexpected(retryStatus)
-                }
-                return
-            }
-            throw SecurityBridgeError.unexpected(addStatus)
-        default:
-            throw SecurityBridgeError.unexpected(status)
-        }
-    }
-
-    public func add(_ data: Data, account: String, accessGroup service: String, biometryGated: Bool) throws {
-        guard !biometryGated else { throw SecurityBridgeError.unavailable }
-        var attributes = Self.itemQuery(account: account, service: service)
-        attributes[kSecValueData as String] = data
-
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        switch status {
-        case errSecSuccess:
-            return
-        case errSecDuplicateItem:
-            throw SecurityBridgeError.duplicate
-        default:
-            throw SecurityBridgeError.unexpected(status)
-        }
-    }
-
-    public func get(account: String, accessGroup service: String) async throws -> Data? {
-        var query = Self.itemQuery(account: account, service: service)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        switch status {
-        case errSecSuccess:
-            guard let data = item as? Data else {
-                throw SecurityBridgeError.unexpected(errSecDecode)
-            }
-            return data
-        case errSecItemNotFound:
-            return nil
-        case errSecUserCanceled:
-            throw SecurityBridgeError.userCanceled
-        case errSecAuthFailed:
-            throw SecurityBridgeError.authenticationFailed
-        default:
-            throw SecurityBridgeError.unexpected(status)
-        }
-    }
-
-    public func remove(account: String, accessGroup service: String) throws {
-        let status = SecItemDelete(Self.itemQuery(account: account, service: service) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw SecurityBridgeError.unexpected(status)
-        }
-    }
-}
-#endif
-
 // MARK: - Unavailable Store (Fixtures & Disabled Storage)
 
 private struct UnavailableKeychainItemStore: KeychainItemStore {
@@ -584,14 +490,11 @@ private struct UnavailableKeychainItemStore: KeychainItemStore {
 
 // MARK: - KeychainBridge Facade
 
-/// Unified actor facade mediating Keychain secret storage and Secure Enclave biometric key wrapping
-/// across signed Data Protection profiles, unsigned local macOS profiles, and unavailable fixtures.
+/// Unified actor facade mediating Data Protection Keychain secret storage and Secure Enclave
+/// biometric key wrapping across macOS and iOS (plus unavailable fixtures for previews/tests).
 public actor KeychainBridge {
     public enum Configuration: Sendable, Equatable {
         case dataProtection(accessGroup: String, service: String)
-        #if os(macOS)
-        case localMac(service: String)
-        #endif
         case unavailable
     }
 
@@ -614,13 +517,6 @@ public actor KeychainBridge {
             self.service = service
             self.itemStore = itemStore ?? DataProtectionKeychainItemStore(service: service)
             self.secureEnclave = secureEnclave ?? DataProtectionSecureEnclaveKeyStore()
-        #if os(macOS)
-        case .localMac(let service):
-            self.scope = service
-            self.service = service
-            self.itemStore = itemStore ?? LocalMacLoginKeychainStore()
-            self.secureEnclave = secureEnclave
-        #endif
         case .unavailable:
             self.scope = ""
             self.service = ""

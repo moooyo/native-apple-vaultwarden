@@ -55,20 +55,17 @@ public struct AccountRow: Sendable, Equatable {
 public struct AccountSessionRow: Sendable, Equatable {
     public let accountID: String
     public let sessionID: UUID
-    public let biometricEnvelope: Data?
     public let isActive: Bool
     public let updatedAt: Date
 
     public init(
         accountID: String,
         sessionID: UUID,
-        biometricEnvelope: Data? = nil,
         isActive: Bool = false,
         updatedAt: Date = Date()
     ) {
         self.accountID = accountID
         self.sessionID = sessionID
-        self.biometricEnvelope = biometricEnvelope
         self.isActive = isActive
         self.updatedAt = updatedAt
     }

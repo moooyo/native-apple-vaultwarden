@@ -30,14 +30,12 @@ struct AccountAndCipherStoreTests {
         let sessionA = AccountSessionRow(
             accountID: "acct-a",
             sessionID: UUID(),
-            biometricEnvelope: Data([1, 2, 3, 4]),
             isActive: true,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
         )
         let sessionB = AccountSessionRow(
             accountID: "acct-b",
             sessionID: UUID(),
-            biometricEnvelope: Data([5, 6, 7, 8]),
             isActive: false,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_100)
         )
@@ -52,13 +50,6 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.activeSession()?.accountID == "acct-b")
         #expect(try await db.session(accountID: "acct-a")?.isActive == false)
         #expect(try await db.session(accountID: "acct-b")?.isActive == true)
-
-        // Biometric envelope is bound to (accountID, sessionID).
-        #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: sessionA.sessionID) == Data([1, 2, 3, 4]))
-        #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: UUID()) == nil)
-        let bioUpdated = try await db.setBiometricEnvelope(Data([9, 9]), accountID: "acct-a", sessionID: sessionA.sessionID)
-        #expect(bioUpdated == true)
-        #expect(try await db.biometricEnvelope(accountID: "acct-a", sessionID: sessionA.sessionID) == Data([9, 9]))
 
         // Ciphers with identical IDs in different accounts remain completely isolated.
         try await db.upsertCiphers([

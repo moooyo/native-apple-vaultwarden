@@ -2,8 +2,6 @@ import Foundation
 import SQLCipher
 
 extension VaultDatabase {
-    private static let maximumBiometricEnvelopeBytes = 8_192
-
     // MARK: - Accounts
 
     /// Inserts or updates a single account row, preserving non-nil existing columns
@@ -132,12 +130,6 @@ extension VaultDatabase {
     /// Inserts or updates a session row for `row.accountID`.
     /// When `row.isActive` is `true`, any previously active session is deactivated atomically.
     public func upsertSession(_ row: AccountSessionRow) throws {
-        if let envelope = row.biometricEnvelope {
-            guard !envelope.isEmpty, envelope.count <= Self.maximumBiometricEnvelopeBytes else {
-                throw VaultStorageError.stepFailed("Invalid biometric envelope size")
-            }
-        }
-
         try transaction {
             if row.isActive {
                 let clearActive = try prepareWrite("""
@@ -151,19 +143,17 @@ extension VaultDatabase {
 
             let stmt = try prepareWrite("""
             INSERT INTO account_session (
-                account_id, session_id, biometric_envelope, is_active, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5)
+                account_id, session_id, is_active, updated_at
+            ) VALUES (?1, ?2, ?3, ?4)
             ON CONFLICT(account_id) DO UPDATE SET
                 session_id = excluded.session_id,
-                biometric_envelope = excluded.biometric_envelope,
                 is_active = excluded.is_active,
                 updated_at = excluded.updated_at;
             """)
             try stmt.bind(row.accountID, at: 1)
             try stmt.bind(row.sessionID.uuidString, at: 2)
-            try stmt.bind(row.biometricEnvelope, at: 3)
-            try stmt.bind(row.isActive, at: 4)
-            try stmt.bind(row.updatedAt, at: 5)
+            try stmt.bind(row.isActive, at: 3)
+            try stmt.bind(row.updatedAt, at: 4)
             try stmt.stepDone()
         }
     }
@@ -171,7 +161,7 @@ extension VaultDatabase {
     /// Returns the currently active account session, if one is marked active.
     public func activeSession() throws -> AccountSessionRow? {
         let sql = """
-        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, is_active, updated_at
         FROM account_session
         WHERE is_active = 1
         LIMIT 1;
@@ -184,7 +174,7 @@ extension VaultDatabase {
     /// Fetches the session row for a specific account.
     public func session(accountID: String) throws -> AccountSessionRow? {
         let sql = """
-        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, is_active, updated_at
         FROM account_session
         WHERE account_id = ?1
         LIMIT 1;
@@ -198,7 +188,7 @@ extension VaultDatabase {
     /// Lists all persisted account sessions ordered by most recently updated first.
     public func allSessions() throws -> [AccountSessionRow] {
         let sql = """
-        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
+        SELECT account_id, session_id, is_active, updated_at
         FROM account_session
         ORDER BY updated_at DESC, account_id ASC;
         """
@@ -264,50 +254,6 @@ extension VaultDatabase {
         }
     }
 
-    /// Updates the biometric unlock envelope for a specific session incarnation.
-    @discardableResult
-    public func setBiometricEnvelope(
-        _ envelope: Data?,
-        accountID: String,
-        sessionID: UUID
-    ) throws -> Bool {
-        if let envelope {
-            guard !envelope.isEmpty, envelope.count <= Self.maximumBiometricEnvelopeBytes else {
-                throw VaultStorageError.stepFailed("Invalid biometric envelope size")
-            }
-        }
-        return try transaction {
-            let stmt = try prepareWrite("""
-            UPDATE account_session
-            SET biometric_envelope = ?1, updated_at = ?2
-            WHERE account_id = ?3 AND session_id = ?4;
-            """)
-            try stmt.bind(envelope, at: 1)
-            try stmt.bind(Date(), at: 2)
-            try stmt.bind(accountID, at: 3)
-            try stmt.bind(sessionID.uuidString, at: 4)
-            try stmt.stepDone()
-            return try changes() == 1
-        }
-    }
-
-    /// Reads the biometric unlock envelope bound to `(accountID, sessionID)`.
-    public func biometricEnvelope(accountID: String, sessionID: UUID) throws -> Data? {
-        let stmt = try prepare("""
-        SELECT biometric_envelope
-        FROM account_session
-        WHERE account_id = ?1 AND session_id = ?2
-          AND typeof(biometric_envelope) = 'blob'
-          AND length(biometric_envelope) BETWEEN 1 AND ?3
-        LIMIT 1;
-        """)
-        try stmt.bind(accountID, at: 1)
-        try stmt.bind(sessionID.uuidString, at: 2)
-        try stmt.bind(Self.maximumBiometricEnvelopeBytes, at: 3)
-        guard try stmt.step() == .row else { return nil }
-        return stmt.data(at: 0)
-    }
-
     private func readSessionRow(from stmt: SQLiteStatement) throws -> AccountSessionRow {
         guard let accountID = stmt.text(at: 0),
               let rawSessionID = stmt.text(at: 1),
@@ -317,9 +263,8 @@ extension VaultDatabase {
         return AccountSessionRow(
             accountID: accountID,
             sessionID: sessionID,
-            biometricEnvelope: stmt.data(at: 2),
-            isActive: stmt.bool(at: 3) ?? false,
-            updatedAt: stmt.date(at: 4) ?? Date(timeIntervalSince1970: 0)
+            isActive: stmt.bool(at: 2) ?? false,
+            updatedAt: stmt.date(at: 3) ?? Date(timeIntervalSince1970: 0)
         )
     }
 }

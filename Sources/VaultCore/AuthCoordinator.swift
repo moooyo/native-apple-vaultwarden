@@ -262,7 +262,6 @@ extension VaultContainer {
         let sessionRow = AccountSessionRow(
             accountID: accountID,
             sessionID: sessionID,
-            biometricEnvelope: nil,
             isActive: true,
             updatedAt: now()
         )
@@ -514,39 +513,10 @@ extension VaultContainer {
         }
         defer { userKey.erase() }
 
-        switch configuration.runtimeProfile {
-        case .local:
-            guard let wrapper = localBiometricWrapper else {
-                throw VaultCoreError.biometricUnavailable
-            }
-            let binding = Self.biometricBinding(accountID: accountID, sessionID: session.sessionID)
-            let envelope: Data
-            do {
-                envelope = try wrapper.wrap(userKey, binding: binding)
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-            do {
-                let updated = try await database.setBiometricEnvelope(
-                    envelope,
-                    accountID: accountID,
-                    sessionID: session.sessionID
-                )
-                guard updated else {
-                    throw VaultCoreError.notAuthenticated
-                }
-            } catch let error as VaultCoreError {
-                throw error
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-
-        case .signed:
-            do {
-                try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
-            } catch {
-                throw VaultCoreError.map(error)
-            }
+        do {
+            try await keychain.enableBiometricUnlock(userKey: userKey, accountID: accountID)
+        } catch {
+            throw VaultCoreError.map(error)
         }
 
         if session.isActive, autoFillAccessMode == .independentBiometric {
@@ -560,15 +530,6 @@ extension VaultContainer {
 
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear()
-        do {
-            _ = try await database.setBiometricEnvelope(
-                nil,
-                accountID: accountID,
-                sessionID: session.sessionID
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
 
         if autoFillAccessMode == .independentBiometric {
             autoFillAccessMode = .activeAppSession
@@ -797,9 +758,7 @@ extension VaultContainer {
         let kdfIterations = accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations
         let isUnlocked = await keyring.isUnlocked(accountID: accountRow.id)
 
-        let hasLocalEnvelope = (sessionRow?.biometricEnvelope?.isEmpty == false)
-        let hasKeychainBiometric = await keychain.isBiometricUnlockEnabled(accountID: accountRow.id)
-        let biometricEnabled = hasLocalEnvelope || hasKeychainBiometric
+        let biometricEnabled = await keychain.isBiometricUnlockEnabled(accountID: accountRow.id)
 
         let isBelowRecommendation: Bool = switch kdfType {
         case .pbkdf2:
@@ -947,43 +906,20 @@ extension VaultContainer {
         reason: String,
         externalizedContext: Data?
     ) async throws -> SymmetricCryptoKey {
-        let localEnvelope = try? await database.biometricEnvelope(
-            accountID: accountID,
-            sessionID: sessionID
-        )
-
-        if let envelope = localEnvelope, let wrapper = localBiometricWrapper {
-            let binding = Self.biometricBinding(accountID: accountID, sessionID: sessionID)
-            do {
-                return try await wrapper.unwrap(
-                    envelope,
-                    binding: binding,
-                    reason: reason,
-                    fallbackTitle: "Use Master Password"
-                )
-            } catch {
-                throw VaultCoreError.map(error)
-            }
+        _ = sessionID
+        do {
+            return try await keychain.unlockWithBiometrics(
+                reason: reason,
+                accountID: accountID,
+                externalizedContext: externalizedContext
+            )
+        } catch {
+            throw VaultCoreError.map(error)
         }
-
-        if configuration.runtimeProfile == .signed {
-            do {
-                return try await keychain.unlockWithBiometrics(
-                    reason: reason,
-                    accountID: accountID,
-                    externalizedContext: externalizedContext
-                )
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-        }
-
-        throw VaultCoreError.biometricUnavailable
     }
 
-    /// Independent biometric AutoFill runs inside `OpenVaultAutoFill.appex`, which can ONLY
-    /// unwrap the Secure Enclave biometric key stored in the shared Data Protection Keychain
-    /// (never the main-app-only SQLCipher `biometricEnvelope`).
+    /// Independent biometric AutoFill runs inside `OpenVaultAutoFill.appex`, which unwraps
+    /// the Secure Enclave biometric key stored in the shared Data Protection Keychain.
     private func hasSharedKeychainBiometricUnlock(accountID: String) async -> Bool {
         await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }

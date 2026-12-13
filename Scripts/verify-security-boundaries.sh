@@ -58,8 +58,7 @@ allowed_mac_ui_entitlements = {
     "com.apple.security.files.user-selected.read-write",
 }
 for rel in [
-    "Config/Entitlements/OpenVault-macOS-signed.entitlements",
-    "Config/Entitlements/OpenVault-macOS-local.entitlements",
+    "Config/Entitlements/OpenVault-macOS.entitlements",
 ]:
     path = repo / rel
     data = load_plist(path)
@@ -81,7 +80,7 @@ for forbidden_key in ("OpenVaultAppGroupID", "OpenVaultKeychainAccessGroup", "Op
 
 # 3. AutoFill extensions must NEVER hold network entitlements.
 for rel in [
-    "Config/Entitlements/OpenVaultAutoFill-macOS-signed.entitlements",
+    "Config/Entitlements/OpenVaultAutoFill-macOS.entitlements",
     "Config/Entitlements/OpenVaultAutoFill-iOS.entitlements",
 ]:
     data = load_plist(repo / rel)
@@ -110,11 +109,11 @@ for rel in [
     if re.search(r"\bPlaintextCipher\b", code_only):
         fail(f"{rel}: PlaintextCipher must not appear in XPC/Core API signatures")
 
-# 6. MacAppBase in Config/project.base.yml must not link privileged L0/L1/L2 modules directly.
-project_base = (repo / "Config/project.base.yml").read_text(encoding="utf-8")
-mac_app_match = re.search(r"  MacAppBase:\n(.*?)(?=\n  [A-Za-z0-9_]+:|\Z)", project_base, re.S)
+# 6. macOS UI target (`OpenVault`) in Config/project.yml must not link privileged L0/L1/L2 modules directly.
+project_spec = (repo / "Config/project.yml").read_text(encoding="utf-8")
+mac_app_match = re.search(r"  OpenVault:\n(.*?)(?=\n  [A-Za-z0-9_-]+:|\nschemes:|\Z)", project_spec, re.S)
 if not mac_app_match:
-    fail("Config/project.base.yml: unable to locate MacAppBase template")
+    fail("Config/project.yml: unable to locate OpenVault target")
 else:
     mac_app_block = mac_app_match.group(1)
     forbidden_products = [
@@ -131,9 +130,9 @@ else:
     ]
     for product in forbidden_products:
         if re.search(rf"product:\s*{re.escape(product)}\b", mac_app_block):
-            fail(f"Config/project.base.yml: MacAppBase must not link privileged module '{product}'")
+            fail(f"Config/project.yml: OpenVault target must not link privileged module '{product}'")
 
-# 7. Fresh SQLCipher V1 DDL must not store refresh_token or remembered_device.
+# 7. Fresh SQLCipher V1 DDL must not store refresh_token, remembered_device, or biometric_envelope.
 schema_text = (repo / "Sources/VaultStorage/SchemaMigrations.swift").read_text(encoding="utf-8")
 v1_match = re.search(r"private static func applyV1Schema\(.*?\n    \}", schema_text, re.S)
 if not v1_match:
@@ -144,6 +143,8 @@ else:
         fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not define refresh_token")
     if "remembered_device" in v1_body:
         fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not create remembered_device")
+    if "biometric_envelope" in v1_body:
+        fail("Sources/VaultStorage/SchemaMigrations.swift: applyV1Schema must not define biometric_envelope")
 
 # 8. Optional live signed `.app` bundle entitlement verification.
 if app_bundle is not None:

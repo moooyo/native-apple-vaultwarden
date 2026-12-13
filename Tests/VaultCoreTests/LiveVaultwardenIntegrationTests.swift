@@ -747,7 +747,6 @@ struct LiveVaultwardenIntegrationTests {
         let allowPort: Int? = (baseURL.scheme?.lowercased() == "http") ? port : nil
 
         let config = VaultContainerConfiguration(
-            runtimeProfile: .local,
             allowLoopbackHTTPPort: allowPort,
             sshAgentSocketPath: tempDir.appendingPathComponent("ssh.sock").path,
             enableRealtimePush: enableRealtimePush

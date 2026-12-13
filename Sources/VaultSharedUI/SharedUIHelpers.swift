@@ -499,21 +499,6 @@ extension AutoLockPolicy {
     }
 }
 
-extension CoreRuntimeProfile {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .local:
-            return "Local"
-        case .signed:
-            return "Signed"
-        }
-    }
-
-    var labelText: Text {
-        Text(localizationKey, bundle: .module)
-    }
-}
-
 extension KdfType {
     var displayName: String {
         switch self {

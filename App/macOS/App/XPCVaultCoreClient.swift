@@ -148,31 +148,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
     typealias SSHApprovalHandler = @MainActor @Sendable (XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO
     typealias CancelSSHApprovalHandler = @MainActor @Sendable (String) -> Void
 
-    private final class SendableMutableDataBox: @unchecked Sendable {
-        let data: NSMutableData
-
-        init(copying source: inout Data) {
-            let buffer = NSMutableData(capacity: source.count) ?? NSMutableData()
-            source.withUnsafeBytes { raw in
-                if let base = raw.baseAddress, !raw.isEmpty {
-                    buffer.append(base, length: raw.count)
-                }
-            }
-            LocalDatabaseKeyLoader.erase(&source)
-            self.data = buffer
-        }
-
-        func erase() {
-            if data.length > 0 {
-                _ = memset_s(data.mutableBytes, data.length, 0, data.length)
-            }
-        }
-
-        deinit {
-            erase()
-        }
-    }
-
     private final class SendableXPCConnectionBox: @unchecked Sendable {
         let id = UUID()
         let connection: NSXPCConnection
@@ -184,7 +159,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
 
     private struct State: Sendable {
         var connectionBox: SendableXPCConnectionBox?
-        var bootstrappedConnectionID: UUID?
         var connectionEpoch: UInt64 = 0
         var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
         var sshApprovalHandler: SSHApprovalHandler?
@@ -927,9 +901,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                     guard inner.connectionBox?.id == boxID else {
                         return (false, [])
                     }
-                    // Clear bootstrap tracking so the next RPC re-bootstraps the freshly
-                    // respawned XPC process (critical in the local profile).
-                    inner.bootstrappedConnectionID = nil
                     return (true, Array(inner.eventContinuations.values))
                 }
                 self.logger.notice("XPC connection to OpenVaultCore was interrupted")
@@ -947,7 +918,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
                 self.state.withLock { inner in
                     if inner.connectionBox?.id == boxID {
                         inner.connectionBox = nil
-                        inner.bootstrappedConnectionID = nil
                     }
                 }
                 self.logger.notice("XPC connection to OpenVaultCore was invalidated")
@@ -976,7 +946,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         let responseData: Data
         do {
             let connectionBox = ensureConnection()
-            try await ensureBootstrapped(on: connectionBox)
             responseData = try await performInvoke(
                 on: connectionBox,
                 requestData: requestData,
@@ -988,7 +957,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             let staleBox = state.withLock { s -> SendableXPCConnectionBox? in
                 let box = s.connectionBox
                 s.connectionBox = nil
-                s.bootstrappedConnectionID = nil
                 s.connectionEpoch &+= 1
                 return box
             }
@@ -996,7 +964,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(40))
             guard !Task.isCancelled else { throw firstError }
             let freshBox = ensureConnection()
-            try await ensureBootstrapped(on: freshBox)
             responseData = try await performInvoke(
                 on: freshBox,
                 requestData: requestData,
@@ -1017,90 +984,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
             throw coreError
         }
         return decoded
-    }
-
-    private func ensureBootstrapped(on connectionBox: SendableXPCConnectionBox) async throws {
-        #if OPENVAULT_SIGNED_PROFILE
-        _ = connectionBox
-        return
-        #else
-        let alreadyBootstrapped = state.withLock { $0.bootstrappedConnectionID == connectionBox.id }
-        if alreadyBootstrapped {
-            return
-        }
-
-        let dbExists: Bool = try await withCheckedThrowingContinuation { continuation in
-            let finished = OSAllocatedUnfairLock(initialState: false)
-            let resumeOnce: @Sendable (Result<Bool, Error>) -> Void = { result in
-                let shouldResume = finished.withLock { done -> Bool in
-                    if done { return false }
-                    done = true
-                    return true
-                }
-                if shouldResume { continuation.resume(with: result) }
-            }
-            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
-                resumeOnce(.failure(VaultCoreError.storage("XPC transport error: \(LogRedaction.redact(error.localizedDescription))")))
-            }) as? OpenVaultCoreXPCProtocol else {
-                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
-                return
-            }
-            proxy.hasExistingDatabase { exists in
-                resumeOnce(.success(exists))
-            }
-        }
-
-        // M-13: Load into a mutable buffer, erase the intermediate Keychain Data copy immediately,
-        // and pass a zero-copy Data view over the single NSMutableData backing storage so wiping
-        // in `defer` zeroes the exact transmitted bytes in place.
-        let passphraseBox: SendableMutableDataBox = try {
-            var rawData = try LocalDatabaseKeyLoader.loadOrCreate(databaseAlreadyExists: dbExists)
-            defer { LocalDatabaseKeyLoader.erase(&rawData) }
-            return SendableMutableDataBox(copying: &rawData)
-        }()
-        defer { passphraseBox.erase() }
-
-        let wirePassphrase: Data = passphraseBox.data.length > 0
-            ? Data(
-                bytesNoCopy: passphraseBox.data.mutableBytes,
-                count: passphraseBox.data.length,
-                deallocator: .custom { _, _ in
-                    passphraseBox.erase()
-                }
-            )
-            : Data()
-
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let finished = OSAllocatedUnfairLock(initialState: false)
-            let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
-                let shouldResume = finished.withLock { done -> Bool in
-                    if done { return false }
-                    done = true
-                    return true
-                }
-                if shouldResume { continuation.resume(with: result) }
-            }
-            guard let proxy = connectionBox.connection.remoteObjectProxyWithErrorHandler({ error in
-                resumeOnce(.failure(VaultCoreError.storage("XPC transport error: \(LogRedaction.redact(error.localizedDescription))")))
-            }) as? OpenVaultCoreXPCProtocol else {
-                resumeOnce(.failure(VaultCoreError.storage("Unable to obtain OpenVaultCore XPC proxy.")))
-                return
-            }
-            proxy.bootstrapWithDatabasePassphrase(wirePassphrase) { errorMessage in
-                if let errorMessage {
-                    resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
-                } else {
-                    resumeOnce(.success(()))
-                }
-            }
-        }
-
-        state.withLock { s in
-            if s.connectionBox?.id == connectionBox.id {
-                s.bootstrappedConnectionID = connectionBox.id
-            }
-        }
-        #endif
     }
 
     private func performInvoke(
@@ -1176,7 +1059,6 @@ final class XPCVaultCoreClient: VaultCoreServicing, @unchecked Sendable {
         let (connectionBox, nextEpoch) = state.withLock { s -> (SendableXPCConnectionBox?, UInt64) in
             let current = s.connectionBox
             s.connectionBox = nil
-            s.bootstrappedConnectionID = nil
             s.connectionEpoch &+= 1
             return (current, s.connectionEpoch)
         }

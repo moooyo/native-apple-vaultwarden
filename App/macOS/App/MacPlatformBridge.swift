@@ -12,14 +12,7 @@ import VaultSharedUI
 final class MacPlatformBridge: PlatformBridge {
     let clipboard: MacClipboard
     let supportsSSHAgent: Bool = true
-
-    #if OPENVAULT_SIGNED_PROFILE
-    let runtimeProfile: CoreRuntimeProfile = .signed
     let supportsSystemAutoFill: Bool = true
-    #else
-    let runtimeProfile: CoreRuntimeProfile = .local
-    let supportsSystemAutoFill: Bool = false
-    #endif
 
     init(clipboard: MacClipboard) {
         self.clipboard = clipboard

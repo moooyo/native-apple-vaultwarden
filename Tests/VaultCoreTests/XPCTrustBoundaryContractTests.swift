@@ -258,15 +258,6 @@ private final class AnonymousXPCHost: NSObject, NSXPCListenerDelegate, OpenVault
         reply(true)
     }
 
-    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void) {
-        reply(true)
-    }
-
-    func bootstrapWithDatabasePassphrase(_ passphrase: Data, reply: @escaping @Sendable (String?) -> Void) {
-        _ = passphrase
-        reply(nil)
-    }
-
     func cancelBiometricAuth(_ requestID: String) {
         guard let uuid = UUID(uuidString: requestID) else { return }
         let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }

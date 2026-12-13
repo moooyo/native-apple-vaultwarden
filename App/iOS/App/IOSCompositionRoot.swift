@@ -12,21 +12,14 @@ import VaultStorage
 import VaultSync
 import VaultViewModels
 
-/// Sole `#if OPENVAULT_SIGNED_PROFILE` composition root for the iOS/iPadOS application shell.
+/// Signed-only composition root for the iOS/iPadOS application shell.
 ///
-/// Composes the in-process `VaultContainer` over the shared App Group container (with an
-/// Application Support fallback for unsigned simulator runs), coordinates SQLCipher suspension
-/// on background entry to prevent `0xdead10cc`, and evaluates monotonic `ContinuousClock`
-/// auto-lock timeouts before lifting the privacy shield on foreground return.
+/// Composes the in-process `VaultContainer`, coordinates SQLCipher lifecycle on background
+/// entry, and evaluates monotonic `ContinuousClock` auto-lock timeouts before lifting the
+/// privacy shield on foreground return.
 @MainActor
 @Observable
 final class IOSCompositionRoot {
-    #if OPENVAULT_SIGNED_PROFILE
-    static let runtimeProfile: CoreRuntimeProfile = .signed
-    #else
-    static let runtimeProfile: CoreRuntimeProfile = .local
-    #endif
-
     private static let databaseFileName = "openvault.sqlite"
     private static let passkeyHandoffDirectoryName = "passkey-handoff"
     private static let deviceIdentifierDefaultsKey = "dev.moooyo.openvault.ios.device-identifier"
@@ -89,7 +82,7 @@ final class IOSCompositionRoot {
     /// Creates an isolated `IOSPlatformBridge` for an individual `WindowGroup` scene so
     /// file importers and exporters present only in the window that initiated them.
     func makeScenePlatformBridge() -> IOSPlatformBridge {
-        IOSPlatformBridge(runtimeProfile: Self.runtimeProfile)
+        IOSPlatformBridge()
     }
 
     private var hasActiveScene: Bool {
@@ -566,7 +559,6 @@ final class IOSCompositionRoot {
                 ? .independentBiometric
                 : .activeAppSession
             let configuration = VaultContainerConfiguration(
-                runtimeProfile: Self.runtimeProfile,
                 deviceMetadata: Self.persistentDeviceMetadata(),
                 autoFillAccessMode: initialAutoFillMode
             )
@@ -580,7 +572,6 @@ final class IOSCompositionRoot {
                 passkeyHandoff: passkeyHandoff,
                 passwordSaveHandoff: passwordSaveHandoff,
                 credentialUpdateQueue: credentialUpdateQueue,
-                localBiometricWrapper: nil,
                 identityPublisher: identityPublisher,
                 configuration: configuration
             )

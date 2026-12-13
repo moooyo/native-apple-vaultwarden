@@ -261,14 +261,9 @@ struct VaultCoreTests {
         #expect(harness.server.refreshCount >= 1)
     }
 
-    @Test("Argon2id sign-in with 2FA challenge and biometric unlock (including macOS externalizedContext)")
+    @Test("Argon2id sign-in with 2FA challenge and Secure Enclave biometric unlock")
     func argon2idTwoFactorAndBiometricUnlock() async throws {
-        #if os(macOS)
-        let profile: CoreRuntimeProfile = .local
-        #else
-        let profile: CoreRuntimeProfile = .signed
-        #endif
-        let harness = try VaultCoreTestHarness(runtimeProfile: profile)
+        let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
         let account = try harness.server.addAccount(
@@ -342,10 +337,6 @@ struct VaultCoreTests {
             externalizedContext: nil
         )
         #expect(bioUnlocked.isUnlocked == true)
-
-        #if os(macOS)
-        #expect(harness.touchIDWrapper.receivedExternalizedContexts.isEmpty)
-        #endif
 
         // Disable biometrics cleans up envelope/key.
         try await harness.container.disableBiometricUnlock(accountID: info.id)

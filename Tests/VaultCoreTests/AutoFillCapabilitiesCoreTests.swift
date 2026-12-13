@@ -391,35 +391,10 @@ struct AutoFillCapabilitiesCoreTests {
         #expect(remaining.drafts[0].sessionID == "sess-fresh-draft")
     }
 
-    @Test("Independent biometric AutoFill rejects local-only biometricEnvelope without shared Keychain key; passkey drain skips trashed target")
+    @Test("Independent biometric AutoFill requires shared Keychain biometric key; passkey drain skips trashed target")
     func independentBiometricRequiresSharedKeychainAndPasskeyDrainSkipsTrashedTarget() async throws {
-        // 1. Local profile uses SQLCipher `biometricEnvelope` (no shared Keychain biometric key) -> must reject independent mode.
-        let localHarness = try VaultCoreTestHarness(runtimeProfile: .local)
-        defer { localHarness.cleanup() }
-        let localAccount = try localHarness.server.addAccount(
-            email: "local-only@example.com",
-            password: "CorrectHorseBatteryStaple!2026",
-            kdfParameters: .pbkdf2(iterations: 5_000)
-        )
-        let localOutcome = try await localHarness.container.signIn(
-            LoginRequest(
-                serverURL: localHarness.server.baseURLString,
-                email: localAccount.email,
-                password: localAccount.password
-            )
-        )
-        guard case .authenticated(let localInfo) = localOutcome else {
-            Issue.record("Expected authenticated local account")
-            return
-        }
-        try await localHarness.container.enableBiometricUnlock(accountID: localInfo.id)
-        await #expect(throws: VaultCoreError.biometricUnavailable) {
-            try await localHarness.container.setAutoFillIndependentBiometric(true, accountID: localInfo.id)
-        }
-
-        // 2. Signed profile: if a conditional passkey's target cipher was trashed before drain,
-        // drain must create a new active login rather than resurrecting the trashed row.
-        let signedHarness = try VaultCoreTestHarness(runtimeProfile: .signed)
+        // 1. Account without biometric unlock enrolled must reject independent biometric AutoFill.
+        let signedHarness = try VaultCoreTestHarness()
         defer { signedHarness.cleanup() }
         let signedAccount = try signedHarness.server.addAccount(
             email: "trashed-target@example.com",
@@ -437,6 +412,12 @@ struct AutoFillCapabilitiesCoreTests {
             Issue.record("Expected authenticated signed account")
             return
         }
+        await #expect(throws: VaultCoreError.biometricUnavailable) {
+            try await signedHarness.container.setAutoFillIndependentBiometric(true, accountID: signedInfo.id)
+        }
+
+        // 2. If a conditional passkey's target cipher was trashed before drain,
+        // drain must create a new active login rather than resurrecting the trashed row.
 
         let target = try await signedHarness.container.createCipher(
             accountID: signedInfo.id,

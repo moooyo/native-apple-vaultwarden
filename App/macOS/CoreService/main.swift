@@ -182,26 +182,6 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         reply(true)
     }
 
-    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void) {
-        reply(compositionRoot.hasExistingDatabase())
-    }
-
-    func bootstrapWithDatabasePassphrase(
-        _ passphrase: Data,
-        reply: @escaping @Sendable (String?) -> Void
-    ) {
-        let keyBuffer = ZeroizingKeyBuffer(copying: passphrase)
-        Task { [compositionRoot] in
-            defer { keyBuffer.erase() }
-            do {
-                try await compositionRoot.bootstrap(databasePassphrase: keyBuffer)
-                reply(nil)
-            } catch {
-                reply(LogRedaction.redact(error.localizedDescription))
-            }
-        }
-    }
-
     func cancelBiometricAuth(_ requestID: String) {
         guard let uuid = UUID(uuidString: requestID) else { return }
         let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }
@@ -446,11 +426,10 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
             return false
         }
 
-        #if OPENVAULT_SIGNED_PROFILE
-        // H-7: Fail closed when Info.plist signing metadata is missing, unexpanded, or malformed.
+        // H-7: Unconditionally fail closed when Info.plist signing metadata is missing, unexpanded, or malformed.
         guard let rawHostBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultHostBundleID") as? String,
               let rawTeamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String else {
-            logger.error("Rejected XPC connection: missing code-signing Info.plist metadata in signed profile")
+            logger.error("Rejected XPC connection: missing code-signing Info.plist metadata")
             return false
         }
         let hostBundleID = rawHostBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -469,7 +448,6 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
         }
         let requirement = "anchor apple generic and identifier \"\(hostBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
         newConnection.setCodeSigningRequirement(requirement)
-        #endif
 
         let exportedObject = XPCServiceExportedObject(
             compositionRoot: compositionRoot,

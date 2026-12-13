@@ -6,19 +6,15 @@ import VaultProtocol
 import Security
 #endif
 
-/// Unified, crash-safe SQLCipher database passphrase loader for both Data Protection Keychain
-/// (iOS and signed macOS) and legacy Login Keychain (unsigned/local macOS).
+/// Crash-safe SQLCipher database passphrase loader backed by the Data Protection Keychain.
 ///
-/// **Uniform existing-database guard across all platforms**: if the database file already exists
-/// on disk and its passphrase is absent from the Keychain, `loadOrCreate(account:for:)` throws
+/// **Uniform existing-database guard**: if the database file already exists on disk and its
+/// passphrase is absent from the Keychain, `loadOrCreate(account:for:)` throws
 /// `SecurityBridgeError.existingDatabaseKeyMissing` instead of silently generating a mismatched
 /// key that would make the existing database unreadable.
 public struct DatabaseKeyProvider: Sendable {
     public enum Storage: Sendable, Equatable {
         case shared(accessGroup: String, service: String? = nil)
-        #if os(macOS)
-        case macLogin(service: String)
-        #endif
     }
 
     public static let keyLength = 32
@@ -32,16 +28,11 @@ public struct DatabaseKeyProvider: Sendable {
         switch storage {
         case .shared(_, let service):
             self.itemStore = DataProtectionKeychainItemStore(service: service)
-        #if os(macOS)
-        case .macLogin:
-            self.itemStore = LocalMacLoginKeychainStore()
-        #endif
         }
         self.fileExists = { FileManager.default.fileExists(atPath: $0.path) }
     }
 
-    /// Dependency-injected initializer for unit testing both `.shared` and `.macLogin` profiles
-    /// without touching the live system Keychain.
+    /// Dependency-injected initializer for unit testing without touching the live system Keychain.
     public init(
         storage: Storage,
         itemStore: any KeychainItemStore,
@@ -126,10 +117,6 @@ public struct DatabaseKeyProvider: Sendable {
         switch storage {
         case .shared(let accessGroup, _):
             return accessGroup
-        #if os(macOS)
-        case .macLogin(let service):
-            return service
-        #endif
         }
     }
 

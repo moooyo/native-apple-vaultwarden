@@ -296,14 +296,6 @@ public struct GeneratorHistoryItem: Identifiable, Codable, Sendable, Equatable, 
     }
 }
 
-/// Signing and entitlement runtime profile governing Keychain & biometric wrapping paths.
-public enum CoreRuntimeProfile: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    /// Local / unsigned macOS builds using Login Keychain and SQLCipher-backed local biometric envelopes.
-    case local
-    /// Signed iOS and macOS builds using shared Data Protection Keychain & Secure Enclave access groups.
-    case signed
-}
-
 /// Core-persisted SSH signing approval duration preference shared across Core and UI.
 public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     case askEveryTime

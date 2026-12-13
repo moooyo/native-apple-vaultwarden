@@ -13,11 +13,7 @@ import VaultSharedUI
 @Observable
 final class IOSPlatformBridge: PlatformBridge {
     let supportsSSHAgent: Bool = false
-    let runtimeProfile: CoreRuntimeProfile
-
-    var supportsSystemAutoFill: Bool {
-        runtimeProfile == .signed
-    }
+    let supportsSystemAutoFill: Bool = true
 
     private static let importAllowedContentTypes: [UTType] = [
         .json,
@@ -33,10 +29,8 @@ final class IOSPlatformBridge: PlatformBridge {
     private var activePickerSession: DocumentPickerSession?
 
     init(
-        runtimeProfile: CoreRuntimeProfile,
         clipboard: IOSClipboard = IOSClipboard()
     ) {
-        self.runtimeProfile = runtimeProfile
         self.clipboard = clipboard
     }
 

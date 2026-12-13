@@ -320,73 +320,20 @@ final class XPCCredentialIdentityPublisher: CredentialIdentityPublishing, Sendab
 
 // MARK: - Core Service Composition Root
 
-/// Owned, heap-allocated key buffer that wipes its backing memory with `SecureBytes.erase`
-/// on `deinit` and avoids Swift `Data` Copy-on-Write retention when crossing async boundaries.
-final class ZeroizingKeyBuffer: @unchecked Sendable {
-    private let storage: UnsafeMutableRawBufferPointer
-
-    var count: Int { storage.count }
-
-    init(copying data: Data) {
-        let count = data.count
-        let raw = UnsafeMutableRawPointer.allocate(
-            byteCount: max(1, count),
-            alignment: MemoryLayout<UInt64>.alignment
-        )
-        raw.initializeMemory(as: UInt8.self, repeating: 0, count: max(1, count))
-        self.storage = UnsafeMutableRawBufferPointer(start: raw, count: count)
-        if count > 0 {
-            data.withUnsafeBytes { source in
-                storage.copyMemory(from: source)
-            }
-        }
-    }
-
-    /// Materializes a fresh, uniquely-owned `Data` copy (refcount == 1) so the caller can
-    /// erase it in place without triggering Copy-on-Write reallocation.
-    func copyToOwnedData() -> Data {
-        var data = Data(count: storage.count)
-        if !storage.isEmpty {
-            data.withUnsafeMutableBytes { dest in
-                dest.copyMemory(from: UnsafeRawBufferPointer(storage))
-            }
-        }
-        return data
-    }
-
-    var isAllZeros: Bool {
-        for byte in storage where byte != 0 {
-            return false
-        }
-        return true
-    }
-
-    func erase() {
-        SecureBytes.erase(storage)
-    }
-
-    deinit {
-        SecureBytes.erase(storage)
-        storage.baseAddress?.deallocate()
-    }
-}
-
-/// The sole `#if OPENVAULT_SIGNED_PROFILE` composition root inside `OpenVaultCore.xpc`.
+/// Signed-only composition root inside `OpenVaultCore.xpc`.
 ///
 /// Lazily initializes `VaultDatabase` and `VaultContainer` on first RPC, subscribes to
 /// `VaultContainer.events()` to push session updates to all connected UI clients without polling,
 /// and coordinates clean teardown on `shutdownForLock`.
 actor CoreServiceCompositionRoot {
     private struct ProfileDependencies: Sendable {
-        let runtimeProfile: CoreRuntimeProfile
         let dataDirectory: URL
         let keychain: KeychainBridge
-        let privateKeychain: KeychainBridge?
-        let databaseKeyProvider: DatabaseKeyProvider?
-        let localBiometricWrapper: (any LocalBiometricKeyWrapping)?
+        let privateKeychain: KeychainBridge
+        let databaseKeyProvider: DatabaseKeyProvider
         let identityPublisher: any CredentialIdentityPublishing
-        let passkeyHandoff: PasskeyRegistrationHandoff?
-        let credentialUpdateQueue: AutoFillCredentialUpdateQueue?
+        let passkeyHandoff: PasskeyRegistrationHandoff
+        let credentialUpdateQueue: AutoFillCredentialUpdateQueue
         let sshAgentSocketPath: String
         let sshAgentCompatSocketPath: String?
     }
@@ -450,28 +397,9 @@ actor CoreServiceCompositionRoot {
         clientRegistry.unregister(id: id)
     }
 
-    /// Reports whether `openvault.sqlite` already exists on disk in the XPC data directory.
-    nonisolated func hasExistingDatabase() -> Bool {
-        guard let profile = try? Self.makeProfileDependencies(clientRegistry: clientRegistry) else {
-            return false
-        }
-        let databaseURL = profile.dataDirectory.appendingPathComponent(
-            "openvault.sqlite",
-            isDirectory: false
-        )
-        return FileManager.default.fileExists(atPath: databaseURL.path)
-    }
-
-    /// Initializes the `VaultContainer` using a 32-byte SQLCipher passphrase supplied by the
-    /// foreground host app (`local` profile). In the `signed` profile, the XPC service loads
-    /// its key directly from the shared Data Protection Keychain.
-    func bootstrap(databasePassphrase: ZeroizingKeyBuffer?) async throws {
-        _ = try await container(suppliedPassphrase: databasePassphrase)
-    }
-
     /// Returns the initialized `VaultContainer`, coalescing concurrent cold-start RPCs
     /// onto a single bootstrap task.
-    func container(suppliedPassphrase: ZeroizingKeyBuffer? = nil) async throws -> VaultContainer {
+    func container() async throws -> VaultContainer {
         guard !isShuttingDown, !isShuttingDownNow else {
             throw VaultCoreError.locked
         }
@@ -488,11 +416,7 @@ actor CoreServiceCompositionRoot {
 
         let registry = clientRegistry
         let task = Task<VaultContainer, Error> {
-            defer { suppliedPassphrase?.erase() }
-            return try await Self.bootstrapContainer(
-                clientRegistry: registry,
-                suppliedPassphrase: suppliedPassphrase
-            )
+            try await Self.bootstrapContainer(clientRegistry: registry)
         }
         bootstrapTask = task
 
@@ -562,8 +486,7 @@ actor CoreServiceCompositionRoot {
     }
 
     private static func bootstrapContainer(
-        clientRegistry: XPCClientRegistry,
-        suppliedPassphrase: ZeroizingKeyBuffer?
+        clientRegistry: XPCClientRegistry
     ) async throws -> VaultContainer {
         let profile = try makeProfileDependencies(clientRegistry: clientRegistry)
         let databaseURL = profile.dataDirectory.appendingPathComponent(
@@ -572,21 +495,10 @@ actor CoreServiceCompositionRoot {
         )
 
         var passphrase: Data
-        if let provider = profile.databaseKeyProvider {
-            do {
-                passphrase = try await provider.loadOrCreate(for: databaseURL)
-            } catch {
-                throw mapBootstrapError(error)
-            }
-        } else {
-            guard let suppliedPassphrase,
-                  suppliedPassphrase.count == DatabaseKeyProvider.keyLength,
-                  !suppliedPassphrase.isAllZeros else {
-                throw VaultCoreError.storage(
-                    "Database passphrase must be bootstrapped by OpenVault.app before invoking core RPCs."
-                )
-            }
-            passphrase = suppliedPassphrase.copyToOwnedData()
+        do {
+            passphrase = try await profile.databaseKeyProvider.loadOrCreate(for: databaseURL)
+        } catch {
+            throw mapBootstrapError(error)
         }
         defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
 
@@ -601,23 +513,7 @@ actor CoreServiceCompositionRoot {
             throw mapBootstrapError(error)
         }
 
-        let sessionTokenStore: any SessionTokenStoring
-        if let privateKeychain = profile.privateKeychain {
-            sessionTokenStore = KeychainSessionTokenStore(keychain: privateKeychain)
-        } else {
-            let tokenFileURL = profile.dataDirectory.appendingPathComponent(
-                "session-tokens.sealed",
-                isDirectory: false
-            )
-            do {
-                sessionTokenStore = try EncryptedFileSessionTokenStore(
-                    fileURL: tokenFileURL,
-                    masterSecret: passphrase
-                )
-            } catch {
-                throw mapBootstrapError(error)
-            }
-        }
+        let sessionTokenStore = KeychainSessionTokenStore(keychain: profile.privateKeychain)
 
         let keyring = VaultKeyring()
         let autoFillLease = LockFreeAutoFillLease(keychain: profile.keychain)
@@ -627,7 +523,6 @@ actor CoreServiceCompositionRoot {
             ? .independentBiometric
             : .activeAppSession
         let configuration = VaultContainerConfiguration(
-            runtimeProfile: profile.runtimeProfile,
             deviceMetadata: persistentDeviceMetadata(),
             sshAgentSocketPath: profile.sshAgentSocketPath,
             sshAgentCompatSocketPath: profile.sshAgentCompatSocketPath,
@@ -642,7 +537,6 @@ actor CoreServiceCompositionRoot {
             autoFillLease: autoFillLease,
             passkeyHandoff: profile.passkeyHandoff,
             credentialUpdateQueue: profile.credentialUpdateQueue,
-            localBiometricWrapper: profile.localBiometricWrapper,
             identityPublisher: profile.identityPublisher,
             sshApprovalPrompter: prompter,
             configuration: configuration
@@ -656,7 +550,6 @@ actor CoreServiceCompositionRoot {
             .appendingPathComponent(".bitwarden-ssh-agent.sock", isDirectory: false)
             .path
 
-        #if OPENVAULT_SIGNED_PROFILE
         guard let groupURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: OpenVaultConstants.appGroupID
         ) else {
@@ -710,66 +603,16 @@ actor CoreServiceCompositionRoot {
             : VaultContainerConfiguration.defaultSSHAgentSocketPath()
 
         return ProfileDependencies(
-            runtimeProfile: .signed,
             dataDirectory: groupURL,
             keychain: keychain,
             privateKeychain: privateKeychain,
             databaseKeyProvider: databaseKeyProvider,
-            localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
             identityPublisher: XPCCredentialIdentityPublisher(clientRegistry: clientRegistry),
             passkeyHandoff: passkeyHandoff,
             credentialUpdateQueue: credentialUpdateQueue,
             sshAgentSocketPath: sshSocketPath,
             sshAgentCompatSocketPath: compatSocketPath
         )
-        #else
-        let appSupportURL: URL
-        do {
-            appSupportURL = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-        } catch {
-            throw VaultCoreError.storage(
-                "Application Support directory unavailable: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
-
-        let dataDirectory = appSupportURL.appendingPathComponent("OpenVault", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(
-                at: dataDirectory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: 0o700)]
-            )
-        } catch {
-            throw VaultCoreError.storage(
-                "Unable to prepare OpenVault data directory: \(LogRedaction.redact(error.localizedDescription))"
-            )
-        }
-
-        // In the unsigned `local` profile, sandboxed XPC services cannot present legacy Login
-        // Keychain authorization UI. The foreground OpenVault.app supplies the 32-byte database
-        // key once via `bootstrapWithDatabasePassphrase`, and all session/biometric state lives
-        // encrypted inside SQLCipher rather than in separate Login Keychain entries.
-        let keychain = KeychainBridge.unavailable()
-
-        return ProfileDependencies(
-            runtimeProfile: .local,
-            dataDirectory: dataDirectory,
-            keychain: keychain,
-            privateKeychain: nil,
-            databaseKeyProvider: nil,
-            localBiometricWrapper: SystemLocalBiometricKeyWrapper(),
-            identityPublisher: NoopCredentialIdentityPublisher(),
-            passkeyHandoff: nil,
-            credentialUpdateQueue: nil,
-            sshAgentSocketPath: VaultContainerConfiguration.defaultSSHAgentSocketPath(),
-            sshAgentCompatSocketPath: compatSocketPath
-        )
-        #endif
     }
 
     private static func persistentDeviceMetadata() -> DeviceMetadata {

@@ -60,7 +60,6 @@ final class IOSFixturePlatformBridge: PlatformBridge {
 
     let supportsSSHAgent: Bool = false
     let supportsSystemAutoFill: Bool = true
-    let runtimeProfile: CoreRuntimeProfile = .local
 
     private(set) var copiedSecrets: [CopiedSecret] = []
     private(set) var copiedPlaintexts: [String] = []

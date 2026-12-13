@@ -56,28 +56,6 @@ struct DatabaseKeyProviderTests {
         #expect(store.itemCount() == 0)
     }
 
-    #if os(macOS)
-    @Test("Existing database file with missing key throws existingDatabaseKeyMissing on macLogin profile")
-    func existingDatabaseGuardMacLoginProfile() async throws {
-        let dir = try TempTestDirectory.make(prefix: "DBKeyProvider-MacLoginGuard")
-        defer { TempTestDirectory.remove(dir) }
-
-        let dbURL = dir.appendingPathComponent("vault.sqlite")
-        try Data("existing-encrypted-db".utf8).write(to: dbURL)
-
-        let store = InMemoryKeychainItemStore()
-        let provider = DatabaseKeyProvider(
-            storage: .macLogin(service: "dev.moooyo.openvault.local"),
-            itemStore: store
-        )
-
-        await #expect(throws: SecurityBridgeError.existingDatabaseKeyMissing) {
-            _ = try await provider.loadOrCreate(for: dbURL)
-        }
-        #expect(store.itemCount() == 0)
-    }
-    #endif
-
     @Test("Concurrent duplicate creation race returns the winning Keychain key")
     func concurrentDuplicateRaceReturnsWinner() async throws {
         let dir = try TempTestDirectory.make(prefix: "DBKeyProvider-Race")

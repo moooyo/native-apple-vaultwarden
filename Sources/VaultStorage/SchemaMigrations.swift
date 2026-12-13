@@ -90,7 +90,6 @@ public enum SchemaMigrations {
         CREATE TABLE IF NOT EXISTS account_session (
             account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL,
-            biometric_envelope BLOB,
             is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
             updated_at REAL NOT NULL
         );
@@ -342,27 +341,27 @@ public enum SchemaMigrations {
     private static func applyV3Schema(_ db: OpaquePointer) throws {
         try VaultDatabase.exec(db, "DROP TABLE IF EXISTS remembered_device;")
 
-        // Check whether an older dev database still carries the `refresh_token` column on `account_session`.
+        // Check whether an older dev database still carries legacy columns on `account_session`.
         let pragmaStmt = try SQLiteStatement(db: db, sql: "PRAGMA table_info(account_session);")
-        var hasRefreshTokenColumn = false
+        var hasLegacyColumn = false
         while try pragmaStmt.step() == .row {
-            if pragmaStmt.text(at: 1) == "refresh_token" {
-                hasRefreshTokenColumn = true
+            let name = pragmaStmt.text(at: 1)
+            if name == "refresh_token" || name == "biometric_envelope" {
+                hasLegacyColumn = true
                 break
             }
         }
-        guard hasRefreshTokenColumn else { return }
+        guard hasLegacyColumn else { return }
 
         let rebuild = """
         CREATE TABLE account_session_v3 (
             account_id TEXT PRIMARY KEY NOT NULL REFERENCES account(id) ON DELETE CASCADE,
             session_id TEXT NOT NULL,
-            biometric_envelope BLOB,
             is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0, 1)),
             updated_at REAL NOT NULL
         );
-        INSERT INTO account_session_v3 (account_id, session_id, biometric_envelope, is_active, updated_at)
-        SELECT account_id, session_id, biometric_envelope, is_active, updated_at
+        INSERT INTO account_session_v3 (account_id, session_id, is_active, updated_at)
+        SELECT account_id, session_id, is_active, updated_at
         FROM account_session;
         DROP TABLE account_session;
         ALTER TABLE account_session_v3 RENAME TO account_session;

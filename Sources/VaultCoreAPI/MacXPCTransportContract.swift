@@ -15,13 +15,6 @@ public protocol OpenVaultCoreXPCProtocol {
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void)
 
-    func hasExistingDatabase(_ reply: @escaping @Sendable (Bool) -> Void)
-
-    func bootstrapWithDatabasePassphrase(
-        _ passphrase: Data,
-        reply: @escaping @Sendable (String?) -> Void
-    )
-
     /// Cancels an in-flight core-owned biometric authentication dialog (`LAContext.invalidate()`).
     func cancelBiometricAuth(_ requestID: String)
 

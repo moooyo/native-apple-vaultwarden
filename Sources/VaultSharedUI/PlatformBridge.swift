@@ -21,11 +21,8 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Whether this platform shell supports the local macOS SSH agent UI.
     var supportsSSHAgent: Bool { get }
 
-    /// Whether system AutoFill / Passkey settings are active in this build profile.
+    /// Whether system AutoFill / Passkey settings are active in this platform shell.
     var supportsSystemAutoFill: Bool { get }
-
-    /// Runtime build profile (`local` vs `signed`) displayed in Settings.
-    var runtimeProfile: CoreRuntimeProfile { get }
 
     /// Presents a platform file importer and returns the selected file's bytes and filename.
     func pickImportFile() async throws -> (data: Data, fileName: String)?
@@ -42,16 +39,13 @@ public protocol PlatformBridge: AnyObject, Sendable {
 public final class PreviewPlatformBridge: PlatformBridge {
     public let supportsSSHAgent: Bool
     public let supportsSystemAutoFill: Bool
-    public let runtimeProfile: CoreRuntimeProfile
 
     nonisolated public init(
         supportsSSHAgent: Bool = false,
-        supportsSystemAutoFill: Bool = false,
-        runtimeProfile: CoreRuntimeProfile = .local
+        supportsSystemAutoFill: Bool = true
     ) {
         self.supportsSSHAgent = supportsSSHAgent
         self.supportsSystemAutoFill = supportsSystemAutoFill
-        self.runtimeProfile = runtimeProfile
     }
 
     public func copySecret(_ value: String, lifetime: TimeInterval?) {}

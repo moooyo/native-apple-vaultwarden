@@ -91,65 +91,6 @@ final class InMemorySecureEnclaveKeyStore: SecureEnclaveKeyStore, Sendable {
     }
 }
 
-#if os(macOS)
-final class InMemoryTouchIDWrapper: MacTouchIDKeyWrapping, Sendable {
-    private let key = SymmetricKey(size: .bits256)
-    private let recordedExternalizedContexts = OSAllocatedUnfairLock<[Data]>(initialState: [])
-
-    var receivedExternalizedContexts: [Data] {
-        recordedExternalizedContexts.withLock { $0 }
-    }
-
-    func wrap(_ userKey: SymmetricCryptoKey, binding: Data) throws -> Data {
-        let raw = userKey.withCombinedBytes { Data($0) }
-        let sealed = try AES.GCM.seal(raw, using: key, authenticating: binding)
-        return sealed.combined!
-    }
-
-    func unwrap(
-        _ envelope: Data,
-        binding: Data,
-        reason: String,
-        fallbackTitle: String
-    ) async throws -> SymmetricCryptoKey {
-        _ = reason
-        _ = fallbackTitle
-        return try open(envelope: envelope, binding: binding)
-    }
-
-    func unwrap(
-        _ envelope: Data,
-        binding: Data,
-        reason: String,
-        fallbackTitle: String,
-        request: MacTouchIDRequest
-    ) async throws -> SymmetricCryptoKey {
-        _ = reason
-        _ = fallbackTitle
-        _ = request
-        return try open(envelope: envelope, binding: binding)
-    }
-
-    func unwrap(
-        _ envelope: Data,
-        binding: Data,
-        externalizedContext: Data
-    ) async throws -> SymmetricCryptoKey {
-        recordedExternalizedContexts.withLock { $0.append(externalizedContext) }
-        guard !externalizedContext.isEmpty else {
-            throw SecurityBridgeError.authenticationFailed
-        }
-        return try open(envelope: envelope, binding: binding)
-    }
-
-    private func open(envelope: Data, binding: Data) throws -> SymmetricCryptoKey {
-        let box = try AES.GCM.SealedBox(combined: envelope)
-        let raw = try AES.GCM.open(box, using: key, authenticating: binding)
-        return try SymmetricCryptoKey(combined: raw)
-    }
-}
-#endif
-
 // MARK: - Host-Scoped Stub URLProtocol & Mock Bitwarden Server
 
 final class VaultCoreStubURLProtocol: URLProtocol, @unchecked Sendable {
@@ -1137,14 +1078,10 @@ struct VaultCoreTestHarness {
     let passwordSaveHandoff: PasswordSaveHandoff
     let credentialUpdateQueue: AutoFillCredentialUpdateQueue
     let writeOnlyBox: AutoFillWriteOnlyBox
-    #if os(macOS)
-    let touchIDWrapper: InMemoryTouchIDWrapper
-    #endif
     let server: MockBitwardenServer
     let container: VaultContainer
 
     init(
-        runtimeProfile: CoreRuntimeProfile = .signed,
         server: MockBitwardenServer = MockBitwardenServer()
     ) throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -1212,7 +1149,6 @@ struct VaultCoreTestHarness {
         let socketPath = sshDir.appendingPathComponent("a.sock").path
 
         let config = VaultContainerConfiguration(
-            runtimeProfile: runtimeProfile,
             sshAgentSocketPath: socketPath
         )
 
@@ -1230,24 +1166,6 @@ struct VaultCoreTestHarness {
             )
         }
 
-        #if os(macOS)
-        let wrapper = InMemoryTouchIDWrapper()
-        self.touchIDWrapper = wrapper
-        let container = VaultContainer(
-            database: db,
-            keyring: keyring,
-            keychain: keychainBridge,
-            sessionTokenStore: sessionTokenStore,
-            autoFillLease: lease,
-            passkeyHandoff: handoff,
-            passwordSaveHandoff: passwordSaveHandoff,
-            credentialUpdateQueue: updatesQueue,
-            writeOnlyBox: writeOnlyBox,
-            localBiometricWrapper: wrapper,
-            configuration: config,
-            apiClientFactory: apiFactory
-        )
-        #else
         let container = VaultContainer(
             database: db,
             keyring: keyring,
@@ -1261,7 +1179,6 @@ struct VaultCoreTestHarness {
             configuration: config,
             apiClientFactory: apiFactory
         )
-        #endif
 
         self.tempDirectory = tempDir
         self.sshSocketDirectory = sshDir
