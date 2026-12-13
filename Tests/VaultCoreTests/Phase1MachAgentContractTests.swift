@@ -271,10 +271,10 @@ struct Phase1MachAgentContractTests {
                 return true
             }
 
-            func invoke(_ requestData: Data, fileHandle: FileHandle?, reply: @escaping @Sendable (Data?, String?) -> Void) {
+            func invoke(_ requestData: Data, fileHandle: FileHandle?, reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void) {
                 _ = requestData
                 try? fileHandle?.close()
-                reply(nil, "unused")
+                reply(nil, nil, "unused")
             }
 
             func ping(_ reply: @escaping @Sendable (Bool) -> Void) { reply(true) }

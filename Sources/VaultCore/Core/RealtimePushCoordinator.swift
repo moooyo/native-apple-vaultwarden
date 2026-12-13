@@ -16,13 +16,14 @@ extension VaultContainer {
             guard let self else { return }
             await self.runRealtimePushLoop(accountID: accountID, lease: lease)
         }
-        pushTasks[accountID] = task
+        withRuntime(accountID) { $0.pushTask = task }
     }
 
     /// Stops and disconnects the active SignalR push listener for `accountID`.
     func stopRealtimePush(accountID: String) {
-        pushTasks.removeValue(forKey: accountID)?.cancel()
-        if let client = signalRClients.removeValue(forKey: accountID) {
+        guard let (task, client) = accountRuntimes[accountID]?.detachRealtimePush() else { return }
+        task?.cancel()
+        if let client {
             Task {
                 await client.disconnect()
             }
@@ -31,13 +32,15 @@ extension VaultContainer {
 
     /// Stops and disconnects all active SignalR push listeners.
     func stopAllRealtimePush() {
-        for (_, task) in pushTasks {
-            task.cancel()
+        var clients: [SignalRClient] = []
+        for accountID in Array(accountRuntimes.keys) {
+            if let (task, client) = accountRuntimes[accountID]?.detachRealtimePush() {
+                task?.cancel()
+                if let client {
+                    clients.append(client)
+                }
+            }
         }
-        pushTasks.removeAll(keepingCapacity: false)
-
-        let clients = Array(signalRClients.values)
-        signalRClients.removeAll(keepingCapacity: false)
         for client in clients {
             Task {
                 await client.disconnect()
@@ -48,7 +51,7 @@ extension VaultContainer {
     private func runRealtimePushLoop(accountID: String, lease: AccountSessionLease) async {
         defer {
             if !Task.isCancelled {
-                pushTasks.removeValue(forKey: accountID)
+                accountRuntimes[accountID]?.pushTask = nil
             }
         }
 
@@ -59,7 +62,7 @@ extension VaultContainer {
 
         while !Task.isCancelled {
             guard !circuitBreaker.isTripped,
-                  let activeLease = sessionLeases[accountID],
+                  let activeLease = accountRuntimes[accountID]?.sessionLease,
                   activeLease.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
                 return
@@ -98,20 +101,20 @@ extension VaultContainer {
             }
 
             guard !Task.isCancelled,
-                  let postAuthLease = sessionLeases[accountID],
+                  let postAuthLease = accountRuntimes[accountID]?.sessionLease,
                   postAuthLease.matches(lease) else {
                 return
             }
 
             let client = SignalRClient(environment: environment, protocolMode: .messagePack)
-            signalRClients[accountID] = client
+            withRuntime(accountID) { $0.signalRClient = client }
 
             let stream: AsyncStream<PushNotification>
             do {
                 stream = try await client.connect(accessToken: bearer)
             } catch {
-                if signalRClients[accountID] === client {
-                    signalRClients.removeValue(forKey: accountID)
+                if accountRuntimes[accountID]?.signalRClient === client {
+                    accountRuntimes[accountID]?.signalRClient = nil
                 }
                 await client.disconnect()
 
@@ -154,7 +157,7 @@ extension VaultContainer {
                 backoffSeconds = 1
                 circuitBreaker.recordHealthyActivity()
 
-                guard let currentLease = sessionLeases[accountID],
+                guard let currentLease = accountRuntimes[accountID]?.sessionLease,
                       currentLease.matches(lease),
                       await keyring.isUnlocked(accountID: accountID) else {
                     break
@@ -197,8 +200,8 @@ extension VaultContainer {
 
             let wasUnauthorizedDisconnect = await client.lastDisconnectWasUnauthorized
 
-            if signalRClients[accountID] === client {
-                signalRClients.removeValue(forKey: accountID)
+            if accountRuntimes[accountID]?.signalRClient === client {
+                accountRuntimes[accountID]?.signalRClient = nil
             }
             await client.disconnect()
 
@@ -211,7 +214,7 @@ extension VaultContainer {
                 continue
             }
 
-            guard let stillActive = sessionLeases[accountID],
+            guard let stillActive = accountRuntimes[accountID]?.sessionLease,
                   stillActive.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
                 return
@@ -247,7 +250,7 @@ extension VaultContainer {
         expectedLease: AccountSessionLease
     ) async {
         guard !Task.isCancelled,
-              let currentLease = sessionLeases[accountID],
+              let currentLease = accountRuntimes[accountID]?.sessionLease,
               currentLease.matches(expectedLease),
               await keyring.isUnlocked(accountID: accountID) else {
             return

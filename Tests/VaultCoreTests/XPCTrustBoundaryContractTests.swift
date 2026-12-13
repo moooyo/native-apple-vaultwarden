@@ -129,7 +129,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
     func invoke(
         _ requestData: Data,
         fileHandle: FileHandle?,
-        reply: @escaping @Sendable (Data?, String?) -> Void
+        reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void
     ) {
         let sendableHandle = fileHandle.map(CoreRPCSendableFileHandle.init)
 
@@ -141,7 +141,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                 schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                 schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
             )
-            reply(err, nil)
+            reply(err, nil, nil)
             return
         }
 
@@ -156,11 +156,11 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                 schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                 schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
             )
-            reply(err, nil)
+            reply(err, nil, nil)
             return
         } catch {
             try? sendableHandle?.handle.close()
-            reply(nil, error.localizedDescription)
+            reply(nil, nil, error.localizedDescription)
             return
         }
 
@@ -189,6 +189,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                             schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                             schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
                         ),
+                        nil,
                         nil
                     )
                     return
@@ -206,6 +207,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                             schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                             schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
                         ),
+                        nil,
                         nil
                     )
                     return
@@ -217,6 +219,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                             schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                             schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
                         ),
+                        nil,
                         nil
                     )
                     return
@@ -228,6 +231,7 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                             schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                             schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
                         ),
+                        nil,
                         nil
                     )
                     return
@@ -244,17 +248,27 @@ private final class AnonymousCoreUIXPCHost: NSObject, NSXPCListenerDelegate, Ope
                             schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                             schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
                         ),
+                        nil,
                         nil
                     )
                     return
                 }
             }
 
-            let responseData = await rpcDispatcher.dispatch(
-                requestData,
-                stagedFileURL: stagedURL
-            )
-            reply(responseData, nil)
+            let outgoingBox = CoreRPCFileHandleBox()
+            let responseData = await CoreRPCServerContext.$outgoingFileHandleBox.withValue(outgoingBox) {
+                await rpcDispatcher.dispatch(
+                    requestData,
+                    stagedFileURL: stagedURL
+                )
+            }
+            let outgoingHandle = outgoingBox.take()?.handle
+            defer {
+                if let outgoingHandle {
+                    try? outgoingHandle.close()
+                }
+            }
+            reply(responseData, outgoingHandle, nil)
         }
 
         if let bioID {
@@ -356,16 +370,26 @@ private func sendRawCoreUIXPC(
     requestData: Data,
     fileHandle: FileHandle? = nil
 ) async throws -> Data {
-    try await withCheckedThrowingContinuation { continuation in
+    let incomingBox = CoreRPCClientContext.incomingFileHandleBox
+    return try await withCheckedThrowingContinuation { continuation in
         let proxy = box.connection.remoteObjectProxyWithErrorHandler { error in
             continuation.resume(throwing: error)
         } as! OpenVaultCoreXPCProtocol
-        proxy.invoke(requestData, fileHandle: fileHandle) { data, errorMessage in
+        proxy.invoke(requestData, fileHandle: fileHandle) { data, responseFileHandle, errorMessage in
             if let errorMessage {
+                try? responseFileHandle?.close()
                 continuation.resume(throwing: VaultCoreError.storage(errorMessage))
             } else if let data {
+                if let responseFileHandle {
+                    if let incomingBox {
+                        incomingBox.store(CoreRPCSendableFileHandle(responseFileHandle))
+                    } else {
+                        try? responseFileHandle.close()
+                    }
+                }
                 continuation.resume(returning: data)
             } else {
+                try? responseFileHandle?.close()
                 continuation.resume(throwing: VaultCoreError.storage("Empty XPC reply"))
             }
         }
@@ -1154,6 +1178,63 @@ struct XPCTrustBoundaryContractTests {
         let postLockSnap = try #require(await sshStore.read())
         #expect(postLockSnap.lockEpoch == prevEpoch + 1)
         #expect(postLockSnap.identities.count == 1)
+    }
+
+    @Test("Bidirectional XPC FileHandle streaming transfers > 5 MiB exportVault payloads beyond the 4 MiB OVRP frame cap")
+    func bidirectionalFileHandleStreamingTransfersLargeExportBeyondFrameCap() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let fixture = try harness.server.addAccount(
+            email: "large-export@example.com",
+            password: "LargeExportStreamPassword!2026",
+            kdfParameters: .pbkdf2(iterations: 5_000)
+        )
+        guard case .authenticated(let account) = try await harness.container.signIn(
+            LoginRequest(
+                serverURL: harness.server.baseURLString,
+                email: fixture.email,
+                password: fixture.password
+            )
+        ) else {
+            Issue.record("Sign-in failed")
+            return
+        }
+
+        // Create a cipher with a > 5 MiB note so the Bitwarden JSON export exceeds CoreRPCWireCodec.maximumFrameBytes (4 MiB).
+        let hugeNote = String(repeating: "A", count: 5 * 1024 * 1024 + 256 * 1024)
+        _ = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .secureNote,
+                name: "Huge Export Item",
+                notes: hugeNote
+            )
+        )
+
+        let host = AnonymousCoreUIXPCHost(service: harness.container)
+        let transport = RecordingAnonymousCoreUITransport(connection: host.makeConnection())
+        defer { transport.connectionBox.connection.invalidate() }
+        let remoteCore = CoreUIServiceRPCClient(transport: transport)
+
+        let incomingBox = CoreRPCFileHandleBox()
+        let response = try await CoreRPCClientContext.$incomingFileHandleBox.withValue(incomingBox) {
+            try await remoteCore.exportVault(
+                accountID: account.id,
+                masterPassword: fixture.password,
+                format: .bitwardenJSON,
+                exportPassword: nil
+            )
+        }
+
+        // The OVRP binary plist wire reply MUST stay tiny (< 4 KiB) while the > 5 MiB payload
+        // arrives out-of-band over the anonymous unlinked FileHandle.
+        #expect(transport.lastReplyBytes.count < 4_096)
+        #expect(response.data.isEmpty)
+        let streamedHandle = try #require(incomingBox.take()?.handle)
+        let streamedData = try CoreRPCAnonymousFileHandle.readAll(from: streamedHandle)
+        #expect(streamedData.count > CoreRPCWireCodec.maximumFrameBytes)
+        #expect(String(data: streamedData, encoding: .utf8)?.contains("Huge Export Item") == true)
     }
 }
 #endif

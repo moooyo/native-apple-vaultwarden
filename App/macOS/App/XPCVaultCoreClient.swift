@@ -642,19 +642,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
 
         let inlineData: Data
         if !data.isEmpty {
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-import-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
-            let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else {
-                throw VaultCoreError.storage("Unable to stage import file for XPC transfer (errno=\(errno)).")
-            }
-            // Immediately unlink the directory entry so the kernel reclaims the plaintext file
-            // even if the process crashes or receives SIGKILL before transfer completes.
-            _ = Darwin.unlink(url.path)
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: data)
-            try handle.seek(toOffset: 0)
-            fileHandle = handle
+            fileHandle = try CoreRPCAnonymousFileHandle.make(
+                containing: data,
+                prefix: "openvault-import"
+            )
             inlineData = Data()
         } else {
             inlineData = data
@@ -678,12 +669,27 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload {
-        try await rpcClient.exportVault(
-            accountID: accountID,
-            masterPassword: masterPassword,
-            format: format,
-            exportPassword: exportPassword
-        )
+        let incomingBox = CoreRPCFileHandleBox()
+        let response = try await CoreRPCClientContext.$incomingFileHandleBox.withValue(incomingBox) {
+            try await rpcClient.exportVault(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                format: format,
+                exportPassword: exportPassword
+            )
+        }
+        if let streamedHandle = incomingBox.take()?.handle {
+            let streamedData = try CoreRPCAnonymousFileHandle.readAll(from: streamedHandle)
+            return TransferExportPayload(
+                data: streamedData,
+                suggestedFileExtension: response.suggestedFileExtension,
+                isEncrypted: response.isEncrypted,
+                excludedAttachmentsCount: response.excludedAttachmentsCount,
+                excludedTrashCount: response.excludedTrashCount,
+                excludedUnsupportedTypesCount: response.excludedUnsupportedTypesCount
+            )
+        }
+        return response
     }
 
     func healthReport(accountID: String) async throws -> VaultHealthReport {
@@ -986,7 +992,8 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         requestData: Data,
         fileHandle: FileHandle?
     ) async throws -> Data {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
+        let incomingBox = CoreRPCClientContext.incomingFileHandleBox
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
             let finished = OSAllocatedUnfairLock(initialState: false)
             let resumeOnce: @Sendable (Result<Data, Error>) -> Void = { result in
                 let shouldResume = finished.withLock { alreadyFinished -> Bool in
@@ -1011,14 +1018,23 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
                 return
             }
 
-            proxy.invoke(requestData, fileHandle: fileHandle) { responseData, errorMessage in
+            proxy.invoke(requestData, fileHandle: fileHandle) { responseData, responseFileHandle, errorMessage in
                 if let errorMessage {
+                    try? responseFileHandle?.close()
                     resumeOnce(.failure(VaultCoreError.storage(LogRedaction.redact(errorMessage))))
                     return
                 }
                 guard let responseData else {
+                    try? responseFileHandle?.close()
                     resumeOnce(.failure(VaultCoreError.storage("Empty XPC response payload.")))
                     return
+                }
+                if let responseFileHandle {
+                    if let incomingBox {
+                        incomingBox.store(CoreRPCSendableFileHandle(responseFileHandle))
+                    } else {
+                        try? responseFileHandle.close()
+                    }
                 }
                 resumeOnce(.success(responseData))
             }

@@ -433,7 +433,7 @@ extension VaultContainer {
                 generation: generation,
                 issuedAt: now()
             )
-            sessionLeases[accountID] = finalLease
+            withRuntime(accountID) { $0.sessionLease = finalLease }
             await authMiddleware.installGrant(
                 accountID: accountID,
                 lease: finalLease,
@@ -443,13 +443,15 @@ extension VaultContainer {
             guard await sessionActor.isCurrent(epoch: epoch) else {
                 await keyring.lock(accountID: accountID)
                 await authMiddleware.revoke(accountID: accountID)
-                sessionLeases.removeValue(forKey: accountID)
+                accountRuntimes[accountID]?.sessionLease = nil
                 throw VaultCoreError.locked
             }
 
-            apiClients[accountID] = (environment, client)
-            syncEngines.removeValue(forKey: accountID)
-            invalidateSummaryCache(accountID: accountID)
+            withRuntime(accountID) { runtime in
+                runtime.apiClient = (environment, client)
+                runtime.syncEngine = nil
+                runtime.invalidateSearchIndex()
+            }
 
             _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
 
@@ -647,7 +649,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            masterPasswordUnlockGenerations[accountID, default: 0] &+= 1
+            withRuntime(accountID) { $0.masterPasswordUnlockGeneration &+= 1 }
             return try await finishUnlock(
                 accountRow: accountRow,
                 session: session,
@@ -878,12 +880,9 @@ extension VaultContainer {
         sessionActor: AccountSessionActor
     ) async -> LockResult {
         _ = await sessionActor.setState(.locking)
-        stopRealtimePush(accountID: accountID)
-        await closeSearchIndexDatabase(accountID: accountID)
+        await teardownRuntimeForLock(accountID: accountID)
         await keyring.lock(accountID: accountID)
-        invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
-        sessionLeases.removeValue(forKey: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
         await sshBridgeApprovalCache.clear(accountID: accountID)
         _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
@@ -911,7 +910,6 @@ extension VaultContainer {
 
     private func sortedSessionActorsForAllAccounts() async -> [AccountSessionActor] {
         var ids = Set(allKnownSessionAccountIDs())
-        ids.formUnion(sessionLeases.keys)
         ids.formUnion(await keyring.unlockedAccountIDs())
         if let rows = try? await database.allAccounts() {
             ids.formUnion(rows.map(\.id))
@@ -937,13 +935,10 @@ extension VaultContainer {
         for actor in sessionActors {
             _ = await actor.setState(.locking)
         }
-        stopAllRealtimePush()
-        await closeAllSearchIndexDatabases()
         let unlockedIDs = await keyring.unlockedAccountIDs()
+        await teardownAllRuntimesForLock()
         await keyring.lockAll()
-        clearAllSummaryCaches()
         await authMiddleware.revokeAll()
-        sessionLeases.removeAll(keepingCapacity: false)
         await conditionalTicketStore.clear()
         await sshBridgeApprovalCache.clearAll()
         _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
@@ -992,21 +987,17 @@ extension VaultContainer {
         sessionActor: AccountSessionActor
     ) async throws {
         _ = await sessionActor.setState(.locking)
-        stopRealtimePush(accountID: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
-        await deleteSearchIndexDatabase(accountID: accountID)
+        let detachedSyncEngine = await teardownAndRemoveRuntimeForSignOut(accountID: accountID)
         await keyring.lock(accountID: accountID)
-        invalidateSummaryCache(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
-        sessionLeases.removeValue(forKey: accountID)
 
-        if let engineEntry = syncEngines.removeValue(forKey: accountID) {
-            await engineEntry.engine.clearPublishedIdentities(accountID: accountID)
+        if let detachedSyncEngine {
+            await detachedSyncEngine.clearPublishedIdentities(accountID: accountID)
         } else {
             await identityCoordinator.clearAccount(accountID)
         }
-        apiClients.removeValue(forKey: accountID)
 
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
@@ -1073,7 +1064,7 @@ extension VaultContainer {
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> AccessGrant {
-        guard let currentLease = sessionLeases[accountID],
+        guard let currentLease = accountRuntimes[accountID]?.sessionLease,
               currentLease.matches(lease) else {
             throw NetworkingError.accessTokenUnavailable
         }
@@ -1246,7 +1237,7 @@ extension VaultContainer {
             generation: generation,
             issuedAt: now()
         )
-        sessionLeases[accountRow.id] = lease
+        withRuntime(accountRow.id) { $0.sessionLease = lease }
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
         guard await sessionActor.isCurrent(epoch: epoch) else {

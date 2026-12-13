@@ -10,7 +10,7 @@ public protocol OpenVaultCoreXPCProtocol {
     func invoke(
         _ requestData: Data,
         fileHandle: FileHandle?,
-        reply: @escaping @Sendable (Data?, String?) -> Void
+        reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void
     )
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void)

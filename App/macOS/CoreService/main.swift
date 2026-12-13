@@ -125,7 +125,7 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     func invoke(
         _ requestData: Data,
         fileHandle: FileHandle?,
-        reply: @escaping @Sendable (Data?, String?) -> Void
+        reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void
     ) {
         let transferredHandle = fileHandle.map(UncheckedSendableFileHandle.init)
 
@@ -248,11 +248,20 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
                 return
             }
 
-            let responseData = await dispatcher.dispatch(
-                requestData,
-                stagedFileURL: stagedFileURL
-            )
-            reply(responseData, nil)
+            let outgoingBox = CoreRPCFileHandleBox()
+            let responseData = await CoreRPCServerContext.$outgoingFileHandleBox.withValue(outgoingBox) {
+                await dispatcher.dispatch(
+                    requestData,
+                    stagedFileURL: stagedFileURL
+                )
+            }
+            let outgoingHandle = outgoingBox.take()?.handle
+            defer {
+                if let outgoingHandle {
+                    try? outgoingHandle.close()
+                }
+            }
+            reply(responseData, outgoingHandle, nil)
         }
         if let biometricRequestID {
             activeBiometricTasks.withLock { $0[biometricRequestID] = task }
@@ -420,7 +429,7 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     private static func replyCoreError(
         _ error: VaultCoreError,
         opcode: UInt16,
-        to reply: @escaping @Sendable (Data?, String?) -> Void
+        to reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void
     ) {
         replyWireError(.coreError(error), opcode: opcode, to: reply)
     }
@@ -428,7 +437,7 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     private static func replyWireError(
         _ error: CoreRPCWireError,
         opcode: UInt16,
-        to reply: @escaping @Sendable (Data?, String?) -> Void
+        to reply: @escaping @Sendable (Data?, FileHandle?, String?) -> Void
     ) {
         reply(
             CoreRPCWireCodec.encodeErrorResponseFrame(
@@ -437,6 +446,7 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
                 schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
                 schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
             ),
+            nil,
             nil
         )
     }
