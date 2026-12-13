@@ -32,7 +32,16 @@ public enum SymmetricCrypto {
         var ivMutableSpan = ivInline.mutableSpan
         try SecureRandom.fill(&ivMutableSpan)
 
-        let (ciphertext, mac) = try key.withLiveCombinedBytes { bytes -> (Data, Data) in
+        // Hold the key mutex only long enough to copy the 64-byte combined key onto
+        // the stack, then release it immediately so AES-CBC and HMAC-SHA256 run lock-free.
+        var keyCopy = InlineArray<64, UInt8>(repeating: 0)
+        defer {
+            var keySpan = keyCopy.mutableSpan
+            SecureBytes.erase(&keySpan)
+        }
+        try copyLiveCombinedKey(key, into: &keyCopy)
+
+        let (ciphertext, mac) = try keyCopy.span.withUnsafeBytes { bytes -> (Data, Data) in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
             let ciphertext = try ivInline.span.withUnsafeBytes { ivBuf in
@@ -65,7 +74,16 @@ public enum SymmetricCrypto {
             throw CryptoError.invalidEncString
         }
 
-        return try key.withLiveCombinedBytes { bytes in
+        // Hold the key mutex only long enough to copy the 64-byte combined key onto
+        // the stack, then release it immediately so HMAC-SHA256 and AES-CBC run lock-free.
+        var keyCopy = InlineArray<64, UInt8>(repeating: 0)
+        defer {
+            var keySpan = keyCopy.mutableSpan
+            SecureBytes.erase(&keySpan)
+        }
+        try copyLiveCombinedKey(key, into: &keyCopy)
+
+        return try keyCopy.span.withUnsafeBytes { bytes in
             let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
             let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
 
@@ -94,6 +112,20 @@ public enum SymmetricCrypto {
                 try iv.withUnsafeBytes { ivBuf in
                     try aesCBC(.decrypt, data: ctBuf, key: encBytes, iv: ivBuf)
                 }
+            }
+        }
+    }
+
+    private static func copyLiveCombinedKey(
+        _ key: SymmetricCryptoKey,
+        into destination: inout InlineArray<64, UInt8>
+    ) throws {
+        try key.withLiveCombinedSpan { bytes in
+            guard bytes.count == 64 else {
+                throw CryptoError.invalidKeyLength
+            }
+            for i in 0..<64 {
+                destination[i] = bytes[unchecked: i]
             }
         }
     }

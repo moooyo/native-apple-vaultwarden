@@ -469,6 +469,7 @@ public enum XPCBinaryCodec {
 
         func setKey(_ key: String, node: BinaryNode) {
             if case .keyed(var map) = storage {
+                storage = .null
                 map[key] = node
                 storage = .keyed(map)
             } else {
@@ -478,6 +479,7 @@ public enum XPCBinaryCodec {
 
         func appendElement(_ node: BinaryNode) {
             if case .array(var items) = storage {
+                storage = .null
                 items.append(node)
                 storage = .array(items)
             } else {

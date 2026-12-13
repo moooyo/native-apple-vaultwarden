@@ -510,42 +510,41 @@ extension VaultReader {
             }
         }
 
-        // Scan remaining active login ciphers in bounded chunks so title/username searches
-        // work across large vaults without exceeding extension memory bounds.
-        let allActiveRows: [AutoFillSnapshotCipher]
+        // Stream remaining active login ciphers one 64 KiB page at a time so title/username
+        // searches work across large vaults without materializing the full snapshot in RAM.
+        let retainedCap = max(boundedLimit * 4, boundedLimit)
         do {
-            allActiveRows = try snapshot.allActiveCiphers()
+            try await snapshot.forEachCipherPage { pageCiphers in
+                for row in pageCiphers {
+                    guard row.type == CipherType.login.rawValue,
+                          !evaluatedRowIDs.contains(row.id) else {
+                        continue
+                    }
+                    guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
+                        continue
+                    }
+                    guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
+                        continue
+                    }
+                    let exact = metadata.title.lowercased() == loweredQuery
+                        || metadata.domains.contains(loweredQuery)
+                    appendSearchCandidates(
+                        from: metadata,
+                        row: row,
+                        accountID: accountID,
+                        recentRanks: recentRanks,
+                        isExactMatch: exact,
+                        seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
+                        into: &ranked
+                    )
+                }
+                if ranked.count > retainedCap {
+                    ranked = Array(Self.sortedRankedEntries(ranked).prefix(boundedLimit))
+                }
+                return true
+            }
         } catch {
             throw Self.mapStorageError(error)
-        }
-
-        let remainingLogins = allActiveRows.filter {
-            $0.type == CipherType.login.rawValue && !evaluatedRowIDs.contains($0.id)
-        }
-
-        var offset = 0
-        while offset < remainingLogins.count {
-            let end = min(offset + Self.searchBatchSize, remainingLogins.count)
-            for row in remainingLogins[offset..<end] {
-                guard let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) else {
-                    continue
-                }
-                guard Self.metadataMatchesSearch(metadata, loweredQuery: loweredQuery) else {
-                    continue
-                }
-                let exact = metadata.title.lowercased() == loweredQuery
-                    || metadata.domains.contains(loweredQuery)
-                appendSearchCandidates(
-                    from: metadata,
-                    row: row,
-                    accountID: accountID,
-                    recentRanks: recentRanks,
-                    isExactMatch: exact,
-                    seenPasskeyCredIDs: &seenDBPasskeyCredIDs,
-                    into: &ranked
-                )
-            }
-            offset = end
         }
 
         // Merge matching pending handoff passkeys.

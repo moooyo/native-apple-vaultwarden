@@ -91,49 +91,10 @@ extension VaultReader {
         let loweredQuery = trimmedQuery.lowercased()
 
         let snapshot = try requireSnapshot()
-        let activeRows: [AutoFillSnapshotCipher]
-        do {
-            activeRows = try snapshot.allActiveCiphers()
-        } catch {
-            throw Self.mapStorageError(error)
-        }
-
-        let eligibleRows = activeRows.filter { row in
-            guard row.reprompt == 0,
-                  let rowCategory = Self.textInsertableCategory(for: row.type) else {
-                return false
-            }
-            if let category, rowCategory != category {
-                return false
-            }
-            return true
-        }
-
-        var summaries: [(summary: TextInsertableItemSummary, recentRank: Int?)] = []
-        summaries.reserveCapacity(min(eligibleRows.count, boundedLimit))
-
-        var offset = 0
-        while offset < eligibleRows.count {
-            let end = min(offset + Self.searchBatchSize, eligibleRows.count)
-            for row in eligibleRows[offset..<end] {
-                guard let summary = await extractTextInsertableSummary(
-                    row: row,
-                    accountID: accountID,
-                    recentlyUsed: recentRanks[row.id] != nil
-                ) else {
-                    continue
-                }
-                if !loweredQuery.isEmpty {
-                    let matchesTitle = summary.title.lowercased().contains(loweredQuery)
-                    let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
-                    guard matchesTitle || matchesSubtitle else { continue }
-                }
-                summaries.append((summary, recentRanks[row.id]))
-            }
-            offset = end
-        }
-
-        summaries.sort { lhs, rhs in
+        let precedes: @Sendable (
+            (summary: TextInsertableItemSummary, recentRank: Int?),
+            (summary: TextInsertableItemSummary, recentRank: Int?)
+        ) -> Bool = { lhs, rhs in
             switch (lhs.recentRank, rhs.recentRank) {
             case let (l?, r?) where l != r:
                 return l < r
@@ -151,6 +112,45 @@ extension VaultReader {
             return lhs.summary.cipherID < rhs.summary.cipherID
         }
 
+        var summaries: [(summary: TextInsertableItemSummary, recentRank: Int?)] = []
+        let retainedCap = max(boundedLimit * 4, boundedLimit)
+        summaries.reserveCapacity(min(retainedCap, 256))
+
+        do {
+            try await snapshot.forEachCipherPage { pageCiphers in
+                for row in pageCiphers {
+                    guard row.reprompt == 0,
+                          let rowCategory = Self.textInsertableCategory(for: row.type) else {
+                        continue
+                    }
+                    if let category, rowCategory != category {
+                        continue
+                    }
+                    guard let summary = await extractTextInsertableSummary(
+                        row: row,
+                        accountID: accountID,
+                        recentlyUsed: recentRanks[row.id] != nil
+                    ) else {
+                        continue
+                    }
+                    if !loweredQuery.isEmpty {
+                        let matchesTitle = summary.title.lowercased().contains(loweredQuery)
+                        let matchesSubtitle = summary.subtitle?.lowercased().contains(loweredQuery) ?? false
+                        guard matchesTitle || matchesSubtitle else { continue }
+                    }
+                    summaries.append((summary, recentRanks[row.id]))
+                }
+                if summaries.count > retainedCap {
+                    summaries.sort(by: precedes)
+                    summaries.removeSubrange(boundedLimit...)
+                }
+                return true
+            }
+        } catch {
+            throw Self.mapStorageError(error)
+        }
+
+        summaries.sort(by: precedes)
         return Array(summaries.prefix(boundedLimit).map(\.summary))
     }
 
@@ -1008,7 +1008,7 @@ extension VaultReader {
         return false
     }
 
-    static func sortRankedCandidates(_ ranked: [RankedCandidate]) -> [CredentialCandidate] {
+    static func sortedRankedEntries(_ ranked: [RankedCandidate]) -> [RankedCandidate] {
         ranked.sorted { lhs, rhs in
             if lhs.isExactMatch != rhs.isExactMatch {
                 return lhs.isExactMatch && !rhs.isExactMatch
@@ -1039,7 +1039,11 @@ extension VaultReader {
                 return lhs.candidate.kind.rawValue < rhs.candidate.kind.rawValue
             }
             return lhs.candidate.id < rhs.candidate.id
-        }.map(\.candidate)
+        }
+    }
+
+    static func sortRankedCandidates(_ ranked: [RankedCandidate]) -> [CredentialCandidate] {
+        sortedRankedEntries(ranked).map(\.candidate)
     }
 
     static func effectiveUser(username: String?, title: String) -> String {

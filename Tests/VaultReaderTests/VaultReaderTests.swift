@@ -160,12 +160,12 @@ struct VaultReaderTests {
                     AutoFillSnapshotBlindEntry(
                         cipherID: cipherID,
                         scope: .domain,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
                     ),
                     AutoFillSnapshotBlindEntry(
                         cipherID: cipherID,
                         scope: .etldPlusOne,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
                     ),
                 ]
             ))
@@ -263,9 +263,9 @@ struct VaultReaderTests {
         try await fixture.snapshotBuilder.replaceBlindIndexes(
             cipherID: "cipher-poison",
             entries: [
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .domain, tokenHash: blindKey.token(scope: "domain", value: "poison.test")),
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .etldPlusOne, tokenHash: blindKey.token(scope: "etldPlusOne", value: "poison.test")),
-                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .rpID, tokenHash: blindKey.token(scope: "rpID", value: "poison.test")),
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .domain, tokenHash: try blindKey.token(scope: "domain", value: "poison.test")),
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .etldPlusOne, tokenHash: try blindKey.token(scope: "etldPlusOne", value: "poison.test")),
+                AutoFillSnapshotBlindEntry(cipherID: "cipher-poison", scope: .rpID, tokenHash: try blindKey.token(scope: "rpID", value: "poison.test")),
             ],
             republishNow: true
         )
@@ -1307,8 +1307,8 @@ struct VaultReaderTests {
         try await fixture.snapshotBuilder.replaceBlindIndexes(
             cipherID: "login-pk-only",
             entries: [
-                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
-                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
+                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "passkeyonly.example")),
+                AutoFillSnapshotBlindEntry(cipherID: "login-pk-only", scope: .etldPlusOne, tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: "passkeyonly.example")),
             ],
             republishNow: true
         )

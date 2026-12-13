@@ -324,10 +324,11 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
         }
     }
 
-    /// Safety fallback timer in case the client connection never invalidates after `shutdownForLock`.
-    /// Normal teardown exits immediately from `invalidationHandler` once all clients disconnect.
-    private static func scheduleFallbackExit() {
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) {
+    /// Safety fallback timer in case the client connection never invalidates after `shutdownForLock`
+    /// or unexpected disconnect teardown stalls. Normal teardown exits immediately once `shutdownForLock`
+    /// completes and all clients disconnect.
+    static func scheduleFallbackExit(after delay: DispatchTimeInterval = .milliseconds(500)) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
             exitProcessOnce()
         }
     }
@@ -338,7 +339,16 @@ final class XPCServiceExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unche
 /// `NSXPCListenerDelegate` authenticating incoming host-app connections by effective UID,
 /// wiring bidirectional XPC interfaces, and tracking active UI clients for push events and SSH approvals.
 final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private enum ClientRegistrationResult {
+        case accepted(XPCClientHandle)
+        case shuttingDown
+        case secondaryPID
+    }
+
     private let compositionRoot: CoreServiceCompositionRoot
+    /// Guards atomic client registration vs. last-client teardown scheduling (`true` once
+    /// zero-client shutdown has been claimed so concurrent invalidations never double-trigger).
+    private let lifecycleLock = OSAllocatedUnfairLock(initialState: false)
     private let logger = Logger(
         subsystem: OpenVaultConstants.xpcServiceName,
         category: "XPCListener"
@@ -398,12 +408,28 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
         newConnection.exportedObject = exportedObject
         newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultExtendedClientCallbackXPCProtocol.self)
 
-        // H-7: Enforce single host PID and register client atomically under one lock before resuming.
+        // H-7: Enforce single host PID, check shutdown state, and register client atomically under one lock before resuming.
         let pid = newConnection.processIdentifier
-        guard let clientHandle = compositionRoot.tryRegisterClient(
-            connection: newConnection,
-            pid: pid
-        ) else {
+        let registration = lifecycleLock.withLockUnchecked { teardownScheduled -> ClientRegistrationResult in
+            guard !teardownScheduled, !compositionRoot.isShuttingDownNow else {
+                return .shuttingDown
+            }
+            guard let handle = compositionRoot.tryRegisterClient(
+                connection: newConnection,
+                pid: pid
+            ) else {
+                return .secondaryPID
+            }
+            return .accepted(handle)
+        }
+        let clientHandle: XPCClientHandle
+        switch registration {
+        case .accepted(let handle):
+            clientHandle = handle
+        case .shuttingDown:
+            logger.notice("Rejected XPC connection while OpenVaultCore is shutting down for lock")
+            return false
+        case .secondaryPID:
             logger.error(
                 "Rejected XPC connection from secondary PID \(pid) while another host PID is active"
             )
@@ -412,16 +438,33 @@ final class CoreServiceDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sen
 
         let clientID = clientHandle.id
         let root = compositionRoot
+        let lifecycleLock = self.lifecycleLock
 
         newConnection.interruptionHandler = { [logger] in
             logger.notice("XPC client connection interrupted (id=\(clientID.uuidString, privacy: .public))")
         }
 
         newConnection.invalidationHandler = { [logger] in
-            root.unregisterClient(id: clientID)
+            let teardown: (shouldShutdown: Bool, wasAlreadyShuttingDown: Bool) = lifecycleLock.withLock { teardownScheduled in
+                root.unregisterClient(id: clientID)
+                guard !teardownScheduled, root.activeClientCount == 0 else {
+                    return (false, false)
+                }
+                teardownScheduled = true
+                let alreadyShuttingDown = root.isShuttingDownNow
+                root.markShuttingDown()
+                return (true, alreadyShuttingDown)
+            }
             logger.notice("XPC client connection invalidated (id=\(clientID.uuidString, privacy: .public))")
-            if root.isShuttingDownNow && root.activeClientCount == 0 {
-                XPCServiceExportedObject.exitProcessOnce()
+            if teardown.shouldShutdown {
+                if !teardown.wasAlreadyShuttingDown {
+                    logger.notice("Last XPC client disconnected without explicit lock; locking vault and revoking leases before exit")
+                    XPCServiceExportedObject.scheduleFallbackExit(after: .seconds(5))
+                }
+                Task {
+                    await root.shutdownForLock()
+                    XPCServiceExportedObject.exitProcessOnce()
+                }
             }
         }
 

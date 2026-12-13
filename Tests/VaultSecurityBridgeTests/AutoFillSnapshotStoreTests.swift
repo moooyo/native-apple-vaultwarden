@@ -41,7 +41,7 @@ struct AutoFillSnapshotStoreTests {
             blinds.append(AutoFillSnapshotBlindEntry(
                 cipherID: id,
                 scope: .domain,
-                tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: host)
+                tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: host)
             ))
         }
         // SSH key MUST be strictly excluded from `.ovsnap`.
@@ -83,7 +83,7 @@ struct AutoFillSnapshotStoreTests {
         #expect(hit?.id == "cipher-1999")
 
         // O(log N) blind-index lookup for item #1,999.
-        let tok1999 = blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "app-1999.example.org")
+        let tok1999 = try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: "app-1999.example.org")
         let blindHits = try reader.ciphersMatchingBlindTokens(scope: .domain, tokenHashes: [tok1999])
         #expect(blindHits.count == 1)
         #expect(blindHits[0].id == "cipher-1999")

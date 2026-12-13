@@ -364,9 +364,6 @@ extension VaultDatabase {
         UPDATE outbox
         SET folder_id = NULL
         WHERE account_id = ?2
-          AND entity_type = 'cipher'
-          AND op_type IN ('create', 'update')
-          AND issue IS NULL
           AND folder_id = ?1;
         """)
         try detachOutbox.bind(id, at: 1)
@@ -512,8 +509,7 @@ extension VaultDatabase {
         let sql = """
         INSERT INTO attachment (id, account_id, cipher_id, enc_key, enc_file_name, file_size, url)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        ON CONFLICT(account_id, id) DO UPDATE SET
-            cipher_id = excluded.cipher_id,
+        ON CONFLICT(account_id, cipher_id, id) DO UPDATE SET
             enc_key = excluded.enc_key,
             enc_file_name = excluded.enc_file_name,
             file_size = excluded.file_size,

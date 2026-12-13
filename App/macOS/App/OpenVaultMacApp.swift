@@ -14,11 +14,23 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var clipboard: MacClipboard?
     weak var timeoutMonitor: MacSessionTimeoutMonitor?
     weak var globalHotKeyManager: MacGlobalHotKeyManager?
+    weak var sessionModel: AppSessionViewModel?
+    weak var core: XPCVaultCoreClient?
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboard?.clearIfOwned()
         timeoutMonitor?.stop()
         globalHotKeyManager?.unregister()
+
+        // Best-effort lock and XPC teardown before exit (only when unlocked so we never
+        // respawn an already-stopped OpenVaultCore.xpc during app termination).
+        guard let core, sessionModel?.phase.isUnlocked == true else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            _ = await core.lockAll()
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + .milliseconds(500))
     }
 }
 
@@ -341,6 +353,16 @@ private struct MacRootSceneView: View {
             }
         }
         .onChange(of: appState.sessionModel.phase) { oldPhase, newPhase in
+            // Metadata-only refresh (e.g. `lastSyncedAt` updated on sync) for the same unlocked
+            // account must not tear down the workspace or re-run `handlePhaseChanged()`.
+            if case (.unlocked(let oldAccount), .unlocked(let newAccount)) = (oldPhase, newPhase),
+               oldAccount.id == newAccount.id {
+                if displayedPhase == nil || displayedPhase?.isUnlocked == true {
+                    displayedPhase = newPhase
+                }
+                return
+            }
+
             unlockDelayTask?.cancel()
             let animateTransition = (controlActiveState == .key)
             switch (oldPhase, newPhase) {
@@ -356,7 +378,7 @@ private struct MacRootSceneView: View {
                         try? await Task.sleep(for: VaultMotion.unlockExitDelay)
                         guard !Task.isCancelled else { return }
                         withAnimation(VaultMotion.macFrost(isLocked: false, reduceMotion: reduceMotion)) {
-                            displayedPhase = newPhase
+                            displayedPhase = appState.sessionModel.phase
                         }
                     }
                 }

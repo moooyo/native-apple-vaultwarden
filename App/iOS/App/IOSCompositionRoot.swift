@@ -43,6 +43,7 @@ final class IOSCompositionRoot {
 
     private let logger = Logger(subsystem: "dev.moooyo.openvault", category: "IOSCompositionRoot")
     private let clock = ContinuousClock()
+    let clipboard = IOSClipboard()
 
     private var databaseKeyProvider: DatabaseKeyProvider?
     private var databaseURL: URL?
@@ -80,9 +81,10 @@ final class IOSCompositionRoot {
     }
 
     /// Creates an isolated `IOSPlatformBridge` for an individual `WindowGroup` scene so
-    /// file importers and exporters present only in the window that initiated them.
+    /// file importers and exporters present only in the window that initiated them, while
+    /// sharing `clipboard` ownership tracking across all scenes for lock-time cleanup.
     func makeScenePlatformBridge() -> IOSPlatformBridge {
-        IOSPlatformBridge()
+        IOSPlatformBridge(clipboard: clipboard)
     }
 
     private var hasActiveScene: Bool {
@@ -338,8 +340,10 @@ final class IOSCompositionRoot {
 
     // MARK: - Unlocked Session Housekeeping
 
-    /// Clears all decrypted/cached shared UI state across ViewModels on lock, sign-out, or account switch.
+    /// Clears all decrypted/cached shared UI state across ViewModels and wipes any owned
+    /// clipboard secrets on lock, sign-out, or account switch.
     func clearUnlockedViewModels() {
+        clipboard.clearIfOwned()
         foregroundTimeoutTask?.cancel()
         foregroundTimeoutTask = nil
         autoSyncTask?.cancel()
@@ -420,8 +424,8 @@ final class IOSCompositionRoot {
               case .unlocked(let account) = sessionModel.phase else {
             return
         }
-        let triggersOnScreenLock = settingsModel.shouldTriggerTimeout(for: .screenLock)
-            || settingsModel.shouldTriggerTimeout(for: .sleep)
+        let triggersOnScreenLock = settingsModel.shouldLock(for: .screenLock)
+            || settingsModel.shouldLock(for: .sleep)
         guard triggersOnScreenLock else { return }
 
         pendingScreenLockEnforcement = true

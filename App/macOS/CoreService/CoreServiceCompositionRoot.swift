@@ -352,6 +352,9 @@ actor CoreServiceCompositionRoot {
     private var activeDistributedActor: VaultCoreDistributedActor?
     private var bootstrapTask: Task<VaultContainer, Error>?
     private var eventForwardingTask: Task<Void, Never>?
+    private var sshBridgeConnection: NSXPCConnection?
+    private var sshBridgeConnectionID: UUID?
+    private var sshBridgeReconnectTask: Task<Void, Never>?
     private var isShuttingDown = false
     private let shuttingDownFlag = OSAllocatedUnfairLock(initialState: false)
 
@@ -467,6 +470,7 @@ actor CoreServiceCompositionRoot {
         markShuttingDown()
         isShuttingDown = true
         activeDistributedActor = nil
+        disconnectExternalSSHBridge()
 
         if let task = bootstrapTask {
             if let bootstrapped = try? await task.value, activeContainer == nil {
@@ -568,6 +572,9 @@ actor CoreServiceCompositionRoot {
     /// Connects `OpenVaultCore.xpc` to the independent `OpenVaultSSHBridge` LaunchAgent Mach
     /// service (code-signing verified) so incoming `SIGN_REQUEST`s execute JIT inside Core.
     private func connectToExternalSSHBridge(container: VaultContainer) {
+        guard !isShuttingDown, !isShuttingDownNow else {
+            return
+        }
         guard let machService = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeMachService") as? String,
               let bridgeBundleID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultSSHBridgeBundleID") as? String,
               let teamID = Bundle.main.object(forInfoDictionaryKey: "OpenVaultDevelopmentTeam") as? String,
@@ -603,16 +610,98 @@ actor CoreServiceCompositionRoot {
             }
         }
 
+        disconnectExternalSSHBridge()
+
         let conn = NSXPCConnection(machServiceName: machService, options: [])
         let requirement = "anchor apple generic and identifier \"\(bridgeBundleID)\" and certificate leaf[subject.OU] = \"\(teamID)\""
         conn.setCodeSigningRequirement(requirement)
         conn.remoteObjectInterface = NSXPCInterface(with: OpenVaultSSHBridgeXPCProtocol.self)
         conn.exportedInterface = NSXPCInterface(with: OpenVaultSSHBridgeHostCallbackXPCProtocol.self)
         conn.exportedObject = BridgeCallback(container: container)
+
+        let connectionID = UUID()
+        sshBridgeConnection = conn
+        sshBridgeConnectionID = connectionID
+
+        conn.interruptionHandler = { [weak self] in
+            Task { [weak self] in
+                await self?.handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: false)
+            }
+        }
+        conn.invalidationHandler = { [weak self] in
+            Task { [weak self] in
+                await self?.handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: true)
+            }
+        }
+
         conn.resume()
 
-        let proxy = conn.remoteObjectProxyWithErrorHandler { _ in } as? OpenVaultSSHBridgeXPCProtocol
+        let proxy = conn.remoteObjectProxyWithErrorHandler { [weak self] error in
+            let message = LogRedaction.redact(error.localizedDescription)
+            Task { [weak self] in
+                await self?.handleSSHBridgeRegistrationError(connectionID: connectionID, message: message)
+            }
+        } as? OpenVaultSSHBridgeXPCProtocol
         proxy?.registerHostSigner { _ in }
+    }
+
+    private func disconnectExternalSSHBridge() {
+        sshBridgeReconnectTask?.cancel()
+        sshBridgeReconnectTask = nil
+        sshBridgeConnectionID = nil
+        if let existing = sshBridgeConnection {
+            sshBridgeConnection = nil
+            existing.interruptionHandler = nil
+            existing.invalidationHandler = nil
+            existing.invalidate()
+        }
+    }
+
+    private func handleSSHBridgeConnectionClosed(connectionID: UUID, invalidated: Bool) {
+        guard sshBridgeConnectionID == connectionID else { return }
+        if let existing = sshBridgeConnection {
+            sshBridgeConnection = nil
+            sshBridgeConnectionID = nil
+            existing.interruptionHandler = nil
+            existing.invalidationHandler = nil
+            if !invalidated {
+                existing.invalidate()
+            }
+        }
+        guard !isShuttingDown, !isShuttingDownNow else { return }
+        logger.notice(
+            "OpenVaultSSHBridge XPC connection \(invalidated ? "invalidated" : "interrupted", privacy: .public); scheduling reconnect check."
+        )
+        scheduleSSHBridgeReconnect()
+    }
+
+    private func handleSSHBridgeRegistrationError(connectionID: UUID, message: String) {
+        guard sshBridgeConnectionID == connectionID else { return }
+        logger.warning("OpenVaultSSHBridge registerHostSigner failed: \(message, privacy: .public)")
+        handleSSHBridgeConnectionClosed(connectionID: connectionID, invalidated: false)
+    }
+
+    private func scheduleSSHBridgeReconnect() {
+        guard !isShuttingDown, !isShuttingDownNow, sshBridgeReconnectTask == nil else { return }
+        sshBridgeReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            await self.attemptSSHBridgeReconnectIfEnabled()
+        }
+    }
+
+    private func attemptSSHBridgeReconnectIfEnabled() async {
+        sshBridgeReconnectTask = nil
+        guard !isShuttingDown, !isShuttingDownNow,
+              sshBridgeConnection == nil,
+              let container = activeContainer else {
+            return
+        }
+        let status = await container.sshAgentStatus()
+        guard status.isEnabled, !isShuttingDown, !isShuttingDownNow, sshBridgeConnection == nil else {
+            return
+        }
+        connectToExternalSSHBridge(container: container)
     }
 
     private static func makeProfileDependencies(

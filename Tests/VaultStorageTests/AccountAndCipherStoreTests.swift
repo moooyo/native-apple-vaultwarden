@@ -129,9 +129,9 @@ struct AccountAndCipherStoreTests {
         #expect(try await db.cipher(id: "c-in-del", accountID: "acct-1")?.folderID == nil)
         #expect(try await db.cipher(id: "c-in-keep", accountID: "acct-1")?.folderID == "f-keep")
 
-        // Relational outbox.folder_id is nullified for unblocked rows, payload JSON untouched.
+        // Relational outbox.folder_id is nullified for all rows (including parked conflict rows), payload JSON untouched.
         #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == nil)
-        #expect(try await db.outboxFolderID(id: blockedID, accountID: "acct-1") == "f-del")
+        #expect(try await db.outboxFolderID(id: blockedID, accountID: "acct-1") == nil)
         #expect(try await db.outboxFolderID(id: keepFolderOutboxID, accountID: "acct-1") == "f-keep")
         let outboxRows = try await db.outbox(accountID: "acct-1")
         #expect(outboxRows.first(where: { $0.id == unblockedID })?.payloadJSON == "{\"opaque\":\"not-touched\"}")

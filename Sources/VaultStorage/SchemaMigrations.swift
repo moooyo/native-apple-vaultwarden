@@ -5,7 +5,7 @@ import VaultProtocol
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 3
+    public static let currentVersion: Int = 4
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -50,6 +50,8 @@ public enum SchemaMigrations {
                 try applyV2Schema(db)
             case 3:
                 try applyV3Schema(db)
+            case 4:
+                try applyV4Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -186,7 +188,7 @@ public enum SchemaMigrations {
             enc_file_name TEXT,
             file_size INTEGER,
             url TEXT,
-            PRIMARY KEY(account_id, id),
+            PRIMARY KEY(account_id, cipher_id, id),
             FOREIGN KEY(account_id, cipher_id) REFERENCES cipher(account_id, id) ON DELETE CASCADE
         );
 
@@ -368,6 +370,46 @@ public enum SchemaMigrations {
         ALTER TABLE account_session_v3 RENAME TO account_session;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_account_session_single_active
             ON account_session(is_active) WHERE is_active = 1;
+        """
+        try VaultDatabase.exec(db, rebuild)
+    }
+
+    /// V4 schema fix: scopes `attachment` primary key to `(account_id, cipher_id, id)` so two
+    /// ciphers in the same account that share an attachment identifier do not overwrite each other.
+    private static func applyV4Schema(_ db: OpaquePointer) throws {
+        let pragmaStmt = try SQLiteStatement(db: db, sql: "PRAGMA table_info(attachment);")
+        var pkColumns: [(order: Int, name: String)] = []
+        while try pragmaStmt.step() == .row {
+            if let name = pragmaStmt.text(at: 1),
+               let pkOrder = pragmaStmt.int(at: 5),
+               pkOrder > 0 {
+                pkColumns.append((pkOrder, name))
+            }
+        }
+        let orderedPK = pkColumns.sorted { $0.order < $1.order }.map(\.name)
+        if orderedPK == ["account_id", "cipher_id", "id"] {
+            return
+        }
+
+        let rebuild = """
+        CREATE TABLE attachment_v4 (
+            id TEXT NOT NULL,
+            account_id TEXT NOT NULL,
+            cipher_id TEXT NOT NULL,
+            enc_key TEXT,
+            enc_file_name TEXT,
+            file_size INTEGER,
+            url TEXT,
+            PRIMARY KEY(account_id, cipher_id, id),
+            FOREIGN KEY(account_id, cipher_id) REFERENCES cipher(account_id, id) ON DELETE CASCADE
+        );
+        INSERT INTO attachment_v4 (id, account_id, cipher_id, enc_key, enc_file_name, file_size, url)
+        SELECT id, account_id, cipher_id, enc_key, enc_file_name, file_size, url
+        FROM attachment;
+        DROP TABLE attachment;
+        ALTER TABLE attachment_v4 RENAME TO attachment;
+        CREATE INDEX IF NOT EXISTS idx_attachment_cipher
+            ON attachment(account_id, cipher_id);
         """
         try VaultDatabase.exec(db, rebuild)
     }

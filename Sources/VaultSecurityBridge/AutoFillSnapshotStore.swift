@@ -591,24 +591,42 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             }
         }
 
-        if results.count < limit {
-            var remaining: [AutoFillSnapshotCipher] = []
-            try forEachCipherPage { pageCiphers in
-                for row in pageCiphers where row.type == CipherType.login.rawValue && !seen.contains(row.id) {
-                    remaining.append(row)
-                }
-                return true
-            }
-            remaining.sort { lhs, rhs in
+        let needed = limit - results.count
+        if needed > 0 {
+            // Stream 64 KiB pages and retain only a bounded Top-K of size `needed` sorted by
+            // `(revisionDate DESC, id ASC)` so memory stays O(limit) instead of O(totalCiphers).
+            let precedes: (AutoFillSnapshotCipher, AutoFillSnapshotCipher) -> Bool = { lhs, rhs in
                 if lhs.revisionDate != rhs.revisionDate {
                     return lhs.revisionDate > rhs.revisionDate
                 }
                 return lhs.id < rhs.id
             }
-            for row in remaining {
-                if results.count >= limit { break }
-                results.append(row)
+            var topK: [AutoFillSnapshotCipher] = []
+            topK.reserveCapacity(needed + 1)
+
+            try forEachCipherPage { pageCiphers in
+                for row in pageCiphers where row.type == CipherType.login.rawValue && !seen.contains(row.id) {
+                    if topK.count == needed, let worst = topK.last, !precedes(row, worst) {
+                        continue
+                    }
+                    var low = 0
+                    var high = topK.count
+                    while low < high {
+                        let mid = low + ((high - low) >> 1)
+                        if precedes(topK[mid], row) {
+                            low = mid + 1
+                        } else {
+                            high = mid
+                        }
+                    }
+                    topK.insert(row, at: low)
+                    if topK.count > needed {
+                        topK.removeLast()
+                    }
+                }
+                return true
             }
+            results.append(contentsOf: topK)
         }
         return results
     }
@@ -632,24 +650,50 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         guard !slots.isEmpty else { return }
         let decoder = JSONDecoder()
         for pageIndex in 0..<UInt32(pageCount) {
-            let pageBytes = try loadDecryptedPage(pageIndex: pageIndex)
-            var items: [AutoFillSnapshotCipher] = []
-            var offset = 0
-            while offset + 4 <= pageBytes.count {
-                let len = Int(OVSnapFormat.readUInt32(pageBytes, at: offset))
-                offset += 4
-                guard len > 0, offset + len <= pageBytes.count else {
-                    throw SecurityBridgeError.invalidHandoffEnvelope
-                }
-                let slice = pageBytes.subdata(in: offset..<(offset + len))
-                items.append(try decoder.decode(AutoFillSnapshotCipher.self, from: slice))
-                offset += len
-            }
+            let items = try decodePage(at: pageIndex, decoder: decoder)
             let keepGoing = try body(items)
             if !keepGoing {
                 break
             }
         }
+    }
+
+    /// Asynchronously streams decoded 64 KiB pages sequentially without retaining earlier pages in
+    /// memory, inheriting the caller's actor isolation. Return `false` from `body` to stop early.
+    public func forEachCipherPage(
+        isolation: isolated (any Actor)? = #isolation,
+        _ body: ([AutoFillSnapshotCipher]) async throws -> Bool
+    ) async throws {
+        guard !slots.isEmpty else { return }
+        let decoder = JSONDecoder()
+        for pageIndex in 0..<UInt32(pageCount) {
+            try Task.checkCancellation()
+            let items = try decodePage(at: pageIndex, decoder: decoder)
+            let keepGoing = try await body(items)
+            if !keepGoing {
+                break
+            }
+        }
+    }
+
+    private func decodePage(
+        at pageIndex: UInt32,
+        decoder: JSONDecoder
+    ) throws -> [AutoFillSnapshotCipher] {
+        let pageBytes = try loadDecryptedPage(pageIndex: pageIndex)
+        var items: [AutoFillSnapshotCipher] = []
+        var offset = 0
+        while offset + 4 <= pageBytes.count {
+            let len = Int(OVSnapFormat.readUInt32(pageBytes, at: offset))
+            offset += 4
+            guard len > 0, offset + len <= pageBytes.count else {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            let slice = pageBytes.subdata(in: offset..<(offset + len))
+            items.append(try decoder.decode(AutoFillSnapshotCipher.self, from: slice))
+            offset += len
+        }
+        return items
     }
 
     // MARK: - Private Binary Search & Paged I/O

@@ -63,6 +63,7 @@ struct MacMenuBarPopoverView: View {
                 unlockedMenuContent(account: account)
 
             case .locked(let account):
+                let unlockModel = appState.unlockViewModel(for: account)
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                     Text(account.email)
                         .font(.system(size: 13))
@@ -72,16 +73,26 @@ struct MacMenuBarPopoverView: View {
                         ProminentActionButton(
                             title: appState.localized("Unlock with Touch ID"),
                             systemImage: "touchid",
+                            isLoading: unlockModel.isVerifying,
                             fullWidth: true
                         ) {
                             Task {
+                                // Under Option A, `OpenVaultCore.xpc` owns Touch ID presentation
+                                // directly, so pass `externalizedContext: nil` matching `UnlockScreen`.
                                 let reason = appState.localized("Unlock OpenVault for \(account.email)")
-                                if let context = try? await appState.platformBridge.evaluateBiometricsForUnlock(reason: reason) {
-                                    _ = await appState.unlockViewModel(for: account)
-                                        .unlockWithBiometrics(reason: reason, externalizedContext: context)
+                                if !unlockModel.biometricUnavailable {
+                                    unlockModel.resetBiometricRetries()
+                                }
+                                let unlocked = await unlockModel.unlockWithBiometrics(
+                                    reason: reason,
+                                    externalizedContext: nil
+                                )
+                                if unlocked == nil, unlockModel.showPasswordInput {
+                                    openMainWindow()
                                 }
                             }
                         }
+                        .disabled(unlockModel.isVerifying || unlockModel.didUnlock)
                     }
 
                     Button("Open OpenVault") {
@@ -344,45 +355,48 @@ struct MacMenuBarPopoverView: View {
                 }
 
                 if summary.hasTOTP {
-                    // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7)
-                    let isCopied = copiedKey == "\(summary.id)-c"
-                    let cachedTOTP = liveTOTPCodes[summary.id]
-                    let effectivePeriod = max(1, cachedTOTP?.period ?? 30)
-                    let currentStep = Int(Date().timeIntervalSince1970) / effectivePeriod
-                    let formattedLiveCode = (cachedTOTP?.step == currentStep ? cachedTOTP?.code : nil)
-                        .map(formatSixDigitCode)
-                    Button {
-                        copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
-                        VaultAccessibility.announce(appState.localized("Copied verification code"))
-                    } label: {
-                        Group {
-                            if isCopied {
-                                Text("Copied")
-                            } else if let formattedLiveCode {
-                                Text(formattedLiveCode)
-                                    .environment(\.layoutDirection, .leftToRight)
-                                    .privacySensitive()
-                            } else {
-                                Text("Code")
+                    // Fixed 68pt width prevents adjacent buttons from shifting when label switches to "Copied" (§9.6 #7).
+                    // Periodic 1-second TimelineView keeps TOTP codes fresh across 30-second boundaries while open.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let isCopied = copiedKey == "\(summary.id)-c"
+                        let cachedTOTP = liveTOTPCodes[summary.id]
+                        let effectivePeriod = max(1, cachedTOTP?.period ?? 30)
+                        let currentStep = Int(context.date.timeIntervalSince1970) / effectivePeriod
+                        let formattedLiveCode = (cachedTOTP?.step == currentStep ? cachedTOTP?.code : nil)
+                            .map(formatSixDigitCode)
+                        Button {
+                            copyTOTP(accountID: accountID, cipherID: summary.id, key: "\(summary.id)-c")
+                            VaultAccessibility.announce(appState.localized("Copied verification code"))
+                        } label: {
+                            Group {
+                                if isCopied {
+                                    Text("Copied")
+                                } else if let formattedLiveCode {
+                                    Text(formattedLiveCode)
+                                        .environment(\.layoutDirection, .leftToRight)
+                                        .privacySensitive()
+                                } else {
+                                    Text("Code")
+                                }
                             }
+                            .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
+                            .monospacedDigit()
+                            .frame(width: 68, height: 30)
+                            .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
-                        .font(.system(size: 12, weight: .semibold, design: isCopied ? .default : .monospaced))
-                        .monospacedDigit()
-                        .frame(width: 68, height: 30)
-                        .background(VaultTokens.Colors.cardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy Verification Code")
-                    .accessibilityLabel("Copy Verification Code")
-                    .accessibilityValue(formattedLiveCode.map(Text.init) ?? Text("Code"))
-                    .task(id: "\(summary.id)-\(effectivePeriod)-\(currentStep)") {
-                        if let cached = liveTOTPCodes[summary.id],
-                           cached.step == Int(Date().timeIntervalSince1970) / max(1, cached.period) {
-                            return
+                        .buttonStyle(.plain)
+                        .help("Copy Verification Code")
+                        .accessibilityLabel("Copy Verification Code")
+                        .accessibilityValue(formattedLiveCode.map(Text.init) ?? Text("Code"))
+                        .task(id: "\(summary.id)-\(effectivePeriod)-\(currentStep)") {
+                            if let cached = liveTOTPCodes[summary.id],
+                               cached.step == currentStep {
+                                return
+                            }
+                            try? await Task.sleep(for: .milliseconds(150))
+                            guard !Task.isCancelled else { return }
+                            await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
                         }
-                        try? await Task.sleep(for: .milliseconds(150))
-                        guard !Task.isCancelled else { return }
-                        await loadLiveTOTP(accountID: accountID, cipherID: summary.id)
                     }
                 }
             }

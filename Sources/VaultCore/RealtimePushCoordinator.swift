@@ -194,6 +194,9 @@ extension VaultContainer {
                 lease: lease
             ) {
                 invalidateSummaryCache(accountID: accountID)
+                if !outcome.skippedUnchanged && !outcome.accountKeyChanged {
+                    await publishAutoFillSnapshotBestEffort(accountID: accountID)
+                }
                 if sshAgentEnabled {
                     await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
                 }

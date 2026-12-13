@@ -40,10 +40,26 @@ public struct SSHPublicIdentitySnapshot: Codable, Sendable, Equatable {
     /// `OpenVaultSSHBridge` immediately invalidates any cached signing approvals.
     public let lockEpoch: UInt64
     public let isEnabled: Bool
+    /// Whether the active vault account was unlocked when this snapshot was written.
+    /// When `false`, `OpenVaultSSHBridge` must emit empty comments in `IDENTITIES_ANSWER`
+    /// so vault item titles (`itemName`) are never disclosed while the vault is locked.
+    public var isVaultUnlocked: Bool
     public let useBitwardenCompatPath: Bool
     public let activeAccountID: String?
     public let identities: [SSHPublicIdentityEntry]
     public let updatedAtEpochSeconds: Int64
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case generation
+        case lockEpoch
+        case isEnabled
+        case isVaultUnlocked
+        case useBitwardenCompatPath
+        case activeAccountID
+        case identities
+        case updatedAtEpochSeconds
+    }
 
     public init(
         version: Int = Self.currentVersion,
@@ -53,16 +69,31 @@ public struct SSHPublicIdentitySnapshot: Codable, Sendable, Equatable {
         useBitwardenCompatPath: Bool,
         activeAccountID: String?,
         identities: [SSHPublicIdentityEntry],
-        updatedAtEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970)
+        updatedAtEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970),
+        isVaultUnlocked: Bool = false
     ) {
         self.version = version
         self.generation = generation
         self.lockEpoch = lockEpoch
         self.isEnabled = isEnabled
+        self.isVaultUnlocked = isVaultUnlocked
         self.useBitwardenCompatPath = useBitwardenCompatPath
         self.activeAccountID = activeAccountID
         self.identities = identities
         self.updatedAtEpochSeconds = updatedAtEpochSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        self.generation = try container.decode(UInt64.self, forKey: .generation)
+        self.lockEpoch = try container.decode(UInt64.self, forKey: .lockEpoch)
+        self.isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+        self.isVaultUnlocked = try container.decodeIfPresent(Bool.self, forKey: .isVaultUnlocked) ?? false
+        self.useBitwardenCompatPath = try container.decode(Bool.self, forKey: .useBitwardenCompatPath)
+        self.activeAccountID = try container.decodeIfPresent(String.self, forKey: .activeAccountID)
+        self.identities = try container.decode([SSHPublicIdentityEntry].self, forKey: .identities)
+        self.updatedAtEpochSeconds = try container.decode(Int64.self, forKey: .updatedAtEpochSeconds)
     }
 }
 
@@ -105,7 +136,8 @@ public actor SSHPublicIdentitySnapshotStore {
         useBitwardenCompatPath: Bool,
         activeAccountID: String?,
         identities: [SSHPublicIdentityEntry],
-        bumpLockEpoch: Bool = false
+        bumpLockEpoch: Bool = false,
+        isVaultUnlocked: Bool = false
     ) throws -> SSHPublicIdentitySnapshot {
         let existing = read()
         let nextGeneration = (existing?.generation ?? 0) + 1
@@ -117,14 +149,16 @@ public actor SSHPublicIdentitySnapshotStore {
             isEnabled: isEnabled,
             useBitwardenCompatPath: useBitwardenCompatPath,
             activeAccountID: activeAccountID,
-            identities: identities
+            identities: identities,
+            isVaultUnlocked: bumpLockEpoch ? false : isVaultUnlocked
         )
         try writeAtomically(snapshot)
         return snapshot
     }
 
-    /// Increments `lockEpoch` while preserving published public identities and enabled policy
-    /// so `OpenVaultSSHBridge` keeps answering `ssh-add -l` after Core locks and exits.
+    /// Increments `lockEpoch` and marks `isVaultUnlocked = false` while preserving published
+    /// public identities and enabled policy so `OpenVaultSSHBridge` keeps answering `ssh-add -l`
+    /// with empty comments after Core locks and exits.
     @discardableResult
     public func bumpLockEpoch() throws -> SSHPublicIdentitySnapshot? {
         guard let existing = read() else { return nil }
@@ -134,7 +168,8 @@ public actor SSHPublicIdentitySnapshotStore {
             isEnabled: existing.isEnabled,
             useBitwardenCompatPath: existing.useBitwardenCompatPath,
             activeAccountID: existing.activeAccountID,
-            identities: existing.identities
+            identities: existing.identities,
+            isVaultUnlocked: false
         )
         try writeAtomically(updated)
         return updated
@@ -144,13 +179,15 @@ public actor SSHPublicIdentitySnapshotStore {
     public func clearAccount(accountID: String) throws {
         guard let existing = read() else { return }
         let remaining = existing.identities.filter { $0.accountID != accountID }
+        let clearedActiveAccount = existing.activeAccountID == accountID
         let updated = SSHPublicIdentitySnapshot(
             generation: existing.generation + 1,
             lockEpoch: existing.lockEpoch + 1,
             isEnabled: existing.isEnabled,
             useBitwardenCompatPath: existing.useBitwardenCompatPath,
-            activeAccountID: existing.activeAccountID == accountID ? nil : existing.activeAccountID,
-            identities: remaining
+            activeAccountID: clearedActiveAccount ? nil : existing.activeAccountID,
+            identities: remaining,
+            isVaultUnlocked: clearedActiveAccount ? false : existing.isVaultUnlocked
         )
         try writeAtomically(updated)
     }

@@ -451,7 +451,11 @@ public actor VaultKeyring {
             guard let normalized = Self.normalizeBlindIndexValue(value, for: scope) else {
                 continue
             }
-            let hash = context.blindIndexKey.token(scope: scope.rawValue, value: normalized)
+            let hash = try Self.blindIndexToken(
+                using: context.blindIndexKey,
+                scope: scope.rawValue,
+                value: normalized
+            )
             if seen.insert(hash).inserted {
                 tokens.append(hash)
             }
@@ -482,8 +486,12 @@ public actor VaultKeyring {
         var seen = Set<BlindIndexEntryKey>()
         var results: [(scope: BlindIndexScope, tokenHash: Data)] = []
 
-        func appendToken(scope: BlindIndexScope, normalizedValue: String) {
-            let hash = context.blindIndexKey.token(scope: scope.rawValue, value: normalizedValue)
+        func appendToken(scope: BlindIndexScope, normalizedValue: String) throws {
+            let hash = try Self.blindIndexToken(
+                using: context.blindIndexKey,
+                scope: scope.rawValue,
+                value: normalizedValue
+            )
             let entryKey = BlindIndexEntryKey(scope: scope, tokenHash: hash)
             if seen.insert(entryKey).inserted {
                 results.append((scope: scope, tokenHash: hash))
@@ -496,17 +504,17 @@ public actor VaultKeyring {
                 let rawURI = try Self.decryptText(encURI, using: effectiveKey)
                 if uriEntry.match == .regex {
                     if !rawURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        appendToken(scope: .regexURI, normalizedValue: BlindIndex.regexSentinelValue)
+                        try appendToken(scope: .regexURI, normalizedValue: BlindIndex.regexSentinelValue)
                     }
                     if let normalized = BlindIndex.normalizeDomain(rawURI) {
-                        appendToken(scope: .domain, normalizedValue: normalized.host)
-                        appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                        try appendToken(scope: .domain, normalizedValue: normalized.host)
+                        try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
                     }
                     continue
                 }
                 guard let normalized = BlindIndex.normalizeDomain(rawURI) else { continue }
-                appendToken(scope: .domain, normalizedValue: normalized.host)
-                appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
+                try appendToken(scope: .domain, normalizedValue: normalized.host)
+                try appendToken(scope: .etldPlusOne, normalizedValue: normalized.registrableDomain)
             }
         }
 
@@ -515,14 +523,14 @@ public actor VaultKeyring {
                 if let encRPID = passkey.rpId {
                     let rawRPID = try Self.decryptText(encRPID, using: effectiveKey)
                     if let normalizedRPID = BlindIndex.normalizeRPID(rawRPID) {
-                        appendToken(scope: .rpID, normalizedValue: normalizedRPID)
+                        try appendToken(scope: .rpID, normalizedValue: normalizedRPID)
                     }
                 }
                 if let encCredID = passkey.credentialId {
                     let rawCredID = try Self.decryptText(encCredID, using: effectiveKey)
                     let trimmed = rawCredID.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        appendToken(scope: .credentialID, normalizedValue: trimmed)
+                        try appendToken(scope: .credentialID, normalizedValue: trimmed)
                     }
                 }
             }
@@ -1514,9 +1522,30 @@ public actor VaultKeyring {
 
     // MARK: - Static Crypto Primitives
 
+    private static func blindIndexToken(
+        using key: BlindIndexKey,
+        scope: String,
+        value: String
+    ) throws -> Data {
+        let hash: Data
+        do {
+            hash = try key.token(scope: scope, value: value)
+        } catch CryptoError.keyErased {
+            throw VaultKeyringError.locked
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
+        guard !hash.isEmpty else {
+            throw VaultKeyringError.locked
+        }
+        return hash
+    }
+
     private static func encryptData(_ data: Data, using key: SymmetricCryptoKey) throws -> EncString {
         do {
             return try SymmetricCrypto.encrypt(data, using: key)
+        } catch CryptoError.keyErased {
+            throw VaultKeyringError.locked
         } catch {
             throw VaultKeyringError.encryptionFailed
         }
@@ -1525,6 +1554,8 @@ public actor VaultKeyring {
     private static func encryptText(_ string: String, using key: SymmetricCryptoKey) throws -> EncString {
         do {
             return try SymmetricCrypto.encrypt(string, using: key)
+        } catch CryptoError.keyErased {
+            throw VaultKeyringError.locked
         } catch {
             throw VaultKeyringError.encryptionFailed
         }
@@ -1604,7 +1635,11 @@ public actor VaultKeyring {
             throw VaultKeyringError.encryptionFailed
         }
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try encryptData(raw, using: wrappingKey)
+        do {
+            return try SymmetricCrypto.encrypt(raw, using: wrappingKey)
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
     }
 
     private static func decryptRSAWithBuffer(

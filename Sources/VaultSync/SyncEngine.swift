@@ -43,6 +43,14 @@ public actor SyncEngine {
     var accountIdentityEpochs: [String: UInt64] = [:]
     /// Per-(account, cipher) generation bumped on targeted incremental updates.
     var cipherIdentityGenerations: [String: [String: UInt64]] = [:]
+    /// Internal test-only hook invoked immediately before `applyMergedCipherOutbox` CAS commit.
+    var onBeforeApplyThreeWayMergeForTesting: (@Sendable (OutboxRow) async -> Void)?
+
+    func setBeforeApplyThreeWayMergeHookForTesting(
+        _ hook: (@Sendable (OutboxRow) async -> Void)?
+    ) {
+        onBeforeApplyThreeWayMergeForTesting = hook
+    }
 
     public init(
         api: any VaultSyncAPI,
@@ -503,13 +511,10 @@ public actor SyncEngine {
             var mergeCandidates: [MergeCandidate] = []
             for row in liveOutbox where row.entityType == .cipher && row.opType == .update && row.issue == nil {
                 if let remote = preparedCiphersByID[row.entityID] {
-                    let remoteAdvanced: Bool
-                    if let knownRaw = row.lastKnownRevisionDate,
-                       let knownDate = BitwardenJSON.parseISO8601Date(knownRaw) {
-                        remoteAdvanced = remote.response.revisionDate.timeIntervalSince(knownDate) > 0.001
-                    } else {
-                        remoteAdvanced = false
-                    }
+                    let remoteAdvanced = Self.isRemoteAdvanced(
+                        lastKnownRevisionDate: row.lastKnownRevisionDate,
+                        remoteRevisionDate: remote.response.revisionDate
+                    )
                     // Only treat remote trash/archive as a conflict when the cipher was NOT already
                     // trashed/archived locally before the offline edit.
                     let localRow = try? await database.cipher(id: row.entityID, accountID: accountID)
@@ -619,171 +624,325 @@ public actor SyncEngine {
         )
     }
 
+    /// Compares a queued outbox row's `lastKnownRevisionDate` against the fresh remote cipher's
+    /// `revisionDate`. Fails closed (`true`) when `lastKnownRevisionDate` is missing or unparseable
+    /// so stale updates can never silently overwrite newer remote edits.
+    private static func isRemoteAdvanced(
+        lastKnownRevisionDate: String?,
+        remoteRevisionDate: Date
+    ) -> Bool {
+        guard let knownRaw = lastKnownRevisionDate,
+              let knownDate = BitwardenJSON.parseISO8601Date(knownRaw) else {
+            return true
+        }
+        return remoteRevisionDate.timeIntervalSince(knownDate) > 0.001
+    }
+
     private func attemptThreeWayMerge(
         accountID: String,
-        row: OutboxRow,
-        authoritativeFolderID: String?,
-        localDeletedDate: Date?,
-        localArchivedDate: Date?,
+        row initialRow: OutboxRow,
+        authoritativeFolderID initialFolderID: String?,
+        localDeletedDate initialDeletedDate: Date?,
+        localArchivedDate initialArchivedDate: Date?,
         remoteResponse: CipherResponse,
         remotePayload: CipherPayload,
         remoteRow: CipherRow
     ) async throws -> Bool {
-        func parkConflict() async throws -> Bool {
-            _ = try await mutationCoordinator.run { [database] in
-                try await database.setOutboxIssue(expected: row, issue: .updateConflict)
+        struct ReloadedMergeRow: Sendable {
+            let row: OutboxRow
+            let folderID: String?
+            let localDeletedDate: Date?
+            let localArchivedDate: Date?
+        }
+
+        let maxAttempts = 3
+        var currentRow = initialRow
+        var currentFolderID = initialFolderID
+        var currentLocalDeletedDate = initialDeletedDate
+        var currentLocalArchivedDate = initialArchivedDate
+
+        func reloadOrParkAfterCASFailure(attempt: Int) async throws -> ReloadedMergeRow? {
+            try await mutationCoordinator.run { [database, keyring] () async throws -> ReloadedMergeRow? in
+                let liveRows = try await database.outbox(accountID: accountID)
+                guard let liveRow = liveRows.first(where: {
+                    $0.entityType == .cipher && $0.entityID == initialRow.entityID
+                }) else {
+                    return nil
+                }
+                guard liveRow.opType == .update, liveRow.issue == nil else {
+                    return nil
+                }
+                guard Self.isRemoteAdvanced(
+                    lastKnownRevisionDate: liveRow.lastKnownRevisionDate,
+                    remoteRevisionDate: remoteResponse.revisionDate
+                ) else {
+                    return nil
+                }
+
+                let localRow = try? await database.cipher(id: liveRow.entityID, accountID: accountID)
+                let remoteBecameDeleted = remoteResponse.deletedDate != nil && localRow?.deletedDate == nil
+                let remoteBecameArchived = remoteResponse.archivedDate != nil && localRow?.archivedDate == nil
+
+                let isUnlocked = await keyring.isUnlocked(accountID: accountID)
+                let canRetry = attempt + 1 < maxAttempts
+                    && !remoteBecameDeleted
+                    && !remoteBecameArchived
+                    && liveRow.basePayloadJSON != nil
+                    && isUnlocked
+
+                if canRetry {
+                    let liveFolderID = try? await database.outboxFolderID(
+                        id: liveRow.id,
+                        accountID: accountID
+                    )
+                    return ReloadedMergeRow(
+                        row: liveRow,
+                        folderID: liveFolderID,
+                        localDeletedDate: localRow?.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
+                        localArchivedDate: localRow?.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
+                    )
+                }
+
+                // Fail closed: park the live unblocked update row so `flushOutboxInternal`
+                // cannot overwrite newer remote changes with a stale local payload.
+                let parked = try await database.setOutboxIssue(expected: liveRow, issue: .updateConflict)
+                if !parked {
+                    try? await database.setOutboxIssue(
+                        id: liveRow.id,
+                        accountID: accountID,
+                        issue: .updateConflict
+                    )
+                }
+                return nil
+            }
+        }
+
+        func parkOrReload(expectedRow: OutboxRow, attempt: Int) async throws -> ReloadedMergeRow? {
+            let parked = try await mutationCoordinator.run { [database, expectedRow] in
+                try await database.setOutboxIssue(expected: expectedRow, issue: .updateConflict)
+            }
+            if parked {
+                return nil
+            }
+            return try await reloadOrParkAfterCASFailure(attempt: attempt)
+        }
+
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+
+            guard let basePayloadJSON = currentRow.basePayloadJSON,
+                  let baseOutbox = try? OutboxCipherPayload.decode(from: basePayloadJSON),
+                  var localOutbox = try? OutboxCipherPayload.decode(from: currentRow.payloadJSON) else {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+            localOutbox.folderId = currentFolderID
+
+            let baseRecord: CipherRecordInput
+            let localRecord: CipherRecordInput
+            let remoteRecord: CipherRecordInput
+            do {
+                let baseRevDate = currentRow.lastKnownRevisionDate.flatMap(BitwardenJSON.parseISO8601Date)
+                    ?? remoteResponse.revisionDate
+                baseRecord = try Self.makeRecordInput(
+                    id: currentRow.entityID,
+                    accountID: accountID,
+                    outboxPayload: baseOutbox,
+                    revisionDate: baseRevDate,
+                    creationDate: remoteResponse.creationDate,
+                    deletedDate: currentLocalDeletedDate,
+                    archivedDate: currentLocalArchivedDate,
+                    edit: remoteResponse.edit ?? true,
+                    viewPassword: remoteResponse.viewPassword ?? true
+                )
+                localRecord = try Self.makeRecordInput(
+                    id: currentRow.entityID,
+                    accountID: accountID,
+                    outboxPayload: localOutbox,
+                    revisionDate: nowProvider(),
+                    creationDate: remoteResponse.creationDate,
+                    deletedDate: currentLocalDeletedDate,
+                    archivedDate: currentLocalArchivedDate,
+                    edit: remoteResponse.edit ?? true,
+                    viewPassword: remoteResponse.viewPassword ?? true
+                )
+                remoteRecord = try CipherRecordInput(accountID: accountID, response: remoteResponse)
+            } catch {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+
+            let basePlaintext: PlaintextCipher
+            let localPlaintext: PlaintextCipher
+            let remotePlaintext: PlaintextCipher
+            do {
+                basePlaintext = try await keyring.decryptDetail(accountID: accountID, record: baseRecord)
+                localPlaintext = try await keyring.decryptDetail(accountID: accountID, record: localRecord)
+                remotePlaintext = try await keyring.decryptDetail(accountID: accountID, record: remoteRecord)
+            } catch {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+
+            let mergeResult = CipherThreeWayMerger.merge(
+                base: basePlaintext,
+                local: localPlaintext,
+                remote: remotePlaintext
+            )
+
+            guard case .merged(let mergedPlaintext) = mergeResult else {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+
+            // Re-encrypt using the remote cipher's key envelope and server-authoritative attachments
+            // so server-side attachments on `remoteResponse` are never orphaned.
+            let encrypted: EncryptedCipherResult
+            let mergedBlindIndexes: [BlindIndexEntry]?
+            do {
+                encrypted = try await keyring.encryptCipher(
+                    accountID: accountID,
+                    plaintext: mergedPlaintext,
+                    generatePerItemKey: true,
+                    existingEncCipherKey: remoteResponse.key,
+                    existingAttachments: remotePayload.attachments
+                )
+                mergedBlindIndexes = await computeBlindIndexesIfUnlocked(
+                    accountID: accountID,
+                    payload: encrypted.payload,
+                    encCipherKey: encrypted.encCipherKey,
+                    organizationID: mergedPlaintext.organizationID
+                )
+            } catch {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+
+            let mergedOutboxPayload = OutboxCipherPayload(
+                type: mergedPlaintext.type,
+                name: encrypted.encName,
+                notes: encrypted.encNotes,
+                folderId: mergedPlaintext.folderID,
+                organizationId: mergedPlaintext.organizationID,
+                favorite: mergedPlaintext.favorite,
+                reprompt: mergedPlaintext.reprompt,
+                key: encrypted.encCipherKey,
+                payload: encrypted.payload
+            )
+            let remoteBasePayload = OutboxCipherPayload(
+                type: remoteResponse.type,
+                name: remoteResponse.name,
+                notes: remoteResponse.notes,
+                folderId: remoteResponse.folderId,
+                organizationId: remoteResponse.organizationId,
+                favorite: remoteResponse.favorite,
+                reprompt: remoteResponse.reprompt,
+                key: remoteResponse.key,
+                payload: remotePayload
+            )
+
+            let mergedPayloadJSON: String
+            let remoteBasePayloadJSON: String
+            let mergedBlob: String
+            do {
+                mergedPayloadJSON = try mergedOutboxPayload.encodedJSON()
+                remoteBasePayloadJSON = try remoteBasePayload.encodedJSON()
+                mergedBlob = try encrypted.payload.encodedJSON()
+            } catch {
+                if let reloaded = try await parkOrReload(expectedRow: currentRow, attempt: attempt) {
+                    currentRow = reloaded.row
+                    currentFolderID = reloaded.folderID
+                    currentLocalDeletedDate = reloaded.localDeletedDate
+                    currentLocalArchivedDate = reloaded.localArchivedDate
+                    continue
+                }
+                return false
+            }
+
+            let mergedRow = CipherRow(
+                id: remoteRow.id,
+                accountID: accountID,
+                type: mergedPlaintext.type.rawValue,
+                folderID: mergedPlaintext.folderID,
+                organizationID: mergedPlaintext.organizationID,
+                favorite: mergedPlaintext.favorite,
+                reprompt: mergedPlaintext.reprompt,
+                edit: remoteRow.edit,
+                viewPassword: remoteRow.viewPassword,
+                revisionDate: remoteRow.revisionDate,
+                creationDate: remoteRow.creationDate,
+                deletedDate: remoteRow.deletedDate,
+                archivedDate: remoteRow.archivedDate,
+                encName: encrypted.encName.stringValue,
+                encNotes: encrypted.encNotes?.stringValue,
+                encBlob: mergedBlob,
+                encCipherKey: encrypted.encCipherKey?.stringValue
+            )
+
+            if let hook = onBeforeApplyThreeWayMergeForTesting {
+                await hook(currentRow)
+            }
+
+            let rowSnapshot = currentRow
+            let applied = try await mutationCoordinator.run { [database, rowSnapshot] in
+                try await database.applyMergedCipherOutbox(
+                    expected: rowSnapshot,
+                    mergedPayloadJSON: mergedPayloadJSON,
+                    mergedFolderID: mergedPlaintext.folderID,
+                    newLastKnownRevisionDate: remoteRow.revisionDate,
+                    newBasePayloadJSON: remoteBasePayloadJSON,
+                    mergedCipherRow: mergedRow,
+                    blindIndexes: mergedBlindIndexes
+                )
+            }
+            if applied {
+                return true
+            }
+
+            // CAS failed because a concurrent local edit modified the outbox row while merging.
+            // Reload and retry if still eligible, or fail-closed by parking `.updateConflict` so
+            // `flushOutboxInternal` cannot silently overwrite remote changes.
+            if let reloaded = try await reloadOrParkAfterCASFailure(attempt: attempt) {
+                currentRow = reloaded.row
+                currentFolderID = reloaded.folderID
+                currentLocalDeletedDate = reloaded.localDeletedDate
+                currentLocalArchivedDate = reloaded.localArchivedDate
+                continue
             }
             return false
         }
 
-        guard let basePayloadJSON = row.basePayloadJSON,
-              let baseOutbox = try? OutboxCipherPayload.decode(from: basePayloadJSON),
-              var localOutbox = try? OutboxCipherPayload.decode(from: row.payloadJSON) else {
-            return try await parkConflict()
-        }
-        localOutbox.folderId = authoritativeFolderID
-
-        let baseRecord: CipherRecordInput
-        let localRecord: CipherRecordInput
-        let remoteRecord: CipherRecordInput
-        do {
-            let baseRevDate = row.lastKnownRevisionDate.flatMap(BitwardenJSON.parseISO8601Date)
-                ?? remoteResponse.revisionDate
-            baseRecord = try Self.makeRecordInput(
-                id: row.entityID,
-                accountID: accountID,
-                outboxPayload: baseOutbox,
-                revisionDate: baseRevDate,
-                creationDate: remoteResponse.creationDate,
-                deletedDate: localDeletedDate,
-                archivedDate: localArchivedDate,
-                edit: remoteResponse.edit ?? true,
-                viewPassword: remoteResponse.viewPassword ?? true
-            )
-            localRecord = try Self.makeRecordInput(
-                id: row.entityID,
-                accountID: accountID,
-                outboxPayload: localOutbox,
-                revisionDate: nowProvider(),
-                creationDate: remoteResponse.creationDate,
-                deletedDate: localDeletedDate,
-                archivedDate: localArchivedDate,
-                edit: remoteResponse.edit ?? true,
-                viewPassword: remoteResponse.viewPassword ?? true
-            )
-            remoteRecord = try CipherRecordInput(accountID: accountID, response: remoteResponse)
-        } catch {
-            return try await parkConflict()
-        }
-
-        let basePlaintext: PlaintextCipher
-        let localPlaintext: PlaintextCipher
-        let remotePlaintext: PlaintextCipher
-        do {
-            basePlaintext = try await keyring.decryptDetail(accountID: accountID, record: baseRecord)
-            localPlaintext = try await keyring.decryptDetail(accountID: accountID, record: localRecord)
-            remotePlaintext = try await keyring.decryptDetail(accountID: accountID, record: remoteRecord)
-        } catch {
-            return try await parkConflict()
-        }
-
-        let mergeResult = CipherThreeWayMerger.merge(
-            base: basePlaintext,
-            local: localPlaintext,
-            remote: remotePlaintext
-        )
-
-        guard case .merged(let mergedPlaintext) = mergeResult else {
-            return try await parkConflict()
-        }
-
-        // Re-encrypt using the remote cipher's key envelope and server-authoritative attachments
-        // so server-side attachments on `remoteResponse` are never orphaned.
-        let encrypted: EncryptedCipherResult
-        let mergedBlindIndexes: [BlindIndexEntry]?
-        do {
-            encrypted = try await keyring.encryptCipher(
-                accountID: accountID,
-                plaintext: mergedPlaintext,
-                generatePerItemKey: true,
-                existingEncCipherKey: remoteResponse.key,
-                existingAttachments: remotePayload.attachments
-            )
-            mergedBlindIndexes = await computeBlindIndexesIfUnlocked(
-                accountID: accountID,
-                payload: encrypted.payload,
-                encCipherKey: encrypted.encCipherKey,
-                organizationID: mergedPlaintext.organizationID
-            )
-        } catch {
-            return try await parkConflict()
-        }
-
-        let mergedOutboxPayload = OutboxCipherPayload(
-            type: mergedPlaintext.type,
-            name: encrypted.encName,
-            notes: encrypted.encNotes,
-            folderId: mergedPlaintext.folderID,
-            organizationId: mergedPlaintext.organizationID,
-            favorite: mergedPlaintext.favorite,
-            reprompt: mergedPlaintext.reprompt,
-            key: encrypted.encCipherKey,
-            payload: encrypted.payload
-        )
-        let remoteBasePayload = OutboxCipherPayload(
-            type: remoteResponse.type,
-            name: remoteResponse.name,
-            notes: remoteResponse.notes,
-            folderId: remoteResponse.folderId,
-            organizationId: remoteResponse.organizationId,
-            favorite: remoteResponse.favorite,
-            reprompt: remoteResponse.reprompt,
-            key: remoteResponse.key,
-            payload: remotePayload
-        )
-
-        let mergedPayloadJSON: String
-        let remoteBasePayloadJSON: String
-        let mergedBlob: String
-        do {
-            mergedPayloadJSON = try mergedOutboxPayload.encodedJSON()
-            remoteBasePayloadJSON = try remoteBasePayload.encodedJSON()
-            mergedBlob = try encrypted.payload.encodedJSON()
-        } catch {
-            return try await parkConflict()
-        }
-
-        let mergedRow = CipherRow(
-            id: remoteRow.id,
-            accountID: accountID,
-            type: mergedPlaintext.type.rawValue,
-            folderID: mergedPlaintext.folderID,
-            organizationID: mergedPlaintext.organizationID,
-            favorite: mergedPlaintext.favorite,
-            reprompt: mergedPlaintext.reprompt,
-            edit: remoteRow.edit,
-            viewPassword: remoteRow.viewPassword,
-            revisionDate: remoteRow.revisionDate,
-            creationDate: remoteRow.creationDate,
-            deletedDate: remoteRow.deletedDate,
-            archivedDate: remoteRow.archivedDate,
-            encName: encrypted.encName.stringValue,
-            encNotes: encrypted.encNotes?.stringValue,
-            encBlob: mergedBlob,
-            encCipherKey: encrypted.encCipherKey?.stringValue
-        )
-
-        return try await mutationCoordinator.run { [database] in
-            try await database.applyMergedCipherOutbox(
-                expected: row,
-                mergedPayloadJSON: mergedPayloadJSON,
-                mergedFolderID: mergedPlaintext.folderID,
-                newLastKnownRevisionDate: remoteRow.revisionDate,
-                newBasePayloadJSON: remoteBasePayloadJSON,
-                mergedCipherRow: mergedRow,
-                blindIndexes: mergedBlindIndexes
-            )
-        }
+        return false
     }
 
     private static func makeRecordInput(

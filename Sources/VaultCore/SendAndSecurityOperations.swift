@@ -8,6 +8,79 @@ import VaultProtocol
 import VaultStorage
 import VaultTransfer
 
+/// Per-container FIFO serializer for interactive SSH bridge approval prompts so
+/// concurrent `signSSHBridgeRequest` calls never overlap UI sheets or race approvals.
+private actor SSHBridgePromptSerializer {
+    static let shared = SSHBridgePromptSerializer()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private struct QueueState {
+        var busy: Bool = false
+        var waiters: [Waiter] = []
+    }
+
+    private var queues: [ObjectIdentifier: QueueState] = [:]
+
+    /// Acquires the FIFO prompt slot for `key`. Returns `true` when acquired (caller MUST
+    /// call `release(for:)`), or `false` if cancelled while waiting in the queue.
+    func acquire(for key: ObjectIdentifier) async -> Bool {
+        if Task.isCancelled {
+            return false
+        }
+        if queues[key]?.busy != true {
+            queues[key] = QueueState(busy: true, waiters: [])
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if queues[key]?.busy != true {
+                    queues[key] = QueueState(busy: true, waiters: [])
+                    continuation.resume(returning: true)
+                    return
+                }
+                var state = queues[key] ?? QueueState(busy: true, waiters: [])
+                state.waiters.append(Waiter(id: waiterID, continuation: continuation))
+                queues[key] = state
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(for: key, waiterID: waiterID)
+            }
+        }
+    }
+
+    func release(for key: ObjectIdentifier) {
+        guard var state = queues[key] else { return }
+        if !state.waiters.isEmpty {
+            let next = state.waiters.removeFirst()
+            queues[key] = state
+            next.continuation.resume(returning: true)
+        } else {
+            queues.removeValue(forKey: key)
+        }
+    }
+
+    private func cancelWaiter(for key: ObjectIdentifier, waiterID: UUID) {
+        guard var state = queues[key],
+              let index = state.waiters.firstIndex(where: { $0.id == waiterID }) else {
+            return
+        }
+        let removed = state.waiters.remove(at: index)
+        queues[key] = state
+        removed.continuation.resume(returning: false)
+    }
+}
+
 extension VaultContainer {
     // MARK: - Sends
 
@@ -738,11 +811,72 @@ extension VaultContainer {
         )
     }
 
+    /// Default server-side timeout bounding interactive SSH bridge approval callbacks so a
+    /// stalled UI process can never hang `OpenVaultCore` indefinitely.
+    public static let defaultSSHBridgeApprovalTimeout: Duration = .seconds(60)
+
     /// Executes an interactive-approval + single-item JIT SSH signature inside Core on behalf
     /// of the zero-privilege `OpenVaultSSHBridge` LaunchAgent.
     public func signSSHBridgeRequest(
         _ request: SSHBridgeSignRequest
     ) async throws -> SSHBridgeSignResponse {
+        try await signSSHBridgeRequest(
+            request,
+            approvalTimeout: Self.defaultSSHBridgeApprovalTimeout
+        )
+    }
+
+    /// Internal/package entry point allowing deterministic server-side approval timeout testing.
+    package func signSSHBridgeRequest(
+        _ request: SSHBridgeSignRequest,
+        approvalTimeout: Duration
+    ) async throws -> SSHBridgeSignResponse {
+        // 1. Validate public key blob, algorithm, and signature flags (reject RSA SHA-1 downgrade
+        //    before prompting or touching any private key material).
+        let expectedSignatureAlgorithm: String
+        let canonicalFingerprint: String
+        do {
+            try SSHKeyEncoding.validatePublicKeyBlob(request.publicKeyBlob)
+            let algoName = try SSHKeyEncoding.algorithmName(fromPublicKeyBlob: request.publicKeyBlob)
+            guard let algorithm = SSHKeyAlgorithm(rawValue: algoName) else {
+                return .denied("Unsupported SSH key algorithm.")
+            }
+            expectedSignatureAlgorithm = try algorithm.resolvedSignatureAlgorithm(flags: request.flags)
+            canonicalFingerprint = SSHKeyEncoding.fingerprint(forPublicKeyBlob: request.publicKeyBlob)
+        } catch {
+            return .denied("Invalid SSH public key or unsupported signature flags.")
+        }
+
+        // 2. If session-bound, strictly validate the SSH_MSG_USERAUTH_REQUEST payload against
+        //    the verified session-bind host key fingerprint, user public key, and signature algorithm.
+        if let verifiedHostKeyFingerprint = request.verifiedHostKeyFingerprint {
+            guard !verifiedHostKeyFingerprint.isEmpty,
+                  verifiedHostKeyFingerprint.hasPrefix("SHA256:") else {
+                return .denied("Invalid verified host key fingerprint.")
+            }
+            do {
+                let parsed = try SSHUserAuthRequest.parse(from: request.dataToSign)
+                guard !parsed.sessionID.isEmpty,
+                      parsed.serviceName == SSHAgentProtocol.sshConnectionServiceName,
+                      parsed.hasSignature,
+                      parsed.publicKeyBlob == request.publicKeyBlob,
+                      parsed.algorithmName == expectedSignatureAlgorithm else {
+                    return .denied("SSH userauth payload validation failed.")
+                }
+                if parsed.methodName == SSHAgentProtocol.hostBoundMethodName {
+                    guard let hostKeyBlob = parsed.hostKeyBlob, !hostKeyBlob.isEmpty else {
+                        return .denied("Missing host key in host-bound SSH userauth payload.")
+                    }
+                    try SSHKeyEncoding.validatePublicKeyBlob(hostKeyBlob)
+                    guard SSHKeyEncoding.fingerprint(forPublicKeyBlob: hostKeyBlob) == verifiedHostKeyFingerprint else {
+                        return .denied("SSH userauth host key does not match verified session binding.")
+                    }
+                }
+            } catch {
+                return .denied("SSH userauth payload validation failed.")
+            }
+        }
+
         let peer = SSHPeerIdentity(
             uid: request.peerUID,
             pid: request.peerPID,
@@ -753,9 +887,11 @@ extension VaultContainer {
             isCodeSigned: request.peerIsCodeSigned
         )
 
-        var isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
+        // 3. Fast path: unlocked vault + code-signed peer + cached approval.
+        // Unsigned or ad-hoc peers are never eligible for cached approvals.
+        let unlockedBeforePrompt = await keyring.isUnlocked(accountID: request.accountID)
         let alreadyApproved: Bool
-        if isUnlocked {
+        if unlockedBeforePrompt && peer.isCodeSigned {
             alreadyApproved = await sshBridgeApprovalCache.isApproved(
                 accountID: request.accountID,
                 cipherID: request.cipherID,
@@ -766,40 +902,25 @@ extension VaultContainer {
             alreadyApproved = false
         }
 
+        // 4. Slow path: FIFO-serialized interactive approval with bounded server-side timeout.
         if !alreadyApproved {
-            let approvalRequest = SSHApprovalRequest(
-                requestID: request.requestID,
-                accountID: request.accountID,
-                cipherID: request.cipherID,
-                itemName: request.itemName,
-                publicKeyFingerprint: request.publicKeyFingerprint,
+            let approvalError = await requestSerializedSSHBridgeApproval(
+                request: request,
+                canonicalFingerprint: canonicalFingerprint,
                 peer: peer,
-                verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
-                verifiedHostName: request.verifiedHostName,
-                isVaultLocked: !isUnlocked,
-                deadline: ContinuousClock.now.advanced(by: .seconds(60))
+                approvalTimeout: approvalTimeout
             )
-            let decision = await sshApprovalPrompter.requestApproval(approvalRequest)
-            switch decision {
-            case .denied:
-                return .denied("User denied SSH signing request.")
-            case .approved(let duration):
-                isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
-                guard isUnlocked else {
-                    return .denied("Vault remains locked.")
-                }
-                let effectiveDuration: SSHApprovalDuration = peer.isCodeSigned ? duration : .once
-                await sshBridgeApprovalCache.recordApproval(
-                    accountID: request.accountID,
-                    cipherID: request.cipherID,
-                    verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
-                    peer: peer,
-                    duration: effectiveDuration
-                )
+            if let approvalError {
+                return .denied(approvalError)
             }
         }
 
-        // JIT-decrypt ONLY the target SSH private key and erase immediately after signing.
+        // 5. Confirm vault is unlocked, load eligible SSH cipher, and JIT-decrypt ONLY the target
+        //    SSH private key directly into Data -> SecretBox (zero immutable Swift String copies).
+        guard await keyring.isUnlocked(accountID: request.accountID) else {
+            return .denied("Vault remains locked.")
+        }
+
         guard let row = try? await database.cipher(id: request.cipherID, accountID: request.accountID),
               row.type == CipherType.sshKey.rawValue,
               row.deletedDate == nil,
@@ -825,17 +946,24 @@ extension VaultContainer {
         }
         defer { itemKey?.erase() }
 
-        guard let privateKeyPEM = try? await keyring.decryptString(
-            encPrivateKey,
-            accountID: request.accountID,
-            organizationID: row.organizationID,
-            cipherKey: itemKey
-        ) else {
+        var rawPEMData: Data
+        do {
+            rawPEMData = try await keyring.decrypt(
+                encPrivateKey,
+                accountID: request.accountID,
+                organizationID: row.organizationID,
+                cipherKey: itemKey
+            )
+        } catch {
             return .denied("Unable to decrypt SSH private key.")
         }
+        defer { rawPEMData.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        let pemBox = SecretBox(copying: rawPEMData)
+        rawPEMData.withUnsafeMutableBytes(SecureBytes.erase)
 
         do {
-            var signingKey = try SSHSigningKey.parse(privateKeyPEM: privateKeyPEM)
+            var signingKey = try SSHSigningKey.parse(privateKeyPEMBox: pemBox)
             defer { signingKey.erase() }
             guard signingKey.publicKeyBlob == request.publicKeyBlob else {
                 return .denied("Public key mismatch.")
@@ -844,6 +972,110 @@ extension VaultContainer {
             return .approved(signature)
         } catch {
             return .denied("SSH signing failed.")
+        }
+    }
+
+    /// Serializes interactive SSH bridge approval prompts FIFO for this container and enforces
+    /// a hard server-side timeout around `sshApprovalPrompter.requestApproval(_:)`.
+    /// Returns `nil` on approval, or a denial reason string otherwise.
+    private func requestSerializedSSHBridgeApproval(
+        request: SSHBridgeSignRequest,
+        canonicalFingerprint: String,
+        peer: SSHPeerIdentity,
+        approvalTimeout: Duration
+    ) async -> String? {
+        let queueKey = ObjectIdentifier(self)
+        guard await SSHBridgePromptSerializer.shared.acquire(for: queueKey) else {
+            return "SSH signing request cancelled."
+        }
+
+        let outcome = await runSerializedSSHBridgePrompt(
+            request: request,
+            canonicalFingerprint: canonicalFingerprint,
+            peer: peer,
+            approvalTimeout: approvalTimeout
+        )
+        await SSHBridgePromptSerializer.shared.release(for: queueKey)
+        return outcome
+    }
+
+    private func runSerializedSSHBridgePrompt(
+        request: SSHBridgeSignRequest,
+        canonicalFingerprint: String,
+        peer: SSHPeerIdentity,
+        approvalTimeout: Duration
+    ) async -> String? {
+        if Task.isCancelled {
+            return "SSH signing request cancelled."
+        }
+
+        // Re-check approval cache after waiting in the FIFO queue (an earlier prompt may have
+        // unlocked the vault and recorded a matching cached approval).
+        var isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
+        if isUnlocked,
+           peer.isCodeSigned,
+           await sshBridgeApprovalCache.isApproved(
+               accountID: request.accountID,
+               cipherID: request.cipherID,
+               verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+               peer: peer
+           ) {
+            return nil
+        }
+
+        let approvalRequest = SSHApprovalRequest(
+            requestID: request.requestID,
+            accountID: request.accountID,
+            cipherID: request.cipherID,
+            itemName: request.itemName,
+            publicKeyFingerprint: canonicalFingerprint,
+            peer: peer,
+            verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+            verifiedHostName: request.verifiedHostName,
+            isVaultLocked: !isUnlocked,
+            deadline: ContinuousClock.now.advanced(by: approvalTimeout)
+        )
+
+        let decision = await promptSSHBridgeApprovalWithTimeout(
+            request: approvalRequest,
+            timeout: approvalTimeout
+        )
+
+        switch decision {
+        case .denied:
+            return "User denied SSH signing request."
+        case .approved(let duration):
+            isUnlocked = await keyring.isUnlocked(accountID: request.accountID)
+            guard isUnlocked else {
+                return "Vault remains locked."
+            }
+            let effectiveDuration: SSHApprovalDuration = peer.isCodeSigned ? duration : .once
+            await sshBridgeApprovalCache.recordApproval(
+                accountID: request.accountID,
+                cipherID: request.cipherID,
+                verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+                peer: peer,
+                duration: effectiveDuration
+            )
+            return nil
+        }
+    }
+
+    private nonisolated func promptSSHBridgeApprovalWithTimeout(
+        request: SSHApprovalRequest,
+        timeout: Duration
+    ) async -> SSHApprovalDecision {
+        await withTaskGroup(of: SSHApprovalDecision.self) { group in
+            group.addTask { [sshApprovalPrompter] in
+                await sshApprovalPrompter.requestApproval(request)
+            }
+            group.addTask {
+                try? await Task.sleep(for: timeout)
+                return .denied
+            }
+            let first = await group.next() ?? .denied
+            group.cancelAll()
+            return first
         }
     }
 
@@ -1060,11 +1292,19 @@ extension VaultContainer {
             }
         }
 
+        let isVaultUnlocked: Bool
+        if let targetAccountID = resolvedAccountID {
+            isVaultUnlocked = await keyring.isUnlocked(accountID: targetAccountID)
+        } else {
+            isVaultUnlocked = false
+        }
+
         _ = try? await store.publish(
             isEnabled: effectiveEnabled,
             useBitwardenCompatPath: effectiveCompat,
             activeAccountID: resolvedAccountID,
-            identities: snapshotEntries
+            identities: snapshotEntries,
+            isVaultUnlocked: isVaultUnlocked
         )
     }
 }

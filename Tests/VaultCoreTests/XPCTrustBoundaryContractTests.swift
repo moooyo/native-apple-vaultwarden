@@ -952,10 +952,10 @@ struct XPCTrustBoundaryContractTests {
             peerSigningIdentifier: "com.apple.openssh",
             peerTeamIdentifier: nil,
             peerExecutablePath: "/usr/bin/ssh",
-            peerDisplayName: "ssh",
+            peerDisplayName: "ssh-keygen",
             peerIsCodeSigned: true,
-            verifiedHostKeyFingerprint: "SHA256:hostfp",
-            verifiedHostName: "github.com"
+            verifiedHostKeyFingerprint: nil,
+            verifiedHostName: nil
         )
         let signResp = try await remoteCore.signSSHBridgeRequest(signReq)
         #expect(signResp.signatureBlob != nil)

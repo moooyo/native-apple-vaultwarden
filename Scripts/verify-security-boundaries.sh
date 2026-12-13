@@ -236,11 +236,13 @@ if app_bundle is not None:
             if af_proc.returncode == 0:
                 af_xml = af_proc.stdout
                 af_start = af_xml.find(b"<?xml")
-                if af_start >= 0:
+                if af_start < 0:
+                    fail(f"{autofill_bundle}: missing XML entitlements payload")
+                else:
                     af_ent = plistlib.loads(af_xml[af_start:])
-                for key in ("com.apple.security.network.client", "com.apple.security.network.server"):
-                    if key in af_ent:
-                        fail(f"{autofill_bundle}: live signed AutoFill extension carries forbidden entitlement '{key}'")
+                    for key in ("com.apple.security.network.client", "com.apple.security.network.server"):
+                        if key in af_ent:
+                            fail(f"{autofill_bundle}: live signed AutoFill extension carries forbidden entitlement '{key}'")
             embedded_sqlcipher = autofill_bundle / "Contents/Frameworks/SQLCipher.framework"
             if embedded_sqlcipher.exists():
                 fail(f"{autofill_bundle}: AutoFill extension must not embed SQLCipher.framework")

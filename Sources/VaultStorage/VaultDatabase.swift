@@ -18,8 +18,11 @@ public actor VaultDatabase {
     public let mode: DatabaseOpenMode
 
     private nonisolated(unsafe) var db: OpaquePointer?
+    private let resolvedParentDirectory: URL
+    private let resolvedDatabasePath: String
     private var isInTransaction: Bool = false
     private var savepointDepth: Int = 0
+    private var sidecarsProtected: Bool = false
 
     /// Returns `true` when the underlying SQLCipher connection is currently open.
     public var isOpen: Bool {
@@ -30,7 +33,17 @@ public actor VaultDatabase {
     public init(databaseURL: URL, passphrase: Data, mode: DatabaseOpenMode = .readWrite) throws {
         self.databaseURL = databaseURL
         self.mode = mode
-        self.db = try Self.openHandle(databaseURL: databaseURL, passphrase: passphrase, mode: mode)
+        let location = Self.resolveDatabaseLocation(databaseURL)
+        self.resolvedParentDirectory = location.parentDirectory
+        self.resolvedDatabasePath = location.openPath
+        let opened = try Self.openHandle(
+            resolvedParent: location.parentDirectory,
+            openPath: location.openPath,
+            passphrase: passphrase,
+            mode: mode
+        )
+        self.db = opened.handle
+        self.sidecarsProtected = opened.sidecarsProtected
     }
 
     deinit {
@@ -57,6 +70,7 @@ public actor VaultDatabase {
             sqlite3_close_v2(handle)
         }
         db = nil
+        sidecarsProtected = false
     }
 
     /// Reopens a previously suspended database connection using `passphrase`.
@@ -64,7 +78,14 @@ public actor VaultDatabase {
         if db != nil {
             try suspendAndClose()
         }
-        db = try Self.openHandle(databaseURL: databaseURL, passphrase: passphrase, mode: mode)
+        let opened = try Self.openHandle(
+            resolvedParent: resolvedParentDirectory,
+            openPath: resolvedDatabasePath,
+            passphrase: passphrase,
+            mode: mode
+        )
+        db = opened.handle
+        sidecarsProtected = opened.sidecarsProtected
     }
 
     /// Returns the database's current `PRAGMA user_version`.
@@ -151,12 +172,22 @@ public actor VaultDatabase {
             let value = try body()
             try Self.exec(handle, "COMMIT;")
             isInTransaction = false
+            ensureSidecarProtectionIfNeeded()
             return value
         } catch {
             try? Self.exec(handle, "ROLLBACK;")
             isInTransaction = false
             throw error
         }
+    }
+
+    /// Protects any newly created `-wal`/`-shm` sidecar files after WAL-creating writes or migrations.
+    func ensureSidecarProtectionIfNeeded() {
+        guard mode == .readWrite, !sidecarsProtected else { return }
+        sidecarsProtected = Self.applyFileProtectionIfNeeded(
+            openPath: resolvedDatabasePath,
+            parentDirectory: resolvedParentDirectory
+        )
     }
 
     /// Executes a SQL statement (single or multi-statement script) via `sqlite3_exec`.
@@ -179,17 +210,22 @@ public actor VaultDatabase {
 
     // MARK: - Open & SQLCipher Setup
 
+    private static func resolveDatabaseLocation(_ databaseURL: URL) -> (parentDirectory: URL, openPath: String) {
+        let resolvedParent = databaseURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        let openPath = resolvedParent.appendingPathComponent(databaseURL.lastPathComponent).path
+        return (resolvedParent, openPath)
+    }
+
     private static func openHandle(
-        databaseURL: URL,
+        resolvedParent: URL,
+        openPath: String,
         passphrase: Data,
         mode: DatabaseOpenMode
-    ) throws -> OpaquePointer {
+    ) throws -> (handle: OpaquePointer, sidecarsProtected: Bool) {
         guard !passphrase.isEmpty, passphrase.count <= Int(Int32.max) else {
             throw VaultStorageError.invalidPassphrase
         }
 
-        let resolvedParent = databaseURL.deletingLastPathComponent().resolvingSymlinksInPath()
-        let openPath = resolvedParent.appendingPathComponent(databaseURL.lastPathComponent).path
         for candidatePath in [openPath, openPath + "-wal", openPath + "-shm"] {
             var st = stat()
             if Darwin.lstat(candidatePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
@@ -220,22 +256,27 @@ public actor VaultDatabase {
         }
 
         do {
-            try exec(handle, "PRAGMA busy_timeout = 5000;")
+            // SQLCipher requires `sqlite3_key` to execute immediately after `sqlite3_open_v2`,
+            // before any PRAGMA (including `busy_timeout`) or SQL statement.
             try applyEncryption(db: handle, passphrase: passphrase)
             try exec(handle, "PRAGMA temp_store = MEMORY;")
             // Cap SQLite page cache at ~4 MB to keep AutoFill extensions well within 120 MB limit.
             try exec(handle, "PRAGMA cache_size = -4000;")
             try exec(handle, "PRAGMA foreign_keys = ON;")
 
+            var sidecarsProtected = false
             if mode == .readWrite {
                 try exec(handle, "PRAGMA journal_mode = WAL;")
                 try exec(handle, "PRAGMA synchronous = NORMAL;")
                 try exec(handle, "PRAGMA wal_autocheckpoint = 1000;")
                 try exec(handle, "PRAGMA secure_delete = ON;")
                 try SchemaMigrations.migrate(handle)
-                applyFileProtectionIfNeeded(databaseURL: databaseURL)
+                sidecarsProtected = applyFileProtectionIfNeeded(
+                    openPath: openPath,
+                    parentDirectory: resolvedParent
+                )
             }
-            return handle
+            return (handle, sidecarsProtected)
         } catch {
             sqlite3_close_v2(handle)
             throw error
@@ -249,6 +290,9 @@ public actor VaultDatabase {
         guard keyRC == SQLITE_OK else {
             throw VaultStorageError.keyFailed(SQLiteError.message(db))
         }
+
+        // Configure busy_timeout strictly after `sqlite3_key` so page-1 validation tolerates concurrent checkpoints.
+        try exec(db, "PRAGMA busy_timeout = 5000;")
 
         // Verify SQLCipher is actually linked (stock libsqlite3 returns no row for cipher_version).
         let versionStmt = try SQLiteStatement(db: db, sql: "PRAGMA cipher_version;")
@@ -267,12 +311,14 @@ public actor VaultDatabase {
         }
     }
 
-    private static func applyFileProtectionIfNeeded(databaseURL: URL) {
-        let paths = [
-            databaseURL.path,
-            databaseURL.path + "-wal",
-            databaseURL.path + "-shm",
-        ]
+    @discardableResult
+    private static func applyFileProtectionIfNeeded(
+        openPath: String,
+        parentDirectory: URL
+    ) -> Bool {
+        let walPath = openPath + "-wal"
+        let shmPath = openPath + "-shm"
+        let paths = [openPath, walPath, shmPath]
         #if os(iOS)
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
@@ -284,8 +330,22 @@ public actor VaultDatabase {
         ]
         #endif
         let fm = FileManager.default
+
+        if fm.fileExists(atPath: parentDirectory.path) {
+            var dirURL = parentDirectory
+            var dirValues = URLResourceValues()
+            dirValues.isExcludedFromBackup = true
+            try? dirURL.setResourceValues(dirValues)
+        }
+
         for path in paths where fm.fileExists(atPath: path) {
             try? fm.setAttributes(attributes, ofItemAtPath: path)
+            var fileURL = URL(fileURLWithPath: path)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? fileURL.setResourceValues(values)
         }
+
+        return fm.fileExists(atPath: walPath) && fm.fileExists(atPath: shmPath)
     }
 }

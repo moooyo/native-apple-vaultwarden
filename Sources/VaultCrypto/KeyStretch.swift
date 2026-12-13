@@ -140,7 +140,9 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
     }
 
     public static func == (lhs: SymmetricCryptoKey, rhs: SymmetricCryptoKey) -> Bool {
-        if lhs.storage === rhs.storage { return true }
+        if lhs.storage === rhs.storage {
+            return !lhs.storage.isErased
+        }
         // Copy lhs into a stack-allocated InlineArray before locking rhs to avoid
         // heap allocation and lock-ordering cycles, erasing the stack copy on exit.
         var lhsCopy = InlineArray<64, UInt8>(repeating: 0)
@@ -148,16 +150,25 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
             var mutableSpan = lhsCopy.mutableSpan
             SecureBytes.erase(&mutableSpan)
         }
-        let lhsCount = lhs.storage.withSpan { lhsSpan -> Int in
-            let copyCount = min(64, lhsSpan.count)
-            for i in 0..<copyCount {
-                lhsCopy[i] = lhsSpan[unchecked: i]
+        let lhsCount: Int
+        do {
+            lhsCount = try lhs.storage.withLiveSpan { lhsSpan -> Int in
+                let copyCount = min(64, lhsSpan.count)
+                for i in 0..<copyCount {
+                    lhsCopy[i] = lhsSpan[unchecked: i]
+                }
+                return copyCount
             }
-            return copyCount
+        } catch {
+            return false
         }
-        return rhs.storage.withSpan { rhsSpan in
-            guard lhsCount == 64 else { return false }
-            return SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+        guard lhsCount == 64 else { return false }
+        do {
+            return try rhs.storage.withLiveSpan { rhsSpan in
+                SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+            }
+        } catch {
+            return false
         }
     }
 }

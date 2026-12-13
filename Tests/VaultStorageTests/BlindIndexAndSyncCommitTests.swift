@@ -39,8 +39,8 @@ struct BlindIndexAndSyncCommitTests {
             let host = "service-\(index).example.org"
             let etld = "service-\(index).org"
             blindMap[cipherID] = [
-                BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: host)),
-                BlindIndexEntry(scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: etld)),
+                BlindIndexEntry(scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: host)),
+                BlindIndexEntry(scope: .etldPlusOne, tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: etld)),
             ]
         }
 
@@ -52,10 +52,10 @@ struct BlindIndexAndSyncCommitTests {
 
         batchCiphers.append(TestDBFactory.makeCipher(id: "target-live", accountID: "acct-1"))
         blindMap["target-live"] = [
-            BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
-            BlindIndexEntry(scope: .etldPlusOne, tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: targetETLD)),
-            BlindIndexEntry(scope: .rpID, tokenHash: blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: targetRPID)),
-            BlindIndexEntry(scope: .credentialID, tokenHash: blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: targetCredID)),
+            BlindIndexEntry(scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
+            BlindIndexEntry(scope: .etldPlusOne, tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: targetETLD)),
+            BlindIndexEntry(scope: .rpID, tokenHash: try blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: targetRPID)),
+            BlindIndexEntry(scope: .credentialID, tokenHash: try blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: targetCredID)),
         ]
 
         batchCiphers.append(TestDBFactory.makeCipher(
@@ -64,7 +64,7 @@ struct BlindIndexAndSyncCommitTests {
             deletedDate: "2026-01-02T00:00:00.000Z"
         ))
         blindMap["target-trashed"] = [
-            BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
+            BlindIndexEntry(scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
         ]
 
         try await db.applySyncBatch(SyncBatch(
@@ -79,13 +79,13 @@ struct BlindIndexAndSyncCommitTests {
             accountID: "acct-2",
             cipherID: "other-acct-cipher",
             entries: [
-                BlindIndexEntry(scope: .domain, tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
+                BlindIndexEntry(scope: .domain, tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)),
             ]
         )
 
-        let domainToken = blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)
-        let rpToken = blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: targetRPID)
-        let credToken = blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: targetCredID)
+        let domainToken = try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: targetDomain)
+        let rpToken = try blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: targetRPID)
+        let credToken = try blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: targetCredID)
 
         let matchedIDs = try await db.cipherIDsMatchingBlindTokens(
             accountID: "acct-1",

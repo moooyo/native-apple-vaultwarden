@@ -426,7 +426,7 @@ struct VaultReaderTestFixture {
                     AutoFillSnapshotBlindEntry(
                         cipherID: id,
                         scope: .regexURI,
-                        tokenHash: blindKey.token(
+                        tokenHash: try blindKey.token(
                             scope: BlindIndexScope.regexURI.rawValue,
                             value: BlindIndex.regexSentinelValue
                         )
@@ -438,14 +438,14 @@ struct VaultReaderTestFixture {
                     AutoFillSnapshotBlindEntry(
                         cipherID: id,
                         scope: .domain,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.domain.rawValue, value: norm.host)
                     )
                 )
                 entries.append(
                     AutoFillSnapshotBlindEntry(
                         cipherID: id,
                         scope: .etldPlusOne,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.etldPlusOne.rawValue, value: norm.registrableDomain)
                     )
                 )
             }
@@ -456,7 +456,7 @@ struct VaultReaderTestFixture {
                     AutoFillSnapshotBlindEntry(
                         cipherID: id,
                         scope: .rpID,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: normRP)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.rpID.rawValue, value: normRP)
                     )
                 )
             }
@@ -465,7 +465,7 @@ struct VaultReaderTestFixture {
                     AutoFillSnapshotBlindEntry(
                         cipherID: id,
                         scope: .credentialID,
-                        tokenHash: blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: credID)
+                        tokenHash: try blindKey.token(scope: BlindIndexScope.credentialID.rawValue, value: credID)
                     )
                 )
             }

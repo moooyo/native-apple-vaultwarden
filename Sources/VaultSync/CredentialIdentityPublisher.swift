@@ -51,6 +51,34 @@ public protocol CredentialIdentityPublishing: Sendable {
         remove: [PublishedCredentialIdentity]
     ) async
     func removeAll() async
+
+    /// Outcome-reporting variants returning `true` only when the underlying store accepted the write.
+    func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool
+    func applyIncrementalReturningSuccess(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async -> Bool
+    func removeAllReturningSuccess() async -> Bool
+}
+
+public extension CredentialIdentityPublishing {
+    func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool {
+        await replaceAll(identities)
+        return true
+    }
+
+    func applyIncrementalReturningSuccess(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        await applyIncremental(add: add, remove: remove)
+        return true
+    }
+
+    func removeAllReturningSuccess() async -> Bool {
+        await removeAll()
+        return true
+    }
 }
 
 /// No-op publisher used by unsigned/local macOS builds and tests without OS AutoFill entitlements.
@@ -71,7 +99,8 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
 /// one underlying `CredentialIdentityPublishing` store (such as `ASCredentialIdentityStore`).
 ///
 /// Ensures one account's first sync (`replaceAll`) or `signOut` (`removeAll`) never wipes
-/// another signed-in account's published identities.
+/// another signed-in account's published identities, and never wipes existing OS AutoFill
+/// identities during cold-launch incremental edits before the first full sync completes.
 public actor MultiAccountIdentityCoordinator {
     private let underlying: any CredentialIdentityPublishing
     private var identitiesByAccount: [String: Set<PublishedCredentialIdentity>] = [:]
@@ -81,78 +110,135 @@ public actor MultiAccountIdentityCoordinator {
         self.underlying = underlying
     }
 
+    var isStoreInitializedForTesting: Bool {
+        hasInitializedStore
+    }
+
+    func trackedIdentitiesForTesting(accountID: String) -> Set<PublishedCredentialIdentity> {
+        identitiesByAccount[accountID] ?? []
+    }
+
     /// Returns a `CredentialIdentityPublishing` view scoped strictly to `accountID`.
     public nonisolated func publisher(for accountID: String) -> any CredentialIdentityPublishing {
         AccountScopedIdentityPublisher(accountID: accountID, coordinator: self)
     }
 
-    func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async {
+    @discardableResult
+    func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async -> Bool {
         let newSet = Set(identities)
         let oldSet = identitiesByAccount[accountID] ?? []
-        identitiesByAccount[accountID] = newSet
 
         if !hasInitializedStore {
+            var candidateMap = identitiesByAccount
+            candidateMap[accountID] = newSet
+            let all = Self.sortedUnion(of: candidateMap)
+            let succeeded = await underlying.replaceAllReturningSuccess(all)
+            guard succeeded else { return false }
+            identitiesByAccount[accountID] = newSet
             hasInitializedStore = true
-            let all = Self.sortedUnion(of: identitiesByAccount)
-            await underlying.replaceAll(all)
-            return
+            return true
         }
 
         let otherUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
         let added = newSet.subtracting(oldSet).subtracting(otherUnion)
         let removed = oldSet.subtracting(newSet).subtracting(otherUnion)
-        guard !added.isEmpty || !removed.isEmpty else { return }
-        await underlying.applyIncremental(
+        if added.isEmpty && removed.isEmpty {
+            identitiesByAccount[accountID] = newSet
+            return true
+        }
+        let succeeded = await underlying.applyIncrementalReturningSuccess(
             add: Self.sorted(added),
             remove: Self.sorted(removed)
         )
+        guard succeeded else { return false }
+        identitiesByAccount[accountID] = newSet
+        return true
     }
 
+    @discardableResult
     func applyAccountIncremental(
         _ accountID: String,
         add: [PublishedCredentialIdentity],
         remove: [PublishedCredentialIdentity]
-    ) async {
-        guard !add.isEmpty || !remove.isEmpty else { return }
-        var current = identitiesByAccount[accountID] ?? []
-        let oldSet = current
-        current.subtract(remove)
-        current.formUnion(add)
-        identitiesByAccount[accountID] = current
+    ) async -> Bool {
+        guard !add.isEmpty || !remove.isEmpty else { return true }
 
+        // On cold launch before the first full sync (`!hasInitializedStore`), NEVER call
+        // `replaceAll` with just a single mutated cipher — apply the incremental diff directly
+        // so existing OS AutoFill identities remain intact until a full sync reconciles them.
         if !hasInitializedStore {
-            hasInitializedStore = true
-            await underlying.replaceAll(Self.sortedUnion(of: identitiesByAccount))
-            return
+            let otherUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
+            let addSet = Set(add)
+            let removeSet = Set(remove).subtracting(addSet).subtracting(otherUnion)
+            guard !addSet.isEmpty || !removeSet.isEmpty else { return true }
+            let succeeded = await underlying.applyIncrementalReturningSuccess(
+                add: Self.sorted(addSet),
+                remove: Self.sorted(removeSet)
+            )
+            guard succeeded else { return false }
+            var updated = identitiesByAccount[accountID] ?? []
+            updated.subtract(remove)
+            updated.formUnion(add)
+            identitiesByAccount[accountID] = updated
+            return true
         }
 
+        let oldSet = identitiesByAccount[accountID] ?? []
+        var nextSet = oldSet
+        nextSet.subtract(remove)
+        nextSet.formUnion(add)
+
         let otherUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
-        let effectiveAdded = current.subtracting(oldSet).subtracting(otherUnion)
-        let effectiveRemoved = oldSet.subtracting(current).subtracting(otherUnion)
-        guard !effectiveAdded.isEmpty || !effectiveRemoved.isEmpty else { return }
-        await underlying.applyIncremental(
+        let effectiveAdded = nextSet.subtracting(oldSet).subtracting(otherUnion)
+        let effectiveRemoved = oldSet.subtracting(nextSet).subtracting(otherUnion)
+        if effectiveAdded.isEmpty && effectiveRemoved.isEmpty {
+            identitiesByAccount[accountID] = nextSet
+            return true
+        }
+        let succeeded = await underlying.applyIncrementalReturningSuccess(
             add: Self.sorted(effectiveAdded),
             remove: Self.sorted(effectiveRemoved)
         )
+        guard succeeded else { return false }
+        var updated = identitiesByAccount[accountID] ?? []
+        updated.subtract(remove)
+        updated.formUnion(add)
+        identitiesByAccount[accountID] = updated
+        return true
     }
 
     /// Removes only `accountID`'s published identities, calling `removeAll()` only when no
     /// other accounts retain identities in the shared store.
     public func clearAccount(_ accountID: String) async {
-        let removedForAccount = identitiesByAccount.removeValue(forKey: accountID) ?? []
-        if identitiesByAccount.isEmpty {
+        _ = await clearAccountReturningSuccess(accountID)
+    }
+
+    @discardableResult
+    func clearAccountReturningSuccess(_ accountID: String) async -> Bool {
+        let removedForAccount = identitiesByAccount[accountID] ?? []
+        let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
+
+        if !hasOtherAccounts {
+            let succeeded = await underlying.removeAllReturningSuccess()
+            guard succeeded else { return false }
+            identitiesByAccount.removeValue(forKey: accountID)
             hasInitializedStore = false
-            await underlying.removeAll()
-            return
+            return true
         }
 
         let remainingUnion = Self.unionExcluding(accountID, from: identitiesByAccount)
         let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
-        guard !effectiveRemoved.isEmpty else { return }
-        await underlying.applyIncremental(
+        if effectiveRemoved.isEmpty {
+            identitiesByAccount.removeValue(forKey: accountID)
+            return true
+        }
+        let succeeded = await underlying.applyIncrementalReturningSuccess(
             add: [],
             remove: Self.sorted(effectiveRemoved)
         )
+        guard succeeded else { return false }
+        identitiesByAccount.removeValue(forKey: accountID)
+        return true
     }
 
     private static func unionExcluding(
@@ -193,24 +279,89 @@ private struct AccountScopedIdentityPublisher: CredentialIdentityPublishing {
     let coordinator: MultiAccountIdentityCoordinator
 
     func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
-        await coordinator.replaceAccount(accountID, with: identities)
+        _ = await coordinator.replaceAccount(accountID, with: identities)
     }
 
     func applyIncremental(
         add: [PublishedCredentialIdentity],
         remove: [PublishedCredentialIdentity]
     ) async {
-        await coordinator.applyAccountIncremental(accountID, add: add, remove: remove)
+        _ = await coordinator.applyAccountIncremental(accountID, add: add, remove: remove)
     }
 
     func removeAll() async {
-        await coordinator.clearAccount(accountID)
+        _ = await coordinator.clearAccountReturningSuccess(accountID)
+    }
+
+    func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool {
+        await coordinator.replaceAccount(accountID, with: identities)
+    }
+
+    func applyIncrementalReturningSuccess(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        await coordinator.applyAccountIncremental(accountID, add: add, remove: remove)
+    }
+
+    func removeAllReturningSuccess() async -> Bool {
+        await coordinator.clearAccountReturningSuccess(accountID)
+    }
+}
+
+struct ASCredentialStoreState: Sendable {
+    let isEnabled: Bool
+    let supportsIncrementalUpdates: Bool
+}
+
+protocol ASCredentialStoreClient: Sendable {
+    func state() async -> ASCredentialStoreState
+    func replaceCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int
+    func saveCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int
+    func removeCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int
+    func removeAllCredentialIdentities() async throws
+}
+
+private struct SystemASCredentialStoreClient: ASCredentialStoreClient {
+    func state() async -> ASCredentialStoreState {
+        let storeState = await ASCredentialIdentityStore.shared.state()
+        return ASCredentialStoreState(
+            isEnabled: storeState.isEnabled,
+            supportsIncrementalUpdates: storeState.supportsIncrementalUpdates
+        )
+    }
+
+    func replaceCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+        let converted = identities.compactMap(ASCredentialIdentityPublisher.makeASIdentity)
+        try await ASCredentialIdentityStore.shared.replaceCredentialIdentities(converted)
+        return converted.count
+    }
+
+    func saveCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+        let converted = identities.compactMap(ASCredentialIdentityPublisher.makeASIdentity)
+        if !converted.isEmpty {
+            try await ASCredentialIdentityStore.shared.saveCredentialIdentities(converted)
+        }
+        return converted.count
+    }
+
+    func removeCredentialIdentities(_ identities: [PublishedCredentialIdentity]) async throws -> Int {
+        let converted = identities.compactMap(ASCredentialIdentityPublisher.makeASIdentity)
+        if !converted.isEmpty {
+            try await ASCredentialIdentityStore.shared.removeCredentialIdentities(converted)
+        }
+        return converted.count
+    }
+
+    func removeAllCredentialIdentities() async throws {
+        try await ASCredentialIdentityStore.shared.removeAllCredentialIdentities()
     }
 }
 
 /// Real `AuthenticationServices.ASCredentialIdentityStore` publisher supporting passwords,
 /// one-time codes, and FIDO2 passkeys with automatic incremental-update fallback.
 public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, Sendable {
+    private let storeClient: any ASCredentialStoreClient
     private let cachedIdentities = OSAllocatedUnfairLock(
         initialState: Set<PublishedCredentialIdentity>()
     )
@@ -219,26 +370,40 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
         category: "ASCredentialIdentityPublisher"
     )
 
-    public init() {}
+    public convenience init() {
+        self.init(storeClient: SystemASCredentialStoreClient())
+    }
+
+    init(storeClient: any ASCredentialStoreClient) {
+        self.storeClient = storeClient
+    }
+
+    var cachedPublishedIdentitiesForTesting: Set<PublishedCredentialIdentity> {
+        cachedIdentities.withLock { $0 }
+    }
 
     public func replaceAll(_ identities: [PublishedCredentialIdentity]) async {
-        cachedIdentities.withLock { state in
-            state = Set(identities)
-        }
+        _ = await replaceAllReturningSuccess(identities)
+    }
 
-        let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
+    @discardableResult
+    public func replaceAllReturningSuccess(_ identities: [PublishedCredentialIdentity]) async -> Bool {
+        let state = await storeClient.state()
         guard state.isEnabled else {
             logger.notice("Skipping AutoFill replaceAll (\(identities.count, privacy: .public) identities): credential store is disabled.")
-            return
+            return false
         }
 
-        let converted = identities.compactMap(Self.makeASIdentity)
         do {
-            try await store.replaceCredentialIdentities(converted)
-            logger.notice("Published \(converted.count, privacy: .public) credential identities to ASCredentialIdentityStore.")
+            let publishedCount = try await storeClient.replaceCredentialIdentities(identities)
+            cachedIdentities.withLock { cached in
+                cached = Set(identities)
+            }
+            logger.notice("Published \(publishedCount, privacy: .public) credential identities to ASCredentialIdentityStore.")
+            return true
         } catch {
             logger.error("Failed to replace AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return false
         }
     }
 
@@ -246,60 +411,75 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
         add: [PublishedCredentialIdentity],
         remove: [PublishedCredentialIdentity]
     ) async {
-        guard !add.isEmpty || !remove.isEmpty else { return }
+        _ = await applyIncrementalReturningSuccess(add: add, remove: remove)
+    }
 
-        let snapshotAfterUpdate = cachedIdentities.withLock { state -> [PublishedCredentialIdentity] in
-            state.subtract(remove)
-            state.formUnion(add)
-            return Array(state)
-        }
+    @discardableResult
+    public func applyIncrementalReturningSuccess(
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async -> Bool {
+        guard !add.isEmpty || !remove.isEmpty else { return true }
 
-        let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
+        let state = await storeClient.state()
         guard state.isEnabled else {
             logger.notice("Skipping AutoFill incremental update: credential store is disabled.")
-            return
+            return false
+        }
+
+        let candidateSnapshot = cachedIdentities.withLock { current -> Set<PublishedCredentialIdentity> in
+            var next = current
+            next.subtract(remove)
+            next.formUnion(add)
+            return next
         }
 
         do {
             if state.supportsIncrementalUpdates {
-                let toRemove = remove.compactMap(Self.makeASIdentity)
-                if !toRemove.isEmpty {
-                    try await store.removeCredentialIdentities(toRemove)
+                let removedCount = try await storeClient.removeCredentialIdentities(remove)
+                let addedCount = try await storeClient.saveCredentialIdentities(add)
+                cachedIdentities.withLock { current in
+                    current.subtract(remove)
+                    current.formUnion(add)
                 }
-                let toAdd = add.compactMap(Self.makeASIdentity)
-                if !toAdd.isEmpty {
-                    try await store.saveCredentialIdentities(toAdd)
-                }
-                logger.notice("Applied incremental AutoFill update (+\(toAdd.count, privacy: .public), -\(toRemove.count, privacy: .public)).")
+                logger.notice("Applied incremental AutoFill update (+\(addedCount, privacy: .public), -\(removedCount, privacy: .public)).")
             } else {
-                let converted = snapshotAfterUpdate.compactMap(Self.makeASIdentity)
-                try await store.replaceCredentialIdentities(converted)
-                logger.notice("Replaced \(converted.count, privacy: .public) AutoFill identities (incremental unsupported).")
+                let publishedCount = try await storeClient.replaceCredentialIdentities(Array(candidateSnapshot))
+                cachedIdentities.withLock { current in
+                    current = candidateSnapshot
+                }
+                logger.notice("Replaced \(publishedCount, privacy: .public) AutoFill identities (incremental unsupported).")
             }
+            return true
         } catch {
             logger.error("Failed to update AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return false
         }
     }
 
     public func removeAll() async {
-        cachedIdentities.withLock { state in
-            state.removeAll(keepingCapacity: false)
-        }
+        _ = await removeAllReturningSuccess()
+    }
 
-        let store = ASCredentialIdentityStore.shared
-        let state = await store.state()
-        guard state.isEnabled else { return }
+    @discardableResult
+    public func removeAllReturningSuccess() async -> Bool {
+        let state = await storeClient.state()
+        guard state.isEnabled else { return false }
 
         do {
-            try await store.removeAllCredentialIdentities()
+            try await storeClient.removeAllCredentialIdentities()
+            cachedIdentities.withLock { current in
+                current.removeAll(keepingCapacity: false)
+            }
             logger.notice("Cleared all AutoFill credential identities from ASCredentialIdentityStore.")
+            return true
         } catch {
             logger.error("Failed to clear AutoFill credential identities: \(LogRedaction.redact(error.localizedDescription), privacy: .public)")
+            return false
         }
     }
 
-    private static func makeASIdentity(_ identity: PublishedCredentialIdentity) -> (any ASCredentialIdentity)? {
+    fileprivate static func makeASIdentity(_ identity: PublishedCredentialIdentity) -> (any ASCredentialIdentity)? {
         switch identity.kind {
         case .password:
             let serviceType: ASCredentialServiceIdentifier.IdentifierType =

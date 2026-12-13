@@ -385,13 +385,17 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func enqueueCredentialUpdateReport(_ event: AutoFillCredentialUpdateEvent) {
         // `report*` callbacks are synchronous void hooks with no `extensionContext.complete*`
-        // counterpart. Hold an OS activity assertion and wait (bounded) off the main actor
-        // so the system does not suspend or terminate the extension before atomic staging finishes.
-        let semaphore = DispatchSemaphore(value: 0)
+        // counterpart. Dispatch the inbox write asynchronously without blocking `@MainActor`,
+        // holding an OS user-initiated activity token until the bounded write completes.
         let env = self.environment
-        let work: @Sendable () -> Void = {
-            Task.detached(priority: .userInitiated) {
-                defer { semaphore.signal() }
+        Task(priority: .userInitiated) {
+            let token = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiated,
+                reason: "Enqueue OpenVault AutoFill credential update report"
+            )
+            defer { ProcessInfo.processInfo.endActivity(token) }
+
+            let writeTask = Task.detached(priority: .userInitiated) {
                 let lease = await env.makeLease()
                 guard let activeLease = try? await lease.activeLease(),
                       let inbox = try? await env.makeEventInbox() else {
@@ -400,27 +404,14 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 let staged = StagedCredentialUpdate(accountID: activeLease.accountID, event: event)
                 try? await inbox.append(.credentialUpdated(staged))
             }
-        }
-        #if os(iOS)
-        ProcessInfo.processInfo.performExpiringActivity(
-            withReason: "Enqueue OpenVault AutoFill credential update report"
-        ) { expired in
-            if expired {
-                semaphore.signal()
-                return
+
+            let timeoutTask = Task.detached(priority: .utility) {
+                try? await Task.sleep(for: .milliseconds(2500))
+                writeTask.cancel()
             }
-            work()
+            await writeTask.value
+            timeoutTask.cancel()
         }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(2500))
-        #else
-        let token = ProcessInfo.processInfo.beginActivity(
-            options: .userInitiated,
-            reason: "Enqueue OpenVault AutoFill credential update report"
-        )
-        defer { ProcessInfo.processInfo.endActivity(token) }
-        work()
-        _ = semaphore.wait(timeout: .now() + .milliseconds(2500))
-        #endif
     }
 
     // MARK: - Manual Credential Pickers (Password, Passkey, One-Time Code)

@@ -279,6 +279,8 @@ final class MacAppState {
         appDelegate.clipboard = clipboard
         appDelegate.timeoutMonitor = timeoutMonitor
         appDelegate.globalHotKeyManager = globalHotKeyManager
+        appDelegate.sessionModel = sessionModel
+        appDelegate.core = core
 
         guard !hasStarted else { return }
         hasStarted = true
@@ -354,7 +356,8 @@ final class MacAppState {
             autoSyncTask = nil
             lastAutoSyncedGeneration = nil
             _ = unlockViewModel(for: account)
-            await settingsModel.loadStatus(for: account)
+            // Preserve cached settings/status on lock without issuing `sshAgentStatus()` or
+            // `corePolicyPreferences()` RPCs, which would immediately respawn `OpenVaultCore.xpc`.
 
         case .signedOut, .loading:
             autoSyncTask?.cancel()

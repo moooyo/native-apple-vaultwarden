@@ -50,19 +50,28 @@ public struct BlindIndexKey: Sendable, Equatable {
 
     /// Computes a 16-byte truncated HMAC-SHA256 blind-index token for `(scope, value)`
     /// using length-prefixed framing to eliminate cross-field ambiguity.
-    /// Returns empty `Data` if this key has been erased so erased keys never produce
-    /// attacker-predictable zero-key HMAC tokens.
-    public func token(scope: String, value: String) -> Data {
-        do {
-            return try storage.withLiveBytes { keyBytes in
-                var hmac = HMAC<SHA256>(key: SymmetricKey(data: keyBytes))
-                Self.updateLengthPrefixedUTF8(scope, into: &hmac)
-                Self.updateLengthPrefixedUTF8(value, into: &hmac)
-                let digest = hmac.finalize()
-                return digest.withUnsafeBytes { Data($0.prefix(16)) }
+    /// Throws `CryptoError.keyErased` if this key has been erased so erased keys never
+    /// produce attacker-predictable zero-key or empty HMAC tokens.
+    public func token(scope: String, value: String) throws -> Data {
+        var keyCopy = InlineArray<32, UInt8>(repeating: 0)
+        defer {
+            var keySpan = keyCopy.mutableSpan
+            SecureBytes.erase(&keySpan)
+        }
+        try storage.withLiveSpan { keySpan in
+            guard keySpan.count == 32 else {
+                throw CryptoError.invalidKeyLength
             }
-        } catch {
-            return Data()
+            for i in 0..<32 {
+                keyCopy[i] = keySpan[unchecked: i]
+            }
+        }
+        return keyCopy.span.withUnsafeBytes { keyBytes in
+            var hmac = HMAC<SHA256>(key: SymmetricKey(data: keyBytes))
+            Self.updateLengthPrefixedUTF8(scope, into: &hmac)
+            Self.updateLengthPrefixedUTF8(value, into: &hmac)
+            let digest = hmac.finalize()
+            return digest.withUnsafeBytes { Data($0.prefix(16)) }
         }
     }
 
@@ -100,22 +109,33 @@ public struct BlindIndexKey: Sendable, Equatable {
     }
 
     public static func == (lhs: BlindIndexKey, rhs: BlindIndexKey) -> Bool {
-        if lhs.storage === rhs.storage { return true }
+        if lhs.storage === rhs.storage {
+            return !lhs.storage.isErased
+        }
         var lhsCopy = InlineArray<32, UInt8>(repeating: 0)
         defer {
             var mutableSpan = lhsCopy.mutableSpan
             SecureBytes.erase(&mutableSpan)
         }
-        let lhsCount = lhs.storage.withSpan { lhsSpan -> Int in
-            let copyCount = min(32, lhsSpan.count)
-            for i in 0..<copyCount {
-                lhsCopy[i] = lhsSpan[unchecked: i]
+        let lhsCount: Int
+        do {
+            lhsCount = try lhs.storage.withLiveSpan { lhsSpan -> Int in
+                let copyCount = min(32, lhsSpan.count)
+                for i in 0..<copyCount {
+                    lhsCopy[i] = lhsSpan[unchecked: i]
+                }
+                return copyCount
             }
-            return copyCount
+        } catch {
+            return false
         }
-        return rhs.storage.withSpan { rhsSpan in
-            guard lhsCount == 32 else { return false }
-            return SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+        guard lhsCount == 32 else { return false }
+        do {
+            return try rhs.storage.withLiveSpan { rhsSpan in
+                SecureBytes.constantTimeEqual(lhsCopy.span, rhsSpan)
+            }
+        } catch {
+            return false
         }
     }
 

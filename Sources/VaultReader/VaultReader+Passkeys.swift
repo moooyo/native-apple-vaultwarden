@@ -165,8 +165,19 @@ extension VaultReader {
         }
 
         // 2. Fallback to un-drained staged passkey registrations.
-        let pendingRegistrations = try await loadPendingPasskeys(accountID: accountID)
-        for staged in pendingRegistrations.reversed() {
+        let pendingSnapshot: AutoFillInboxSnapshot
+        do {
+            pendingSnapshot = try await eventInbox.pendingSnapshot(
+                accountID: accountID,
+                keyring: keyring
+            )
+        } catch VaultKeyringError.locked {
+            throw VaultReaderError.locked
+        } catch {
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
+        }
+
+        for staged in pendingSnapshot.passkeyRegistrations.reversed() {
             guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
                   stagedRPID == normalizedRPID else {
                 continue
@@ -203,15 +214,40 @@ extension VaultReader {
             }
             defer { keyDER.withUnsafeMutableBytes(SecureBytes.erase) }
 
-            return try Self.signPasskeyAssertion(
+            let backingCipherID = staged.cipherID ?? staged.id
+            var stagedSignCount: UInt32 = 0
+            for candidateCipherID in [staged.cipherID, staged.id].compactMap({ $0 }) {
+                let key = AutoFillInboxSnapshot.signCountKey(
+                    cipherID: candidateCipherID,
+                    credentialID: staged.credentialID
+                )
+                if let count = pendingSnapshot.passkeySignCounts[key] {
+                    stagedSignCount = max(stagedSignCount, count)
+                }
+            }
+            let effectiveSignCount = max(UInt32(0), stagedSignCount)
+            let assertion = try Self.signPasskeyAssertion(
                 rpID: normalizedRPID,
                 credentialID: staged.credentialID,
                 userHandle: staged.userHandle,
                 pkcs8PrivateKeyDER: keyDER,
-                storedSignCount: 0,
+                storedSignCount: effectiveSignCount,
                 clientDataHash: clientDataHash,
                 userVerified: userVerified
             )
+            if assertion.nextSignCount > 0 {
+                let signCountEvent = StagedPasskeySignCount(
+                    accountID: accountID,
+                    cipherID: backingCipherID,
+                    credentialID: staged.credentialID,
+                    signCount: assertion.nextSignCount
+                )
+                try? await eventInbox.append(
+                    .passkeySignCount(signCountEvent),
+                    keyring: keyring
+                )
+            }
+            return assertion
         }
 
         if sawCandidateRejectedByRecordID || recordIdentifier != nil {
