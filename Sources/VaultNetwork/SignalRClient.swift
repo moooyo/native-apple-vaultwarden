@@ -17,10 +17,10 @@ public enum PushNotification: Sendable, Equatable {
     case syncSendDelete(id: String)
 }
 
-/// SignalR hub client (`wss://.../notifications/hub?access_token=...`) supporting both the
-/// native Bitwarden/Vaultwarden **MessagePack** binary protocol (default) and JSON fallback.
-/// Negotiates the handshake, answers server pings, and yields `PushNotification` values over
-/// an `AsyncStream`.
+/// SignalR hub client (`wss://.../notifications/hub`, authenticated via `Authorization: Bearer`)
+/// supporting both the native Bitwarden/Vaultwarden **MessagePack** binary protocol (default)
+/// and JSON fallback. Negotiates the handshake, answers server pings, and yields
+/// `PushNotification` values over an `AsyncStream`.
 public actor SignalRClient {
     public enum ProtocolMode: Sendable, Equatable {
         case messagePack
@@ -74,14 +74,22 @@ public actor SignalRClient {
         session.finishTasksAndInvalidate()
     }
 
+    /// Builds the WebSocket upgrade request with the bearer token in the `Authorization` header
+    /// instead of the URL query string.
+    nonisolated func makeWebSocketRequest(accessToken: String) throws -> URLRequest {
+        let wsURL = try environment.notificationsWebSocketURL()
+        var request = URLRequest(url: wsURL)
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
     /// Connects to the SignalR notifications hub and returns a stream of parsed push notifications.
     public func connect(accessToken: String) throws -> AsyncStream<PushNotification> {
         disconnect()
 
-        let wsURL = try environment.notificationsWebSocketURL(accessToken: accessToken)
-        var request = URLRequest(url: wsURL)
-        request.httpShouldHandleCookies = false
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let request = try makeWebSocketRequest(accessToken: accessToken)
 
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task

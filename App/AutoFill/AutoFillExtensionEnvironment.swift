@@ -76,14 +76,13 @@ actor AutoFillExtensionEnvironment {
         let dbKeyProvider = DatabaseKeyProvider(
             storage: .shared(accessGroup: accessGroup, service: service)
         )
-        let passphrase: Data
+        var passphrase: Data
         do {
             passphrase = try await dbKeyProvider.loadExisting()
         } catch {
             throw VaultReaderError.storageError("Vault database key unavailable.")
         }
-        var mutablePassphrase = passphrase
-        defer { mutablePassphrase.withUnsafeMutableBytes(SecureBytes.erase) }
+        defer { passphrase.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let databaseURL = groupURL.appendingPathComponent("openvault.sqlite", isDirectory: false)
         let handoffDir = groupURL.appendingPathComponent("passkey-handoff", isDirectory: true)
@@ -94,7 +93,7 @@ actor AutoFillExtensionEnvironment {
 
         let created = try VaultReader(
             databaseURL: databaseURL,
-            passphrase: mutablePassphrase,
+            passphrase: passphrase,
             keychain: keychain,
             lease: lease,
             passkeyHandoff: handoff,

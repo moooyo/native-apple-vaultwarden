@@ -1,4 +1,5 @@
 import Foundation
+import VaultProtocol
 
 /// Errors thrown by the least-privilege AutoFill `VaultReader` facade.
 public enum VaultReaderError: Error, Equatable, Sendable {
@@ -11,6 +12,8 @@ public enum VaultReaderError: Error, Equatable, Sendable {
     case biometricUnavailable
     /// The requested credential or passkey could not be found in the active vault.
     case notFound
+    /// The vault item requires Master Password re-prompt and cannot be filled directly via AutoFill.
+    case repromptRequired
     /// The opaque v4 `ASCredentialIdentity.recordIdentifier` failed verification or no longer
     /// matches the live cipher row.
     case invalidRecordIdentifier
@@ -36,6 +39,8 @@ extension VaultReaderError: LocalizedError {
             return "Biometric authentication is unavailable or failed."
         case .notFound:
             return "The requested credential was not found."
+        case .repromptRequired:
+            return "This item requires Master Password verification in OpenVault."
         case .invalidRecordIdentifier:
             return "The credential record identifier is invalid or no longer matches the vault item."
         case .unsupportedAlgorithm:
@@ -45,7 +50,7 @@ extension VaultReaderError: LocalizedError {
         case .invalidCredentialMaterial:
             return "The credential cryptographic material is invalid."
         case .storageError(let message):
-            return "Vault storage error: \(message)"
+            return "Vault storage error: \(LogRedaction.redact(message))"
         }
     }
 }

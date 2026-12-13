@@ -366,6 +366,7 @@ struct SyncTestHarness {
         password: String? = "s3cr3t-pass",
         totp: String? = nil,
         uris: [String] = ["https://app.example.com/login"],
+        uriEntries: [PlaintextUri]? = nil,
         passkeys: [PlaintextPasskey] = [],
         folderID: String? = nil,
         organizationID: String? = nil,
@@ -381,12 +382,23 @@ struct SyncTestHarness {
         let encUsername = try username.map { try SymmetricCrypto.encrypt($0, using: keyToUse) }
         let encPassword = try password.map { try SymmetricCrypto.encrypt($0, using: keyToUse) }
         let encTOTP = try totp.map { try SymmetricCrypto.encrypt($0, using: keyToUse) }
-        let encURIs: [LoginUriModel]? = try uris.isEmpty ? nil : uris.map { rawURI in
-            LoginUriModel(
-                uri: try SymmetricCrypto.encrypt(rawURI, using: keyToUse),
-                match: .domain,
-                uriChecksum: nil
-            )
+        let encURIs: [LoginUriModel]?
+        if let uriEntries {
+            encURIs = try uriEntries.isEmpty ? nil : uriEntries.map { entry in
+                LoginUriModel(
+                    uri: try SymmetricCrypto.encrypt(entry.uri, using: keyToUse),
+                    match: entry.match,
+                    uriChecksum: nil
+                )
+            }
+        } else {
+            encURIs = try uris.isEmpty ? nil : uris.map { rawURI in
+                LoginUriModel(
+                    uri: try SymmetricCrypto.encrypt(rawURI, using: keyToUse),
+                    match: .domain,
+                    uriChecksum: nil
+                )
+            }
         }
         let encPasskeys: [Fido2CredentialModel]? = try passkeys.isEmpty ? nil : passkeys.map { pk in
             Fido2CredentialModel(

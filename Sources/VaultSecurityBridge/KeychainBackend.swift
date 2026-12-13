@@ -257,17 +257,30 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
               SecKeyIsAlgorithmSupported(publicKey, .encrypt, Self.algorithm) else {
             throw SecurityBridgeError.unavailable
         }
-        var error: Unmanaged<CFError>?
-        guard let ciphertext = SecKeyCreateEncryptedData(
-            publicKey,
-            Self.algorithm,
-            plaintext as CFData,
-            &error
-        ) else {
-            error?.release()
-            throw SecurityBridgeError.unavailable
+        return try autoreleasepool {
+            try plaintext.withUnsafeBytes { rawBuffer -> Data in
+                let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                guard let cfPlaintext = CFDataCreateWithBytesNoCopy(
+                    kCFAllocatorDefault,
+                    base,
+                    rawBuffer.count,
+                    kCFAllocatorNull
+                ) else {
+                    throw SecurityBridgeError.unavailable
+                }
+                var error: Unmanaged<CFError>?
+                guard let ciphertext = SecKeyCreateEncryptedData(
+                    publicKey,
+                    Self.algorithm,
+                    cfPlaintext,
+                    &error
+                ) else {
+                    error?.release()
+                    throw SecurityBridgeError.unavailable
+                }
+                return ciphertext as Data
+            }
         }
-        return ciphertext as Data
     }
 
     public func unwrap(
@@ -633,18 +646,43 @@ public actor KeychainBridge {
             throw SecurityBridgeError.unavailable
         }
 
-        var rawKey = userKey.withCombinedBytes { Data($0) }
-        defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
-            throw SecurityBridgeError.invalidUserKey
-        }
-
         let tag = biometricKeyTag(accountID: accountID)
         let account = biometricWrappedKeyAccount(accountID: accountID)
 
-        try secureEnclave.createBiometricKey(tag: tag, accessGroup: scope)
-        let ciphertext = try secureEnclave.wrap(rawKey, tag: tag, accessGroup: scope)
+        let ciphertext: Data = try autoreleasepool {
+            var rawKey = userKey.withCombinedBytes { Data($0) }
+            defer { rawKey.withUnsafeMutableBytes(SecureBytes.erase) }
+
+            guard rawKey.count == 64, !rawKey.allSatisfy({ $0 == 0 }) else {
+                throw SecurityBridgeError.invalidUserKey
+            }
+
+            try secureEnclave.createBiometricKey(tag: tag, accessGroup: scope)
+            // Bridge via a zero-copy CFData view inside an inner autoreleasepool so
+            // Swift `Data` refcount never exceeds 1 and `defer` erases `rawKey` in place.
+            return try autoreleasepool {
+                try rawKey.withUnsafeBytes { rawBuffer -> Data in
+                    guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let cfPlaintext = CFDataCreateWithBytesNoCopy(
+                              kCFAllocatorDefault,
+                              base,
+                              rawBuffer.count,
+                              kCFAllocatorNull
+                          ),
+                          let bytePtr = CFDataGetBytePtr(cfPlaintext) else {
+                        throw SecurityBridgeError.unavailable
+                    }
+                    let nonOwning = Data(
+                        bytesNoCopy: UnsafeMutableRawPointer(mutating: bytePtr),
+                        count: CFDataGetLength(cfPlaintext),
+                        deallocator: .none
+                    )
+                    return try withExtendedLifetime(cfPlaintext) {
+                        try secureEnclave.wrap(nonOwning, tag: tag, accessGroup: scope)
+                    }
+                }
+            }
+        }
         // The ciphertext is protected by the SE biometric key; no second Keychain ACL needed.
         try itemStore.set(ciphertext, account: account, accessGroup: scope, biometryGated: false)
     }

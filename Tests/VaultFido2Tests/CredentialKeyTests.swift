@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import Testing
 @testable import VaultFido2
 
@@ -118,6 +119,23 @@ struct CredentialKeyTests {
         // Truncated valid PKCS#8 key.
         #expect(throws: Fido2Error.invalidKey) {
             _ = try CredentialKey(pkcs8Representation: validES256.dropLast(4))
+        }
+    }
+
+    @Test("Rejects weak 1024-bit RSA private key PKCS#8 import")
+    func weak1024BitRSAImportRejected() throws {
+        let attributes: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeySizeInBits: 1024,
+        ]
+        var cfError: Unmanaged<CFError>?
+        let weakSecKey = try #require(SecKeyCreateRandomKey(attributes as CFDictionary, &cfError))
+        var exportError: Unmanaged<CFError>?
+        let pkcs1Private = try #require(SecKeyCopyExternalRepresentation(weakSecKey, &exportError) as Data?)
+        let weakPKCS8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
+
+        #expect(throws: Fido2Error.invalidKey) {
+            _ = try CredentialKey(pkcs8Representation: weakPKCS8)
         }
     }
 }

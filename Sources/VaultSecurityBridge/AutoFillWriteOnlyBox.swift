@@ -89,7 +89,11 @@ public actor AutoFillWriteOnlyBox {
         var rawPrivateBytes = Data(privateKey.rawRepresentation)
         defer { rawPrivateBytes.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        let sealedPrivate = try await keyring.sealPasskeyHandoff(rawPrivateBytes, accountID: accountID)
+        let sealedPrivate = try await keyring.sealPasskeyHandoff(
+            rawPrivateBytes,
+            accountID: accountID,
+            purpose: .writeOnlyBoxKey
+        )
         let privateRecord = StoredPrivateKeyRecord(
             version: Self.recordVersion,
             keyID: keyID,
@@ -248,7 +252,11 @@ public actor AutoFillWriteOnlyBox {
 
         var rawPrivateBytes: Data
         do {
-            rawPrivateBytes = try await keyring.openPasskeyHandoff(sealedPrivateEnc, accountID: accountID)
+            rawPrivateBytes = try await keyring.openPasskeyHandoff(
+                sealedPrivateEnc,
+                accountID: accountID,
+                purpose: .writeOnlyBoxKey
+            )
         } catch VaultKeyringError.locked {
             throw VaultKeyringError.locked
         } catch {
@@ -322,7 +330,11 @@ public actor AutoFillWriteOnlyBox {
 
         var rawPrivate: Data
         do {
-            rawPrivate = try await keyring.openPasskeyHandoff(sealedPrivate, accountID: accountID)
+            rawPrivate = try await keyring.openPasskeyHandoff(
+                sealedPrivate,
+                accountID: accountID,
+                purpose: .writeOnlyBoxKey
+            )
         } catch VaultKeyringError.locked {
             throw VaultKeyringError.locked
         } catch {
@@ -401,13 +413,27 @@ public actor AutoFillWriteOnlyBox {
         )
     }
 
-    private static func associatedData(
+    package static func associatedData(
         accountID: String,
         purpose: String,
         entryID: String,
         keyID: String
     ) -> Data {
         let accountTag = PasskeyRegistrationHandoff.accountTag(for: accountID)
-        return Data("openvault.autofill.write-only.v1|\(accountTag)|\(purpose)|\(entryID)|\(keyID)".utf8)
+        let components = [
+            "openvault.autofill.write-only.v1",
+            accountTag,
+            purpose,
+            entryID,
+            keyID,
+        ]
+        var framed = Data()
+        for component in components {
+            let utf8 = Data(component.utf8)
+            var length = UInt32(utf8.count).bigEndian
+            withUnsafeBytes(of: &length) { framed.append(contentsOf: $0) }
+            framed.append(utf8)
+        }
+        return framed
     }
 }

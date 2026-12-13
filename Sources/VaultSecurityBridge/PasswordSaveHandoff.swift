@@ -177,7 +177,7 @@ public actor PasswordSaveHandoff {
         lease: LockFreeAutoFillLease? = nil,
         expectedSessionID: UUID? = nil
     ) async throws {
-        guard entry.isValid, entry.state == .draft else {
+        guard entry.isValid, entry.state == .draft, entry.targetCipherID == nil else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
 
@@ -236,7 +236,11 @@ public actor PasswordSaveHandoff {
         var plaintext = try entry.encoded()
         defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
 
-        let envelope = try await keyring.sealPasskeyHandoff(plaintext, accountID: entry.accountID)
+        let envelope = try await keyring.sealPasskeyHandoff(
+            plaintext,
+            accountID: entry.accountID,
+            purpose: .passwordSave
+        )
         let wire = Data(envelope.stringValue.utf8)
 
         try await commitEntry(
@@ -322,8 +326,9 @@ public actor PasswordSaveHandoff {
                 continue
             }
 
+            let isWriteOnly = AutoFillWriteOnlyBox.looksLikeWriteOnlyEnvelope(secretData)
             var decrypted: Data
-            if AutoFillWriteOnlyBox.looksLikeWriteOnlyEnvelope(secretData) {
+            if isWriteOnly {
                 do {
                     decrypted = try await writeOnlyBox.open(
                         secretData,
@@ -350,7 +355,11 @@ public actor PasswordSaveHandoff {
                     continue
                 }
                 do {
-                    decrypted = try await keyring.openPasskeyHandoff(envelope, accountID: accountID)
+                    decrypted = try await keyring.openPasskeyHandoff(
+                        envelope,
+                        accountID: accountID,
+                        purpose: .passwordSave
+                    )
                 } catch VaultKeyringError.locked {
                     throw VaultKeyringError.locked
                 } catch {
@@ -366,11 +375,19 @@ public actor PasswordSaveHandoff {
                     expectedID: id,
                     expectedAccountID: accountID
                 )
-                switch decoded.state {
-                case .confirmed:
-                    confirmed.append(decoded)
-                case .draft:
+                if isWriteOnly {
+                    // Write-only public-key envelopes can never forge `.confirmed` or overwrite an existing cipher.
+                    guard decoded.state == .draft, decoded.targetCipherID == nil else {
+                        try? files.quarantine(name, to: "\(id).quarantine")
+                        continue
+                    }
                     drafts.append(decoded)
+                } else {
+                    guard decoded.state == .confirmed, marker.isConfirmed else {
+                        try? files.quarantine(name, to: "\(id).quarantine")
+                        continue
+                    }
+                    confirmed.append(decoded)
                 }
             } catch {
                 try? files.quarantine(name, to: "\(id).quarantine")

@@ -61,7 +61,7 @@ extension VaultReader {
             await lock()
             throw VaultReaderError.locked
         } catch {
-            throw VaultReaderError.storageError(String(describing: error))
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
 
         let backingID = targetCipherID ?? entry.id
@@ -637,10 +637,21 @@ extension VaultReader {
         queryRaw: String,
         queryNormalized: NormalizedDomain
     ) -> URIMatchResult? {
+        let queryScheme = Self.explicitScheme(of: queryRaw)
+        let queryHasScheme = queryScheme != nil
         var registrableMatch: URIMatchResult?
 
         for entry in uris {
             let matchType = entry.match ?? .domain
+            if matchType == .never {
+                continue
+            }
+
+            // Block HTTPS -> HTTP downgrade when the query explicitly specifies `http://`.
+            if queryScheme == "http", Self.explicitScheme(of: entry.rawURI) == "https" {
+                continue
+            }
+
             switch matchType {
             case .never:
                 continue
@@ -656,41 +667,70 @@ extension VaultReader {
 
             case .host:
                 guard let norm = entry.normalized, norm.host == queryNormalized.host else { continue }
-                if let entryPort = Self.effectivePort(of: entry.rawURI),
-                   let queryPort = Self.effectivePort(of: queryRaw),
-                   entryPort != queryPort {
+                if let explicitEntryPort = Self.explicitNonDefaultPort(of: entry.rawURI) {
+                    guard let queryPort = Self.effectivePort(of: queryRaw),
+                          queryPort == explicitEntryPort else {
+                        continue
+                    }
+                } else if let entryPort = Self.effectivePort(of: entry.rawURI),
+                          let queryPort = Self.effectivePort(of: queryRaw),
+                          entryPort != queryPort {
                     continue
                 }
                 return URIMatchResult(host: norm.host, isExactHost: true)
 
             case .startsWith:
-                if queryRaw.contains("://") {
+                if queryHasScheme {
                     if let norm = entry.normalized,
-                       norm.host == queryNormalized.host,
-                       Self.matchesPrefixWithBoundary(queryRaw, prefix: entry.rawURI) {
-                        return URIMatchResult(host: norm.host, isExactHost: true)
+                       norm.host == queryNormalized.host {
+                        let rawMatches = Self.matchesPrefixWithBoundary(queryRaw, prefix: entry.rawURI)
+                        let normalizedMatches: Bool = {
+                            guard let normQuery = Self.normalizedURLString(queryRaw),
+                                  let normEntry = Self.normalizedURLString(entry.rawURI) else {
+                                return false
+                            }
+                            return Self.matchesPrefixWithBoundary(normQuery, prefix: normEntry)
+                        }()
+                        if rawMatches || normalizedMatches {
+                            return URIMatchResult(host: norm.host, isExactHost: true)
+                        }
                     }
-                } else if let norm = entry.normalized, norm.host == queryNormalized.host {
+                } else if let norm = entry.normalized,
+                          norm.host == queryNormalized.host,
+                          !Self.hasPathOrNonDefaultPortRestriction(in: entry.rawURI),
+                          Self.explicitNonDefaultPort(of: queryRaw) == nil {
                     return URIMatchResult(host: norm.host, isExactHost: true)
                 }
 
             case .exact:
-                if queryRaw.contains("://") {
-                    if queryRaw == entry.rawURI, let norm = entry.normalized {
-                        return URIMatchResult(host: norm.host, isExactHost: norm.host == queryNormalized.host)
+                if queryHasScheme {
+                    if let norm = entry.normalized {
+                        let rawMatches = (queryRaw == entry.rawURI)
+                        let normalizedMatches: Bool = {
+                            guard let normQuery = Self.normalizedURLString(queryRaw),
+                                  let normEntry = Self.normalizedURLString(entry.rawURI) else {
+                                return false
+                            }
+                            return normQuery == normEntry
+                        }()
+                        if rawMatches || normalizedMatches {
+                            return URIMatchResult(host: norm.host, isExactHost: norm.host == queryNormalized.host)
+                        }
                     }
-                } else if let norm = entry.normalized, norm.host == queryNormalized.host {
+                } else if let norm = entry.normalized,
+                          norm.host == queryNormalized.host,
+                          !Self.hasPathOrNonDefaultPortRestriction(in: entry.rawURI),
+                          Self.explicitNonDefaultPort(of: queryRaw) == nil {
                     return URIMatchResult(host: norm.host, isExactHost: true)
                 }
 
             case .regex:
-                guard !entry.rawURI.isEmpty,
-                      entry.rawURI.count <= 512,
+                guard Self.isSafeRegexPattern(entry.rawURI),
                       queryRaw.count <= 2048,
                       let regex = try? NSRegularExpression(pattern: entry.rawURI) else {
                     continue
                 }
-                let candidates: [String] = queryRaw.contains("://")
+                let candidates: [String] = queryHasScheme
                     ? [queryRaw]
                     : [queryNormalized.host, "https://\(queryNormalized.host)"]
                 for target in candidates {
@@ -706,13 +746,202 @@ extension VaultReader {
         return registrableMatch
     }
 
+    /// Rejects regex patterns prone to catastrophic backtracking (ReDoS):
+    /// - empty or longer than 256 characters
+    /// - backreferences (`\1`..`\9`, `\k`)
+    /// - nested lookahead/lookbehind assertions
+    /// - nested quantifiers (a group containing `+`, `*`, or `{` followed immediately by `+`, `*`, `?`, or `{`)
+    static func isSafeRegexPattern(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.count <= 256 else {
+            return false
+        }
+
+        struct GroupFrame {
+            var containsQuantifier: Bool
+            let isLookaround: Bool
+        }
+
+        let chars = Array(pattern)
+        var index = 0
+        var inCharClass = false
+        var groupStack: [GroupFrame] = []
+        var lookaroundDepth = 0
+
+        while index < chars.count {
+            let ch = chars[index]
+
+            if ch == "\\" {
+                guard index + 1 < chars.count else {
+                    return false
+                }
+                let next = chars[index + 1]
+                if !inCharClass {
+                    if (next >= "1" && next <= "9") || next == "k" {
+                        return false
+                    }
+                }
+                index += 2
+                continue
+            }
+
+            if inCharClass {
+                if ch == "]" {
+                    inCharClass = false
+                }
+                index += 1
+                continue
+            }
+
+            if ch == "[" {
+                inCharClass = true
+                index += 1
+                if index < chars.count && chars[index] == "^" {
+                    index += 1
+                }
+                if index < chars.count && chars[index] == "]" {
+                    index += 1
+                }
+                continue
+            }
+
+            if ch == "(" {
+                let isLookahead = index + 2 < chars.count
+                    && chars[index + 1] == "?"
+                    && (chars[index + 2] == "=" || chars[index + 2] == "!")
+                let isLookbehind = index + 3 < chars.count
+                    && chars[index + 1] == "?"
+                    && chars[index + 2] == "<"
+                    && (chars[index + 3] == "=" || chars[index + 3] == "!")
+                let isLookaround = isLookahead || isLookbehind
+                if isLookaround {
+                    if lookaroundDepth > 0 {
+                        return false
+                    }
+                    lookaroundDepth += 1
+                }
+                groupStack.append(GroupFrame(containsQuantifier: false, isLookaround: isLookaround))
+                if groupStack.count > 16 {
+                    return false
+                }
+                index += 1
+                continue
+            }
+
+            if ch == ")" {
+                guard let closed = groupStack.popLast() else {
+                    return false
+                }
+                if closed.isLookaround {
+                    lookaroundDepth -= 1
+                }
+                let nextIsQuantifier = (index + 1 < chars.count)
+                    && (chars[index + 1] == "+"
+                        || chars[index + 1] == "*"
+                        || chars[index + 1] == "?"
+                        || chars[index + 1] == "{")
+                if closed.containsQuantifier && nextIsQuantifier {
+                    return false
+                }
+                if (closed.containsQuantifier || nextIsQuantifier), !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].containsQuantifier = true
+                }
+                index += 1
+                continue
+            }
+
+            if ch == "+" || ch == "*" || ch == "{" {
+                if !groupStack.isEmpty {
+                    groupStack[groupStack.count - 1].containsQuantifier = true
+                }
+                index += 1
+                continue
+            }
+
+            index += 1
+        }
+
+        return !inCharClass && groupStack.isEmpty
+    }
+
+    private static func explicitScheme(of rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = trimmed.range(of: "://") else { return nil }
+        let scheme = trimmed[..<range.lowerBound].lowercased()
+        return scheme.isEmpty ? nil : scheme
+    }
+
+    private static func explicitNonDefaultPort(of rawURI: String) -> Int? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasScheme = trimmed.contains("://")
+        let candidate = hasScheme ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              let port = components.port else {
+            return nil
+        }
+        if hasScheme {
+            switch components.scheme?.lowercased() {
+            case "http" where port == 80: return nil
+            case "https" where port == 443: return nil
+            default: return port
+            }
+        }
+        return port == 443 ? nil : port
+    }
+
+    private static func hasPathOrNonDefaultPortRestriction(in rawURI: String) -> Bool {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate) else {
+            return true
+        }
+        if Self.explicitNonDefaultPort(of: trimmed) != nil {
+            return true
+        }
+        let path = components.path
+        if !path.isEmpty && path != "/" {
+            return true
+        }
+        if let query = components.query, !query.isEmpty {
+            return true
+        }
+        if let fragment = components.fragment, !fragment.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private static func normalizedURLString(_ rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard var components = URLComponents(string: candidate),
+              var host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "https").lowercased()
+        components.scheme = scheme
+        host = host.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return nil }
+        components.host = host
+        if let port = components.port {
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                components.port = nil
+            }
+        }
+        return components.string
+    }
+
     private static func effectivePort(of rawURI: String) -> Int? {
-        let candidate = rawURI.contains("://") ? rawURI : "https://\(rawURI)"
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
         guard let components = URLComponents(string: candidate) else { return nil }
         if let port = components.port {
             return port
         }
-        guard rawURI.contains("://") else { return nil }
+        guard trimmed.contains("://") else { return nil }
         switch components.scheme?.lowercased() {
         case "http": return 80
         case "https": return 443
@@ -983,7 +1212,7 @@ extension VaultReader {
         case .unavailable, .notFound, .userCanceled, .authenticationFailed, .passwordFallback:
             return .biometricUnavailable
         default:
-            return .storageError(error.localizedDescription)
+            return .storageError(LogRedaction.redact(error.localizedDescription))
         }
     }
 
@@ -1006,6 +1235,6 @@ extension VaultReader {
         if let readerError = error as? VaultReaderError {
             return readerError
         }
-        return .storageError(String(describing: error))
+        return .storageError(LogRedaction.redact(String(describing: error)))
     }
 }

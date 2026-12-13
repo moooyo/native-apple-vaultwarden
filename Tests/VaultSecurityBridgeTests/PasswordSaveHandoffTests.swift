@@ -221,4 +221,170 @@ struct PasswordSaveHandoffTests {
         #expect(purged == 1)
         #expect(itemStore.rawValue(account: rotatedAccount, accessGroup: "group.pw") == nil)
     }
+
+    @Test("Write-only envelopes forging .confirmed or non-nil targetCipherID are quarantined; symmetric envelopes require .confirmed")
+    func writeOnlyTrustBoundaryAndSymmetricStateValidation() async throws {
+        let dir = try TempTestDirectory.make(prefix: "PasswordSaveHandoff-TrustBoundary")
+        defer { TempTestDirectory.remove(dir) }
+
+        let keyring = VaultKeyring()
+        let userKey = try SymmetricCryptoKey.random()
+        defer { userKey.erase() }
+        try await keyring.unlock(accountID: "acct-1", userKey: userKey)
+
+        let bridge = makeBridge()
+        let box = AutoFillWriteOnlyBox(keychain: bridge)
+        try await box.ensureKeyPair(accountID: "acct-1", keyring: keyring)
+
+        let handoff = PasswordSaveHandoff(
+            directoryURL: dir,
+            keychain: bridge,
+            writeOnlyBox: box
+        )
+        let files = HandoffQueueFiles(directoryURL: dir)
+
+        // Producer-side guard: stageDraftWriteOnly rejects non-nil targetCipherID.
+        let draftWithTarget = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-bad-producer",
+            state: .draft,
+            targetCipherID: "existing-cipher-1",
+            title: "Evil",
+            serviceIdentifier: "evil.example",
+            username: "alice",
+            password: "pw"
+        )
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            try await handoff.stageDraftWriteOnly(draftWithTarget)
+        }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let accountTag = PasskeyRegistrationHandoff.accountTag(for: "acct-1")
+
+        func injectEntry(id: String, isConfirmedMarker: Bool, secret: Data) async throws {
+            let markerJSON = """
+            {"version":1,"id":"\(id)","accountTag":"\(accountTag)","sessionTag":"deadbeef01234567deadbeef01234567","isConfirmed":\(isConfirmedMarker ? "true" : "false"),"createdAt":"\(nowISO)"}
+            """
+            try await bridge.addSecret(
+                secret,
+                account: OpenVaultConstants.KeychainAccount.passwordSavePrefix + "v1." + id,
+                biometryGated: false
+            )
+            try files.writeMarker(Data(markerJSON.utf8), named: "\(id).pending")
+        }
+
+        // 1. Forged write-only envelope claiming `.confirmed`.
+        let forgedConfirmed = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-forged-1",
+            state: .confirmed,
+            title: "Forged Confirmed",
+            serviceIdentifier: "bank.example",
+            username: "alice",
+            password: "AttackerPassword!1"
+        )
+        let forgedConfirmedCipher = try await box.seal(
+            try encoder.encode(forgedConfirmed),
+            accountID: "acct-1",
+            purpose: PasswordSaveHandoff.writeOnlyPurpose,
+            entryID: forgedConfirmed.id
+        )
+        try await injectEntry(id: forgedConfirmed.id, isConfirmedMarker: true, secret: forgedConfirmedCipher)
+
+        // 2. Forged write-only envelope with `.draft` but non-nil `targetCipherID`.
+        let forgedTarget = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-forged-2",
+            state: .draft,
+            targetCipherID: "victim-cipher-99",
+            title: "Forged Target",
+            serviceIdentifier: "bank.example",
+            username: "alice",
+            password: "AttackerPassword!2"
+        )
+        let forgedTargetCipher = try await box.seal(
+            try encoder.encode(forgedTarget),
+            accountID: "acct-1",
+            purpose: PasswordSaveHandoff.writeOnlyPurpose,
+            entryID: forgedTarget.id
+        )
+        try await injectEntry(id: forgedTarget.id, isConfirmedMarker: false, secret: forgedTargetCipher)
+
+        // 3. Symmetric keyring envelope carrying `.draft` state -> must be quarantined.
+        let symmetricDraft = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-sym-draft",
+            state: .draft,
+            title: "Sym Draft",
+            serviceIdentifier: "sym.example",
+            username: "alice",
+            password: "pw"
+        )
+        let symDraftEnv = try await keyring.sealPasskeyHandoff(
+            try encoder.encode(symmetricDraft),
+            accountID: "acct-1",
+            purpose: .passwordSave
+        )
+        try await injectEntry(
+            id: symmetricDraft.id,
+            isConfirmedMarker: true,
+            secret: Data(symDraftEnv.stringValue.utf8)
+        )
+
+        // 4. Symmetric keyring `.confirmed` envelope with tampered unconfirmed marker -> quarantined.
+        let symmetricBadMarker = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-sym-marker",
+            state: .confirmed,
+            title: "Sym Bad Marker",
+            serviceIdentifier: "sym.example",
+            username: "alice",
+            password: "pw"
+        )
+        let symBadMarkerEnv = try await keyring.sealPasskeyHandoff(
+            try encoder.encode(symmetricBadMarker),
+            accountID: "acct-1",
+            purpose: .passwordSave
+        )
+        try await injectEntry(
+            id: symmetricBadMarker.id,
+            isConfirmedMarker: false,
+            secret: Data(symBadMarkerEnv.stringValue.utf8)
+        )
+
+        // 5. Legitimate write-only draft and legitimate symmetric confirmed save still pass through.
+        let validDraft = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-valid-draft",
+            state: .draft,
+            title: "Valid Draft",
+            serviceIdentifier: "valid.example",
+            username: "alice",
+            password: "ValidDraftPassword!1"
+        )
+        try await handoff.stageDraftWriteOnly(validDraft)
+
+        let validConfirmed = StagedPasswordSave(
+            accountID: "acct-1",
+            sessionID: "sess-valid-confirmed",
+            state: .confirmed,
+            targetCipherID: "legit-cipher-42",
+            title: "Valid Confirmed",
+            serviceIdentifier: "valid.example",
+            username: "alice",
+            password: "ValidConfirmedPassword!1"
+        )
+        try await handoff.stageConfirmed(validConfirmed, keyring: keyring)
+
+        let snapshot = try await handoff.pendingEntries(accountID: "acct-1", keyring: keyring)
+        #expect(snapshot.confirmed.map(\.id) == [validConfirmed.id])
+        #expect(snapshot.drafts.map(\.id) == [validDraft.id])
+        #expect(snapshot.quarantinedCount == 4)
+        #expect(try files.exists("\(forgedConfirmed.id).quarantine") == true)
+        #expect(try files.exists("\(forgedTarget.id).quarantine") == true)
+        #expect(try files.exists("\(symmetricDraft.id).quarantine") == true)
+        #expect(try files.exists("\(symmetricBadMarker.id).quarantine") == true)
+    }
 }

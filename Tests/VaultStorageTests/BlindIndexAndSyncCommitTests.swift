@@ -21,7 +21,7 @@ struct BlindIndexAndSyncCommitTests {
         ])
 
         let symKey = try SymmetricCryptoKey.random()
-        let blindKey = BlindIndexKey(derivingFrom: symKey)
+        let blindKey = try BlindIndexKey(derivingFrom: symKey)
 
         let cipherCount = 2_500
         var batchCiphers: [CipherRow] = []

@@ -96,10 +96,10 @@ struct SecretBoxAndSymmetricTests {
         let key2 = key1.isolatedCopy()
         #expect(key1 == key2)
 
-        let scopedA = key1.deriveScopedKey(info: "scope-a")
-        let scopedB = key1.deriveScopedKey(info: "scope-b")
+        let scopedA = try key1.deriveScopedKey(info: "scope-a")
+        let scopedB = try key1.deriveScopedKey(info: "scope-b")
         #expect(scopedA != scopedB)
-        #expect(scopedA == key2.deriveScopedKey(info: "scope-a"))
+        #expect(scopedA == (try key2.deriveScopedKey(info: "scope-a")))
 
         // Construct from encKey + macKey and from SecretBox.
         let enc = try SecureRandom.bytes(32)
@@ -232,6 +232,15 @@ struct SecretBoxAndSymmetricTests {
         #expect(copy.isErased == true)
         #expect(throws: CryptoError.keyErased) {
             _ = try SymmetricCrypto.encrypt(Data("copy-secret".utf8), using: copy)
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SymmetricCrypto.decryptString(ciphertext, using: key)
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key.deriveScopedKey(info: "OpenVault.TestScope.v1")
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try key.withLiveCombinedBytes { $0.count }
         }
     }
 }

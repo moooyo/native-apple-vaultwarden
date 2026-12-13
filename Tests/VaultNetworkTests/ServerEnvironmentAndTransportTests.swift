@@ -29,10 +29,6 @@ struct ServerEnvironmentAndTransportTests {
                 == "wss://vault.example.com/notifications/hub"
         )
         #expect(
-            try env.notificationsWebSocketURL(accessToken: "tok123").absoluteString
-                == "wss://vault.example.com/notifications/hub?access_token=tok123"
-        )
-        #expect(
             try env.iconURL(domain: "github.com").absoluteString
                 == "https://vault.example.com/icons/github.com/icon.png"
         )
@@ -361,6 +357,114 @@ struct ServerEnvironmentAndTransportTests {
         let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com/caf%C3%A9")!)
         let url = try env.apiURL(pathComponents: ["alive"])
         #expect(url.absoluteString == "https://vault.example.com/caf%C3%A9/api/alive")
+    }
+
+    @Test("validateExternalURL rejects IP literals and local/private/internal hosts while allowing public storage URLs")
+    func validateExternalURLSSRFHardening() throws {
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com")!)
+
+        let rejectedURLs = [
+            "https://127.0.0.1/x",
+            "https://169.254.169.254/latest",
+            "https://0177.0.0.1/x",
+            "https://0x7f000001/x",
+            "https://2130706433/x",
+            "https://[::1]/x",
+            "https://[fe80::1]/x",
+            "https://localhost/x",
+            "https://sub.localhost/x",
+            "https://printer.local/x",
+            "https://service.internal/x",
+            "https://router.lan/x",
+            "https://nas.home/x",
+            "https://box.home.arpa/x",
+            "https://1.0.0.127.in-addr.arpa/x",
+            "https://internal/x",
+        ]
+
+        for raw in rejectedURLs {
+            let candidate = try #require(URL(string: raw))
+            #expect(throws: NetworkingError.invalidServerURL, "Expected rejected: \(raw)") {
+                _ = try env.validateExternalURL(candidate)
+            }
+        }
+
+        let insecureExternal = URL(string: "http://account.blob.core.windows.net/container/blob")!
+        #expect(throws: NetworkingError.insecureScheme) {
+            _ = try env.validateExternalURL(insecureExternal)
+        }
+
+        let validAzure = URL(string: "https://account.blob.core.windows.net/container/blob")!
+        #expect(try env.validateExternalURL(validAzure) == validAzure)
+    }
+
+    @Test("HTTPTransport enforces maximumResponseBytes across Content-Length, chunked streaming, and uploadFile")
+    func transportEnforcesMaximumResponseBytes() async throws {
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let transport = HTTPTransport(baseConfiguration: StubURLProtocol.makeStubSessionConfiguration())
+        let expectedTooLarge = NetworkingError.transport(
+            code: -1,
+            description: "Response exceeded maximum allowed size."
+        )
+
+        // 1. Exact boundary succeeds
+        let exactURL = URL(string: "https://\(host)/api/exact")!
+        StubURLProtocol.register(host: host) { request, _ in
+            switch request.url?.path {
+            case "/api/exact":
+                return .response(statusCode: 200, body: Data(repeating: 0x41, count: 128))
+            case "/api/content-length-overflow":
+                return .response(
+                    statusCode: 200,
+                    headers: ["Content-Length": "256"],
+                    body: Data(repeating: 0x42, count: 256)
+                )
+            case "/api/chunked-overflow":
+                let chunk = Data(repeating: 0x43, count: 64)
+                return .chunked(statusCode: 200, chunks: [chunk, chunk, chunk])
+            case "/api/upload-overflow":
+                return .chunked(statusCode: 200, chunks: [Data(repeating: 0x44, count: 200)])
+            default:
+                return .response(statusCode: 404)
+            }
+        }
+
+        let (exactData, exactResponse) = try await transport.perform(
+            URLRequest(url: exactURL),
+            maximumResponseBytes: 128
+        )
+        #expect(exactResponse.statusCode == 200)
+        #expect(exactData.count == 128)
+
+        // 2. Content-Length exceeding cap is rejected
+        let clURL = URL(string: "https://\(host)/api/content-length-overflow")!
+        await #expect(throws: expectedTooLarge) {
+            _ = try await transport.perform(URLRequest(url: clURL), maximumResponseBytes: 128)
+        }
+
+        // 3. Chunked response without Content-Length exceeding cap is rejected mid-stream
+        let chunkedURL = URL(string: "https://\(host)/api/chunked-overflow")!
+        await #expect(throws: expectedTooLarge) {
+            _ = try await transport.perform(URLRequest(url: chunkedURL), maximumResponseBytes: 128)
+        }
+
+        // 4. uploadFile response exceeding cap is also rejected
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("http-transport-cap-\(UUID().uuidString).bin")
+        try Data("upload-body".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        var uploadRequest = URLRequest(url: URL(string: "https://\(host)/api/upload-overflow")!)
+        uploadRequest.httpMethod = "PUT"
+        await #expect(throws: expectedTooLarge) {
+            _ = try await transport.uploadFile(
+                uploadRequest,
+                fileURL: tempFile,
+                maximumResponseBytes: 128
+            )
+        }
     }
 }
 

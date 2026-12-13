@@ -296,11 +296,16 @@ public actor BitwardenAPIClient {
 
     // MARK: - Unauthenticated Endpoints
 
+    private static let unauthenticatedMaximumResponseBytes = HTTPTransport.defaultUploadMaximumResponseBytes
+
     /// Health check (`GET /api/alive`).
     public func alive() async throws {
         let url = try environment.apiURL(pathComponents: ["alive"])
         let request = makeRequest(url: url, method: "GET")
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data)
     }
 
@@ -308,7 +313,10 @@ public actor BitwardenAPIClient {
     public func config() async throws -> ServerConfigResponse {
         let url = try environment.apiURL(pathComponents: ["config"])
         let request = makeRequest(url: url, method: "GET")
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data)
         return try decodeJSON(ServerConfigResponse.self, from: data)
     }
@@ -318,7 +326,10 @@ public actor BitwardenAPIClient {
         let url = try environment.identityURL(pathComponents: ["accounts", "prelogin"])
         let body = try encodeJSON(PreloginRequest(email: email))
         let request = makeRequest(url: url, method: "POST", contentType: "application/json", body: body)
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data)
         return try decodeJSON(PreloginResponse.self, from: data)
     }
@@ -357,7 +368,10 @@ public actor BitwardenAPIClient {
         let authEmail = Base64URL.encode(Data(email.lowercased().utf8))
         request.setValue(authEmail, forHTTPHeaderField: "Auth-Email")
 
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
         return try decodeJSON(TokenResponse.self, from: data)
     }
@@ -380,7 +394,10 @@ public actor BitwardenAPIClient {
             contentType: "application/x-www-form-urlencoded; charset=utf-8",
             body: body
         )
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data, treatInvalidGrantAsUnauthorized: true)
         return try decodeJSON(TokenResponse.self, from: data)
     }
@@ -414,7 +431,10 @@ public actor BitwardenAPIClient {
         let authEmail = Base64URL.encode(Data(email.lowercased().utf8))
         request.setValue(authEmail, forHTTPHeaderField: "Auth-Email")
 
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data, parseTwoFactorChallenge: true)
         return try decodeJSON(TokenResponse.self, from: data)
     }
@@ -424,7 +444,10 @@ public actor BitwardenAPIClient {
         let url = try environment.apiURL(pathComponents: ["two-factor", "send-email-login"])
         let body = try encodeJSON(requestBody)
         let request = makeRequest(url: url, method: "POST", contentType: "application/json", body: body)
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data)
     }
 
@@ -448,7 +471,10 @@ public actor BitwardenAPIClient {
         let url = try environment.apiURL(pathComponents: ["accounts", "password-hint"])
         let body = try encodeJSON(PasswordHintRequest(email: email))
         let request = makeRequest(url: url, method: "POST", contentType: "application/json", body: body)
-        let (data, response) = try await transport.perform(request)
+        let (data, response) = try await transport.perform(
+            request,
+            maximumResponseBytes: Self.unauthenticatedMaximumResponseBytes
+        )
         try validateHTTPStatus(response, data: data)
     }
 
@@ -782,12 +808,13 @@ public actor BitwardenAPIClient {
             let validated = try environment.validateExternalURL(uploadURL)
             var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            // External Azure Blob Storage uses Microsoft's TLS certificate chain, not the
-            // Bitwarden server's SPKI pin.
+            // Keep server SPKI pinning when the upload target shares a host with the configured
+            // Bitwarden server; external storage hosts (e.g. Azure Blob Storage) present their own chain.
+            let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: false
+                applyServerPin: applyPin
             )
             try validateHTTPStatus(response, data: data)
         }
@@ -888,12 +915,13 @@ public actor BitwardenAPIClient {
             let validated = try environment.validateExternalURL(uploadURL)
             var request = makeRequest(url: validated, method: "PUT", contentType: "application/octet-stream")
             request.setValue("BlockBlob", forHTTPHeaderField: "x-ms-blob-type")
-            // External Azure Blob Storage uses Microsoft's TLS certificate chain, not the
-            // Bitwarden server's SPKI pin.
+            // Keep server SPKI pinning when the upload target shares a host with the configured
+            // Bitwarden server; external storage hosts (e.g. Azure Blob Storage) present their own chain.
+            let applyPin = Self.shouldApplyServerPin(for: validated, environment: environment)
             let (data, response) = try await transport.uploadFile(
                 request,
                 fileURL: fileURL,
-                applyServerPin: false
+                applyServerPin: applyPin
             )
             try validateHTTPStatus(response, data: data)
         }
@@ -1200,6 +1228,22 @@ public actor BitwardenAPIClient {
     }
 
     // MARK: - Request / Response Utilities
+
+    /// Returns `true` when `url` targets the same host as the configured Bitwarden API or base URL
+    /// so SPKI certificate pinning remains enforced for same-origin upload targets.
+    static func shouldApplyServerPin(for url: URL, environment: ServerEnvironment) -> Bool {
+        guard let targetHost = normalizedHost(url) else { return false }
+        let serverHosts = [environment.apiBaseURL, environment.baseURL].compactMap(normalizedHost)
+        return serverHosts.contains(targetHost)
+    }
+
+    private static func normalizedHost(_ url: URL) -> String? {
+        guard var host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        return host.isEmpty ? nil : host
+    }
 
     private func makeRequest(
         url: URL,

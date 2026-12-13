@@ -312,29 +312,31 @@ public enum CredentialRecordIdentifier {
 public enum LogRedaction {
     private static let placeholder = "<redacted>"
 
-    private static let patterns: [String] = [
+    private static let patterns: [(pattern: String, template: String)] = [
         // EncString wire format: "<type>.<base64...>" optionally followed by "|<base64...>" segments.
-        #"\b[0-9]\.[A-Za-z0-9+/=]{12,}(?:\|[A-Za-z0-9+/=]+)*"#,
+        (#"\b[0-9]\.[A-Za-z0-9+/=]{12,}(?:\|[A-Za-z0-9+/=]+)*"#, placeholder),
         // Bearer / Basic authorization tokens.
-        #"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"#,
+        (#"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9\-._~+/]+=*"#, placeholder),
+        // OAuth and 2FA query / form parameter secrets.
+        (#"(?i)\b(access_token|refresh_token|twoFactorToken)=[^&\s"'<>]+"#, "$1=\(placeholder)"),
         // JWT-shaped tokens: three base64url segments separated by dots.
-        #"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"#,
-        // Long base64 / hex key material blobs.
-        #"\b[A-Za-z0-9+/]{40,}={0,2}"#,
+        (#"\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+"#, placeholder),
+        // Long base64 / base64url / hex key material blobs.
+        (#"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{40,}={0,2}"#, placeholder),
     ]
 
     /// Returns a log-safe copy of `input` with likely secrets replaced by `<redacted>`.
     public static func redact(_ input: String) -> String {
         var result = input
-        for pattern in patterns {
-            result = redact(result, matching: pattern)
+        for entry in patterns {
+            result = redact(result, matching: entry.pattern, template: entry.template)
         }
         return result
     }
 
-    private static func redact(_ input: String, matching pattern: String) -> String {
+    private static func redact(_ input: String, matching pattern: String, template: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return input }
         let range = NSRange(input.startIndex..<input.endIndex, in: input)
-        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: placeholder)
+        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
     }
 }

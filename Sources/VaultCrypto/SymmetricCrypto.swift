@@ -6,15 +6,18 @@ public enum SymmetricCrypto {
     /// Encrypts `plaintext` with AES-256-CBC (PKCS#7) and authenticates `(iv || ciphertext)`
     /// with HMAC-SHA256 (`EncryptionType.aesCbc256_HmacSha256_B64`, type `2`).
     public static func encrypt(_ plaintext: Data, using key: SymmetricCryptoKey) throws -> EncString {
-        guard !key.isErased else {
-            throw CryptoError.keyErased
-        }
         let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
-        let ciphertext = try key.withEncryptionBytes { encBytes in
-            try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: iv)
-        }
-        let mac = key.withAuthenticationBytes { macBytes in
-            Data(HMAC<SHA256>.authenticationCode(for: iv + ciphertext, using: SymmetricKey(data: macBytes)))
+        let (ciphertext, mac) = try key.withLiveCombinedBytes { bytes -> (Data, Data) in
+            let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
+            let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+            let ciphertext = try aesCBC(.encrypt, data: plaintext, key: encBytes, iv: iv)
+            let mac = Data(
+                HMAC<SHA256>.authenticationCode(
+                    for: iv + ciphertext,
+                    using: SymmetricKey(data: macBytes)
+                )
+            )
+            return (ciphertext, mac)
         }
         return EncString(
             type: .aesCbc256_HmacSha256_B64,
@@ -31,9 +34,6 @@ public enum SymmetricCrypto {
 
     /// Verifies the HMAC-SHA256 tag in constant time before decrypting AES-256-CBC (type `2`).
     public static func decrypt(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
-        guard !key.isErased else {
-            throw CryptoError.keyErased
-        }
         guard encString.type == .aesCbc256_HmacSha256_B64 else {
             throw CryptoError.unsupportedEncStringType(encString.type.rawValue)
         }
@@ -43,25 +43,25 @@ public enum SymmetricCrypto {
         }
 
         let authenticated = iv + encString.ciphertext
-        let isValid = key.withAuthenticationBytes { macBytes in
-            HMAC<SHA256>.isValidAuthenticationCode(
+        return try key.withLiveCombinedBytes { bytes in
+            let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
+            let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+            let isValid = HMAC<SHA256>.isValidAuthenticationCode(
                 mac,
                 authenticating: authenticated,
                 using: SymmetricKey(data: macBytes)
             )
-        }
-        guard isValid else {
-            throw CryptoError.macMismatch
-        }
-
-        return try key.withEncryptionBytes { encBytes in
-            try aesCBC(.decrypt, data: encString.ciphertext, key: encBytes, iv: iv)
+            guard isValid else {
+                throw CryptoError.macMismatch
+            }
+            return try aesCBC(.decrypt, data: encString.ciphertext, key: encBytes, iv: iv)
         }
     }
 
     /// Decrypts a type `2` `EncString` and decodes it as UTF-8.
     public static func decryptString(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String {
-        let data = try decrypt(encString, using: key)
+        var data = try decrypt(encString, using: key)
+        defer { data.withUnsafeMutableBytes(SecureBytes.erase) }
         guard let string = String(data: data, encoding: .utf8) else {
             throw CryptoError.decryptionFailed
         }

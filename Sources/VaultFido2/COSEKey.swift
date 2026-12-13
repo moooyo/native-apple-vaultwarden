@@ -75,12 +75,30 @@ public enum COSEKey: Sendable, Equatable, Hashable {
         return edDSA(publicKey: publicKey)
     }
 
+    /// Minimum permitted RSA modulus length in bytes (2048 bits).
+    package static let minimumRSAModulusBytes = 256
+
+    /// Validates that an RS256 public key has a canonical >=2048-bit modulus and odd exponent >= 3.
+    private static func isValidRSAKey(modulus n: Data, exponent e: Data) -> Bool {
+        guard n.count >= minimumRSAModulusBytes,
+              n.first != 0,
+              !e.isEmpty,
+              let firstExpByte = e.first, firstExpByte != 0,
+              let lastExpByte = e.last, (lastExpByte & 1) == 1 else {
+            return false
+        }
+        if e.count == 1 && firstExpByte < 3 {
+            return false
+        }
+        return true
+    }
+
     /// Builds an RS256 COSE key from big-endian positive modulus and exponent bytes.
     /// Leading zero padding octets are stripped per RFC 8230 Section 4.
     public static func rs256(modulus: Data, exponent: Data) throws -> COSEKey {
         let strippedN = Data(modulus.drop { $0 == 0 })
         let strippedE = Data(exponent.drop { $0 == 0 })
-        guard !strippedN.isEmpty, !strippedE.isEmpty else {
+        guard isValidRSAKey(modulus: strippedN, exponent: strippedE) else {
             throw Fido2Error.invalidKey
         }
         return .rs256(n: strippedN, e: strippedE)
@@ -121,7 +139,7 @@ public enum COSEKey: Sendable, Equatable, Hashable {
             ])
 
         case .rs256(let n, let e):
-            guard !n.isEmpty, n.first != 0, !e.isEmpty, e.first != 0 else {
+            guard Self.isValidRSAKey(modulus: n, exponent: e) else {
                 throw Fido2Error.invalidKey
             }
             return .map([
@@ -181,8 +199,7 @@ public enum COSEKey: Sendable, Equatable, Hashable {
         case (3, COSEAlgorithm.rs256.rawValue):
             guard let n = map[.int(-1)]?.bytesValue,
                   let e = map[.int(-2)]?.bytesValue,
-                  !n.isEmpty, n.first != 0,
-                  !e.isEmpty, e.first != 0
+                  Self.isValidRSAKey(modulus: n, exponent: e)
             else {
                 throw Fido2Error.invalidKey
             }
@@ -235,7 +252,7 @@ public enum COSEKey: Sendable, Equatable, Hashable {
             return publicKey.isValidSignature(signature, for: payload)
 
         case .rs256(let n, let e):
-            guard !n.isEmpty, n.first != 0, !e.isEmpty, e.first != 0 else {
+            guard Self.isValidRSAKey(modulus: n, exponent: e) else {
                 throw Fido2Error.invalidKey
             }
             let pkcs1PublicKey = ASN1DER.encodeRSAPublicKeyPKCS1(modulus: n, exponent: e)

@@ -220,12 +220,9 @@ public actor SyncEngine {
             }
         }
 
-        let cleanCipherListing = syncResponse.droppedCipherErrors.isEmpty && !hadNonType2Cipher
         let cleanFolderListing = syncResponse.droppedFolderErrors.isEmpty && !hadNonType2Folder
         let cleanCollectionListing = syncResponse.droppedCollectionErrors.isEmpty && !hadNonType2Collection
         let cleanSendListing = syncResponse.droppedSendErrors.isEmpty
-        // Suppress omission-based deletions whenever any cipher or folder failed to decode.
-        let suppressOmissionDeletes = !cleanCipherListing || !cleanFolderListing
 
         // Install organization keys into VaultKeyring so organization ciphers can be
         // blind-indexed and decrypted for AutoFill.
@@ -241,6 +238,7 @@ public actor SyncEngine {
         preparedCiphersByID.reserveCapacity(validCiphers.count)
         var attachmentsByCipherID: [String: [AttachmentRow]] = [:]
         var blindIndexesByCipherID: [String: [BlindIndexEntry]] = [:]
+        var hadCipherEncodeFailure = false
 
         for cipher in validCiphers {
             let payload = CipherPayload(from: cipher)
@@ -248,6 +246,7 @@ public actor SyncEngine {
             do {
                 row = try Self.makeCipherRow(from: cipher, payload: payload, accountID: accountID)
             } catch {
+                hadCipherEncodeFailure = true
                 droppedMessages.append(
                     "Dropped cipher \(LogRedaction.redact(cipher.id)): failed to encode payload"
                 )
@@ -277,6 +276,13 @@ public actor SyncEngine {
                 }
             }
         }
+
+        // Compute listing cleanliness AFTER encoding all ciphers so any payload encoding failure
+        // suppresses omission-based deletions and `.unconfirmedCreate` reconciliation.
+        let cleanCipherListing = syncResponse.droppedCipherErrors.isEmpty
+            && !hadNonType2Cipher
+            && !hadCipherEncodeFailure
+        let suppressOmissionDeletes = !cleanCipherListing || !cleanFolderListing
 
         let revisionDateString = knownRevisionString ?? Self.latestRevisionString(
             ciphers: validCiphers,

@@ -175,12 +175,43 @@ public struct HandoffQueueFiles: Sendable {
     }
 
     public func names() throws -> [String] {
-        guard let result: [String] = try withDirectory(create: false, { _ in
-            do {
-                return try FileManager.default.contentsOfDirectory(atPath: directoryURL.path).sorted()
-            } catch {
+        guard let result: [String] = try withDirectory(create: false, { dirFD in
+            let dupFD = Darwin.dup(dirFD)
+            guard dupFD >= 0 else {
                 throw SecurityBridgeError.storageUnavailable
             }
+            _ = fcntl(dupFD, F_SETFD, FD_CLOEXEC)
+            guard let dirStream = Darwin.fdopendir(dupFD) else {
+                Darwin.close(dupFD)
+                throw SecurityBridgeError.storageUnavailable
+            }
+            defer { Darwin.closedir(dirStream) }
+
+            var entries: [String] = []
+            while true {
+                errno = 0
+                guard let entryPtr = Darwin.readdir(dirStream) else {
+                    if errno != 0 {
+                        throw SecurityBridgeError.storageUnavailable
+                    }
+                    break
+                }
+                var entry = entryPtr.pointee
+                let nameCapacity = MemoryLayout.size(ofValue: entry.d_name)
+                let name: String = withUnsafePointer(to: &entry.d_name) { namePtr in
+                    namePtr.withMemoryRebound(
+                        to: CChar.self,
+                        capacity: nameCapacity
+                    ) { cStr in
+                        String(cString: cStr)
+                    }
+                }
+                if name == "." || name == ".." {
+                    continue
+                }
+                entries.append(name)
+            }
+            return entries.sorted()
         }) else {
             return []
         }
@@ -188,6 +219,7 @@ public struct HandoffQueueFiles: Sendable {
     }
 
     public func exists(_ name: String) throws -> Bool {
+        try Self.validateFileName(name)
         guard let result: Bool = try withDirectory(create: false, { dirFD in
             var info = stat()
             if fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
@@ -204,7 +236,8 @@ public struct HandoffQueueFiles: Sendable {
     }
 
     public func modificationDate(_ name: String) throws -> Date? {
-        try withDirectory(create: false, { dirFD -> Date? in
+        try Self.validateFileName(name)
+        return try withDirectory(create: false, { dirFD -> Date? in
             var info = stat()
             guard fstatat(dirFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
                 if errno == ENOENT { return nil }
@@ -217,7 +250,8 @@ public struct HandoffQueueFiles: Sendable {
     }
 
     public func read(_ name: String) throws -> Data? {
-        try withDirectory(create: false, { dirFD -> Data? in
+        try Self.validateFileName(name)
+        return try withDirectory(create: false, { dirFD -> Data? in
             let descriptor = openat(dirFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else {
                 if errno == ENOENT { return nil }
@@ -257,6 +291,7 @@ public struct HandoffQueueFiles: Sendable {
     /// Writes `marker` to a temp file, calls `fsync` on the file, atomically publishes it to
     /// `name` with `renameatx_np(..., RENAME_EXCL)`, and calls `fsync` on the parent directory.
     public func writeMarker(_ marker: Data, named name: String) throws {
+        try Self.validateFileName(name)
         guard marker.count <= Self.maximumMarkerBytes else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
@@ -284,6 +319,14 @@ public struct HandoffQueueFiles: Sendable {
             guard fchmod(fd, 0o600) == 0 else {
                 throw SecurityBridgeError.storageUnavailable
             }
+
+            #if os(iOS)
+            // Set NSFileProtectionComplete (PROTECTION_CLASS_A == 1) on the open descriptor
+            // before writing bytes so marker bytes never land under a weaker protection class.
+            guard fcntl(fd, F_SETPROTECTIONCLASS, Int32(1)) == 0 || errno == ENOTSUP else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            #endif
 
             let written = marker.withUnsafeBytes { buffer -> Int in
                 guard let base = buffer.baseAddress else { return 0 }
@@ -310,13 +353,6 @@ public struct HandoffQueueFiles: Sendable {
             }
             closed = true
 
-            #if os(iOS)
-            try? FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.complete],
-                ofItemAtPath: directoryURL.appendingPathComponent(temp).path
-            )
-            #endif
-
             try requireLiveDirectory(dirFD)
             guard renameatx_np(dirFD, temp, dirFD, name, UInt32(RENAME_EXCL)) == 0 else {
                 if errno == EEXIST {
@@ -334,8 +370,9 @@ public struct HandoffQueueFiles: Sendable {
     }
 
     /// Atomically writes `marker` to a temp file, calls `fsync`, and replaces `name` via `renameat`
-    /// followed by directory `fsync`. Used for monotonic `.signcount` updates.
+    /// followed by directory `fsync`.
     public func replaceMarker(_ marker: Data, named name: String) throws {
+        try Self.validateFileName(name)
         guard marker.count <= Self.maximumMarkerBytes else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
@@ -364,6 +401,14 @@ public struct HandoffQueueFiles: Sendable {
                 throw SecurityBridgeError.storageUnavailable
             }
 
+            #if os(iOS)
+            // Set NSFileProtectionComplete (PROTECTION_CLASS_A == 1) on the open descriptor
+            // before writing bytes so marker bytes never land under a weaker protection class.
+            guard fcntl(fd, F_SETPROTECTIONCLASS, Int32(1)) == 0 || errno == ENOTSUP else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            #endif
+
             let written = marker.withUnsafeBytes { buffer -> Int in
                 guard let base = buffer.baseAddress else { return 0 }
                 var total = 0
@@ -386,13 +431,6 @@ public struct HandoffQueueFiles: Sendable {
             }
             closed = true
 
-            #if os(iOS)
-            try? FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.complete],
-                ofItemAtPath: directoryURL.appendingPathComponent(temp).path
-            )
-            #endif
-
             try requireLiveDirectory(dirFD)
             guard renameat(dirFD, temp, dirFD, name) == 0 else {
                 throw SecurityBridgeError.storageUnavailable
@@ -408,6 +446,8 @@ public struct HandoffQueueFiles: Sendable {
     /// Atomically promotes `stagingName` to `pendingName` using `renameatx_np(..., RENAME_EXCL)`
     /// followed by `fsync` on the parent directory.
     public func promote(_ stagingName: String, to pendingName: String) throws {
+        try Self.validateFileName(stagingName)
+        try Self.validateFileName(pendingName)
         let promoted: Bool = try withDirectory(create: false) { dirFD in
             try requireLiveDirectory(dirFD)
             guard renameatx_np(dirFD, stagingName, dirFD, pendingName, UInt32(RENAME_EXCL)) == 0 else {
@@ -429,6 +469,8 @@ public struct HandoffQueueFiles: Sendable {
     /// Moves a corrupt or permanently undecryptable marker to `.quarantine` and calls `fsync`
     /// on the parent directory. Never overwrites an existing quarantine artifact.
     public func quarantine(_ sourceName: String, to baseQuarantineName: String) throws {
+        try Self.validateFileName(sourceName)
+        try Self.validateFileName(baseQuarantineName)
         _ = try withDirectory(create: false) { dirFD in
             try requireLiveDirectory(dirFD)
             if renameatx_np(dirFD, sourceName, dirFD, baseQuarantineName, UInt32(RENAME_EXCL)) == 0 {
@@ -454,11 +496,22 @@ public struct HandoffQueueFiles: Sendable {
 
     /// Unlinks `name` from the queue directory (ignoring `ENOENT`) and calls `fsync` on the directory.
     public func remove(_ name: String) throws {
+        try Self.validateFileName(name)
         _ = try withDirectory(create: false) { dirFD in
             guard unlinkat(dirFD, name, 0) == 0 || errno == ENOENT else {
                 throw SecurityBridgeError.storageUnavailable
             }
             _ = Darwin.fsync(dirFD)
+        }
+    }
+
+    private static func validateFileName(_ name: String) throws {
+        guard !name.isEmpty,
+              name != ".",
+              name != "..",
+              !name.utf8.contains(UInt8(ascii: "/")),
+              !name.utf8.contains(0) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
         }
     }
 
@@ -958,93 +1011,297 @@ public actor PasskeyRegistrationHandoff {
 
     // MARK: - Sign-Count Write-Back (Read-Only Extension -> Host App)
 
+    private struct SignCountMarker: Codable {
+        let version: Int
+        let accountTag: String
+        let credHash: String
+        let signCount: UInt32
+        let updatedAt: Date
+    }
+
+    private struct ParsedSignCountFileName {
+        let accountTag: String
+        let credHash: String
+        let signCount: UInt32
+    }
+
+    private static let signCountVersion = 2
+
     /// Returns the highest staged `signCount` recorded by the AutoFill extension for
     /// `(accountID, credentialID)`, or `0` if none is pending.
-    public func pendingSignCount(accountID: String, credentialID: Data) -> UInt32 {
+    public func pendingSignCount(accountID: String, credentialID: Data) async -> UInt32 {
         guard !accountID.isEmpty, !credentialID.isEmpty else { return 0 }
-        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
-        guard let data = try? files.read(name),
-              let record = try? Self.decodeSignCount(data),
-              record.accountTag == Self.accountTag(for: accountID),
-              record.credentialID == credentialID else {
-            return 0
+        let accountTag = Self.accountTag(for: accountID)
+        let credHash = Self.signCountCredHash(accountTag: accountTag, credentialID: credentialID)
+        guard let allNames = try? files.names() else { return 0 }
+
+        let matching = allNames.compactMap { name -> (name: String, parsed: ParsedSignCountFileName)? in
+            guard let parsed = Self.parseSignCountFileName(name),
+                  parsed.accountTag == accountTag,
+                  parsed.credHash == credHash else {
+                return nil
+            }
+            return (name, parsed)
         }
-        return record.signCount
+        .sorted { $0.parsed.signCount > $1.parsed.signCount }
+
+        for candidate in matching {
+            if let record = await loadValidatedSignCount(
+                fileName: candidate.name,
+                parsed: candidate.parsed,
+                expectedCredentialID: credentialID
+            ) {
+                return record.signCount
+            }
+        }
+        return 0
     }
 
     /// Monotonically records a non-zero `signCount` update for `(accountID, cipherID, credentialID)`
-    /// in the shared App Group handoff directory so subsequent assertions in the read-only
-    /// extension continue advancing even before the host app drains into SQLCipher.
+    /// using versioned `.signcount` markers (containing zero plaintext `cipherID`/`credentialID`)
+    /// paired with Keychain-stored `StagedPasskeySignCount` payloads so concurrent drain never
+    /// races with a newer assertion.
     public func recordSignCount(
         accountID: String,
         cipherID: String,
         credentialID: Data,
         signCount: UInt32
-    ) throws {
+    ) async throws {
         guard !accountID.isEmpty, !cipherID.isEmpty, !credentialID.isEmpty, signCount > 0 else {
             return
         }
-        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
-        let existing = pendingSignCount(accountID: accountID, credentialID: credentialID)
-        let effective = max(existing, signCount)
+        let accountTag = Self.accountTag(for: accountID)
+        let credHash = Self.signCountCredHash(accountTag: accountTag, credentialID: credentialID)
+
+        let existing = await pendingSignCount(accountID: accountID, credentialID: credentialID)
+        guard signCount > existing else {
+            return
+        }
+
+        let timestamp = now()
         let record = StagedPasskeySignCount(
-            accountTag: Self.accountTag(for: accountID),
+            accountTag: accountTag,
             cipherID: cipherID,
             credentialID: credentialID,
-            signCount: effective,
-            updatedAt: now()
+            signCount: signCount,
+            updatedAt: timestamp
         )
+        let marker = SignCountMarker(
+            version: Self.signCountVersion,
+            accountTag: accountTag,
+            credHash: credHash,
+            signCount: signCount,
+            updatedAt: timestamp
+        )
+
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(record)
-        try files.replaceMarker(data, named: name)
+        let recordData = try encoder.encode(record)
+        let markerData = try encoder.encode(marker)
+
+        let secretAccount = Self.signCountSecretAccount(
+            accountTag: accountTag,
+            credHash: credHash,
+            signCount: signCount
+        )
+        let fileName = Self.signCountFileName(
+            accountTag: accountTag,
+            credHash: credHash,
+            signCount: signCount
+        )
+
+        // Persist the Keychain payload before publishing the versioned marker file so
+        // concurrent readers never observe a marker without its backing Keychain record.
+        try await keychain.setSecret(recordData, account: secretAccount, biometryGated: false)
+        do {
+            try files.writeMarker(markerData, named: fileName)
+        } catch SecurityBridgeError.duplicate {
+            // A concurrent producer already published this exact monotonic version.
+        } catch {
+            try? await keychain.removeSecret(account: secretAccount)
+            throw error
+        }
+
+        // Best-effort cleanup of strictly older versions for this (accountTag, credHash).
+        if let allNames = try? files.names() {
+            for name in allNames {
+                guard let parsed = Self.parseSignCountFileName(name),
+                      parsed.accountTag == accountTag,
+                      parsed.credHash == credHash,
+                      parsed.signCount < signCount else {
+                    continue
+                }
+                try? files.remove(name)
+                try? await keychain.removeSecret(
+                    account: Self.signCountSecretAccount(
+                        accountTag: accountTag,
+                        credHash: credHash,
+                        signCount: parsed.signCount
+                    )
+                )
+            }
+        }
     }
 
-    /// Lists all pending `signCount` updates belonging to `accountID` for host-app drain.
-    public func pendingSignCounts(accountID: String) throws -> [StagedPasskeySignCount] {
+    /// Lists the highest valid pending `signCount` update per credential belonging to `accountID`
+    /// for host-app drain.
+    public func pendingSignCounts(accountID: String) async throws -> [StagedPasskeySignCount] {
         guard !accountID.isEmpty else { return [] }
         let expectedTag = Self.accountTag(for: accountID)
-        let names = try files.names().filter { $0.hasSuffix(".signcount") }.sorted()
+        let allNames = try files.names()
 
-        var results: [StagedPasskeySignCount] = []
-        for name in names {
-            guard let data = try? files.read(name),
-                  let record = try? Self.decodeSignCount(data),
-                  record.accountTag == expectedTag,
-                  record.signCount > 0 else {
+        var grouped: [String: [(name: String, parsed: ParsedSignCountFileName)]] = [:]
+        for name in allNames {
+            guard let parsed = Self.parseSignCountFileName(name),
+                  parsed.accountTag == expectedTag else {
                 continue
             }
-            results.append(record)
+            grouped[parsed.credHash, default: []].append((name, parsed))
+        }
+
+        var results: [StagedPasskeySignCount] = []
+        for credHash in grouped.keys.sorted() {
+            let candidates = (grouped[credHash] ?? []).sorted {
+                $0.parsed.signCount > $1.parsed.signCount
+            }
+            for candidate in candidates {
+                if let record = await loadValidatedSignCount(
+                    fileName: candidate.name,
+                    parsed: candidate.parsed,
+                    expectedCredentialID: nil
+                ) {
+                    results.append(record)
+                    break
+                }
+            }
         }
         return results
     }
 
-    /// Removes the staged `signCount` file ONLY if its persisted `signCount <= drainedSignCount`
-    /// (CAS protection so a concurrent assertion in the AutoFill extension is never discarded).
+    /// Removes only versioned `.signcount` markers (and their Keychain entries) for
+    /// `(accountID, credentialID)` whose `signCount <= drainedSignCount`. Any concurrent higher
+    /// `signCount` has a distinct versioned filename and Keychain entry and is never touched.
     public func acknowledgeSignCount(
         accountID: String,
         credentialID: Data,
         drainedSignCount: UInt32
-    ) throws {
+    ) async throws {
         guard !accountID.isEmpty, !credentialID.isEmpty else { return }
-        let name = Self.signCountFileName(accountID: accountID, credentialID: credentialID)
-        guard let data = try files.read(name) else { return }
-        if let current = try? Self.decodeSignCount(data),
-           current.accountTag == Self.accountTag(for: accountID),
-           current.credentialID == credentialID,
-           current.signCount > drainedSignCount {
-            return
+        let accountTag = Self.accountTag(for: accountID)
+        let credHash = Self.signCountCredHash(accountTag: accountTag, credentialID: credentialID)
+
+        let allNames = try files.names()
+        for name in allNames {
+            guard let parsed = Self.parseSignCountFileName(name),
+                  parsed.accountTag == accountTag,
+                  parsed.credHash == credHash,
+                  parsed.signCount <= drainedSignCount else {
+                continue
+            }
+            try files.remove(name)
+            try await keychain.removeSecret(
+                account: Self.signCountSecretAccount(
+                    accountTag: accountTag,
+                    credHash: credHash,
+                    signCount: parsed.signCount
+                )
+            )
         }
-        try files.remove(name)
     }
 
-    private static func signCountFileName(accountID: String, credentialID: Data) -> String {
-        var input = Data(accountTag(for: accountID).utf8)
+    private func loadValidatedSignCount(
+        fileName: String,
+        parsed: ParsedSignCountFileName,
+        expectedCredentialID: Data?
+    ) async -> StagedPasskeySignCount? {
+        guard let markerData = try? files.read(fileName),
+              let marker = try? Self.decodeSignCountMarker(markerData),
+              marker.version == Self.signCountVersion,
+              marker.accountTag == parsed.accountTag,
+              marker.credHash == parsed.credHash,
+              marker.signCount == parsed.signCount else {
+            return nil
+        }
+        let secretAccount = Self.signCountSecretAccount(
+            accountTag: parsed.accountTag,
+            credHash: parsed.credHash,
+            signCount: parsed.signCount
+        )
+        guard let secretData = try? await keychain.getSecret(account: secretAccount),
+              let record = try? Self.decodeSignCount(secretData),
+              record.accountTag == parsed.accountTag,
+              !record.cipherID.isEmpty,
+              !record.credentialID.isEmpty,
+              record.signCount == parsed.signCount,
+              Self.signCountCredHash(accountTag: parsed.accountTag, credentialID: record.credentialID) == parsed.credHash else {
+            return nil
+        }
+        if let expectedCredentialID, record.credentialID != expectedCredentialID {
+            return nil
+        }
+        return record
+    }
+
+    private static func signCountCredHash(accountTag: String, credentialID: Data) -> String {
+        var input = Data("openvault.passkey-handoff.signcount.cred.v2:".utf8)
+        input.append(contentsOf: accountTag.utf8)
         input.append(0x3A) // ':'
         input.append(credentialID)
         let digest = SHA256.hash(data: input)
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return "\(hex).signcount"
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func signCountFileName(
+        accountTag: String,
+        credHash: String,
+        signCount: UInt32
+    ) -> String {
+        "sc.\(accountTag).\(credHash).\(signCount).signcount"
+    }
+
+    private static func signCountSecretAccount(
+        accountTag: String,
+        credHash: String,
+        signCount: UInt32
+    ) -> String {
+        OpenVaultConstants.KeychainAccount.passkeyRegistrationPrefix
+            + "signcount.v2.\(accountTag).\(credHash).\(signCount)"
+    }
+
+    private static func parseSignCountFileName(_ name: String) -> ParsedSignCountFileName? {
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 5,
+              parts[0] == "sc",
+              parts[4] == "signcount" else {
+            return nil
+        }
+        let accountTag = String(parts[1])
+        let credHash = String(parts[2])
+        let signCountStr = String(parts[3])
+        guard isLowercaseHex64(accountTag),
+              isLowercaseHex64(credHash),
+              let signCount = UInt32(signCountStr),
+              signCount > 0,
+              String(signCount) == signCountStr else {
+            return nil
+        }
+        return ParsedSignCountFileName(
+            accountTag: accountTag,
+            credHash: credHash,
+            signCount: signCount
+        )
+    }
+
+    private static func isLowercaseHex64(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
+    }
+
+    private static func decodeSignCountMarker(_ data: Data) throws -> SignCountMarker {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(SignCountMarker.self, from: data)
     }
 
     private static func decodeSignCount(_ data: Data) throws -> StagedPasskeySignCount {

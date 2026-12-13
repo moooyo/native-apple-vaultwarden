@@ -605,4 +605,61 @@ struct BitwardenAPIClientTests {
             try await client.alive()
         }
     }
+
+    @Test("External upload keeps server SPKI pin for same-origin targets and blocks SSRF upload URLs")
+    func externalUploadPinningAndSSRFGuard() async throws {
+        let splitEnv = try ServerEnvironment(
+            baseURL: URL(string: "https://vault.bitwarden.com")!,
+            identityURL: URL(string: "https://identity.bitwarden.com")!,
+            apiURL: URL(string: "https://api.bitwarden.com")!,
+            notificationsURL: URL(string: "https://notifications.bitwarden.com")!,
+            iconsURL: URL(string: "https://icons.bitwarden.net")!
+        )
+
+        #expect(BitwardenAPIClient.shouldApplyServerPin(
+            for: URL(string: "https://api.bitwarden.com/uploads/blob-1")!,
+            environment: splitEnv
+        ) == true)
+        #expect(BitwardenAPIClient.shouldApplyServerPin(
+            for: URL(string: "https://VAULT.BITWARDEN.COM./uploads/blob-1")!,
+            environment: splitEnv
+        ) == true)
+        #expect(BitwardenAPIClient.shouldApplyServerPin(
+            for: URL(string: "https://account.blob.core.windows.net/container/blob")!,
+            environment: splitEnv
+        ) == false)
+
+        let host = TestFixtures.uniqueHost()
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let (client, lease) = try await makeClient(host: host)
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vault-ssrf-test-\(UUID().uuidString).bin")
+        try Data("encrypted".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let metadataURL = URL(string: "https://169.254.169.254/latest/meta-data/")!
+        await #expect(throws: NetworkingError.invalidServerURL) {
+            try await client.uploadSendFile(
+                sendID: "s-1",
+                fileID: "f-1",
+                fileURL: tempFile,
+                uploadURL: metadataURL,
+                uploadType: .azure,
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+        await #expect(throws: NetworkingError.invalidServerURL) {
+            try await client.uploadAttachment(
+                cipherID: "c-1",
+                attachmentID: "att-1",
+                fileURL: tempFile,
+                uploadURL: metadataURL,
+                uploadType: .azure,
+                accountID: "acct-1",
+                lease: lease
+            )
+        }
+    }
 }

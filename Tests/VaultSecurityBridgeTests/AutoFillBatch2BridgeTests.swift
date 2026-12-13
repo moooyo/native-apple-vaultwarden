@@ -122,6 +122,60 @@ struct AutoFillBatch2BridgeTests {
         #expect(await box.hasPublicKey(accountID: "acct-a") == false)
     }
 
+    @Test("AutoFillWriteOnlyBox length-prefixed AAD prevents delimiter confusion between purpose and entryID")
+    func writeOnlyBoxRejectsDelimiterConfusion() async throws {
+        let aad1 = AutoFillWriteOnlyBox.associatedData(
+            accountID: "acct-a",
+            purpose: "a|b",
+            entryID: "c",
+            keyID: "k1"
+        )
+        let aad2 = AutoFillWriteOnlyBox.associatedData(
+            accountID: "acct-a",
+            purpose: "a",
+            entryID: "b|c",
+            keyID: "k1"
+        )
+        #expect(aad1 != aad2)
+
+        let keychain = makeBridge()
+        let box = AutoFillWriteOnlyBox(keychain: keychain)
+        let keyring = VaultKeyring()
+        let keyA = try SymmetricCryptoKey.random()
+        defer { keyA.erase() }
+        _ = try await keyring.unlock(accountID: "acct-a", userKey: keyA)
+        _ = try await box.ensureKeyPair(accountID: "acct-a", keyring: keyring)
+
+        let plaintext = Data("delimiter-separation-payload".utf8)
+        let sealed = try await box.seal(
+            plaintext,
+            accountID: "acct-a",
+            purpose: "a|b",
+            entryID: "c"
+        )
+
+        // Confused boundary ("a", "b|c") must NOT decrypt ("a|b", "c").
+        await #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+            _ = try await box.open(
+                sealed,
+                accountID: "acct-a",
+                purpose: "a",
+                entryID: "b|c",
+                keyring: keyring
+            )
+        }
+
+        // Exact boundary opens cleanly.
+        let opened = try await box.open(
+            sealed,
+            accountID: "acct-a",
+            purpose: "a|b",
+            entryID: "c",
+            keyring: keyring
+        )
+        #expect(opened == plaintext)
+    }
+
     @Test("PasskeyRegistrationHandoff.stageWriteOnly coexists with v3 symmetric registrations")
     func passkeyHandoffWriteOnlyCoexistence() async throws {
         let dir = try makeTempDir("handoff-wo")

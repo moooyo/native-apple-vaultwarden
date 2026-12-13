@@ -157,6 +157,19 @@ public final class ErasableBuffer: @unchecked Sendable {
         return try body(UnsafeRawBufferPointer(start: storage, count: count))
     }
 
+    /// Atomically verifies the buffer has not been erased and invokes `body` while
+    /// holding the internal lock, eliminating concurrent erase TOCTOU races.
+    public func withLiveBytes<R: ~Copyable>(
+        _ body: (UnsafeRawBufferPointer) throws -> R
+    ) throws -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !erased else {
+            throw CryptoError.keyErased
+        }
+        return try body(UnsafeRawBufferPointer(start: storage, count: count))
+    }
+
     public func withUnsafeMutableBytes<R: ~Copyable>(
         _ body: (UnsafeMutableRawBufferPointer) throws -> R
     ) rethrows -> R {

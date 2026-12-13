@@ -2,6 +2,13 @@ import CryptoKit
 import Foundation
 import Security
 
+private enum SecureBytes {
+    static func erase(_ buffer: UnsafeMutableRawBufferPointer) {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
+        _ = memset_s(base, buffer.count, 0, buffer.count)
+    }
+}
+
 /// A WebAuthn credential private key supporting ES256 (P-256), EdDSA (Ed25519),
 /// and RS256 (RSA-2048) with PKCS#8 DER import/export.
 public struct CredentialKey: Sendable {
@@ -30,10 +37,7 @@ public struct CredentialKey: Sendable {
         }
 
         deinit {
-            pkcs8Bytes.withUnsafeMutableBytes { buf in
-                guard let base = buf.baseAddress, buf.count > 0 else { return }
-                _ = memset_s(base, buf.count, 0, buf.count)
-            }
+            pkcs8Bytes.withUnsafeMutableBytes(SecureBytes.erase)
         }
     }
 
@@ -57,7 +61,12 @@ public struct CredentialKey: Sendable {
         case .es256(let key):
             return key.derRepresentation
         case .edDSA(let key):
-            return ASN1DER.encodeEd25519PKCS8(seed: key.rawRepresentation)
+            // Copy rawRepresentation into an isolated buffer before erasing — CryptoKit's
+            // rawRepresentation may share storage with the PrivateKey's internal seed buffer.
+            var seed = Data()
+            seed.append(key.rawRepresentation)
+            defer { seed.withUnsafeMutableBytes(SecureBytes.erase) }
+            return ASN1DER.encodeEd25519PKCS8(seed: seed)
         case .rs256(let box):
             return box.pkcs8Representation
         }
@@ -110,7 +119,8 @@ public struct CredentialKey: Sendable {
     /// Automatically identifies ES256 (P-256), EdDSA (Ed25519), or RS256 (RSA)
     /// from the PKCS#8 `AlgorithmIdentifier`.
     public init(pkcs8Representation der: Data) throws {
-        let info = try ASN1DER.parsePKCS8PrivateKeyInfo(der)
+        var info = try ASN1DER.parsePKCS8PrivateKeyInfo(der)
+        defer { info.privateKeyOctets.withUnsafeMutableBytes(SecureBytes.erase) }
 
         switch info.algorithmOID {
         case ASN1DER.oidECPublicKey:
@@ -132,7 +142,8 @@ public struct CredentialKey: Sendable {
             guard info.parameterOID == nil, !info.hasNullParameter else {
                 throw Fido2Error.invalidKey
             }
-            let seed = try ASN1DER.parseEd25519PrivateKeyOctetString(info.privateKeyOctets)
+            var seed = try ASN1DER.parseEd25519PrivateKeyOctetString(info.privateKeyOctets)
+            defer { seed.withUnsafeMutableBytes(SecureBytes.erase) }
             let key: Curve25519.Signing.PrivateKey
             do {
                 key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
@@ -158,12 +169,31 @@ public struct CredentialKey: Sendable {
                 kSecAttrKeyType: kSecAttrKeyTypeRSA,
                 kSecAttrKeyClass: kSecAttrKeyClassPrivate,
             ]
-            var cfError: Unmanaged<CFError>?
-            guard let secKey = SecKeyCreateWithData(
-                info.privateKeyOctets as CFData,
-                attributes as CFDictionary,
-                &cfError
-            ) else {
+            let secKey: SecKey = try autoreleasepool {
+                try info.privateKeyOctets.withUnsafeBytes { rawBuffer in
+                    guard !rawBuffer.isEmpty,
+                          let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let cfKeyData = CFDataCreateWithBytesNoCopy(
+                              kCFAllocatorDefault,
+                              base,
+                              rawBuffer.count,
+                              kCFAllocatorNull
+                          ) else {
+                        throw Fido2Error.invalidKey
+                    }
+                    var cfError: Unmanaged<CFError>?
+                    guard let created = SecKeyCreateWithData(
+                        cfKeyData,
+                        attributes as CFDictionary,
+                        &cfError
+                    ) else {
+                        cfError?.release()
+                        throw Fido2Error.invalidKey
+                    }
+                    return created
+                }
+            }
+            guard SecKeyGetBlockSize(secKey) >= COSEKey.minimumRSAModulusBytes else {
                 throw Fido2Error.invalidKey
             }
             let box = try Self.makeRSABox(from: secKey)
@@ -179,19 +209,30 @@ public struct CredentialKey: Sendable {
     }
 
     private static func makeRSABox(from privateKey: SecKey) throws -> RSAPrivateKeyBox {
-        var privExportError: Unmanaged<CFError>?
-        guard let pkcs1Private = SecKeyCopyExternalRepresentation(privateKey, &privExportError) as Data? else {
+        guard SecKeyGetBlockSize(privateKey) >= COSEKey.minimumRSAModulusBytes else {
             throw Fido2Error.invalidKey
         }
+        var privExportError: Unmanaged<CFError>?
+        guard var pkcs1Private = SecKeyCopyExternalRepresentation(privateKey, &privExportError) as Data? else {
+            privExportError?.release()
+            throw Fido2Error.invalidKey
+        }
+        defer { pkcs1Private.withUnsafeMutableBytes(SecureBytes.erase) }
+
         guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
             throw Fido2Error.invalidKey
         }
         var pubExportError: Unmanaged<CFError>?
         guard let pkcs1Public = SecKeyCopyExternalRepresentation(publicKey, &pubExportError) as Data? else {
+            pubExportError?.release()
             throw Fido2Error.invalidKey
         }
         let coseKey = try COSEKey.rs256(pkcs1PublicKey: pkcs1Public)
-        let pkcs8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
+        guard case .rs256(let modulus, _) = coseKey, modulus.count >= COSEKey.minimumRSAModulusBytes else {
+            throw Fido2Error.invalidKey
+        }
+        var pkcs8 = ASN1DER.encodeRSAPKCS8(pkcs1PrivateKey: pkcs1Private)
+        defer { pkcs8.withUnsafeMutableBytes(SecureBytes.erase) }
         return RSAPrivateKeyBox(
             privateKey: privateKey,
             publicKey: publicKey,
@@ -287,7 +328,7 @@ enum ASN1DER {
         let algorithmOID: [UInt8]
         let parameterOID: [UInt8]?
         let hasNullParameter: Bool
-        let privateKeyOctets: Data
+        var privateKeyOctets: Data
         let optionalPublicKey: Data?
     }
 
@@ -378,12 +419,14 @@ enum ASN1DER {
 
     static func parsePKCS8PrivateKeyInfo(_ der: Data) throws -> PKCS8PrivateKeyInfo {
         var outer = Reader(bytes: Array(der))
+        defer { outer.erase() }
         let seqBytes = try outer.readElement(expectedTag: tagSequence)
         guard outer.isAtEnd else {
             throw Fido2Error.invalidKey
         }
 
         var seq = Reader(bytes: Array(seqBytes))
+        defer { seq.erase() }
 
         let versionBytes = try seq.readElement(expectedTag: tagInteger)
         guard versionBytes.count == 1, let version = versionBytes.first, version == 0 || version == 1 else {
@@ -443,6 +486,7 @@ enum ASN1DER {
 
     static func parseEd25519PrivateKeyOctetString(_ data: Data) throws -> Data {
         var reader = Reader(bytes: Array(data))
+        defer { reader.erase() }
         let seed = try reader.readElement(expectedTag: tagOctetString)
         guard reader.isAtEnd, seed.count == 32 else {
             throw Fido2Error.invalidKey
@@ -493,8 +537,12 @@ enum ASN1DER {
     }
 
     private struct Reader {
-        let bytes: [UInt8]
+        var bytes: [UInt8]
         var offset: Int = 0
+
+        mutating func erase() {
+            bytes.withUnsafeMutableBytes(SecureBytes.erase)
+        }
 
         var isAtEnd: Bool {
             offset == bytes.count

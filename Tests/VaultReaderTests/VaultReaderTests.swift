@@ -113,7 +113,7 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let totalCount = 1_500
-        let blindKey = BlindIndexKey(derivingFrom: fixture.userKey)
+        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
 
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
@@ -258,7 +258,7 @@ struct VaultReaderTests {
             ),
         ])
 
-        let blindKey = BlindIndexKey(derivingFrom: fixture.userKey)
+        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
         try await fixture.writerDB.replaceBlindIndexes(
             accountID: fixture.accountID,
@@ -599,7 +599,7 @@ struct VaultReaderTests {
         defer { Task { await fixture.cleanup() } }
 
         let totalCount = 1_500
-        let blindKey = BlindIndexKey(derivingFrom: fixture.userKey)
+        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
 
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
@@ -1335,7 +1335,7 @@ struct VaultReaderTests {
             ),
         ])
 
-        let blindKey = BlindIndexKey(derivingFrom: fixture.userKey)
+        let blindKey = try BlindIndexKey(derivingFrom: fixture.userKey)
         defer { blindKey.erase() }
         try await fixture.writerDB.replaceBlindIndexes(
             accountID: fixture.accountID,
@@ -1393,5 +1393,246 @@ struct VaultReaderTests {
         #expect(directFill.password == "AddedPassword!777")
         #expect(directFill.oneTimeCode != nil)
         #expect(directFill.oneTimeCode?.count == 6)
+    }
+
+    // MARK: - 10. Wave S1-D Security Regressions
+
+    @Test("Passkey discovery requires strict exact rpId match without parent-domain walk-up")
+    func passkeyDiscoveryRequiresExactRPIDMatch() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let parentCredID = Data("exact-rp-parent-cred".utf8)
+        let (parentPasskey, _) = try VaultReaderTestFixture.makePasskey(
+            rpID: "example.com",
+            rpName: "Example Root",
+            userName: "alice@example.com",
+            credentialID: parentCredID
+        )
+        try await fixture.insertLogin(
+            id: "cipher-pk-parent",
+            name: "Example Root Passkey",
+            username: "alice@example.com",
+            passkeys: [parentPasskey]
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Exact RP ID test")
+
+        // Also stage a pending handoff passkey for `corp.example.com` to verify pending passkeys
+        // follow the same strict exact-rpId rule.
+        let challengeHash = Data(SHA256.hash(data: Data("exact-rp-reg".utf8)))
+        let staged = try await fixture.reader.registerPasskey(
+            rpID: "corp.example.com",
+            rpName: "Corp",
+            userName: "alice@corp.example.com",
+            userHandle: Data("uh-corp-exact".utf8),
+            userDisplayName: "Alice Corp",
+            clientDataHash: challengeHash
+        )
+
+        // Subdomains must NEVER surface parent-domain passkeys.
+        let subMatches = try await fixture.reader.candidates(forDomain: "sub.example.com", kind: .passkey)
+        #expect(subMatches.isEmpty)
+
+        let deepSubMatches = try await fixture.reader.candidates(forDomain: "login.corp.example.com", kind: .passkey)
+        #expect(deepSubMatches.isEmpty)
+
+        // Exact RP IDs match their respective passkeys.
+        let rootMatches = try await fixture.reader.candidates(forDomain: "example.com", kind: .passkey)
+        #expect(rootMatches.map(\.credentialID) == [parentCredID])
+
+        let corpMatches = try await fixture.reader.candidates(forDomain: "corp.example.com", kind: .passkey)
+        #expect(corpMatches.map(\.credentialID) == [staged.credentialID])
+    }
+
+    @Test("URI matching blocks HTTPS->HTTP downgrade, enforces path/port on .exact/.startsWith/.host, and rejects ReDoS regexes")
+    func uriMatchingHardeningAndRegexReDoSGuard() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        try await fixture.insertLogin(
+            id: "cipher-https-domain",
+            name: "HTTPS Site",
+            username: "u1",
+            password: "p1",
+            uris: [PlaintextUri(uri: "https://app.secure-test.org/login", match: .domain)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-exact-path",
+            name: "Exact Admin",
+            username: "u2",
+            password: "p2",
+            uris: [PlaintextUri(uri: "https://portal.exact-test.org/admin", match: .exact)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-exact-root",
+            name: "Exact Root",
+            username: "u3",
+            password: "p3",
+            uris: [PlaintextUri(uri: "https://root.root-test.org/", match: .exact)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-starts-path",
+            name: "StartsWith Billing",
+            username: "u4",
+            password: "p4",
+            uris: [PlaintextUri(uri: "https://apps.starts-test.org/billing", match: .startsWith)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-host-port",
+            name: "Host With Port",
+            username: "u5",
+            password: "p5",
+            uris: [PlaintextUri(uri: "https://svc.host-test.org:8443/api", match: .host)]
+        )
+        try await fixture.insertLogin(
+            id: "cipher-redos",
+            name: "Evil ReDoS",
+            username: "u6",
+            password: "p6",
+            uris: [
+                PlaintextUri(uri: #"(a+)+$"#, match: .regex),
+                PlaintextUri(uri: #"([a-z]+)\1"#, match: .regex),
+                PlaintextUri(uri: #"(?=(?=a))"#, match: .regex),
+                PlaintextUri(uri: String(repeating: "a", count: 257), match: .regex),
+            ]
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "URI hardening test")
+
+        // 1. HTTPS-saved credential rejected on explicit `http://` query, allowed on `https://` and bare host.
+        let downgrade = try await fixture.reader.candidates(forDomain: "http://app.secure-test.org/login", kind: .password)
+        #expect(downgrade.isEmpty)
+        let httpsMatch = try await fixture.reader.candidates(forDomain: "https://app.secure-test.org/login", kind: .password)
+        #expect(httpsMatch.map(\.cipherID) == ["cipher-https-domain"])
+        let bareDomainMatch = try await fixture.reader.candidates(forDomain: "app.secure-test.org", kind: .password)
+        #expect(bareDomainMatch.map(\.cipherID) == ["cipher-https-domain"])
+
+        // 2. `.exact` with non-root path is NOT degraded on host-only query; exact URL matches; root-only `.exact` still matches host-only.
+        let exactHostOnly = try await fixture.reader.candidates(forDomain: "portal.exact-test.org", kind: .password)
+        #expect(exactHostOnly.isEmpty)
+        let exactWrongPath = try await fixture.reader.candidates(forDomain: "https://portal.exact-test.org/other", kind: .password)
+        #expect(exactWrongPath.isEmpty)
+        let exactRightPath = try await fixture.reader.candidates(forDomain: "https://portal.exact-test.org/admin", kind: .password)
+        #expect(exactRightPath.map(\.cipherID) == ["cipher-exact-path"])
+        let exactRootHostOnly = try await fixture.reader.candidates(forDomain: "root.root-test.org", kind: .password)
+        #expect(exactRootHostOnly.map(\.cipherID) == ["cipher-exact-root"])
+
+        // 3. `.startsWith` with non-root path is NOT degraded on host-only query; matching prefix succeeds.
+        let startsHostOnly = try await fixture.reader.candidates(forDomain: "apps.starts-test.org", kind: .password)
+        #expect(startsHostOnly.isEmpty)
+        let startsMatched = try await fixture.reader.candidates(forDomain: "https://apps.starts-test.org/billing/invoices", kind: .password)
+        #expect(startsMatched.map(\.cipherID) == ["cipher-starts-path"])
+
+        // 4. `.host` with explicit non-default port requires matching port (rejected without port or with default port).
+        let hostWithoutPort = try await fixture.reader.candidates(forDomain: "svc.host-test.org", kind: .password)
+        #expect(hostWithoutPort.isEmpty)
+        let hostDefaultPort = try await fixture.reader.candidates(forDomain: "https://svc.host-test.org/api", kind: .password)
+        #expect(hostDefaultPort.isEmpty)
+        let hostMatchingPort = try await fixture.reader.candidates(forDomain: "https://svc.host-test.org:8443/other", kind: .password)
+        #expect(hostMatchingPort.map(\.cipherID) == ["cipher-host-port"])
+
+        // 5. ReDoS patterns (`(a+)+$`, backreferences, nested lookaround, >256 chars) are rejected safely
+        // even on inputs that would match and trigger backtracking if compiled.
+        let redosProbe = try await fixture.reader.candidates(
+            forDomain: "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.redos-test.org/aaaaaa",
+            kind: .password
+        )
+        #expect(redosProbe.isEmpty)
+
+        // 6. VaultReaderError.storageError scrubs secret-like payloads via LogRedaction.
+        let leakedEnc = "2.AAAAAAAAAAAAAAAAAAAAAA==|BBBBBBBBBBBBBBBBBBBBBB==|CCCCCCCCCCCCCCCCCCCCCC=="
+        let err = VaultReaderError.storageError("sqlite failed for \(leakedEnc)")
+        #expect(err.errorDescription?.contains(leakedEnc) == false)
+        #expect(err.errorDescription?.contains("<redacted>") == true)
+    }
+
+    @Test("Master Password reprompt items are rejected across fillPassword, fillOneTimeCode, and assertPasskey")
+    func repromptEnforcedAcrossAutoFillOperations() async throws {
+        let fixture = try await VaultReaderTestFixture()
+        defer { Task { await fixture.cleanup() } }
+
+        let credID = Data("reprompt-pk-cred-id".utf8)
+        let (passkey, _) = try VaultReaderTestFixture.makePasskey(
+            rpID: "vip.example.com",
+            rpName: "VIP Bank",
+            userName: "vip@example.com",
+            credentialID: credID
+        )
+        try await fixture.insertLogin(
+            id: "cipher-reprompt-fill",
+            name: "VIP Bank",
+            username: "vip@example.com",
+            password: "UltraSecretPassword!1",
+            totp: "JBSWY3DPEHPK3PXP",
+            uris: [PlaintextUri(uri: "https://vip.example.com/login", match: .domain)],
+            passkeys: [passkey],
+            reprompt: 1
+        )
+
+        _ = try await fixture.publishLease()
+        _ = try await fixture.reader.unlockWithBiometrics(reason: "Reprompt enforcement test")
+
+        let pwRecordID = CredentialRecordIdentifier.encode(
+            accountID: fixture.accountID,
+            cipherID: "cipher-reprompt-fill",
+            kind: .password,
+            serviceIdentifier: "vip.example.com",
+            user: "vip@example.com"
+        )
+        let otpRecordID = CredentialRecordIdentifier.encode(
+            accountID: fixture.accountID,
+            cipherID: "cipher-reprompt-fill",
+            kind: .oneTimeCode,
+            serviceIdentifier: "vip.example.com",
+            user: "vip@example.com"
+        )
+        let pkRecordID = CredentialRecordIdentifier.encode(
+            accountID: fixture.accountID,
+            cipherID: "cipher-reprompt-fill",
+            kind: .passkey,
+            serviceIdentifier: "vip.example.com",
+            user: "vip@example.com"
+        )
+        let challengeHash = Data(SHA256.hash(data: Data("reprompt-pk-challenge".utf8)))
+
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.fillPassword(cipherID: "cipher-reprompt-fill")
+        }
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.fillPassword(
+                recordIdentifier: pwRecordID,
+                serviceIdentifier: "vip.example.com",
+                user: "vip@example.com"
+            )
+        }
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.fillOneTimeCode(cipherID: "cipher-reprompt-fill")
+        }
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.fillOneTimeCode(
+                recordIdentifier: otpRecordID,
+                serviceIdentifier: "vip.example.com",
+                user: "vip@example.com"
+            )
+        }
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.assertPasskey(
+                recordIdentifier: pkRecordID,
+                rpID: "vip.example.com",
+                credentialID: credID,
+                clientDataHash: challengeHash
+            )
+        }
+        await #expect(throws: VaultReaderError.repromptRequired) {
+            _ = try await fixture.reader.assertPasskey(
+                recordIdentifier: nil,
+                rpID: "vip.example.com",
+                credentialID: credID,
+                clientDataHash: challengeHash
+            )
+        }
     }
 }

@@ -200,8 +200,16 @@ public final class DirectHTTPDelegate: NSObject, URLSessionTaskDelegate, URLSess
 }
 
 /// Hardened ephemeral HTTP transport with strict redirect blocking, zero cookie/cache persistence,
-/// optional SPKI SHA-256 pinning, streaming file uploads, and non-idempotent cipher create classification.
+/// optional SPKI SHA-256 pinning, streaming response byte caps, streaming file uploads, and
+/// non-idempotent cipher create classification.
 public final class HTTPTransport: Sendable {
+    /// Default upper bound (64 MiB) on buffered HTTP response bodies.
+    public static let defaultMaximumResponseBytes = 64 * 1024 * 1024
+
+    /// Default upper bound (4 MiB) on buffered HTTP response bodies for file uploads
+    /// and small unauthenticated metadata endpoints.
+    public static let defaultUploadMaximumResponseBytes = 4 * 1024 * 1024
+
     public let pinnedSPKISHA256: Set<Data>
     private let session: URLSession
     private let sessionDelegate: DirectHTTPDelegate
@@ -262,14 +270,16 @@ public final class HTTPTransport: Sendable {
         return config
     }
 
-    /// Executes an HTTP request with redirect blocking and strict error classification.
+    /// Executes an HTTP request with redirect blocking, streaming response byte cap enforcement,
+    /// and strict error classification.
     ///
     /// When `isCipherCreate` is `true`, transport failures that occur after a connection may have
     /// transmitted the request body are classified as `NetworkingError.cipherCreateUnconfirmed`
     /// rather than retried blindly, preventing duplicate vault items.
     public func perform(
         _ request: URLRequest,
-        isCipherCreate: Bool = false
+        isCipherCreate: Bool = false,
+        maximumResponseBytes: Int = HTTPTransport.defaultMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         guard let expectedURL = request.url else {
             throw NetworkingError.invalidServerURL
@@ -278,29 +288,25 @@ public final class HTTPTransport: Sendable {
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let taskDelegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
-        do {
-            let (data, response) = try await session.data(for: sanitizedRequest, delegate: taskDelegate)
-            let httpResponse = try validateResponse(
-                response,
-                expectedURL: expectedURL,
-                taskDelegate: taskDelegate
-            )
-            return (data, httpResponse)
-        } catch let error as NetworkingError {
-            throw error
-        } catch {
-            throw mapTransportError(error, isCipherCreate: isCipherCreate, taskDelegate: taskDelegate)
-        }
+        let dataTask = session.dataTask(with: sanitizedRequest)
+        return try await executeBoundedTask(
+            dataTask,
+            expectedURL: expectedURL,
+            isCipherCreate: isCipherCreate,
+            pinnedSPKISHA256: pinnedSPKISHA256,
+            maximumResponseBytes: maximumResponseBytes
+        )
     }
 
-    /// Streams a file from disk as the request body without buffering the full file in memory.
+    /// Streams a file from disk as the request body without buffering the full file in memory,
+    /// while capping the buffered response body to `maximumResponseBytes`.
     /// Set `applyServerPin` to `false` for external third-party upload targets (such as Azure Blob Storage)
     /// that present their own TLS certificate chain rather than the Bitwarden server's SPKI pin.
     public func uploadFile(
         _ request: URLRequest,
         fileURL: URL,
-        applyServerPin: Bool = true
+        applyServerPin: Bool = true,
+        maximumResponseBytes: Int = HTTPTransport.defaultUploadMaximumResponseBytes
     ) async throws -> (Data, HTTPURLResponse) {
         guard let expectedURL = request.url else {
             throw NetworkingError.invalidServerURL
@@ -309,31 +315,43 @@ public final class HTTPTransport: Sendable {
         sanitizedRequest.httpShouldHandleCookies = false
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let taskDelegate = DirectHTTPDelegate(
-            pinnedSPKISHA256: applyServerPin ? pinnedSPKISHA256 : []
+        let uploadTask = session.uploadTask(with: sanitizedRequest, fromFile: fileURL)
+        return try await executeBoundedTask(
+            uploadTask,
+            expectedURL: expectedURL,
+            isCipherCreate: false,
+            pinnedSPKISHA256: applyServerPin ? pinnedSPKISHA256 : [],
+            maximumResponseBytes: maximumResponseBytes
         )
-        do {
-            let (data, response) = try await session.upload(
-                for: sanitizedRequest,
-                fromFile: fileURL,
-                delegate: taskDelegate
-            )
-            let httpResponse = try validateResponse(
-                response,
-                expectedURL: expectedURL,
-                taskDelegate: taskDelegate
-            )
-            return (data, httpResponse)
-        } catch let error as NetworkingError {
-            throw error
-        } catch {
-            throw mapTransportError(error, isCipherCreate: false, taskDelegate: taskDelegate)
+    }
+
+    private func executeBoundedTask(
+        _ task: URLSessionDataTask,
+        expectedURL: URL,
+        isCipherCreate: Bool,
+        pinnedSPKISHA256: Set<Data>,
+        maximumResponseBytes: Int
+    ) async throws -> (Data, HTTPURLResponse) {
+        let delegate = BoundedHTTPDelegate(
+            expectedURL: expectedURL,
+            maximumResponseBytes: max(0, maximumResponseBytes),
+            isCipherCreate: isCipherCreate,
+            pinnedSPKISHA256: pinnedSPKISHA256
+        )
+        task.delegate = delegate
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel(task: task)
         }
     }
 
     // MARK: - Response Validation & Error Classification
 
-    private func validateResponse(
+    fileprivate static func validateResponse(
         _ response: URLResponse,
         expectedURL: URL,
         taskDelegate: DirectHTTPDelegate
@@ -353,7 +371,7 @@ public final class HTTPTransport: Sendable {
         return httpResponse
     }
 
-    private func mapTransportError(
+    fileprivate static func mapTransportError(
         _ error: Error,
         isCipherCreate: Bool,
         taskDelegate: DirectHTTPDelegate
@@ -426,6 +444,275 @@ public final class HTTPTransport: Sendable {
             return true
         default:
             return false
+        }
+    }
+}
+
+// MARK: - Streaming Bounded Response Delegate
+
+private final class BoundedHTTPDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, Sendable {
+    private struct State: Sendable {
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var httpResponse: HTTPURLResponse?
+        var buffer = Data()
+        var finished = false
+        var cancelled = false
+    }
+
+    private static let maxInitialBufferCapacity = 4 * 1024 * 1024
+    private static let responseTooLargeError = NetworkingError.transport(
+        code: -1,
+        description: "Response exceeded maximum allowed size."
+    )
+
+    private let expectedURL: URL
+    private let maximumResponseBytes: Int
+    private let isCipherCreate: Bool
+    private let securityDelegate: DirectHTTPDelegate
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(
+        expectedURL: URL,
+        maximumResponseBytes: Int,
+        isCipherCreate: Bool,
+        pinnedSPKISHA256: Set<Data>
+    ) {
+        self.expectedURL = expectedURL
+        self.maximumResponseBytes = maximumResponseBytes
+        self.isCipherCreate = isCipherCreate
+        self.securityDelegate = DirectHTTPDelegate(pinnedSPKISHA256: pinnedSPKISHA256)
+        super.init()
+    }
+
+    func start(
+        task: URLSessionDataTask,
+        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
+    ) {
+        let shouldCancel = state.withLock { state -> Bool in
+            if state.cancelled || state.finished {
+                state.finished = true
+                return true
+            }
+            state.continuation = continuation
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+            continuation.resume(throwing: NetworkingError.cancelled)
+            return
+        }
+        task.resume()
+    }
+
+    func cancel(task: URLSessionDataTask) {
+        let continuationToResume = state.withLock { state -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+            state.cancelled = true
+            guard !state.finished else { return nil }
+            state.finished = true
+            let cont = state.continuation
+            state.continuation = nil
+            state.buffer.removeAll(keepingCapacity: false)
+            return cont
+        }
+        task.cancel()
+        continuationToResume?.resume(throwing: NetworkingError.cancelled)
+    }
+
+    private func claimContinuationForFailure() -> CheckedContinuation<(Data, HTTPURLResponse), Error>? {
+        state.withLock { state in
+            guard !state.finished else { return nil }
+            state.finished = true
+            let cont = state.continuation
+            state.continuation = nil
+            state.buffer.removeAll(keepingCapacity: false)
+            return cont
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        securityDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: request,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        willCacheResponse proposedResponse: CachedURLResponse,
+        completionHandler: @escaping @Sendable (CachedURLResponse?) -> Void
+    ) {
+        securityDelegate.urlSession(
+            session,
+            dataTask: dataTask,
+            willCacheResponse: proposedResponse,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        securityDelegate.urlSession(
+            session,
+            task: task,
+            didReceive: challenge,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        let httpResponse: HTTPURLResponse
+        do {
+            httpResponse = try HTTPTransport.validateResponse(
+                response,
+                expectedURL: expectedURL,
+                taskDelegate: securityDelegate
+            )
+        } catch let error as NetworkingError {
+            let cont = claimContinuationForFailure()
+            completionHandler(.cancel)
+            cont?.resume(throwing: error)
+            return
+        } catch {
+            let cont = claimContinuationForFailure()
+            completionHandler(.cancel)
+            cont?.resume(throwing: HTTPTransport.mapTransportError(
+                error,
+                isCipherCreate: isCipherCreate,
+                taskDelegate: securityDelegate
+            ))
+            return
+        }
+
+        if response.expectedContentLength > Int64(maximumResponseBytes) {
+            let cont = claimContinuationForFailure()
+            completionHandler(.cancel)
+            cont?.resume(throwing: Self.responseTooLargeError)
+            return
+        }
+
+        let shouldAllow = state.withLock { state -> Bool in
+            guard !state.cancelled, !state.finished else { return false }
+            state.httpResponse = httpResponse
+            if response.expectedContentLength > 0 {
+                let expected = Int(clamping: response.expectedContentLength)
+                let capacity = min(expected, min(maximumResponseBytes, Self.maxInitialBufferCapacity))
+                state.buffer.reserveCapacity(capacity)
+            }
+            return true
+        }
+
+        if shouldAllow {
+            completionHandler(.allow)
+        } else {
+            let cont = claimContinuationForFailure()
+            completionHandler(.cancel)
+            cont?.resume(throwing: NetworkingError.cancelled)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        let overflowContinuation = state.withLock { state -> CheckedContinuation<(Data, HTTPURLResponse), Error>? in
+            guard !state.cancelled, !state.finished, state.httpResponse != nil else {
+                return nil
+            }
+            if data.count > maximumResponseBytes - state.buffer.count {
+                state.finished = true
+                state.buffer.removeAll(keepingCapacity: false)
+                let cont = state.continuation
+                state.continuation = nil
+                return cont
+            }
+            state.buffer.append(data)
+            return nil
+        }
+
+        if let overflowContinuation {
+            dataTask.cancel()
+            overflowContinuation.resume(throwing: Self.responseTooLargeError)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        let outcome = state.withLock { state -> (
+            CheckedContinuation<(Data, HTTPURLResponse), Error>?,
+            Result<(Data, HTTPURLResponse), NetworkingError>
+        ) in
+            guard !state.finished else {
+                return (nil, .failure(.cancelled))
+            }
+            state.finished = true
+            let cont = state.continuation
+            state.continuation = nil
+
+            if let error {
+                state.buffer.removeAll(keepingCapacity: false)
+                let mapped = HTTPTransport.mapTransportError(
+                    error,
+                    isCipherCreate: isCipherCreate,
+                    taskDelegate: securityDelegate
+                )
+                return (cont, .failure(mapped))
+            }
+
+            if securityDelegate.pinningDidFail {
+                state.buffer.removeAll(keepingCapacity: false)
+                return (cont, .failure(.pinningFailed))
+            }
+
+            if securityDelegate.redirectWasBlocked {
+                state.buffer.removeAll(keepingCapacity: false)
+                return (cont, .failure(.redirectBlocked))
+            }
+
+            guard !state.cancelled else {
+                state.buffer.removeAll(keepingCapacity: false)
+                return (cont, .failure(.cancelled))
+            }
+
+            guard let httpResponse = state.httpResponse else {
+                state.buffer.removeAll(keepingCapacity: false)
+                return (cont, .failure(.transport(code: -1, description: "Non-HTTP response received.")))
+            }
+
+            let payload = state.buffer
+            state.buffer.removeAll(keepingCapacity: false)
+            return (cont, .success((payload, httpResponse)))
+        }
+
+        if let cont = outcome.0 {
+            switch outcome.1 {
+            case .success(let value):
+                cont.resume(returning: value)
+            case .failure(let error):
+                cont.resume(throwing: error)
+            }
         }
     }
 }

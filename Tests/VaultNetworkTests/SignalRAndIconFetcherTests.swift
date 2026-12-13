@@ -437,6 +437,21 @@ struct SignalRAndIconFetcherTests {
         #expect(slice.isEmpty)
     }
 
+    @Test("SignalRClient authenticates via Authorization header without placing access_token in the WebSocket URL query string")
+    func signalRUsesAuthorizationHeaderInsteadOfQueryToken() throws {
+        let env = try ServerEnvironment(baseURL: URL(string: "https://vault.example.com")!)
+        let client = SignalRClient(environment: env)
+        let token = "tok-super-secret-signalr-123"
+
+        let request = try client.makeWebSocketRequest(accessToken: token)
+        #expect(request.url?.absoluteString == "wss://vault.example.com/notifications/hub")
+        #expect(request.url?.query == nil)
+        #expect(request.url?.absoluteString.contains("access_token") == false)
+        #expect(request.url?.absoluteString.contains(token) == false)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)")
+        #expect(request.httpShouldHandleCookies == false)
+    }
+
     @Test("WebsiteIconFetcher rejects hexadecimal and shorthand IPv4 literals")
     func iconFetcherRejectsHexAndShorthandIPv4() {
         #expect(WebsiteIconFetcher.normalizedAllowedHost(from: "http://127.0.0.0x1") == nil)

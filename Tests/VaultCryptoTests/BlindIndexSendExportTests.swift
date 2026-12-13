@@ -11,9 +11,9 @@ struct BlindIndexSendExportTests {
         let key1 = try SymmetricCryptoKey.random()
         let key2 = try SymmetricCryptoKey.random()
 
-        let bi1 = BlindIndexKey(derivingFrom: key1)
+        let bi1 = try BlindIndexKey(derivingFrom: key1)
         let bi1Copy = bi1.isolatedCopy()
-        let bi2 = BlindIndexKey(derivingFrom: key2)
+        let bi2 = try BlindIndexKey(derivingFrom: key2)
 
         #expect(bi1 == bi1Copy)
         #expect(bi1 != bi2)
@@ -32,9 +32,17 @@ struct BlindIndexSendExportTests {
         #expect(bi1.token(scope: "a", value: "bc") != bi1.token(scope: "ab", value: "c"))
 
         bi1.erase()
+        #expect(bi1.isErased)
         #expect(bi1 != bi1Copy)
+        #expect(bi1.token(scope: "domain", value: "example.com").isEmpty)
         #expect(bi1.token(scope: "domain", value: "example.com") != t1)
         #expect(bi1Copy.token(scope: "domain", value: "example.com") == t1)
+
+        // Deriving BlindIndexKey from an erased SymmetricCryptoKey must throw keyErased.
+        key1.erase()
+        #expect(throws: CryptoError.keyErased) {
+            _ = try BlindIndexKey(derivingFrom: key1)
+        }
     }
 
     @Test("Domain and RP ID normalization")
@@ -93,6 +101,88 @@ struct BlindIndexSendExportTests {
         #expect(BlindIndex.normalizeRPID("192.168.1.1") == nil)
         #expect(BlindIndex.normalizeRPID("-bad.example.com") == nil)
         #expect(BlindIndex.normalizeRPID("") == nil)
+    }
+
+    @Test("Multi-tenant PSL isolation, regional AWS wildcards, and non-canonical IPv4 rejection")
+    func multiTenantPSLIsolationAndIPv4Rejection() {
+        // Multi-tenant PaaS / Cloud / Tunneling isolation
+        let victimRun = BlindIndex.normalizeDomain("https://victim.run.app/login")
+        let evilRun = BlindIndex.normalizeDomain("https://evil.run.app/login")
+        #expect(victimRun?.registrableDomain == "victim.run.app")
+        #expect(evilRun?.registrableDomain == "evil.run.app")
+        #expect(victimRun?.registrableDomain != evilRun?.registrableDomain)
+
+        #expect(
+            BlindIndex.normalizeDomain("https://tenant-a.up.railway.app")?.registrableDomain
+                == "tenant-a.up.railway.app"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://acct-a.blob.core.windows.net/container")?.registrableDomain
+                == "acct-a.blob.core.windows.net"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://demo.trycloudflare.com")?.registrableDomain
+                == "demo.trycloudflare.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://site.blogspot.co.uk")?.registrableDomain
+                == "site.blogspot.co.uk"
+        )
+
+        // Expanded ccTLD isolation (e.g. .com.pk)
+        let bankPK = BlindIndex.normalizeDomain("https://portal.bank.com.pk")
+        let evilPK = BlindIndex.normalizeDomain("https://portal.evil.com.pk")
+        #expect(bankPK?.registrableDomain == "bank.com.pk")
+        #expect(evilPK?.registrableDomain == "evil.com.pk")
+        #expect(bankPK?.registrableDomain != evilPK?.registrableDomain)
+
+        // Regional AWS multi-tenant wildcard isolation
+        let attackerS3 = BlindIndex.normalizeDomain("https://attacker.s3.us-east-1.amazonaws.com/index.html")
+        let victimS3 = BlindIndex.normalizeDomain("https://victim.s3.us-east-1.amazonaws.com/index.html")
+        #expect(attackerS3?.registrableDomain == "attacker.s3.us-east-1.amazonaws.com")
+        #expect(victimS3?.registrableDomain == "victim.s3.us-east-1.amazonaws.com")
+        #expect(attackerS3?.registrableDomain != victimS3?.registrableDomain)
+
+        #expect(
+            BlindIndex.normalizeDomain("https://site.s3-website-us-east-1.amazonaws.com")?.registrableDomain
+                == "site.s3-website-us-east-1.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://site.s3-website.eu-west-1.amazonaws.com")?.registrableDomain
+                == "site.s3-website.eu-west-1.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://bucket.s3.dualstack.us-west-2.amazonaws.com")?.registrableDomain
+                == "bucket.s3.dualstack.us-west-2.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://api123.execute-api.us-east-1.amazonaws.com")?.registrableDomain
+                == "api123.execute-api.us-east-1.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://ec2-1-2-3-4.us-east-1.compute.amazonaws.com")?.registrableDomain
+                == "ec2-1-2-3-4.us-east-1.compute.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://lb-123.us-east-1.elb.amazonaws.com")?.registrableDomain
+                == "lb-123.us-east-1.elb.amazonaws.com"
+        )
+        #expect(
+            BlindIndex.normalizeDomain("https://app-a.us-east-1.elasticbeanstalk.com")?.registrableDomain
+                == "app-a.us-east-1.elasticbeanstalk.com"
+        )
+
+        // Octal, hex, and integer IPv4 literals must be recognized as IP addresses.
+        for ipLiteral in ["0177.0.0.1", "0x7f000001", "2130706433"] {
+            #expect(BlindIndex.isIPAddress(ipLiteral) == true)
+            #expect(BlindIndex.normalizeRPID(ipLiteral) == nil)
+        }
+        // Octal IPv4 must never collapse to a bogus registrable domain like "0.1".
+        #expect(
+            BlindIndex.normalizeDomain("http://0177.0.0.1/login")
+                == NormalizedDomain(host: "0177.0.0.1", registrableDomain: "0177.0.0.1")
+        )
+        #expect(BlindIndex.isIPAddress("example.com") == false)
     }
 
     // MARK: - SendCryptography
@@ -196,6 +286,44 @@ struct BlindIndexSendExportTests {
             )
         }
         #expect(try Data(contentsOf: emptyOutURL).isEmpty)
+
+        // Erased keys must be rejected by both writeEncryptedFile and readDecryptedFile.
+        let erasedKey = key.isolatedCopy()
+        erasedKey.erase()
+
+        let erasedInURL = tempDir.appendingPathComponent("in-16.bin")
+        let erasedOutURL = tempDir.appendingPathComponent("erased-out.bin")
+        let erasedDecURL = tempDir.appendingPathComponent("erased-dec.bin")
+        FileManager.default.createFile(atPath: erasedOutURL.path, contents: nil)
+        FileManager.default.createFile(atPath: erasedDecURL.path, contents: nil)
+
+        let erasedInHandle = try FileHandle(forReadingFrom: erasedInURL)
+        let erasedOutHandle = try FileHandle(forUpdating: erasedOutURL)
+        let validEncHandle = try FileHandle(forReadingFrom: tempDir.appendingPathComponent("enc-16.bin"))
+        let erasedDecHandle = try FileHandle(forUpdating: erasedDecURL)
+        defer {
+            try? erasedInHandle.close()
+            try? erasedOutHandle.close()
+            try? validEncHandle.close()
+            try? erasedDecHandle.close()
+        }
+
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SendCryptography.writeEncryptedFile(
+                from: erasedInHandle,
+                to: erasedOutHandle,
+                using: erasedKey,
+                maximumBytes: 200_000
+            )
+        }
+        #expect(throws: CryptoError.keyErased) {
+            _ = try SendCryptography.readDecryptedFile(
+                from: validEncHandle,
+                to: erasedDecHandle,
+                using: erasedKey,
+                maximumBytes: 200_000
+            )
+        }
     }
 
     // MARK: - PasswordProtectedExport

@@ -699,6 +699,29 @@ struct AppConstantsAndSecurityTests {
         #expect(redacted.contains("<redacted>"))
     }
 
+    @Test("LogRedaction scrubs query/form token parameters and Base64URL long secrets")
+    func logRedactionQueryTokensAndBase64URL() {
+        let b64URLToken = "aB3-cD4_eF5-gH6_iJ7-kL8_mN9-oP0_qR1-sT2_uV3"
+        let leadingHyphenB64URL = "-Z9_yX8-wV7_uT6-sR5_qP4-oN3_mL2-kJ1_iH0-gF9"
+        let message = """
+        Connect failed url=wss://vault.example.com/notifications/hub?access_token=secretAccess123&mode=1 \
+        body=grant_type=refresh_token&refresh_token=secretRefresh456&twoFactorToken=987654 \
+        b64url=\(b64URLToken) lead=\(leadingHyphenB64URL)
+        """
+
+        let redacted = LogRedaction.redact(message)
+
+        #expect(redacted.contains("wss://vault.example.com/notifications/hub?access_token=<redacted>&mode=1"))
+        #expect(redacted.contains("grant_type=refresh_token&refresh_token=<redacted>&twoFactorToken=<redacted>"))
+        #expect(!redacted.contains("secretAccess123"))
+        #expect(!redacted.contains("secretRefresh456"))
+        #expect(!redacted.contains("987654"))
+        #expect(!redacted.contains(b64URLToken))
+        #expect(!redacted.contains(leadingHyphenB64URL))
+        #expect(redacted.contains("b64url=<redacted>"))
+        #expect(redacted.contains("lead=<redacted>"))
+    }
+
     @Test("Constants, AutoLockPolicy, AccountSessionLease, CipherSummary, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
         #expect(OpenVaultConstants.appGroupID == "group.dev.moooyo.openvault")

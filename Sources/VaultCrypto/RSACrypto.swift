@@ -27,35 +27,42 @@ public enum RSACrypto {
     /// Generates an ephemeral in-memory RSA-2048 key pair in X.509 SPKI (public)
     /// and PKCS#8 DER (private, wrapped in `SecretBox`) formats.
     public static func generateKeyPair() throws -> RSAKeyPair {
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-            kSecAttrKeySizeInBits as String: keySizeBits,
-            kSecAttrIsPermanent as String: false,
-        ]
+        var pair: RSAKeyPair?
+        try autoreleasepool {
+            let attributes: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeySizeInBits as String: keySizeBits,
+                kSecAttrIsPermanent as String: false,
+            ]
 
-        var error: Unmanaged<CFError>?
-        guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error),
-              let publicKey = SecKeyCopyPublicKey(privateKey) else {
+            var error: Unmanaged<CFError>?
+            guard let privateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error),
+                  let publicKey = SecKeyCopyPublicKey(privateKey) else {
+                throw CryptoError.rsaOperationFailed
+            }
+
+            guard let publicPKCS1CF = SecKeyCopyExternalRepresentation(publicKey, &error) else {
+                throw CryptoError.rsaOperationFailed
+            }
+            let publicPKCS1 = publicPKCS1CF as Data
+            let publicKeySPKI = wrapPKCS1PublicKeyInSPKI(publicPKCS1)
+
+            guard let privatePKCS1CF = SecKeyCopyExternalRepresentation(privateKey, &error) else {
+                throw CryptoError.rsaOperationFailed
+            }
+            let privateLength = CFDataGetLength(privatePKCS1CF)
+            guard let privatePtr = CFDataGetBytePtr(privatePKCS1CF), privateLength > 0 else {
+                throw CryptoError.rsaOperationFailed
+            }
+            let pkcs1Buffer = UnsafeRawBufferPointer(start: privatePtr, count: privateLength)
+            let privateKeyPKCS8 = wrapPKCS1PrivateKeyInPKCS8(pkcs1Buffer)
+
+            pair = RSAKeyPair(publicKeySPKI: publicKeySPKI, privateKeyPKCS8: privateKeyPKCS8)
+        }
+        guard let result = pair else {
             throw CryptoError.rsaOperationFailed
         }
-
-        guard let publicPKCS1CF = SecKeyCopyExternalRepresentation(publicKey, &error) else {
-            throw CryptoError.rsaOperationFailed
-        }
-        let publicPKCS1 = publicPKCS1CF as Data
-        let publicKeySPKI = wrapPKCS1PublicKeyInSPKI(publicPKCS1)
-
-        guard let privatePKCS1CF = SecKeyCopyExternalRepresentation(privateKey, &error) else {
-            throw CryptoError.rsaOperationFailed
-        }
-        let privateLength = CFDataGetLength(privatePKCS1CF)
-        guard let privatePtr = CFDataGetBytePtr(privatePKCS1CF), privateLength > 0 else {
-            throw CryptoError.rsaOperationFailed
-        }
-        let pkcs1Buffer = UnsafeRawBufferPointer(start: privatePtr, count: privateLength)
-        let privateKeyPKCS8 = wrapPKCS1PrivateKeyInPKCS8(pkcs1Buffer)
-
-        return RSAKeyPair(publicKeySPKI: publicKeySPKI, privateKeyPKCS8: privateKeyPKCS8)
+        return result
     }
 
     /// Encrypts `plaintext` with an RSA-2048 X.509 SPKI public key using OAEP-SHA1 (type 4)
@@ -68,22 +75,25 @@ public enum RSACrypto {
         let algorithm = try secKeyAlgorithm(for: type)
         let pkcs1PublicKey = try unwrapSPKIToPKCS1PublicKey(publicKeySPKI)
 
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
-            kSecAttrKeySizeInBits as String: keySizeBits,
-        ]
+        let ciphertext: Data = try autoreleasepool {
+            let attributes: [String: Any] = [
+                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
+                kSecAttrKeySizeInBits as String: keySizeBits,
+            ]
 
-        var error: Unmanaged<CFError>?
-        guard let secKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, attributes as CFDictionary, &error),
-              SecKeyGetBlockSize(secKey) == blockSizeBytes else {
-            throw CryptoError.invalidRSAKey
-        }
-        guard SecKeyIsAlgorithmSupported(secKey, .encrypt, algorithm) else {
-            throw CryptoError.rsaOperationFailed
-        }
-        guard let ciphertext = SecKeyCreateEncryptedData(secKey, algorithm, plaintext as CFData, &error) as Data? else {
-            throw CryptoError.rsaOperationFailed
+            var error: Unmanaged<CFError>?
+            guard let secKey = SecKeyCreateWithData(pkcs1PublicKey as CFData, attributes as CFDictionary, &error),
+                  SecKeyGetBlockSize(secKey) == blockSizeBytes else {
+                throw CryptoError.invalidRSAKey
+            }
+            guard SecKeyIsAlgorithmSupported(secKey, .encrypt, algorithm) else {
+                throw CryptoError.rsaOperationFailed
+            }
+            guard let encrypted = SecKeyCreateEncryptedData(secKey, algorithm, plaintext as CFData, &error) as Data? else {
+                throw CryptoError.rsaOperationFailed
+            }
+            return encrypted
         }
 
         return EncString(type: type, iv: nil, ciphertext: ciphertext, mac: nil)
@@ -103,28 +113,40 @@ public enum RSACrypto {
         var pkcs1PrivateKey = try privateKeyPKCS8.withUnsafeBytes { bytes in
             try unwrapPKCS8ToPKCS1PrivateKey(bytes)
         }
-        defer {
-            pkcs1PrivateKey.withUnsafeMutableBytes(SecureBytes.erase)
-        }
+        defer { pkcs1PrivateKey.erase() }
 
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            kSecAttrKeySizeInBits as String: keySizeBits,
-        ]
+        return try pkcs1PrivateKey.withUnsafeBytes { keyBytes in
+            try autoreleasepool {
+                guard let basePtr = keyBytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let cfKeyData = CFDataCreateWithBytesNoCopy(
+                          kCFAllocatorDefault,
+                          basePtr,
+                          keyBytes.count,
+                          kCFAllocatorNull
+                      ) else {
+                    throw CryptoError.invalidRSAKey
+                }
 
-        var error: Unmanaged<CFError>?
-        guard let secKey = SecKeyCreateWithData(pkcs1PrivateKey as CFData, attributes as CFDictionary, &error),
-              SecKeyGetBlockSize(secKey) == blockSizeBytes else {
-            throw CryptoError.invalidRSAKey
+                let attributes: [String: Any] = [
+                    kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+                    kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+                    kSecAttrKeySizeInBits as String: keySizeBits,
+                ]
+
+                var error: Unmanaged<CFError>?
+                guard let secKey = SecKeyCreateWithData(cfKeyData, attributes as CFDictionary, &error),
+                      SecKeyGetBlockSize(secKey) == blockSizeBytes else {
+                    throw CryptoError.invalidRSAKey
+                }
+                guard SecKeyIsAlgorithmSupported(secKey, .decrypt, algorithm) else {
+                    throw CryptoError.rsaOperationFailed
+                }
+                guard let plaintext = SecKeyCreateDecryptedData(secKey, algorithm, encString.ciphertext as CFData, &error) as Data? else {
+                    throw CryptoError.rsaOperationFailed
+                }
+                return plaintext
+            }
         }
-        guard SecKeyIsAlgorithmSupported(secKey, .decrypt, algorithm) else {
-            throw CryptoError.rsaOperationFailed
-        }
-        guard let plaintext = SecKeyCreateDecryptedData(secKey, algorithm, encString.ciphertext as CFData, &error) as Data? else {
-            throw CryptoError.rsaOperationFailed
-        }
-        return plaintext
     }
 
     /// Computes Bitwarden's 32-byte public-key fingerprint digest:
@@ -337,7 +359,7 @@ public enum RSACrypto {
         }
     }
 
-    private static func unwrapPKCS8ToPKCS1PrivateKey(_ pkcs8: UnsafeRawBufferPointer) throws -> Data {
+    private static func unwrapPKCS8ToPKCS1PrivateKey(_ pkcs8: UnsafeRawBufferPointer) throws -> SecretBox {
         var offset = 0
         let seqRange = try readDERElement(in: pkcs8, at: &offset, expectedTag: 0x30)
         guard offset == pkcs8.count else { throw CryptoError.invalidRSAKey }
@@ -364,6 +386,11 @@ public enum RSACrypto {
               pkcs8[octetRange.lowerBound] == 0x30 else {
             throw CryptoError.invalidRSAKey
         }
-        return Data(pkcs8[octetRange])
+        var box = SecretBox(count: octetRange.count)
+        let slice = UnsafeRawBufferPointer(rebasing: pkcs8[octetRange])
+        box.withUnsafeMutableBytes { dest in
+            dest.copyMemory(from: slice)
+        }
+        return box
     }
 }

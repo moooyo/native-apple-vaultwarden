@@ -305,32 +305,33 @@ extension SyncEngine {
 
         var identities = Set<PublishedCredentialIdentity>()
 
-        // Collect unique normalized hosts eligible for AutoFill (excluding `.never` match URIs).
-        var hosts: [String] = []
-        var seenHosts = Set<String>()
+        // Collect unique service identifiers eligible for AutoFill (excluding `.never` match URIs).
+        // Preserve full normalized URLs (`://`, yielding `.URL` in `ASCredentialIdentityStore`)
+        // for `.exact`, `.startsWith`, and `.host` entries specifying an explicit non-default port.
+        var serviceIdentifiers: [String] = []
+        var seenIdentifiers = Set<String>()
         for uriEntry in login.uris {
-            if uriEntry.match == .never { continue }
-            guard let normalized = BlindIndex.normalizeDomain(uriEntry.uri) else { continue }
-            if seenHosts.insert(normalized.host).inserted {
-                hosts.append(normalized.host)
+            guard let serviceID = Self.publishedServiceIdentifier(for: uriEntry) else { continue }
+            if seenIdentifiers.insert(serviceID).inserted {
+                serviceIdentifiers.append(serviceID)
             }
         }
 
         let hasPassword = !(login.password?.isEmpty ?? true)
         if hasPassword {
-            for host in hosts {
+            for serviceID in serviceIdentifiers {
                 let recordID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
                     cipherID: row.id,
                     kind: .password,
-                    serviceIdentifier: host,
+                    serviceIdentifier: serviceID,
                     user: fallbackUser
                 )
                 identities.insert(
                     PublishedCredentialIdentity(
                         recordIdentifier: recordID,
                         kind: .password,
-                        serviceIdentifier: host,
+                        serviceIdentifier: serviceID,
                         user: fallbackUser,
                         rank: rank
                     )
@@ -342,19 +343,19 @@ extension SyncEngine {
         if let rawTOTP = login.totp,
            !rawTOTP.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            (try? TOTP.parse(rawTOTP)) != nil {
-            for host in hosts {
+            for serviceID in serviceIdentifiers {
                 let recordID = CredentialRecordIdentifier.encode(
                     accountID: accountID,
                     cipherID: row.id,
                     kind: .oneTimeCode,
-                    serviceIdentifier: host,
+                    serviceIdentifier: serviceID,
                     user: fallbackUser
                 )
                 identities.insert(
                     PublishedCredentialIdentity(
                         recordIdentifier: recordID,
                         kind: .oneTimeCode,
-                        serviceIdentifier: host,
+                        serviceIdentifier: serviceID,
                         user: fallbackUser,
                         rank: rank
                     )
@@ -413,5 +414,75 @@ extension SyncEngine {
         }
 
         return identities
+    }
+
+    static func publishedServiceIdentifier(for uriEntry: PlaintextUri) -> String? {
+        let matchType = uriEntry.match ?? .domain
+        switch matchType {
+        case .never:
+            return nil
+        case .exact, .startsWith:
+            return normalizedFullURLString(from: uriEntry.uri)
+        case .host:
+            guard let normalized = BlindIndex.normalizeDomain(uriEntry.uri) else { return nil }
+            if let originURL = normalizedOriginURLWithNonDefaultPort(from: uriEntry.uri) {
+                return originURL
+            }
+            return normalized.host
+        case .domain, .regex:
+            return BlindIndex.normalizeDomain(uriEntry.uri)?.host
+        }
+    }
+
+    private static func normalizedFullURLString(from rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, BlindIndex.normalizeDomain(trimmed) != nil else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard var components = URLComponents(string: candidate),
+              var host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "https").lowercased()
+        components.scheme = scheme
+        host = host.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return nil }
+        components.host = host
+        if let port = components.port {
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                components.port = nil
+            }
+        }
+        return components.string
+    }
+
+    private static func normalizedOriginURLWithNonDefaultPort(from rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let hasScheme = trimmed.contains("://")
+        let candidate = hasScheme ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              let port = components.port,
+              var host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "https").lowercased()
+        if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+            return nil
+        }
+        host = host.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = port
+        return origin.string
     }
 }

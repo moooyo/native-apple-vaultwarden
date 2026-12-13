@@ -268,31 +268,12 @@ extension VaultReader {
         }
 
         // 2. O(1) blind-indexed passkey discovery + un-drained handoff merge.
-        // Walk all intermediate parent domains up to the registrable domain (eTLD+1)
-        // so 4+ label origins like `login.corp.example.com` match `corp.example.com`.
+        // WebAuthn requires strict exact `rpId` matching (never walk up parent domains).
         if wantPasskey, let normalizedRPID = BlindIndex.normalizeRPID(domain) {
-            var queriedRPIDs = [normalizedRPID]
-            if let normalizedDomain = BlindIndex.normalizeDomain(normalizedRPID),
-               normalizedDomain.registrableDomain != normalizedRPID,
-               normalizedRPID.hasSuffix("." + normalizedDomain.registrableDomain) {
-                var current = normalizedRPID
-                while let dotIndex = current.firstIndex(of: ".") {
-                    let parent = String(current[current.index(after: dotIndex)...])
-                    if let parentRPID = BlindIndex.normalizeRPID(parent) {
-                        queriedRPIDs.append(parentRPID)
-                    }
-                    if parent == normalizedDomain.registrableDomain {
-                        break
-                    }
-                    current = parent
-                }
-            }
-            let queriedRPIDSet = Set(queriedRPIDs)
-
             let rpTokens = try await computeBlindTokens(
                 accountID: accountID,
                 scope: .rpID,
-                values: queriedRPIDs
+                values: [normalizedRPID]
             )
 
             let passkeyRows: [CipherRow]
@@ -318,7 +299,7 @@ extension VaultReader {
 
                 for passkey in metadata.passkeys {
                     guard passkey.isDiscoverable,
-                          queriedRPIDSet.contains(passkey.rpID) else {
+                          passkey.rpID == normalizedRPID else {
                         continue
                     }
                     guard seenCredentialIDs.insert(passkey.credentialID).inserted else {
@@ -353,9 +334,9 @@ extension VaultReader {
                                 hasTOTP: metadata.hasTOTP,
                                 isPendingHandoff: false,
                                 recentlyUsed: isRecent,
-                                isExactDomainMatch: passkey.rpID == normalizedRPID
+                                isExactDomainMatch: true
                             ),
-                            isExactMatch: passkey.rpID == normalizedRPID,
+                            isExactMatch: true,
                             recentRank: recentRank
                         )
                     )
@@ -367,7 +348,7 @@ extension VaultReader {
             let pendingRegistrations = try await loadPendingPasskeys(accountID: accountID)
             for staged in pendingRegistrations {
                 guard let stagedRPID = BlindIndex.normalizeRPID(staged.rpId),
-                      queriedRPIDSet.contains(stagedRPID) else {
+                      stagedRPID == normalizedRPID else {
                     continue
                 }
                 guard seenCredentialIDs.insert(staged.credentialID).inserted else {
@@ -378,12 +359,12 @@ extension VaultReader {
                     normalizedRPID: stagedRPID,
                     accountID: accountID,
                     recentRanks: recentRanks,
-                    isExactDomainMatch: stagedRPID == normalizedRPID
+                    isExactDomainMatch: true
                 )
                 ranked.append(
                     RankedCandidate(
                         candidate: candidate,
-                        isExactMatch: stagedRPID == normalizedRPID,
+                        isExactMatch: true,
                         recentRank: candidate.recentlyUsed ? recentRanks[candidate.cipherID] : nil
                     )
                 )
@@ -1148,6 +1129,10 @@ extension VaultReader {
               row.archivedDate == nil,
               row.type == CipherType.login.rawValue else {
             throw VaultReaderError.notFound
+        }
+
+        guard row.reprompt == 0 else {
+            throw VaultReaderError.repromptRequired
         }
 
         guard let recordInput = Self.makeCipherRecordInput(from: row) else {

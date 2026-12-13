@@ -58,8 +58,10 @@ public enum SendCryptography {
 
         let iv = try SecureRandom.bytes(kCCBlockSizeAES128)
         var cryptor: CCCryptorRef?
-        let createStatus: CCCryptorStatus = key.withEncryptionBytes { encBytes in
-            iv.withUnsafeBytes { ivBytes in
+        var authenticator: HMAC<SHA256> = try key.withLiveCombinedBytes { bytes in
+            let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
+            let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+            let createStatus: CCCryptorStatus = iv.withUnsafeBytes { ivBytes in
                 CCCryptorCreate(
                     CCOperation(kCCEncrypt),
                     CCAlgorithm(kCCAlgorithmAES),
@@ -69,15 +71,15 @@ public enum SendCryptography {
                     &cryptor
                 )
             }
+            guard createStatus == kCCSuccess, cryptor != nil else {
+                throw CryptoError.encryptionFailed
+            }
+            return HMAC<SHA256>(key: SymmetricKey(data: macBytes))
         }
-        guard createStatus == kCCSuccess, let cryptor else {
+        guard let cryptor else {
             throw CryptoError.encryptionFailed
         }
         defer { CCCryptorRelease(cryptor) }
-
-        var authenticator = key.withAuthenticationBytes { macBytes in
-            HMAC<SHA256>(key: SymmetricKey(data: macBytes))
-        }
         authenticator.update(data: iv)
 
         let startOffset = try output.offset()
@@ -170,8 +172,9 @@ public enum SendCryptography {
         let expectedMAC = Data(header[macStart..<header.endIndex])
 
         // Pass 1: Verify HMAC-SHA256 across the entire ciphertext before emitting any plaintext.
-        var authenticator = key.withAuthenticationBytes { macBytes in
-            HMAC<SHA256>(key: SymmetricKey(data: macBytes))
+        var authenticator = try key.withLiveCombinedBytes { bytes in
+            let macBytes = UnsafeRawBufferPointer(rebasing: bytes[32...])
+            return HMAC<SHA256>(key: SymmetricKey(data: macBytes))
         }
         authenticator.update(data: iv)
 
@@ -207,8 +210,9 @@ public enum SendCryptography {
         try input.seek(toOffset: startOffset + UInt64(fileHeaderSize))
 
         var cryptor: CCCryptorRef?
-        let createStatus: CCCryptorStatus = key.withEncryptionBytes { encBytes in
-            iv.withUnsafeBytes { ivBytes in
+        let createStatus: CCCryptorStatus = try key.withLiveCombinedBytes { bytes in
+            let encBytes = UnsafeRawBufferPointer(rebasing: bytes[..<32])
+            return iv.withUnsafeBytes { ivBytes in
                 CCCryptorCreate(
                     CCOperation(kCCDecrypt),
                     CCAlgorithm(kCCAlgorithmAES),

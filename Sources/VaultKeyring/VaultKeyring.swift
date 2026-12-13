@@ -2,6 +2,13 @@ import Foundation
 import VaultCrypto
 import VaultProtocol
 
+/// Cryptographic domain-separation purpose for HKDF-derived handoff subkeys in `VaultKeyring`.
+public enum HandoffKeyPurpose: Sendable, Equatable, Hashable {
+    case passkeyHandoff
+    case passwordSave
+    case writeOnlyBoxKey
+}
+
 /// Single multi-account key-hierarchy actor owning all in-memory decrypted key material,
 /// lifecycle lock/unlock events, blind-index token derivation, and high-throughput batch
 /// cipher/folder/Send cryptography.
@@ -10,6 +17,8 @@ import VaultProtocol
 /// a single actor hop and all sensitive buffers are explicitly erased on lock.
 public actor VaultKeyring {
     public static let passkeyHandoffHKDFInfo = "OpenVault.PasskeyHandoff.v1"
+    public static let passwordSaveHandoffHKDFInfo = "OpenVault.PasswordSaveHandoff.v1"
+    public static let writeOnlyBoxKeyHKDFInfo = "OpenVault.WriteOnlyBoxKey.v1"
 
     private struct AccountKeyContext {
         let userKey: SymmetricCryptoKey
@@ -17,7 +26,20 @@ public actor VaultKeyring {
         var organizationKeys: [String: SymmetricCryptoKey]
         let blindIndexKey: BlindIndexKey
         let passkeyHandoffKey: SymmetricCryptoKey
+        let passwordSaveHandoffKey: SymmetricCryptoKey
+        let writeOnlyBoxKey: SymmetricCryptoKey
         let generation: UInt64
+
+        func handoffKey(for purpose: HandoffKeyPurpose) -> SymmetricCryptoKey {
+            switch purpose {
+            case .passkeyHandoff:
+                return passkeyHandoffKey
+            case .passwordSave:
+                return passwordSaveHandoffKey
+            case .writeOnlyBoxKey:
+                return writeOnlyBoxKey
+            }
+        }
 
         func erase() {
             userKey.erase()
@@ -27,6 +49,8 @@ public actor VaultKeyring {
             }
             blindIndexKey.erase()
             passkeyHandoffKey.erase()
+            passwordSaveHandoffKey.erase()
+            writeOnlyBoxKey.erase()
         }
     }
 
@@ -163,14 +187,21 @@ public actor VaultKeyring {
         protectedPrivateKey: EncString? = nil,
         protectedOrgKeys: [String: EncString] = [:]
     ) throws -> UInt64 {
-        let isAllZero = userKey.withCombinedBytes { bytes in
-            bytes.allSatisfy { $0 == 0 }
+        let ownedKey = userKey.isolatedCopy()
+        let isAllZero: Bool
+        do {
+            isAllZero = try ownedKey.withLiveCombinedBytes { bytes in
+                bytes.allSatisfy { $0 == 0 }
+            }
+        } catch {
+            ownedKey.erase()
+            throw VaultKeyringError.invalidUserKey
         }
         guard !isAllZero else {
+            ownedKey.erase()
             throw VaultKeyringError.invalidUserKey
         }
 
-        let ownedKey = userKey.isolatedCopy()
         return try installContext(
             accountID: accountID,
             ownedUserKey: ownedKey,
@@ -358,14 +389,22 @@ public actor VaultKeyring {
         return try Self.decryptRSAWithBuffer(encString, privateKeyBuffer: privateKeyBuffer)
     }
 
-    public func sealPasskeyHandoff(_ bytes: Data, accountID: String) throws -> EncString {
+    public func sealPasskeyHandoff(
+        _ bytes: Data,
+        accountID: String,
+        purpose: HandoffKeyPurpose = .passkeyHandoff
+    ) throws -> EncString {
         let context = try requireContext(for: accountID)
-        return try Self.encryptData(bytes, using: context.passkeyHandoffKey)
+        return try Self.encryptData(bytes, using: context.handoffKey(for: purpose))
     }
 
-    public func openPasskeyHandoff(_ envelope: EncString, accountID: String) throws -> Data {
+    public func openPasskeyHandoff(
+        _ envelope: EncString,
+        accountID: String,
+        purpose: HandoffKeyPurpose = .passkeyHandoff
+    ) throws -> Data {
         let context = try requireContext(for: accountID)
-        return try Self.decryptData(envelope, using: context.passkeyHandoffKey)
+        return try Self.decryptData(envelope, using: context.handoffKey(for: purpose))
     }
 
     // MARK: - Blind Indexing
@@ -1215,6 +1254,10 @@ public actor VaultKeyring {
     ) throws -> UInt64 {
         var privateKeyBuffer: ErasableBuffer?
         var organizationKeys: [String: SymmetricCryptoKey] = [:]
+        var blindIndexKey: BlindIndexKey?
+        var passkeyHandoffKey: SymmetricCryptoKey?
+        var passwordSaveHandoffKey: SymmetricCryptoKey?
+        var writeOnlyBoxKey: SymmetricCryptoKey?
 
         do {
             if let protectedPrivateKey {
@@ -1232,17 +1275,37 @@ public actor VaultKeyring {
                     )
                 }
             }
+            blindIndexKey = try BlindIndexKey(derivingFrom: ownedUserKey)
+            passkeyHandoffKey = try ownedUserKey.deriveScopedKey(info: Self.passkeyHandoffHKDFInfo)
+            passwordSaveHandoffKey = try ownedUserKey.deriveScopedKey(info: Self.passwordSaveHandoffHKDFInfo)
+            writeOnlyBoxKey = try ownedUserKey.deriveScopedKey(info: Self.writeOnlyBoxKeyHKDFInfo)
         } catch {
             ownedUserKey.erase()
             privateKeyBuffer?.erase()
             for key in organizationKeys.values {
                 key.erase()
             }
-            throw error
+            blindIndexKey?.erase()
+            passkeyHandoffKey?.erase()
+            passwordSaveHandoffKey?.erase()
+            writeOnlyBoxKey?.erase()
+            if error is VaultKeyringError {
+                throw error
+            }
+            throw VaultKeyringError.invalidUserKey
         }
 
-        let blindIndexKey = BlindIndexKey(derivingFrom: ownedUserKey)
-        let passkeyHandoffKey = ownedUserKey.deriveScopedKey(info: Self.passkeyHandoffHKDFInfo)
+        guard let blindIndexKey,
+              let passkeyHandoffKey,
+              let passwordSaveHandoffKey,
+              let writeOnlyBoxKey else {
+            ownedUserKey.erase()
+            privateKeyBuffer?.erase()
+            for key in organizationKeys.values {
+                key.erase()
+            }
+            throw VaultKeyringError.invalidUserKey
+        }
 
         generationCounter &+= 1
         let generation = generationCounter
@@ -1253,6 +1316,8 @@ public actor VaultKeyring {
             organizationKeys: organizationKeys,
             blindIndexKey: blindIndexKey,
             passkeyHandoffKey: passkeyHandoffKey,
+            passwordSaveHandoffKey: passwordSaveHandoffKey,
+            writeOnlyBoxKey: writeOnlyBoxKey,
             generation: generation
         )
 
@@ -1388,11 +1453,16 @@ public actor VaultKeyring {
         }
     }
 
-    private static func wrapSymmetricKey(
+    static func wrapSymmetricKey(
         _ key: SymmetricCryptoKey,
         using wrappingKey: SymmetricCryptoKey
     ) throws -> EncString {
-        var raw = key.withCombinedBytes { Data($0) }
+        var raw: Data
+        do {
+            raw = try key.withLiveCombinedBytes { Data($0) }
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
         defer { raw.withUnsafeMutableBytes(SecureBytes.erase) }
         return try encryptData(raw, using: wrappingKey)
     }
@@ -1409,12 +1479,16 @@ public actor VaultKeyring {
         }
 
         var box = SecretBox(count: privateKeyBuffer.count)
-        privateKeyBuffer.withUnsafeBytes { source in
-            box.withUnsafeMutableBytes { dest in
-                if !source.isEmpty {
-                    dest.copyMemory(from: source)
+        do {
+            try privateKeyBuffer.withLiveBytes { source in
+                box.withUnsafeMutableBytes { dest in
+                    if !source.isEmpty {
+                        dest.copyMemory(from: source)
+                    }
                 }
             }
+        } catch {
+            throw VaultKeyringError.decryptionFailed
         }
 
         do {

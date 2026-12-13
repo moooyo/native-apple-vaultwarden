@@ -42,6 +42,42 @@ extension VaultReader {
         )
 
         for row in dbRows where row.type == CipherType.login.rawValue {
+            if row.reprompt != 0 {
+                if let metadata = await extractLoginDisplayMetadata(row: row, accountID: accountID) {
+                    var repromptMatched = false
+                    for pk in metadata.passkeys where pk.rpID == normalizedRPID {
+                        if let expectedCredID = credentialID, pk.credentialID != expectedCredID {
+                            continue
+                        }
+                        if let recordIdentifier {
+                            let candidateUsers = Self.candidatePasskeyUsers(
+                                passkeyUserName: pk.userName,
+                                passkeyDisplayName: pk.userDisplayName,
+                                loginUsername: metadata.username,
+                                title: metadata.title
+                            )
+                            let matchesRecord = Self.verifyPasskeyRecordIdentifier(
+                                recordIdentifier,
+                                accountID: accountID,
+                                expectedCipherID: row.id,
+                                normalizedRPID: normalizedRPID,
+                                candidateUsers: candidateUsers
+                            )
+                            if !matchesRecord {
+                                sawCandidateRejectedByRecordID = true
+                                continue
+                            }
+                        }
+                        repromptMatched = true
+                        break
+                    }
+                    if repromptMatched {
+                        throw VaultReaderError.repromptRequired
+                    }
+                }
+                continue
+            }
+
             guard let recordInput = Self.makeCipherRecordInput(from: row) else { continue }
             let detail: PlaintextCipher
             do {
@@ -273,7 +309,7 @@ extension VaultReader {
             await lock()
             throw VaultReaderError.locked
         } catch {
-            throw VaultReaderError.storageError(String(describing: error))
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
 
         return RegisteredPasskeyOutput(
@@ -523,7 +559,7 @@ extension VaultReader {
         } catch VaultKeyringError.locked {
             throw VaultReaderError.locked
         } catch {
-            throw VaultReaderError.storageError(String(describing: error))
+            throw VaultReaderError.storageError(LogRedaction.redact(String(describing: error)))
         }
     }
 

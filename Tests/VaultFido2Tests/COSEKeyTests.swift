@@ -142,4 +142,56 @@ struct COSEKeyTests {
             _ = try COSEKey(cbor: leadingZeroRSA)
         }
     }
+
+    @Test("Rejects weak <2048-bit RSA moduli and invalid public exponents in COSEKey")
+    func weakRSAAndInvalidExponentRejected() throws {
+        let validModulus = Data([0x80]) + Data(repeating: 0xAA, count: 255) // 256 bytes (2048-bit)
+        let weak1024Modulus = Data([0x80]) + Data(repeating: 0xAA, count: 127) // 128 bytes (1024-bit)
+        let weak2040Modulus = Data([0x80]) + Data(repeating: 0xAA, count: 254) // 255 bytes
+        let e65537 = Data([0x01, 0x00, 0x01])
+
+        // 1024-bit and 2040-bit moduli rejected in both CBOR decode and factory.
+        for weakModulus in [weak1024Modulus, weak2040Modulus] {
+            let map = CBOR.map([
+                .int(1): .int(3),
+                .int(3): .int(-257),
+                .int(-1): .bytes(weakModulus),
+                .int(-2): .bytes(e65537),
+            ])
+            #expect(throws: Fido2Error.invalidKey) {
+                _ = try COSEKey(cbor: map)
+            }
+            #expect(throws: Fido2Error.invalidKey) {
+                _ = try COSEKey.rs256(modulus: weakModulus, exponent: e65537)
+            }
+        }
+
+        // Invalid public exponents (1, 2, even 65536) rejected.
+        for badExponent in [Data([0x01]), Data([0x02]), Data([0x01, 0x00, 0x00])] {
+            let map = CBOR.map([
+                .int(1): .int(3),
+                .int(3): .int(-257),
+                .int(-1): .bytes(validModulus),
+                .int(-2): .bytes(badExponent),
+            ])
+            #expect(throws: Fido2Error.invalidKey) {
+                _ = try COSEKey(cbor: map)
+            }
+            #expect(throws: Fido2Error.invalidKey) {
+                _ = try COSEKey.rs256(modulus: validModulus, exponent: badExponent)
+            }
+        }
+
+        // Valid 2048-bit modulus with odd exponent >= 3 (e = 3 and e = 65537) accepted.
+        for validExponent in [Data([0x03]), e65537] {
+            let map = CBOR.map([
+                .int(1): .int(3),
+                .int(3): .int(-257),
+                .int(-1): .bytes(validModulus),
+                .int(-2): .bytes(validExponent),
+            ])
+            let decoded = try COSEKey(cbor: map)
+            #expect(decoded == .rs256(n: validModulus, e: validExponent))
+        }
+    }
 }

@@ -182,4 +182,47 @@ struct VaultStorageLifecycleTests {
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-after-reopen", accountID: "acct-s")])
         #expect(try await db.cipher(id: "c-after-reopen", accountID: "acct-s")?.id == "c-after-reopen")
     }
+
+    @Test("Applies 0o600 permissions to database and WAL/SHM files on macOS and rejects symlinks")
+    func filePermissionsAndSymlinkRejection() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let dbURL = dir.appendingPathComponent("protected.sqlite")
+        let key = TestDBFactory.makePassphrase(0x66)
+
+        let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
+
+        #if os(macOS)
+        let fm = FileManager.default
+        let walPath = dbURL.path + "-wal"
+        let shmPath = dbURL.path + "-shm"
+        #expect(fm.fileExists(atPath: dbURL.path))
+        #expect(fm.fileExists(atPath: walPath))
+
+        for path in [dbURL.path, walPath, shmPath] where fm.fileExists(atPath: path) {
+            let attrs = try fm.attributesOfItem(atPath: path)
+            let perms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
+            #expect((perms & 0o777) == 0o600)
+        }
+        #endif
+
+        try await db.suspendAndClose()
+
+        // Symlink to the database must be rejected by SQLITE_OPEN_NOFOLLOW in both modes.
+        let symlinkURL = dir.appendingPathComponent("symlink.sqlite")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: dbURL)
+
+        for mode in [DatabaseOpenMode.readWrite, DatabaseOpenMode.readOnly] {
+            do {
+                _ = try VaultDatabase(databaseURL: symlinkURL, passphrase: key, mode: mode)
+                Issue.record("Expected symlink open in \(mode) mode to fail")
+            } catch let error as VaultStorageError {
+                if case .openFailed = error {
+                    // expected
+                } else {
+                    Issue.record("Unexpected VaultStorageError: \(error)")
+                }
+            }
+        }
+    }
 }

@@ -188,6 +188,15 @@ public actor VaultDatabase {
             throw VaultStorageError.invalidPassphrase
         }
 
+        let resolvedParent = databaseURL.deletingLastPathComponent().resolvingSymlinksInPath()
+        let openPath = resolvedParent.appendingPathComponent(databaseURL.lastPathComponent).path
+        for candidatePath in [openPath, openPath + "-wal", openPath + "-shm"] {
+            var st = stat()
+            if Darwin.lstat(candidatePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+                throw VaultStorageError.openFailed("Refusing to open symlinked database path.")
+            }
+        }
+
         var handle: OpaquePointer?
         let flags: Int32 = switch mode {
         case .readWrite:
@@ -196,7 +205,7 @@ public actor VaultDatabase {
             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
         }
 
-        let openRC = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
+        let openRC = sqlite3_open_v2(openPath, &handle, flags, nil)
         guard openRC == SQLITE_OK, let handle else {
             let message: String
             if let handle {
@@ -223,8 +232,8 @@ public actor VaultDatabase {
                 try exec(handle, "PRAGMA synchronous = NORMAL;")
                 try exec(handle, "PRAGMA wal_autocheckpoint = 1000;")
                 try exec(handle, "PRAGMA secure_delete = ON;")
-                applyFileProtectionIfNeeded(databaseURL: databaseURL)
                 try SchemaMigrations.migrate(handle)
+                applyFileProtectionIfNeeded(databaseURL: databaseURL)
             }
             return handle
         } catch {
@@ -259,21 +268,24 @@ public actor VaultDatabase {
     }
 
     private static func applyFileProtectionIfNeeded(databaseURL: URL) {
-        #if os(iOS)
         let paths = [
             databaseURL.path,
             databaseURL.path + "-wal",
             databaseURL.path + "-shm",
         ]
+        #if os(iOS)
         let attributes: [FileAttributeKey: Any] = [
             .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .posixPermissions: 0o600,
         ]
+        #else
+        let attributes: [FileAttributeKey: Any] = [
+            .posixPermissions: 0o600,
+        ]
+        #endif
         let fm = FileManager.default
         for path in paths where fm.fileExists(atPath: path) {
             try? fm.setAttributes(attributes, ofItemAtPath: path)
         }
-        #else
-        _ = databaseURL
-        #endif
     }
 }

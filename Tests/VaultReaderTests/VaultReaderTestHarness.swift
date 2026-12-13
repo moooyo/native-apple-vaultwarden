@@ -274,6 +274,7 @@ struct VaultReaderTestFixture {
         totp: String? = nil,
         uris: [PlaintextUri] = [],
         passkeys: [PlaintextPasskey] = [],
+        reprompt: Int = 0,
         organizationID: String? = nil,
         organizationKey: SymmetricCryptoKey? = nil,
         revisionDate: Date = Date(),
@@ -281,7 +282,7 @@ struct VaultReaderTestFixture {
         archivedDate: Date? = nil
     ) async throws {
         let keyToUse = organizationKey ?? userKey
-        let blindKey = BlindIndexKey(derivingFrom: userKey)
+        let blindKey = try BlindIndexKey(derivingFrom: userKey)
         defer { blindKey.erase() }
 
         let encName = try SymmetricCrypto.encrypt(name, using: keyToUse)
@@ -326,6 +327,7 @@ struct VaultReaderTestFixture {
             accountID: accountID,
             type: CipherType.login.rawValue,
             organizationID: organizationID,
+            reprompt: reprompt,
             revisionDate: BitwardenJSON.formatISO8601Date(revisionDate),
             creationDate: BitwardenJSON.formatISO8601Date(revisionDate),
             deletedDate: deletedDate.map(BitwardenJSON.formatISO8601Date),

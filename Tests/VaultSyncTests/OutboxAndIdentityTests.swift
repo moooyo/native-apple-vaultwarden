@@ -733,4 +733,64 @@ struct OutboxAndIdentityTests {
         #expect(await tracker.receivedCipherFolderID == serverFolderID)
         #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
     }
+
+    @Test("Identity publishing preserves full URLs for .exact, .startsWith, and non-default-port .host URIs")
+    func identityPublishingPreservesURLsForStrictURIMatchTypes() async throws {
+        let harness = try await SyncTestHarness()
+        defer { Task { await harness.cleanup() } }
+
+        let now = Date(timeIntervalSince1970: 1_767_225_600)
+        let cipher = try await harness.makeEncryptedLoginCipher(
+            id: "c-uri-modes",
+            name: "Strict URI Modes",
+            username: "alice@example.com",
+            password: "pw-strict",
+            uriEntries: [
+                PlaintextUri(uri: "https://Portal.Example.COM/admin", match: .exact),
+                PlaintextUri(uri: "https://apps.example.com/v2/billing", match: .startsWith),
+                PlaintextUri(uri: "https://svc.example.com:8443/api", match: .host),
+                PlaintextUri(uri: "https://plain.example.com/login", match: .host),
+                PlaintextUri(uri: "https://normal.example.com/signin", match: .domain),
+                PlaintextUri(uri: "https://never.example.com/secret", match: .never),
+            ],
+            revisionDate: now
+        )
+        let profile = ProfileResponse(
+            id: harness.accountID,
+            email: "alice@example.com",
+            key: harness.protectedUserKey
+        )
+        await harness.api.setSyncHandler { _, _, _ in
+            SyncResponse(profile: profile, ciphers: [cipher])
+        }
+
+        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
+
+        let published = await harness.engine.publishedIdentities(for: harness.accountID)
+        let identifiers = Set(published.map(\.serviceIdentifier))
+        #expect(identifiers == [
+            "https://portal.example.com/admin",
+            "https://apps.example.com/v2/billing",
+            "https://svc.example.com:8443",
+            "plain.example.com",
+            "normal.example.com",
+        ])
+
+        for identity in published {
+            let decoded = CredentialRecordIdentifier.decode(
+                identity.recordIdentifier,
+                expectedAccountID: harness.accountID,
+                expectedKind: identity.kind,
+                expectedServiceIdentifier: identity.serviceIdentifier,
+                expectedUser: identity.user
+            )
+            #expect(decoded == "c-uri-modes")
+        }
+
+        // Verify SyncError redacts embedded EncString-shaped secrets in storage/keyring descriptions.
+        let leakedEnc = "2.AAAAAAAAAAAAAAAAAAAAAA==|BBBBBBBBBBBBBBBBBBBBBB==|CCCCCCCCCCCCCCCCCCCCCC=="
+        let storageErr = SyncError.storage(.stepFailed("bad \(leakedEnc)"))
+        #expect(storageErr.errorDescription?.contains(leakedEnc) == false)
+        #expect(storageErr.errorDescription?.contains("<redacted>") == true)
+    }
 }

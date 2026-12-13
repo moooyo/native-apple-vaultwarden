@@ -447,7 +447,7 @@ struct PasskeyRegistrationHandoffTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let keychain = KeychainBridge(configuration: .unavailable)
+        let (keychain, _) = Self.makeBridge()
         let handoff = PasskeyRegistrationHandoff(directoryURL: dir, keychain: keychain)
 
         let credA = Data("cred-a".utf8)
@@ -472,5 +472,121 @@ struct PasskeyRegistrationHandoffTests {
         try await handoff.acknowledgeSignCount(accountID: "acct-1", credentialID: credA, drainedSignCount: 7)
         #expect(await handoff.pendingSignCount(accountID: "acct-1", credentialID: credA) == 0)
         #expect(await handoff.pendingSignCount(accountID: "acct-2", credentialID: credB) == 10)
+    }
+
+    @Test("Versioned sign-count CAS preserves concurrent recordSignCount(11) during acknowledge(10) and leaks zero plaintext IDs on disk")
+    func versionedSignCountCASConcurrencyAndOpaqueDiskMarkers() async throws {
+        let dir = try TempTestDirectory.make(prefix: "PasskeyHandoff-SignCountV2")
+        defer { TempTestDirectory.remove(dir) }
+
+        let (keychain, _) = Self.makeBridge()
+        let handoffA = PasskeyRegistrationHandoff(directoryURL: dir, keychain: keychain)
+        let handoffB = PasskeyRegistrationHandoff(directoryURL: dir, keychain: keychain)
+
+        let secretCipherID = "cipher-sensitive-uuid-98765"
+        let secretCredID = Data("raw-passkey-credential-id-secret-xyz".utf8)
+
+        try await handoffA.recordSignCount(
+            accountID: "acct-1",
+            cipherID: secretCipherID,
+            credentialID: secretCredID,
+            signCount: 10
+        )
+
+        // Verify App Group marker files NEVER contain plaintext cipherID or credentialID.
+        let diskFiles = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(diskFiles.count == 1)
+        #expect(diskFiles[0].hasPrefix("sc."))
+        #expect(diskFiles[0].hasSuffix(".10.signcount"))
+
+        let rawMarkerBytes = try Data(contentsOf: dir.appendingPathComponent(diskFiles[0]))
+        #expect(rawMarkerBytes.range(of: Data(secretCipherID.utf8)) == nil)
+        #expect(rawMarkerBytes.range(of: secretCredID) == nil)
+        #expect(rawMarkerBytes.range(of: Data(Base64URL.encode(secretCredID).utf8)) == nil)
+        #expect(rawMarkerBytes.range(of: Data(secretCredID.base64EncodedString().utf8)) == nil)
+
+        // Run concurrent recordSignCount(11) and acknowledgeSignCount(drainedSignCount: 10)
+        // across two separate actor instances (simulating extension + host app processes).
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await handoffA.recordSignCount(
+                    accountID: "acct-1",
+                    cipherID: secretCipherID,
+                    credentialID: secretCredID,
+                    signCount: 11
+                )
+            }
+            group.addTask {
+                try await handoffB.acknowledgeSignCount(
+                    accountID: "acct-1",
+                    credentialID: secretCredID,
+                    drainedSignCount: 10
+                )
+            }
+            try await group.waitForAll()
+        }
+
+        // Version 11 must ALWAYS survive acknowledging 10 regardless of scheduling order!
+        #expect(await handoffA.pendingSignCount(accountID: "acct-1", credentialID: secretCredID) == 11)
+        let pending = try await handoffB.pendingSignCounts(accountID: "acct-1")
+        #expect(pending.count == 1)
+        #expect(pending[0].signCount == 11)
+        #expect(pending[0].cipherID == secretCipherID)
+        #expect(pending[0].credentialID == secretCredID)
+
+        // A forged higher version marker without a matching Keychain payload is rejected.
+        let files = HandoffQueueFiles(directoryURL: dir)
+        let currentName = try #require(try files.names().first(where: { $0.hasSuffix(".11.signcount") }))
+        let forgedName = currentName.replacingOccurrences(of: ".11.signcount", with: ".99.signcount")
+        let parts = forgedName.split(separator: ".")
+        let forgedMarker = """
+        {"version":2,"accountTag":"\(parts[1])","credHash":"\(parts[2])","signCount":99,"updatedAt":"2026-12-13T00:00:00Z"}
+        """
+        try files.writeMarker(Data(forgedMarker.utf8), named: forgedName)
+        #expect(await handoffA.pendingSignCount(accountID: "acct-1", credentialID: secretCredID) == 11)
+    }
+
+    @Test("HandoffQueueFiles rejects path traversal, slashes, dots, NUL, and empty filenames across all operations")
+    func handoffQueueFilesRejectsUnsafeFileNames() throws {
+        let dir = try TempTestDirectory.make(prefix: "HandoffQueueFiles-Validation")
+        defer { TempTestDirectory.remove(dir) }
+
+        let files = HandoffQueueFiles(directoryURL: dir)
+        try files.writeMarker(Data("ok".utf8), named: "valid.marker")
+        #expect(try files.names() == ["valid.marker"])
+
+        let invalidNames = ["", ".", "..", "../escape", "/etc/passwd", "sub/file", "bad\0name"]
+        for bad in invalidNames {
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                _ = try files.exists(bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                _ = try files.read(bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                _ = try files.modificationDate(bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.writeMarker(Data("x".utf8), named: bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.replaceMarker(Data("x".utf8), named: bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.promote(bad, to: "valid2.marker")
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.promote("valid.marker", to: bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.quarantine(bad, to: "valid.quarantine")
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.quarantine("valid.marker", to: bad)
+            }
+            #expect(throws: SecurityBridgeError.invalidHandoffEnvelope) {
+                try files.remove(bad)
+            }
+        }
     }
 }

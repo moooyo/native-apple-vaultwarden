@@ -1,3 +1,6 @@
+#if canImport(Darwin)
+import Darwin
+#endif
 import Foundation
 
 /// Validated Bitwarden / Vaultwarden server environment supporting both single-origin
@@ -128,8 +131,8 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     }
 
     /// Builds the SignalR notifications WebSocket URL (`wss://.../hub`, or `ws://` for an
-    /// explicit loopback HTTP test override).
-    public func notificationsWebSocketURL(accessToken: String? = nil) throws -> URL {
+    /// explicit loopback HTTP test override) without embedding credentials in the query string.
+    public func notificationsWebSocketURL() throws -> URL {
         let httpHub = try Self.appendValidatedComponents(["hub"], to: notificationsBaseURL)
         guard var components = URLComponents(url: httpHub, resolvingAgainstBaseURL: false) else {
             throw NetworkingError.invalidServerURL
@@ -145,9 +148,6 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         default:
             throw NetworkingError.insecureScheme
         }
-        if let accessToken {
-            components.queryItems = [URLQueryItem(name: "access_token", value: accessToken)]
-        }
         guard let url = components.url else {
             throw NetworkingError.invalidServerURL
         }
@@ -161,7 +161,7 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
     }
 
     /// Validates an external URL (for example, a server-issued Azure Blob upload or download URL)
-    /// against this environment's transport security policy.
+    /// against this environment's transport security policy and SSRF host restrictions.
     public func validateExternalURL(_ url: URL) throws -> URL {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
               let rawScheme = components.scheme?.lowercased(),
@@ -180,6 +180,7 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             port: components.port,
             allowLoopbackHTTPPort: allowLoopbackHTTPPort
         )
+        try Self.validateExternalHost(host)
         return url
     }
 
@@ -278,6 +279,69 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
             return
         }
         throw NetworkingError.insecureScheme
+    }
+
+    private static let blockedExternalHostTLDs: Set<String> = [
+        "localhost",
+        "local",
+        "internal",
+        "lan",
+        "home",
+        "arpa",
+        "corp",
+        "intranet",
+        "localdomain",
+        "private",
+        "workgroup",
+    ]
+
+    private static func validateExternalHost(_ rawHost: String) throws {
+        // Reject whitespace, control characters, and percent-encoded host smuggling.
+        for scalar in rawHost.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F
+                || CharacterSet.whitespacesAndNewlines.contains(scalar)
+                || CharacterSet.controlCharacters.contains(scalar)
+                || scalar == "%" {
+                throw NetworkingError.invalidServerURL
+            }
+        }
+
+        // Reject IPv6 bracketed or colon-delimited literals immediately.
+        if rawHost.contains(":") || rawHost.contains("[") || rawHost.contains("]") {
+            throw NetworkingError.invalidServerURL
+        }
+
+        var host = rawHost.lowercased()
+        if host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else {
+            throw NetworkingError.invalidServerURL
+        }
+
+        // Reject IPv4 (decimal, octal, hex, integer, shorthand) and IPv6 literals.
+        var ipv4Addr = in_addr()
+        if inet_pton(AF_INET, host, &ipv4Addr) == 1 || inet_aton(host, &ipv4Addr) != 0 {
+            throw NetworkingError.invalidServerURL
+        }
+        var ipv6Addr = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6Addr) == 1 {
+            throw NetworkingError.invalidServerURL
+        }
+
+        // Require at least two non-empty DNS labels (blocks single-label hosts like `localhost` or `internal`).
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, !labels.contains(where: \.isEmpty) else {
+            throw NetworkingError.invalidServerURL
+        }
+
+        guard let tld = labels.last else {
+            throw NetworkingError.invalidServerURL
+        }
+        let tldString = String(tld)
+        if tldString.allSatisfy(\.isNumber) || blockedExternalHostTLDs.contains(tldString) {
+            throw NetworkingError.invalidServerURL
+        }
     }
 
     private static func isLoopbackHost(_ host: String) -> Bool {

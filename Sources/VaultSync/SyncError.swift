@@ -38,11 +38,11 @@ extension SyncError: LocalizedError {
         case .cancelled:
             return "Sync operation was cancelled."
         case .networking(let error):
-            return error.errorDescription
+            return error.errorDescription.map(LogRedaction.redact)
         case .storage(let error):
-            return "Storage error during sync: \(String(describing: error))"
+            return "Storage error during sync: \(LogRedaction.redact(String(describing: error)))"
         case .keyring(let error):
-            return "Keyring error during sync: \(String(describing: error))"
+            return "Keyring error during sync: \(LogRedaction.redact(String(describing: error)))"
         }
     }
 }

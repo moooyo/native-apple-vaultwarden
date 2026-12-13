@@ -75,6 +75,12 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         try storage.withUnsafeBytes(body)
     }
 
+    public func withLiveCombinedBytes<R: ~Copyable>(
+        _ body: (UnsafeRawBufferPointer) throws -> R
+    ) throws -> R {
+        try storage.withLiveBytes(body)
+    }
+
     public func isolatedCopy() -> SymmetricCryptoKey {
         SymmetricCryptoKey(storage: storage.isolatedCopy())
     }
@@ -87,8 +93,8 @@ public struct SymmetricCryptoKey: Sendable, Equatable {
         storage.erase()
     }
 
-    public func deriveScopedKey(info: String) -> SymmetricCryptoKey {
-        withCombinedBytes { bytes in
+    public func deriveScopedKey(info: String) throws -> SymmetricCryptoKey {
+        try withLiveCombinedBytes { bytes in
             let derived = HKDF<SHA256>.deriveKey(
                 inputKeyMaterial: SymmetricKey(data: bytes),
                 info: Data(info.utf8),
