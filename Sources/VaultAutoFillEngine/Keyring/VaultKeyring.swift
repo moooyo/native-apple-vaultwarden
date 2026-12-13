@@ -1501,6 +1501,109 @@ public actor VaultKeyring {
         }
     }
 
+    // MARK: - Cipher Attachments
+
+    /// Output of `prepareAttachmentUpload(...)`.
+    /// Callers MUST erase `contentKey` in a `defer` block once file encryption completes.
+    public struct PreparedAttachmentUpload: Sendable {
+        public let contentKey: SymmetricCryptoKey
+        public let wrappedKey: EncString
+        public let encryptedFileName: EncString
+
+        public init(
+            contentKey: SymmetricCryptoKey,
+            wrappedKey: EncString,
+            encryptedFileName: EncString
+        ) {
+            self.contentKey = contentKey
+            self.wrappedKey = wrappedKey
+            self.encryptedFileName = encryptedFileName
+        }
+    }
+
+    /// Output of `resolveAttachmentDecryption(...)`.
+    /// Callers MUST erase `contentKey` in a `defer` block once file decryption completes.
+    public struct ResolvedAttachmentDecryption: Sendable {
+        public let contentKey: SymmetricCryptoKey
+        public let fileName: String?
+
+        public init(contentKey: SymmetricCryptoKey, fileName: String?) {
+            self.contentKey = contentKey
+            self.fileName = fileName
+        }
+    }
+
+    /// Generates a fresh 64-byte per-attachment symmetric key, wraps it and encrypts `fileName`
+    /// under the cipher's effective key (per-item key -> organization key -> user key).
+    public func prepareAttachmentUpload(
+        accountID: String,
+        fileName: String,
+        encCipherKey: EncString? = nil,
+        organizationID: String? = nil
+    ) throws -> PreparedAttachmentUpload {
+        let context = try requireContext(for: accountID)
+        let baseKey = try resolveBaseKey(in: context, organizationID: organizationID)
+        let itemKey = try encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        defer { itemKey?.erase() }
+        let effectiveKey = itemKey ?? baseKey
+
+        let attachmentKey: SymmetricCryptoKey
+        do {
+            attachmentKey = try SymmetricCryptoKey.random()
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
+
+        do {
+            let wrappedKey = try Self.wrapSymmetricKey(attachmentKey, using: effectiveKey)
+            let encryptedFileName = try Self.encryptText(fileName, using: effectiveKey)
+            return PreparedAttachmentUpload(
+                contentKey: attachmentKey,
+                wrappedKey: wrappedKey,
+                encryptedFileName: encryptedFileName
+            )
+        } catch {
+            attachmentKey.erase()
+            throw error
+        }
+    }
+
+    /// Resolves the symmetric key used to decrypt an attachment binary payload (unwrapping
+    /// `encAttachmentKey` under the cipher's effective key, or falling back to an isolated copy of
+    /// the cipher's effective key for legacy keyless Bitwarden attachments) and optionally decrypts
+    /// `encFileName`.
+    public func resolveAttachmentDecryption(
+        accountID: String,
+        encAttachmentKey: EncString?,
+        encFileName: EncString?,
+        encCipherKey: EncString? = nil,
+        organizationID: String? = nil
+    ) throws -> ResolvedAttachmentDecryption {
+        let context = try requireContext(for: accountID)
+        let baseKey = try resolveBaseKey(in: context, organizationID: organizationID)
+        let itemKey = try encCipherKey.map { try Self.unwrapSymmetricKey($0, using: baseKey) }
+        defer { itemKey?.erase() }
+        let effectiveKey = itemKey ?? baseKey
+
+        let contentKey: SymmetricCryptoKey
+        if let encAttachmentKey {
+            contentKey = try Self.unwrapSymmetricKey(encAttachmentKey, using: effectiveKey)
+        } else {
+            contentKey = effectiveKey.isolatedCopy()
+        }
+
+        do {
+            let decryptedName = try encFileName.map { try Self.decryptText($0, using: effectiveKey) }
+            return ResolvedAttachmentDecryption(
+                contentKey: contentKey,
+                fileName: decryptedName
+            )
+        } catch {
+            contentKey.erase()
+            throw error
+        }
+    }
+
     // MARK: - Private Key Installation & Resolution
 
     private func installContext(

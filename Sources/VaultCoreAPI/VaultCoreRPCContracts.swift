@@ -102,6 +102,32 @@ public protocol CoreUIService: Sendable {
     func emptyTrash(accountID: String) async throws -> Int
     func recordUse(accountID: String, cipherID: String, context: String) async throws
 
+    // MARK: - Cipher Attachments
+
+    /// C-2 security invariant: never accepts a client-supplied file path over XPC.
+    /// Attachment uploads MUST arrive with a server-staged `FileHandle` bound to `CoreRPCServerContext.stagedFileURL`.
+    @RPCMethod(stagedInputLimit: 100 * 1024 * 1024)
+    func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        originalFileName: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
+
+    func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment
+
+    func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView
+
     // MARK: - Folders
 
     func createFolder(accountID: String, name: String) async throws -> FolderSummary
@@ -376,6 +402,67 @@ public struct VaultCoreUIServiceAdapter: CoreUIService, Sendable {
 
     public func recordUse(accountID: String, cipherID: String, context: String) async throws {
         try await service.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+    }
+
+    public func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        originalFileName: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        guard let stagedURL = CoreRPCServerContext.stagedFileURL else {
+            throw VaultCoreError.invalidInput("Attachment upload over XPC requires a transferred FileHandle.")
+        }
+        return try await service.uploadAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            fileURL: stagedURL,
+            fileName: originalFileName,
+            repromptPassword: repromptPassword
+        )
+    }
+
+    public func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment {
+        let downloaded = try await service.downloadAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        )
+        // Stream decrypted attachment bytes out-of-band via an immediately-unlinked anonymous
+        // `FileHandle` so large attachments never hit the 4 MiB OVRP binary-plist frame cap.
+        if let outgoingBox = CoreRPCServerContext.outgoingFileHandleBox, !downloaded.data.isEmpty {
+            let handle = try CoreRPCAnonymousFileHandle.make(
+                containing: downloaded.data,
+                prefix: "openvault-attachment"
+            )
+            outgoingBox.store(CoreRPCSendableFileHandle(handle))
+            return DownloadedAttachment(
+                id: downloaded.id,
+                fileName: downloaded.fileName,
+                data: Data()
+            )
+        }
+        return downloaded
+    }
+
+    public func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        try await service.deleteAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        )
     }
 
     public func createFolder(accountID: String, name: String) async throws -> FolderSummary {

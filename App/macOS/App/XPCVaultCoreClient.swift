@@ -524,6 +524,87 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         try await rpcClient.recordUse(accountID: accountID, cipherID: cipherID, context: context)
     }
 
+    // MARK: - Cipher Attachments
+
+    func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        fileURL: URL,
+        fileName: String?,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        let didStartSecurityScope = fileURL.startAccessingSecurityScopedResource()
+        let openedHandle: FileHandle
+        do {
+            openedHandle = try FileHandle(forReadingFrom: fileURL)
+        } catch {
+            if didStartSecurityScope {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+            throw VaultCoreError.storage(
+                "Unable to open file for attachment upload: \(LogRedaction.redact(error.localizedDescription))"
+            )
+        }
+        defer {
+            try? openedHandle.close()
+            if didStartSecurityScope {
+                fileURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let trimmed = fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = (trimmed?.isEmpty == false) ? trimmed! : fileURL.lastPathComponent
+        let sendableHandle = CoreRPCSendableFileHandle(openedHandle)
+        return try await CoreRPCClientContext.$outgoingFileHandle.withValue(sendableHandle) {
+            try await rpcClient.uploadAttachment(
+                accountID: accountID,
+                cipherID: cipherID,
+                originalFileName: resolvedName,
+                repromptPassword: repromptPassword
+            )
+        }
+    }
+
+    func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment {
+        let incomingBox = CoreRPCFileHandleBox()
+        let response = try await CoreRPCClientContext.$incomingFileHandleBox.withValue(incomingBox) {
+            try await rpcClient.downloadAttachment(
+                accountID: accountID,
+                cipherID: cipherID,
+                attachmentID: attachmentID,
+                repromptPassword: repromptPassword
+            )
+        }
+        if let streamedHandle = incomingBox.take()?.handle {
+            let streamedData = try CoreRPCAnonymousFileHandle.readAll(from: streamedHandle)
+            return DownloadedAttachment(
+                id: response.id,
+                fileName: response.fileName,
+                data: streamedData
+            )
+        }
+        return response
+    }
+
+    func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        try await rpcClient.deleteAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        )
+    }
+
     // MARK: - Folders
 
     func createFolder(accountID: String, name: String) async throws -> FolderSummary {

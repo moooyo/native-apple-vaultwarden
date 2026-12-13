@@ -19,6 +19,8 @@ public final class ItemDetailViewModel {
     public private(set) var revealedFields: Set<SecretFieldKind> = []
     public private(set) var revealedValues: [SecretFieldKind: String] = [:]
     public private(set) var currentTOTP: TOTPCodeSnapshot?
+    public private(set) var isUploadingAttachment: Bool = false
+    public private(set) var activeAttachmentID: String?
 
     /// Whether the currently loaded cipher requires master-password reprompt verification
     /// before revealing secrets or opening the item editor.
@@ -58,6 +60,8 @@ public final class ItemDetailViewModel {
         }
         self.isLoading = true
         self.errorMessage = nil
+        self.isUploadingAttachment = false
+        self.activeAttachmentID = nil
 
         do {
             let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
@@ -275,6 +279,102 @@ public final class ItemDetailViewModel {
     public func recordUse(context: String = "detail") async {
         guard let accountID, let cipherID else { return }
         try? await core.recordUse(accountID: accountID, cipherID: cipherID, context: context)
+    }
+
+    // MARK: - Attachments
+
+    /// Encrypts and uploads a local file as an attachment to the currently loaded cipher,
+    /// refreshing `cipher` with the updated redacted detail view.
+    @discardableResult
+    public func uploadAttachment(
+        fileURL: URL,
+        fileName: String? = nil,
+        repromptPassword: String? = nil
+    ) async throws -> CipherDetailView {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        isUploadingAttachment = true
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID {
+                isUploadingAttachment = false
+            }
+        }
+
+        let updated = try await core.uploadAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            fileURL: fileURL,
+            fileName: fileName,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        self.cipher = updated
+        return updated
+    }
+
+    /// Downloads and decrypts an attachment belonging to the currently loaded cipher.
+    public func downloadAttachment(
+        id attachmentID: String,
+        repromptPassword: String? = nil
+    ) async throws -> DownloadedAttachment {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        activeAttachmentID = attachmentID
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID, activeAttachmentID == attachmentID {
+                activeAttachmentID = nil
+            }
+        }
+
+        let downloaded = try await core.downloadAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        return downloaded
+    }
+
+    /// Deletes an attachment from the currently loaded cipher and refreshes `cipher`.
+    @discardableResult
+    public func deleteAttachment(
+        id attachmentID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherDetailView {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        activeAttachmentID = attachmentID
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID, activeAttachmentID == attachmentID {
+                activeAttachmentID = nil
+            }
+        }
+
+        let updated = try await core.deleteAttachment(
+            accountID: accountID,
+            cipherID: cipherID,
+            attachmentID: attachmentID,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        self.cipher = updated
+        return updated
     }
 
     /// Purges the loaded cipher, TOTP snapshot, and all revealed secrets.

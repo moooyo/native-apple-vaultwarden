@@ -44,6 +44,9 @@ public struct ItemDetailScreen: View {
         case reveal(SecretFieldKind)
         case copy(SecretFieldKind)
         case edit
+        case uploadAttachment(URL)
+        case downloadAttachment(PlaintextAttachment)
+        case deleteAttachment(PlaintextAttachment)
 
         var id: String {
             switch self {
@@ -53,6 +56,12 @@ public struct ItemDetailScreen: View {
                 return "copy-\(field)"
             case .edit:
                 return "edit"
+            case .uploadAttachment(let url):
+                return "upload-attachment-\(url.absoluteString)"
+            case .downloadAttachment(let attachment):
+                return "download-attachment-\(attachment.id)"
+            case .deleteAttachment(let attachment):
+                return "delete-attachment-\(attachment.id)"
             }
         }
     }
@@ -65,6 +74,7 @@ public struct ItemDetailScreen: View {
     @State var showItemInfoPopover = false
     @State private var isLoadingEditDraft = false
     @State private var pendingRepromptAction: PendingRepromptAction?
+    @State var attachmentPendingDeletion: PlaintextAttachment?
     @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
@@ -165,13 +175,43 @@ public struct ItemDetailScreen: View {
                     try await performRepromptAction(action, password: password)
                 },
                 onCancel: {
+                    if case .uploadAttachment(let stagedURL) = action {
+                        platformBridge.cleanupStagedSendFile(at: stagedURL)
+                    }
                     pendingRepromptAction = nil
                 }
             )
         }
+        .confirmationDialog(
+            Text("Delete Attachment?", bundle: .module),
+            isPresented: Binding(
+                get: { attachmentPendingDeletion != nil },
+                set: { if !$0 { attachmentPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let attachment = attachmentPendingDeletion {
+                Button(role: .destructive) {
+                    attachmentPendingDeletion = nil
+                    beginDeleteAttachment(attachment)
+                } label: {
+                    Text("Delete", bundle: .module)
+                }
+            }
+            Button(role: .cancel) {
+                attachmentPendingDeletion = nil
+            } label: {
+                Text("Cancel", bundle: .module)
+            }
+        } message: {
+            if let attachment = attachmentPendingDeletion {
+                Text("Remove \"\(attachment.fileName)\" from this item? This cannot be undone.", bundle: .module)
+            }
+        }
         .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
+            clearPendingRepromptAction()
+            attachmentPendingDeletion = nil
             showPasswordHistory = false
-            pendingRepromptAction = nil
             showItemInfoPopover = false
             copiedNoteBadge = false
             cancelHoverRevealTasks()
@@ -179,7 +219,8 @@ public struct ItemDetailScreen: View {
             await viewModel.load(accountID: accountID, cipherID: cipherID)
         }
         .onChange(of: contextResetToken) { _, _ in
-            pendingRepromptAction = nil
+            clearPendingRepromptAction()
+            attachmentPendingDeletion = nil
             showItemInfoPopover = false
         }
         .onChange(of: editCommandTrigger) { _, newValue in
@@ -193,14 +234,16 @@ public struct ItemDetailScreen: View {
             showItemInfoPopover.toggle()
         }
         .onDisappear {
-            pendingRepromptAction = nil
+            clearPendingRepromptAction()
+            attachmentPendingDeletion = nil
             toastTask?.cancel()
             cancelHoverRevealTasks()
             viewModel.hideAllSecrets()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
-                pendingRepromptAction = nil
+                clearPendingRepromptAction()
+                attachmentPendingDeletion = nil
                 cancelHoverRevealTasks()
                 viewModel.hideAllSecrets()
             }
@@ -246,6 +289,20 @@ public struct ItemDetailScreen: View {
                 }
 
                 if cipher.deletedDate == nil {
+                    if cipher.edit {
+                        Button {
+                            beginAddAttachment()
+                        } label: {
+                            Label {
+                                Text("Add Attachment", bundle: .module)
+                            } icon: {
+                                Image(systemName: "paperclip")
+                            }
+                        }
+                        .disabled(viewModel.isUploadingAttachment)
+                        .help(Text("Add Attachment", bundle: .module))
+                    }
+
                     Button {
                         onArchive()
                     } label: {
@@ -332,6 +389,19 @@ public struct ItemDetailScreen: View {
                             }
                         }
 
+                        if cipher.edit {
+                            Button {
+                                beginAddAttachment()
+                            } label: {
+                                Label {
+                                    Text("Add Attachment…", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "paperclip")
+                                }
+                            }
+                            .disabled(viewModel.isUploadingAttachment)
+                        }
+
                         Button {
                             onArchive()
                         } label: {
@@ -408,8 +478,11 @@ public struct ItemDetailScreen: View {
                         customFieldsSection(fields: cipher.fields, canViewPassword: cipher.viewPassword)
                     }
 
-                    if !cipher.attachments.isEmpty {
-                        attachmentsSection(attachments: cipher.attachments)
+                    if !cipher.attachments.isEmpty || viewModel.isUploadingAttachment {
+                        attachmentsSection(
+                            attachments: cipher.attachments,
+                            canEdit: cipher.edit && cipher.deletedDate == nil
+                        )
                     }
 
                     if !cipher.passwordHistoryDates.isEmpty && cipher.viewPassword {
@@ -786,6 +859,122 @@ public struct ItemDetailScreen: View {
             guard accountID == targetAccountID, cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             onEdit(draft)
+        case .uploadAttachment(let fileURL):
+            defer { platformBridge.cleanupStagedSendFile(at: fileURL) }
+            _ = try await viewModel.uploadAttachment(
+                fileURL: fileURL,
+                fileName: fileURL.lastPathComponent,
+                repromptPassword: password
+            )
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
+        case .downloadAttachment(let attachment):
+            let downloaded = try await viewModel.downloadAttachment(
+                id: attachment.id,
+                repromptPassword: password
+            )
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            let saved = try await platformBridge.saveExportFile(
+                downloaded.data,
+                suggestedName: downloaded.fileName
+            )
+            if saved {
+                showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
+            }
+        case .deleteAttachment(let attachment):
+            _ = try await viewModel.deleteAttachment(
+                id: attachment.id,
+                repromptPassword: password
+            )
+            guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
+        }
+    }
+
+    private func clearPendingRepromptAction() {
+        if case .uploadAttachment(let stagedURL) = pendingRepromptAction {
+            platformBridge.cleanupStagedSendFile(at: stagedURL)
+        }
+        pendingRepromptAction = nil
+    }
+
+    func beginAddAttachment() {
+        guard !viewModel.isUploadingAttachment else { return }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            do {
+                guard let pickedURL = try await platformBridge.pickSendFileURL() else {
+                    return
+                }
+                guard accountID == targetAccountID, cipherID == targetCipherID else {
+                    platformBridge.cleanupStagedSendFile(at: pickedURL)
+                    return
+                }
+                if viewModel.requiresReprompt {
+                    pendingRepromptAction = .uploadAttachment(pickedURL)
+                    return
+                }
+                defer { platformBridge.cleanupStagedSendFile(at: pickedURL) }
+                _ = try await viewModel.uploadAttachment(
+                    fileURL: pickedURL,
+                    fileName: pickedURL.lastPathComponent
+                )
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
+            } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func beginDownloadAttachment(_ attachment: PlaintextAttachment) {
+        guard viewModel.activeAttachmentID == nil else { return }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .downloadAttachment(attachment)
+            return
+        }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            do {
+                let downloaded = try await viewModel.downloadAttachment(id: attachment.id)
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                let saved = try await platformBridge.saveExportFile(
+                    downloaded.data,
+                    suggestedName: downloaded.fileName
+                )
+                if saved {
+                    showToast(VaultSharedStrings.localized("Attachment saved", locale: locale))
+                }
+            } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func beginDeleteAttachment(_ attachment: PlaintextAttachment) {
+        guard viewModel.activeAttachmentID == nil else { return }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .deleteAttachment(attachment)
+            return
+        }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            do {
+                _ = try await viewModel.deleteAttachment(id: attachment.id)
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
+            } catch {
+                guard accountID == targetAccountID, cipherID == targetCipherID else { return }
+                showToast(error.localizedDescription)
+            }
         }
     }
 

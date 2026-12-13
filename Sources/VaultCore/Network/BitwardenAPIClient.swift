@@ -991,6 +991,29 @@ public actor BitwardenAPIClient {
         )
     }
 
+    /// Streams encrypted attachment bytes from a server-issued download URL directly to
+    /// `destinationURL`, enforcing same-origin pinning/headers or cross-origin SSRF restrictions
+    /// and a strict `maximumBytes` ceiling.
+    public func downloadAttachment(
+        from rawURL: URL,
+        to destinationURL: URL,
+        maximumBytes: Int
+    ) async throws {
+        let (validatedURL, isSameOrigin) = try environment.validateDownloadURL(rawURL)
+        let request = makeRequest(
+            url: validatedURL,
+            method: "GET",
+            includeCustomHeaders: isSameOrigin
+        )
+        let response = try await transport.downloadToFile(
+            request,
+            destinationURL: destinationURL,
+            applyServerPin: isSameOrigin,
+            maximumResponseBytes: maximumBytes
+        )
+        try validateHTTPStatus(response, data: Data())
+    }
+
     /// Deletes an attachment (`DELETE /api/ciphers/{cipherID}/attachment/{attachmentID}`).
     public func deleteAttachment(
         cipherID: String,

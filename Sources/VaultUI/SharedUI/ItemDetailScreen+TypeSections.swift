@@ -649,29 +649,91 @@ extension ItemDetailScreen {
         }
     }
 
-    func attachmentsSection(attachments: [PlaintextAttachment]) -> some View {
+    func attachmentsSection(
+        attachments: [PlaintextAttachment],
+        canEdit: Bool
+    ) -> some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
-                Text("Attachments", bundle: .module)
-                    .font(VaultTokens.Typography.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityAddTraits(.isHeader)
+                HStack(spacing: VaultTokens.Spacing.sm) {
+                    Text("Attachments", bundle: .module)
+                        .font(VaultTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
 
-                ForEach(attachments) { attachment in
-                    HStack {
+                    Spacer()
+
+                    if viewModel.isUploadingAttachment {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if canEdit {
+                        Button {
+                            beginAddAttachment()
+                        } label: {
+                            Label {
+                                Text("Add", bundle: .module)
+                            } icon: {
+                                Image(systemName: "plus")
+                            }
+                            .font(VaultTokens.Typography.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(Text("Add Attachment", bundle: .module))
+                    }
+                }
+
+                ForEach(Array(attachments.enumerated()), id: \.element.id) { index, attachment in
+                    if index > 0 {
+                        Divider()
+                    }
+                    HStack(spacing: VaultTokens.Spacing.sm) {
                         Image(systemName: "paperclip")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        Text(attachment.fileName)
-                            .font(VaultTokens.Typography.body)
-                        Spacer()
-                        if let sizeName = attachment.sizeName {
-                            Text(sizeName)
-                                .font(VaultTokens.Typography.caption)
-                                .foregroundStyle(.secondary)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(attachment.fileName)
+                                .font(VaultTokens.Typography.body)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let sizeName = attachment.sizeName {
+                                Text(sizeName)
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer(minLength: VaultTokens.Spacing.sm)
+
+                        if viewModel.activeAttachmentID == attachment.id {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Button {
+                                beginDownloadAttachment(attachment)
+                            } label: {
+                                Image(systemName: "arrow.down.circle")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(viewModel.activeAttachmentID != nil)
+                            .help(Text("Download Attachment", bundle: .module))
+                            .accessibilityLabel(Text("Download \(attachment.fileName)", bundle: .module))
+
+                            if canEdit {
+                                Button(role: .destructive) {
+                                    attachmentPendingDeletion = attachment
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(VaultTokens.Colors.weak)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(viewModel.activeAttachmentID != nil)
+                                .help(Text("Delete Attachment", bundle: .module))
+                                .accessibilityLabel(Text("Delete \(attachment.fileName)", bundle: .module))
+                            }
                         }
                     }
-                    .accessibilityElement(children: .combine)
                 }
             }
         }

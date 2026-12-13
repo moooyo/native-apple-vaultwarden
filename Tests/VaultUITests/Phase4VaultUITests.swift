@@ -196,6 +196,34 @@ private actor UIStubCoreService: VaultCoreServicing {
     func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {}
     func emptyTrash(accountID: String) async throws -> Int { 0 }
     func recordUse(accountID: String, cipherID: String, context: String) async throws {}
+
+    func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        fileURL: URL,
+        fileName: String?,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
+
+    func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
+
+    func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        throw VaultCoreError.storage("Not implemented in UIStubCoreService")
+    }
     func createFolder(accountID: String, name: String) async throws -> FolderSummary {
         FolderSummary(id: "folder-1", accountID: accountID, name: name)
     }

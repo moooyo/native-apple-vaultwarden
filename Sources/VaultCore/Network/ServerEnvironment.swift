@@ -385,6 +385,69 @@ public struct ServerEnvironment: Sendable, Equatable, Hashable {
         return url
     }
 
+    /// Validates an attachment download URL (which may be relative to `baseURL`, same-origin
+    /// with a homelab/loopback server, or an external signed cloud storage URL such as Azure/S3).
+    ///
+    /// - Same-origin URLs inherit the configured server's trust policy (allowing homelab private
+    ///   hosts and configured loopback test ports) and return `isSameOrigin = true`.
+    /// - Cross-origin URLs enforce full `validateExternalHost` SSRF restrictions and return
+    ///   `isSameOrigin = false`.
+    public func validateDownloadURL(_ rawURL: URL) throws -> (url: URL, isSameOrigin: Bool) {
+        let resolved: URL
+        if rawURL.scheme == nil {
+            guard let absolute = URL(string: rawURL.absoluteString, relativeTo: baseURL)?.absoluteURL else {
+                throw NetworkingError.invalidServerURL
+            }
+            resolved = absolute
+        } else {
+            resolved = rawURL
+        }
+
+        guard let components = URLComponents(url: resolved, resolvingAgainstBaseURL: true),
+              let rawScheme = components.scheme?.lowercased(),
+              !rawScheme.isEmpty,
+              let host = components.host,
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil else {
+            throw NetworkingError.invalidServerURL
+        }
+
+        try Self.validateScheme(
+            rawScheme,
+            host: host,
+            port: components.port,
+            allowLoopbackHTTPPort: allowLoopbackHTTPPort
+        )
+
+        let sameOrigin = Self.matchesOrigin(components, base: baseURL)
+            || Self.matchesOrigin(components, base: apiBaseURL)
+        if !sameOrigin {
+            try Self.validateExternalHost(host)
+        }
+        return (resolved, sameOrigin)
+    }
+
+    private static func matchesOrigin(_ candidate: URLComponents, base: URL) -> Bool {
+        guard let baseComponents = URLComponents(url: base, resolvingAgainstBaseURL: true),
+              let candidateScheme = candidate.scheme?.lowercased(),
+              let baseScheme = baseComponents.scheme?.lowercased(),
+              candidateScheme == baseScheme,
+              var candidateHost = candidate.host?.lowercased(),
+              var baseHost = baseComponents.host?.lowercased() else {
+            return false
+        }
+        if candidateHost.hasSuffix(".") { candidateHost.removeLast() }
+        if baseHost.hasSuffix(".") { baseHost.removeLast() }
+        guard !candidateHost.isEmpty, candidateHost == baseHost else {
+            return false
+        }
+        let defaultPort = candidateScheme == "https" ? 443 : 80
+        let candidatePort = candidate.port ?? defaultPort
+        let basePort = baseComponents.port ?? defaultPort
+        return candidatePort == basePort
+    }
+
     // MARK: - Path Component Validation
 
     /// Validates a single dynamic URL path component against traversal, separators,

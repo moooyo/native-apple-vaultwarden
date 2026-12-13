@@ -746,6 +746,64 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
 
     public func recordUse(accountID: String, cipherID: String, context: String) async throws {}
 
+    public func uploadAttachment(
+        accountID: String,
+        cipherID: String,
+        fileURL: URL,
+        fileName: String?,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        guard var cipher = ciphers[cipherID] else {
+            throw VaultCoreError.invalidInput("Cipher not found")
+        }
+        let resolvedName = (fileName?.isEmpty == false) ? fileName! : fileURL.lastPathComponent
+        let data = (try? Data(contentsOf: fileURL)) ?? Data()
+        let attachment = PlaintextAttachment(
+            id: "att-\(UUID().uuidString.prefix(8))",
+            fileName: resolvedName,
+            size: String(data.count),
+            sizeName: ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file),
+            url: nil,
+            hasEncryptionKey: true
+        )
+        cipher.attachments.append(attachment)
+        ciphers[cipherID] = cipher
+        emit(.vaultChanged(accountID: accountID))
+        return CipherDetailView(redacting: cipher, id: cipherID)
+    }
+
+    public func downloadAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> DownloadedAttachment {
+        guard let cipher = ciphers[cipherID],
+              let attachment = cipher.attachments.first(where: { $0.id == attachmentID }) else {
+            throw VaultCoreError.invalidInput("Attachment not found")
+        }
+        return DownloadedAttachment(
+            id: attachment.id,
+            fileName: attachment.fileName,
+            data: Data("fixture-attachment-\(attachment.id)".utf8)
+        )
+    }
+
+    public func deleteAttachment(
+        accountID: String,
+        cipherID: String,
+        attachmentID: String,
+        repromptPassword: String?
+    ) async throws -> CipherDetailView {
+        guard var cipher = ciphers[cipherID] else {
+            throw VaultCoreError.invalidInput("Cipher not found")
+        }
+        cipher.attachments.removeAll { $0.id == attachmentID }
+        ciphers[cipherID] = cipher
+        emit(.vaultChanged(accountID: accountID))
+        return CipherDetailView(redacting: cipher, id: cipherID)
+    }
+
     // MARK: - Folders
 
     public func createFolder(accountID: String, name: String) async throws -> FolderSummary {

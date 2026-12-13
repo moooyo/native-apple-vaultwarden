@@ -185,6 +185,9 @@ final class MockBitwardenServer: Sendable {
         var accountEmailByRefreshToken: [String: String] = [:]
         var conflictCipherIDs: Set<String> = []
         var uploadedSendFiles: [String: Data] = [:]
+        var uploadedAttachments: [String: Data] = [:]
+        var failNextAttachmentUpload: Bool = false
+        var deletedAttachmentIDs: [String] = []
         var refreshCount: Int = 0
         var sentTwoFactorEmails: [String] = []
     }
@@ -223,6 +226,22 @@ final class MockBitwardenServer: Sendable {
 
     func uploadedFileBytes(forSendID sendID: String) -> Data? {
         state.withLock { $0.uploadedSendFiles[sendID] }
+    }
+
+    func uploadedAttachmentBytes(cipherID: String, attachmentID: String) -> Data? {
+        state.withLock { $0.uploadedAttachments["\(cipherID)/\(attachmentID)"] }
+    }
+
+    func setUploadedAttachmentBytes(_ bytes: Data, cipherID: String, attachmentID: String) {
+        state.withLock { $0.uploadedAttachments["\(cipherID)/\(attachmentID)"] = bytes }
+    }
+
+    func setFailNextAttachmentUpload(_ fail: Bool) {
+        state.withLock { $0.failNextAttachmentUpload = fail }
+    }
+
+    var deletedAttachmentIDs: [String] {
+        state.withLock { $0.deletedAttachmentIDs }
     }
 
     var refreshCount: Int {
@@ -444,6 +463,16 @@ final class MockBitwardenServer: Sendable {
                 }
                 return .success((200, Data()))
             }
+            if path.hasPrefix("/attachments/"), method == "GET" {
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count == 3 {
+                    let key = "\(parts[1])/\(parts[2])"
+                    if let blob = state.withLock({ $0.uploadedAttachments[key] }) {
+                        return .success((200, blob))
+                    }
+                    return .success((404, jsonData(["message": "Attachment blob not found"])))
+                }
+            }
 
             // Authenticated endpoints
             guard let authHeader = request.value(forHTTPHeaderField: "Authorization"),
@@ -467,6 +496,32 @@ final class MockBitwardenServer: Sendable {
             if path == "/api/ciphers", method == "POST" {
                 return try handleCreateCipher(email: email, body: body)
             }
+            if path.hasPrefix("/api/ciphers/"), method == "GET" {
+                let suffix = String(path.dropFirst("/api/ciphers/".count))
+                let parts = suffix.split(separator: "/").map(String.init)
+                if parts.count == 1 {
+                    return try handleGetCipher(email: email, id: parts[0])
+                }
+                if parts.count == 3, parts[1] == "attachment" {
+                    return try handleAttachmentDownloadInfo(email: email, cipherID: parts[0], attachmentID: parts[2])
+                }
+            }
+            if path.hasPrefix("/api/ciphers/"), method == "POST" {
+                let suffix = String(path.dropFirst("/api/ciphers/".count))
+                let parts = suffix.split(separator: "/").map(String.init)
+                if parts.count == 3, parts[1] == "attachment", parts[2] == "v2" {
+                    return try handleCreateAttachment(email: email, cipherID: parts[0], body: body)
+                }
+                if parts.count == 3, parts[1] == "attachment" {
+                    return handleUploadAttachment(
+                        email: email,
+                        cipherID: parts[0],
+                        attachmentID: parts[2],
+                        request: request,
+                        body: body
+                    )
+                }
+            }
             if path.hasPrefix("/api/ciphers/"), method == "PUT" {
                 let suffix = String(path.dropFirst("/api/ciphers/".count))
                 if suffix.hasSuffix("/delete") {
@@ -488,8 +543,12 @@ final class MockBitwardenServer: Sendable {
                 return try handleUpdateCipher(email: email, id: suffix, body: body)
             }
             if path.hasPrefix("/api/ciphers/"), method == "DELETE" {
-                let id = String(path.dropFirst("/api/ciphers/".count))
-                return handleDeleteCipher(email: email, id: id)
+                let suffix = String(path.dropFirst("/api/ciphers/".count))
+                let parts = suffix.split(separator: "/").map(String.init)
+                if parts.count == 3, parts[1] == "attachment" {
+                    return handleDeleteAttachment(email: email, cipherID: parts[0], attachmentID: parts[2])
+                }
+                return handleDeleteCipher(email: email, id: suffix)
             }
             if path == "/api/folders", method == "POST" {
                 return try handleCreateFolder(email: email, body: body)
@@ -781,6 +840,178 @@ final class MockBitwardenServer: Sendable {
             return .success((404, jsonData(["message": "Cipher not found"])))
         }
         return .success((200, try BitwardenJSON.encoder().encode(updated)))
+    }
+
+    private func handleGetCipher(email: String, id: String) throws -> Result<(Int, Data), Error> {
+        let found: CipherResponse? = state.withLock { s in
+            s.accountsByEmail[email]?.ciphers.first { $0.id == id }
+        }
+        guard let found else {
+            return .success((404, jsonData(["message": "Cipher not found"])))
+        }
+        return .success((200, try BitwardenJSON.encoder().encode(found)))
+    }
+
+    private func handleCreateAttachment(
+        email: String,
+        cipherID: String,
+        body: Data?
+    ) throws -> Result<(Int, Data), Error> {
+        let req = try BitwardenJSON.decoder().decode(AttachmentUploadRequest.self, from: body ?? Data())
+        let attachmentID = "att-\(UUID().uuidString.prefix(8).lowercased())"
+        let sizeName = ByteCountFormatter.string(fromByteCount: Int64(req.fileSize), countStyle: .file)
+        let model = AttachmentModel(
+            id: attachmentID,
+            url: nil,
+            fileName: req.fileName,
+            key: req.key,
+            size: String(req.fileSize),
+            sizeName: sizeName
+        )
+
+        let updated: Bool = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == cipherID }) else {
+                return false
+            }
+            let c = account.ciphers[idx]
+            var attachments = c.attachments ?? []
+            attachments.append(model)
+            account.ciphers[idx] = CipherResponse(
+                id: c.id, organizationId: c.organizationId, folderId: c.folderId, type: c.type,
+                name: c.name, notes: c.notes, favorite: c.favorite, reprompt: c.reprompt,
+                edit: c.edit, viewPassword: c.viewPassword, login: c.login, card: c.card,
+                identity: c.identity, secureNote: c.secureNote, sshKey: c.sshKey,
+                fields: c.fields, attachments: attachments, collectionIds: c.collectionIds,
+                passwordHistory: c.passwordHistory, key: c.key,
+                revisionDate: Date(), creationDate: c.creationDate,
+                deletedDate: c.deletedDate, archivedDate: c.archivedDate
+            )
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return true
+        }
+        guard updated else {
+            return .success((404, jsonData(["message": "Cipher not found"])))
+        }
+        let uploadURL = URL(string: "https://\(host)/api/ciphers/\(cipherID)/attachment/\(attachmentID)")!
+        let response = AttachmentUploadResponse(
+            attachmentId: attachmentID,
+            url: uploadURL,
+            fileUploadType: FileUploadType.direct.rawValue
+        )
+        return .success((200, try BitwardenJSON.encoder().encode(response)))
+    }
+
+    private func handleUploadAttachment(
+        email: String,
+        cipherID: String,
+        attachmentID: String,
+        request: URLRequest,
+        body: Data?
+    ) -> Result<(Int, Data), Error> {
+        let shouldFail: Bool = state.withLock { s in
+            if s.failNextAttachmentUpload {
+                s.failNextAttachmentUpload = false
+                return true
+            }
+            return false
+        }
+        if shouldFail {
+            return .success((500, jsonData(["message": "Simulated attachment upload failure"])))
+        }
+        let payload = Self.extractMultipartFileBytes(
+            body: body ?? Data(),
+            contentType: request.value(forHTTPHeaderField: "Content-Type")
+        )
+        let ok: Bool = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  account.ciphers.contains(where: { $0.id == cipherID }) else {
+                return false
+            }
+            s.uploadedAttachments["\(cipherID)/\(attachmentID)"] = payload
+            return true
+        }
+        return .success((ok ? 200 : 404, Data()))
+    }
+
+    private func handleAttachmentDownloadInfo(
+        email: String,
+        cipherID: String,
+        attachmentID: String
+    ) throws -> Result<(Int, Data), Error> {
+        let found: AttachmentModel? = state.withLock { s in
+            guard let account = s.accountsByEmail[email],
+                  let cipher = account.ciphers.first(where: { $0.id == cipherID }) else {
+                return nil
+            }
+            return cipher.attachments?.first { $0.id == attachmentID }
+        }
+        guard let found else {
+            return .success((404, jsonData(["message": "Attachment not found"])))
+        }
+        // Intentionally return a relative URL (just like Vaultwarden) to exercise relative URL resolution.
+        let downloadURL = URL(string: "/attachments/\(cipherID)/\(attachmentID)?t=mock-token")!
+        let info = AttachmentDownloadInfo(
+            id: attachmentID,
+            url: downloadURL,
+            fileName: found.fileName,
+            key: found.key,
+            size: found.size,
+            sizeName: found.sizeName
+        )
+        return .success((200, try BitwardenJSON.encoder().encode(info)))
+    }
+
+    private func handleDeleteAttachment(
+        email: String,
+        cipherID: String,
+        attachmentID: String
+    ) -> Result<(Int, Data), Error> {
+        let found: Bool = state.withLock { s in
+            guard var account = s.accountsByEmail[email],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == cipherID }) else {
+                return false
+            }
+            let c = account.ciphers[idx]
+            var attachments = c.attachments ?? []
+            let before = attachments.count
+            attachments.removeAll { $0.id == attachmentID }
+            s.uploadedAttachments.removeValue(forKey: "\(cipherID)/\(attachmentID)")
+            s.deletedAttachmentIDs.append(attachmentID)
+            account.ciphers[idx] = CipherResponse(
+                id: c.id, organizationId: c.organizationId, folderId: c.folderId, type: c.type,
+                name: c.name, notes: c.notes, favorite: c.favorite, reprompt: c.reprompt,
+                edit: c.edit, viewPassword: c.viewPassword, login: c.login, card: c.card,
+                identity: c.identity, secureNote: c.secureNote, sshKey: c.sshKey,
+                fields: c.fields, attachments: attachments.isEmpty ? nil : attachments,
+                collectionIds: c.collectionIds, passwordHistory: c.passwordHistory, key: c.key,
+                revisionDate: Date(), creationDate: c.creationDate,
+                deletedDate: c.deletedDate, archivedDate: c.archivedDate
+            )
+            account.revisionDate = Date()
+            s.accountsByEmail[email] = account
+            return attachments.count < before
+        }
+        return .success((found ? 200 : 404, Data()))
+    }
+
+    private static func extractMultipartFileBytes(body: Data, contentType: String?) -> Data {
+        guard let contentType,
+              let range = contentType.range(of: "boundary=") else {
+            return body
+        }
+        let boundary = String(contentType[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let headerSep = Data("\r\n\r\n".utf8)
+        let closingMarker = Data("\r\n--\(boundary)--".utf8)
+        guard let headerRange = body.range(of: headerSep) else {
+            return body
+        }
+        let payloadStart = headerRange.upperBound
+        if let endRange = body.range(of: closingMarker, options: .backwards, in: payloadStart..<body.endIndex) {
+            return body[payloadStart..<endRange.lowerBound]
+        }
+        return body[payloadStart..<body.endIndex]
     }
 
     private func handleSoftDeleteCipher(email: String, id: String) -> Result<(Int, Data), Error> {
