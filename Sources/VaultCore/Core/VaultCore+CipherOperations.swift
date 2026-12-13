@@ -476,6 +476,11 @@ extension VaultContainer {
         guard existing.reprompt == 0 else {
             throw VaultCoreError.invalidInput("Master password verification is required for this item.")
         }
+        try await requireNoPendingCreateOutbox(
+            accountID: accountID,
+            cipherID: existing.id,
+            action: "moving it to Trash"
+        )
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -539,6 +544,11 @@ extension VaultContainer {
         guard existing.reprompt == 0 else {
             throw VaultCoreError.invalidInput("Master password verification is required for this item.")
         }
+        try await requireNoPendingCreateOutbox(
+            accountID: accountID,
+            cipherID: existing.id,
+            action: "archiving it"
+        )
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
@@ -750,6 +760,19 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Master password verification is required for this item.")
         }
         try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
+    }
+
+    func requireNoPendingCreateOutbox(
+        accountID: String,
+        cipherID: String,
+        action: String
+    ) async throws {
+        let pendingOps = (try? await database.outbox(accountID: accountID)) ?? []
+        if pendingOps.contains(where: {
+            $0.entityType == .cipher && $0.entityID == cipherID && $0.opType == .create
+        }) {
+            throw VaultCoreError.invalidInput("Sync this item before \(action).")
+        }
     }
 
     func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {

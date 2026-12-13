@@ -372,6 +372,64 @@ final class MockBitwardenServer: Sendable {
         }
     }
 
+    func updateServerCipherNotes(
+        email: String,
+        cipherID: String,
+        newNotes: String
+    ) throws {
+        let key = email.lowercased()
+        try state.withLock {
+            guard var account = $0.accountsByEmail[key],
+                  let idx = account.ciphers.firstIndex(where: { $0.id == cipherID }) else {
+                return
+            }
+            let existing = account.ciphers[idx]
+            let effectiveKey: SymmetricCryptoKey
+            if let existingEncKey = existing.key {
+                let rawKey = try SymmetricCrypto.decrypt(existingEncKey, using: account.userKey)
+                effectiveKey = try SymmetricCryptoKey(combined: rawKey)
+            } else {
+                effectiveKey = account.userKey
+            }
+            defer {
+                if existing.key != nil {
+                    effectiveKey.erase()
+                }
+            }
+            let encNotes = try SymmetricCrypto.encrypt(newNotes, using: effectiveKey)
+            let nextRevision = max(existing.revisionDate, Date()).addingTimeInterval(60)
+            let updated = CipherResponse(
+                id: existing.id,
+                organizationId: existing.organizationId,
+                folderId: existing.folderId,
+                type: existing.type,
+                name: existing.name,
+                notes: encNotes,
+                favorite: existing.favorite,
+                reprompt: existing.reprompt,
+                edit: existing.edit,
+                viewPassword: existing.viewPassword,
+                login: existing.login,
+                card: existing.card,
+                identity: existing.identity,
+                secureNote: existing.secureNote,
+                sshKey: existing.sshKey,
+                fields: existing.fields,
+                attachments: existing.attachments,
+                collectionIds: existing.collectionIds,
+                passwordHistory: existing.passwordHistory,
+                key: existing.key,
+                revisionDate: nextRevision,
+                creationDate: existing.creationDate,
+                deletedDate: existing.deletedDate,
+                archivedDate: existing.archivedDate
+            )
+            account.ciphers[idx] = updated
+            account.revisionDate = nextRevision
+            $0.accountsByEmail[key] = account
+        }
+    }
+
     func makeCipherResponse(
         email: String,
         id: String = UUID().uuidString.lowercased(),
