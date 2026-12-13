@@ -80,10 +80,14 @@ struct Phase3ProtocolAndKeyringInteropTests {
         #expect(try await keyring.decryptString(type0Item, accountID: "acct-legacy") == "Legacy Type 0 Secret")
         #expect(try await keyring.decryptString(type1Item, accountID: "acct-legacy") == "Legacy Type 1 Secret")
 
-        // Type 7 COSE Encrypt0 fails cleanly with unsupportedEncryptionType(7).
-        let type7 = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
-        await #expect(throws: VaultKeyringError.unsupportedEncryptionType(7)) {
-            _ = try await keyring.decrypt(type7, accountID: "acct-legacy")
+        // Type 7 COSE_Encrypt0: valid envelope decrypts cleanly, while malformed CBOR fails cleanly.
+        let type7Valid = try legacyUserKey32.withUnsafeBytes { raw in
+            try COSEEncrypt0.encrypt(Data("COSE Type 7 Secret".utf8), usingRawKey: raw, algorithm: .a256GCM)
+        }
+        #expect(try await keyring.decryptString(type7Valid, accountID: "acct-legacy") == "COSE Type 7 Secret")
+        let type7Malformed = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: Data([0xD0, 0x01]), mac: nil)
+        await #expect(throws: VaultKeyringError.decryptionFailed) {
+            _ = try await keyring.decrypt(type7Malformed, accountID: "acct-legacy")
         }
 
         // Direct 32-byte legacy unlock overload + Type 5/6 RSA-HMAC org key unwrap.

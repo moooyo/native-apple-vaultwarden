@@ -94,14 +94,23 @@ struct Phase3ProtocolInteropAndLinearRegexTests {
             _ = try CipherEnvelope.decrypt(type2, usingRawKey: legacyKey32)
         }
 
-        // Type 7: COSE_Encrypt0 seam parses cleanly and throws unsupportedEncStringType(7).
-        let cosePayload = Data([0xD0, 0x83, 0x43, 0xA1, 0x01, 0x03, 0xA0, 0x44, 0xDE, 0xAD, 0xBE, 0xEF])
-        let type7 = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: cosePayload, mac: nil)
+        // Type 7: COSE_Encrypt0 encrypts/decrypts via CipherEnvelope, and rejects unknown COSE algorithms.
+        let type7 = try COSEEncrypt0.encrypt(plaintext, using: combined64, algorithm: .a256GCM)
         let parsedType7 = try EncString(parsing: type7.stringValue)
         #expect(parsedType7.type == .coseEncrypt0_B64)
         #expect(CipherEnvelope(type: .coseEncrypt0_B64) == .coseEncrypt0)
+        #expect(try CipherEnvelope.decrypt(parsedType7, using: combined64) == plaintext)
+
+        // Unknown COSE algorithm ID (-999) throws unsupportedEncStringType(7).
+        let unknownAlgProtected = CBOR.map([.int(1): .int(-999)]).encoded()
+        let unknownAlgEnvelope = CBOR.tagged(16, .array([
+            .bytes(unknownAlgProtected),
+            .map([.int(5): .bytes(Data(repeating: 0x01, count: 12))]),
+            .bytes(Data(repeating: 0x02, count: 24)),
+        ])).encoded()
+        let badAlgType7 = EncString(type: .coseEncrypt0_B64, iv: nil, ciphertext: unknownAlgEnvelope, mac: nil)
         #expect(throws: CryptoError.unsupportedEncStringType(7)) {
-            _ = try CipherEnvelope.decrypt(parsedType7, using: combined64)
+            _ = try CipherEnvelope.decrypt(badAlgType7, using: combined64)
         }
     }
 

@@ -35,10 +35,18 @@ public protocol PlatformBridge: AnyObject, Sendable {
 
     /// Deletes a temporary Send staging file (or all tracked staged Send files when `url` is `nil`).
     func cleanupStagedSendFile(at url: URL?)
+
+    /// Performs a native WebAuthn / FIDO2 security-key or passkey assertion for 2FA sign-in
+    /// and returns the Bitwarden-formatted `twoFactorToken` JSON string, or `nil` if cancelled.
+    func performWebAuthnTwoFactorAssertion(_ challenge: WebAuthnTwoFactorChallenge) async throws -> String?
 }
 
 public extension PlatformBridge {
     func cleanupStagedSendFile(at url: URL?) {}
+    func performWebAuthnTwoFactorAssertion(_ challenge: WebAuthnTwoFactorChallenge) async throws -> String? {
+        _ = challenge
+        return nil
+    }
 }
 
 /// Default no-op bridge for previews and headless tests.

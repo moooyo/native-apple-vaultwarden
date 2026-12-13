@@ -12,6 +12,13 @@ public struct TwoFactorChallenge: Equatable, Sendable {
         details["Email"] ?? details["email"]
     }
 
+    public func webAuthnChallenge(fallbackServerURL: String? = nil) -> WebAuthnTwoFactorChallenge? {
+        WebAuthnTwoFactorChallenge(
+            fromTwoFactorDetails: details,
+            fallbackServerURL: fallbackServerURL
+        )
+    }
+
     public init(providers: [TwoFactorProvider], details: [String: String] = [:]) {
         self.providers = providers
         self.details = details
@@ -82,6 +89,30 @@ public final class LoginViewModel {
         let stored = defaults?.stringArray(forKey: Self.recentServersKey) ?? []
         self.recentServers = stored
         self.serverURL = initialServerURL.isEmpty ? (stored.first ?? "") : initialServerURL
+    }
+
+    public var isWebAuthnTwoFactorActive: Bool {
+        twoFactorChallenge != nil && twoFactorProvider == .webAuthn
+    }
+
+    /// Parsed WebAuthn 2FA challenge for the active sign-in flow, if available.
+    public var activeWebAuthnChallenge: WebAuthnTwoFactorChallenge? {
+        guard isWebAuthnTwoFactorActive else { return nil }
+        return twoFactorChallenge?.webAuthnChallenge(
+            fallbackServerURL: serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    /// Submits a completed Bitwarden WebAuthn 2FA assertion token JSON string.
+    @discardableResult
+    public func submitWebAuthnAssertion(_ tokenJSON: String) async -> LoginOutcome? {
+        guard twoFactorChallenge != nil else { return nil }
+        twoFactorProvider = .webAuthn
+        twoFactorCode = tokenJSON
+        let outcome = await submit()
+        // Never leave raw WebAuthn JSON in the observable code field if user switches methods.
+        twoFactorCode = ""
+        return outcome
     }
 
     /// Submits credentials (or the active two-factor response) to `core.signIn(_:)`.

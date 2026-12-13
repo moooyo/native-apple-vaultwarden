@@ -367,6 +367,67 @@ struct LoginViewModelTests {
         #expect(vm.canSubmit == true)
     }
 
+    @Test("LoginViewModel completes WebAuthn 2FA challenge and clears raw assertion JSON from twoFactorCode")
+    func webAuthnTwoFactorSignInFlow() async throws {
+        let mock = MockVaultCoreService()
+        let expectedAccount = AccountInfo(
+            id: "acct-webauthn",
+            email: "alice@example.com",
+            serverURL: "https://vault.example.com",
+            kdfType: .pbkdf2,
+            kdfIterations: 600_000,
+            isActive: true,
+            isUnlocked: true,
+            biometricEnabled: false,
+            isKdfBelowRecommendation: false
+        )
+        let challengeJSON = """
+        {"challenge":"\(Base64URL.encode(Data([1,2,3,4,5,6,7,8])))","rpId":"vault.example.com","allowCredentials":[{"id":"\(Base64URL.encode(Data([9,8,7,6])))","transports":["usb"]}],"userVerification":"preferred"}
+        """
+        await mock.setSignInHandler { req in
+            if req.twoFactorProvider == .webAuthn, let token = req.twoFactorToken, !token.isEmpty {
+                return .authenticated(expectedAccount)
+            }
+            return .twoFactorRequired(
+                providers: [.webAuthn],
+                details: [WebAuthnTwoFactorChallenge.rawPayloadDetailKey: challengeJSON]
+            )
+        }
+
+        let vm = LoginViewModel(core: mock, defaults: ephemeralDefaults())
+        vm.serverURL = "https://vault.example.com"
+        vm.email = "alice@example.com"
+        vm.password = "SuperSecret!42"
+
+        let first = await vm.submit()
+        guard case .twoFactorRequired = first else {
+            Issue.record("Expected twoFactorRequired")
+            return
+        }
+        #expect(vm.isWebAuthnTwoFactorActive == true)
+        let parsedChallenge = try #require(vm.activeWebAuthnChallenge)
+        #expect(parsedChallenge.relyingPartyID == "vault.example.com")
+        #expect(parsedChallenge.allowCredentials.count == 1)
+
+        let token = try WebAuthnTwoFactorAssertion(
+            credentialID: Data([9, 8, 7, 6]),
+            authenticatorData: Data([0xAA]),
+            clientDataJSON: Data("{\"type\":\"webauthn.get\"}".utf8),
+            signature: Data([0xBB])
+        ).encodedBitwardenToken()
+
+        let final = await vm.submitWebAuthnAssertion(token)
+        guard case .authenticated(let acct) = final else {
+            Issue.record("Expected authenticated outcome after WebAuthn assertion")
+            return
+        }
+        #expect(acct.id == "acct-webauthn")
+        #expect(vm.twoFactorCode.isEmpty)
+        let recorded = await mock.signInRequests
+        #expect(recorded.last?.twoFactorProvider == .webAuthn)
+        #expect(recorded.last?.twoFactorToken == token)
+    }
+
     @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")
     func usesCustomEndpointsFromSettings() async {
         let mock = MockVaultCoreService()

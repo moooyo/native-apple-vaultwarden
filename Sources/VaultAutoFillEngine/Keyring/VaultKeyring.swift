@@ -165,6 +165,8 @@ public actor VaultKeyring {
                     masterKey: masterKey,
                     stretchedKey: stretchedKey
                 )
+            } else if protectedUserKey.type == .coseEncrypt0_B64 {
+                userKeyData = try COSEEncrypt0.decrypt(protectedUserKey, using: stretchedKey)
             } else {
                 userKeyData = try SymmetricCrypto.decrypt(protectedUserKey, using: stretchedKey)
             }
@@ -1880,11 +1882,13 @@ public actor VaultKeyring {
         using key: SymmetricCryptoKey,
         allowLegacyEnvelope: Bool = false
     ) throws -> Data {
-        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
+        let isAuthenticatedModern = encString.type == .aesCbc256_HmacSha256_B64
+            || encString.type == .coseEncrypt0_B64
+        if !allowLegacyEnvelope, !isAuthenticatedModern {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
         do {
-            if allowLegacyEnvelope {
+            if allowLegacyEnvelope || encString.type == .coseEncrypt0_B64 {
                 return try CipherEnvelope.decrypt(encString, using: key)
             }
             return try SymmetricCrypto.decrypt(encString, using: key)
@@ -1907,11 +1911,13 @@ public actor VaultKeyring {
         using key: SymmetricCryptoKey,
         allowLegacyEnvelope: Bool = false
     ) throws -> String {
-        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
+        let isAuthenticatedModern = encString.type == .aesCbc256_HmacSha256_B64
+            || encString.type == .coseEncrypt0_B64
+        if !allowLegacyEnvelope, !isAuthenticatedModern {
             throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
         }
         do {
-            if allowLegacyEnvelope {
+            if allowLegacyEnvelope || encString.type == .coseEncrypt0_B64 {
                 return try CipherEnvelope.decryptString(encString, using: key)
             }
             return try SymmetricCrypto.decryptString(encString, using: key)

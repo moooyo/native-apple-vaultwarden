@@ -1,9 +1,12 @@
+import AuthenticationServices
 import Foundation
 import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import VaultCore
+import VaultCoreAPI
+import VaultPrimitives
 import VaultUI
 
 /// Thin iOS/iPadOS implementation of `PlatformBridge`, providing local-only expiring clipboard
@@ -27,6 +30,7 @@ final class IOSPlatformBridge: PlatformBridge {
 
     private let clipboard: IOSClipboard
     private var activePickerSession: DocumentPickerSession?
+    private var activeWebAuthnSession: IOSWebAuthnAssertionSession?
     private var trackedStagedSendFileURLs: Set<URL> = []
 
     init(
@@ -187,10 +191,48 @@ final class IOSPlatformBridge: PlatformBridge {
         let current = activePickerSession
         activePickerSession = nil
         current?.cancelAndDismiss()
+        activeWebAuthnSession?.cancel()
+        activeWebAuthnSession = nil
         cleanupStagedSendFile(at: nil)
     }
 
+    // MARK: - WebAuthn 2FA
+
+    func performWebAuthnTwoFactorAssertion(
+        _ challenge: WebAuthnTwoFactorChallenge
+    ) async throws -> String? {
+        activeWebAuthnSession?.cancel()
+        activeWebAuthnSession = nil
+
+        guard let anchor = Self.activeWindow() else {
+            throw VaultCoreError.invalidInput("No active window available for WebAuthn verification.")
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let session = IOSWebAuthnAssertionSession(
+                challenge: challenge,
+                presentationAnchor: anchor
+            ) { [weak self] result in
+                self?.activeWebAuthnSession = nil
+                continuation.resume(with: result)
+            }
+            self.activeWebAuthnSession = session
+            session.start()
+        }
+    }
+
     // MARK: - Private Helpers
+
+    private static func activeWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+        return activeScene?.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal })
+            ?? activeScene?.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden })
+            ?? activeScene?.keyWindow
+    }
 
     /// Walks the active foreground `UIWindowScene`'s key window presentation stack so
     /// `UIDocumentPickerViewController` presents cleanly even on top of nested SwiftUI `.sheet`s.
@@ -327,5 +369,125 @@ private final class DocumentPickerSession: NSObject, UIDocumentPickerDelegate, U
         self.completion = nil
         self.picker = nil
         completion(urls)
+    }
+}
+
+@MainActor
+private final class IOSWebAuthnAssertionSession: NSObject,
+    ASAuthorizationControllerDelegate,
+    ASAuthorizationControllerPresentationContextProviding {
+    private let anchor: ASPresentationAnchor
+    private var controller: ASAuthorizationController?
+    private var completion: ((Result<String?, Error>) -> Void)?
+
+    init(
+        challenge: WebAuthnTwoFactorChallenge,
+        presentationAnchor: ASPresentationAnchor,
+        completion: @escaping (Result<String?, Error>) -> Void
+    ) {
+        self.anchor = presentationAnchor
+        self.completion = completion
+        super.init()
+
+        let provider = ASAuthorizationSecurityKeyPublicKeyCredentialProvider(
+            relyingPartyIdentifier: challenge.relyingPartyID
+        )
+        let request = provider.createCredentialAssertionRequest(challenge: challenge.challenge)
+        request.userVerificationPreference = Self.mapUserVerification(challenge.userVerification)
+        if !challenge.allowCredentials.isEmpty {
+            request.allowedCredentials = challenge.allowCredentials.map { cred in
+                ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor(
+                    credentialID: cred.id,
+                    transports: Self.mapTransports(cred.transports)
+                )
+            }
+        }
+
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        controller.delegate = self
+        controller.presentationContextProvider = self
+        self.controller = controller
+    }
+
+    func start() {
+        controller?.performRequests()
+    }
+
+    func cancel() {
+        controller?.cancel()
+        finish(.success(nil))
+    }
+
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        anchor
+    }
+
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithAuthorization authorization: ASAuthorization
+    ) {
+        guard let credential = authorization.credential as? any ASAuthorizationPublicKeyCredentialAssertion else {
+            finish(.failure(VaultCoreError.invalidInput("Unexpected WebAuthn credential response.")))
+            return
+        }
+        let assertion = WebAuthnTwoFactorAssertion(
+            credentialID: credential.credentialID,
+            authenticatorData: credential.rawAuthenticatorData,
+            clientDataJSON: credential.rawClientDataJSON,
+            signature: credential.signature,
+            userHandle: credential.userID
+        )
+        do {
+            finish(.success(try assertion.encodedBitwardenToken()))
+        } catch {
+            finish(.failure(error))
+        }
+    }
+
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithError error: any Error
+    ) {
+        if let authError = error as? ASAuthorizationError, authError.code == .canceled {
+            finish(.success(nil))
+            return
+        }
+        finish(.failure(error))
+    }
+
+    private func finish(_ result: Result<String?, Error>) {
+        guard let completion else { return }
+        self.completion = nil
+        self.controller = nil
+        completion(result)
+    }
+
+    private static func mapUserVerification(
+        _ raw: String?
+    ) -> ASAuthorizationPublicKeyCredentialUserVerificationPreference {
+        switch raw?.lowercased() {
+        case "required":
+            return .required
+        case "discouraged":
+            return .discouraged
+        default:
+            return .preferred
+        }
+    }
+
+    private static func mapTransports(
+        _ raw: [String]
+    ) -> [ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor.Transport] {
+        let mapped: [ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor.Transport] = raw.compactMap { t in
+            switch t.lowercased() {
+            case "usb": return .usb
+            case "nfc": return .nfc
+            case "ble": return .bluetooth
+            default: return nil
+            }
+        }
+        return mapped.isEmpty
+            ? ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor.Transport.allSupported
+            : mapped
     }
 }

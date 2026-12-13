@@ -231,7 +231,11 @@ extension SyncEngine {
 
     static func firstNonType2EncryptionType(in cipher: CipherResponse) -> EncryptionType? {
         func check(_ enc: EncString?) -> EncryptionType? {
-            guard let enc, enc.type != .aesCbc256_HmacSha256_B64 else { return nil }
+            guard let enc,
+                  enc.type != .aesCbc256_HmacSha256_B64,
+                  enc.type != .coseEncrypt0_B64 else {
+                return nil
+            }
             return enc.type
         }
 
