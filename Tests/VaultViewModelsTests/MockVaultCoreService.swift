@@ -93,6 +93,8 @@ actor MockVaultCoreService: VaultCoreServicing {
     var autoFillIndependentBiometricCalls: [(enabled: Bool, accountID: String?)] = []
     var autoFillIndependentBiometricError: Error?
     var storedCorePolicy = CorePolicySnapshot()
+    var websiteIconsByDomain: [String: Data] = [:]
+    var websiteIconFetchCalls: [(accountID: String, domain: String)] = []
     var revealSecretDelay: Duration = .zero
 
     func setRevealSecretDelay(_ delay: Duration) {
@@ -101,6 +103,10 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     func setExpectedRepromptPassword(_ password: String?) {
         expectedRepromptPassword = password
+    }
+
+    func setWebsiteIcon(_ data: Data?, for domain: String) {
+        websiteIconsByDomain[domain.lowercased()] = data
     }
 
     func setPendingDeviceLogin(_ pending: PendingDeviceLoginRequest?, pollOutcomes: [DeviceLoginPollOutcome]) {
@@ -1063,6 +1069,11 @@ actor MockVaultCoreService: VaultCoreServicing {
     }
 
     // MARK: - VaultCoreServicing: Transfer, Audit & Security Tools
+
+    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
+        websiteIconFetchCalls.append((accountID: accountID, domain: domain))
+        return websiteIconsByDomain[domain.lowercased()]
+    }
 
     func importVault(
         accountID: String,

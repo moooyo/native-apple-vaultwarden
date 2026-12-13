@@ -582,11 +582,13 @@ public struct ItemDetailScreen: View {
 
     @ViewBuilder
     private func headerView(for cipher: CipherDetailView) -> some View {
+        let primaryIconDomain = cipher.type == .login ? cipher.login?.uris.first?.uri : nil
         #if os(macOS)
         HStack(spacing: 16) {
             ItemTileBadge(
                 symbolName: cipher.type.symbolName,
                 monogram: cipher.name,
+                iconDomain: primaryIconDomain,
                 accentColor: cipher.type.accentColor,
                 size: 56
             )
@@ -623,6 +625,7 @@ public struct ItemDetailScreen: View {
                     ItemTileBadge(
                         symbolName: cipher.type.symbolName,
                         monogram: cipher.name,
+                        iconDomain: primaryIconDomain,
                         accentColor: cipher.type.accentColor,
                         size: 38
                     )
@@ -675,6 +678,7 @@ public struct ItemDetailScreen: View {
                 ItemTileBadge(
                     symbolName: cipher.type.symbolName,
                     monogram: cipher.name,
+                    iconDomain: primaryIconDomain,
                     accentColor: cipher.type.accentColor,
                     size: 48
                 )

@@ -149,6 +149,14 @@ public protocol VaultToolsServicing: Sendable {
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
+    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data?
+}
+
+public extension VaultToolsServicing {
+    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
+        _ = (accountID, domain)
+        return nil
+    }
 }
 
 /// Embedded & bridged OpenSSH agent control and JIT signing operations.

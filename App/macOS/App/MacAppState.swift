@@ -159,6 +159,7 @@ final class MacAppState {
     let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
     let settingsModel: SettingsViewModel
+    let websiteIconCache: WebsiteIconCache
     let timeoutMonitor: MacSessionTimeoutMonitor
     let globalHotKeyManager = MacGlobalHotKeyManager()
     let toastCoordinator = VaultToastCoordinator()
@@ -233,6 +234,10 @@ final class MacAppState {
         self.auditModel = AuditViewModel(core: core)
         self.syncModel = SyncStatusViewModel(core: core)
         self.settingsModel = settingsModel
+        self.websiteIconCache = WebsiteIconCache(
+            core: core,
+            isEnabled: settingsModel.showWebsiteIcons
+        )
 
         self.timeoutMonitor = MacSessionTimeoutMonitor(
             sessionModel: sessionModel,
@@ -413,6 +418,7 @@ final class MacAppState {
         NSApp.keyWindow?.makeFirstResponder(nil)
         clipboard.clearIfOwned()
         platformBridge.cancelActiveFilePanel()
+        websiteIconCache.clear()
         sshApprovalPresenter.cancelAll()
         globalHotKeyManager.unregister()
 

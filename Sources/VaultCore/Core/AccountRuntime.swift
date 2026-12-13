@@ -13,12 +13,14 @@ struct AccountRuntime: Sendable {
         let pushTask: Task<Void, Never>?
         let signalRClient: SignalRClient?
         let searchIndexDatabase: VaultSearchIndexDatabase?
+        let iconFetcher: WebsiteIconFetcher?
     }
 
     struct DetachedSignOutResources: Sendable {
         let pushTask: Task<Void, Never>?
         let signalRClient: SignalRClient?
         let searchIndexDatabase: VaultSearchIndexDatabase?
+        let iconFetcher: WebsiteIconFetcher?
         let syncEngine: SyncEngine?
     }
 
@@ -29,6 +31,7 @@ struct AccountRuntime: Sendable {
     var sessionLease: AccountSessionLease?
     var apiClient: (environment: ServerEnvironment, client: BitwardenAPIClient)?
     var syncEngine: (environment: ServerEnvironment, engine: SyncEngine)?
+    var iconFetcher: (environment: ServerEnvironment, fetcher: WebsiteIconFetcher)?
 
     var metadataCache: VaultContainer.SnapshotMetadataCache?
     var indexGeneration: UInt64 = 0
@@ -68,11 +71,13 @@ struct AccountRuntime: Sendable {
         let detached = DetachedLockResources(
             pushTask: pushTask,
             signalRClient: signalRClient,
-            searchIndexDatabase: searchIndexDatabase
+            searchIndexDatabase: searchIndexDatabase,
+            iconFetcher: iconFetcher?.fetcher
         )
         pushTask = nil
         signalRClient = nil
         searchIndexDatabase = nil
+        iconFetcher = nil
         sessionLease = nil
         metadataCache = nil
         syncedIndexGeneration = nil
@@ -90,6 +95,7 @@ struct AccountRuntime: Sendable {
             pushTask: lockResources.pushTask,
             signalRClient: lockResources.signalRClient,
             searchIndexDatabase: lockResources.searchIndexDatabase,
+            iconFetcher: lockResources.iconFetcher,
             syncEngine: detachedEngine
         )
     }
