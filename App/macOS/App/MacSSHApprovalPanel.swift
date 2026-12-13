@@ -723,6 +723,17 @@ private struct SSHApprovalPanelView: View {
                         .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                } else if let hostFingerprint = request.verifiedHostKeyFingerprint, !hostFingerprint.isEmpty {
+                    Text("Host \(hostFingerprint)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text("Unbound signing request")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(1)
                 }
 
                 Text("Requesting SSH key")

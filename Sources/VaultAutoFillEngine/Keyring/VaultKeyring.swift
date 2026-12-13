@@ -22,6 +22,7 @@ public actor VaultKeyring {
 
     private struct AccountKeyContext {
         let userKey: SymmetricCryptoKey
+        let isLegacyUserKey: Bool
         var privateKeyPKCS8: ErasableBuffer?
         var organizationKeys: [String: SymmetricCryptoKey]
         let blindIndexKey: BlindIndexKey
@@ -179,15 +180,18 @@ public actor VaultKeyring {
         defer { userKeyData.withUnsafeMutableBytes(SecureBytes.erase) }
 
         let userKey: SymmetricCryptoKey
+        let isLegacyUserKey: Bool
         if userKeyData.count == 64 {
             do {
                 userKey = try SymmetricCryptoKey(combined: userKeyData)
+                isLegacyUserKey = false
             } catch {
                 throw VaultKeyringError.invalidUserKey
             }
         } else if allowLegacyUserKey && userKeyData.count == 32 {
             do {
                 userKey = try Self.expandLegacyKey32To64(userKeyData)
+                isLegacyUserKey = true
             } catch {
                 throw VaultKeyringError.invalidUserKey
             }
@@ -198,6 +202,7 @@ public actor VaultKeyring {
         return try installContext(
             accountID: accountID,
             ownedUserKey: userKey,
+            isLegacyUserKey: isLegacyUserKey,
             protectedPrivateKey: protectedPrivateKey,
             protectedOrgKeys: protectedOrgKeys
         )
@@ -226,6 +231,7 @@ public actor VaultKeyring {
         return try installContext(
             accountID: accountID,
             ownedUserKey: expanded,
+            isLegacyUserKey: true,
             protectedPrivateKey: protectedPrivateKey,
             protectedOrgKeys: protectedOrgKeys
         )
@@ -258,6 +264,7 @@ public actor VaultKeyring {
         return try installContext(
             accountID: accountID,
             ownedUserKey: ownedKey,
+            isLegacyUserKey: false,
             protectedPrivateKey: protectedPrivateKey,
             protectedOrgKeys: protectedOrgKeys
         )
@@ -277,7 +284,11 @@ public actor VaultKeyring {
 
         var newPrivateKey: ErasableBuffer?
         if let protectedPrivateKey {
-            newPrivateKey = try decryptPrivateKey(protectedPrivateKey, using: context.userKey)
+            newPrivateKey = try decryptPrivateKey(
+                protectedPrivateKey,
+                using: context.userKey,
+                allowLegacyEnvelope: context.isLegacyUserKey
+            )
         }
 
         let activePrivateKey = newPrivateKey ?? context.privateKeyPKCS8
@@ -292,7 +303,9 @@ public actor VaultKeyring {
                 for (orgID, encOrgKey) in protectedOrgKeys {
                     unwrappedOrgKeys[orgID] = try unwrapOrganizationKey(
                         encOrgKey,
-                        privateKeyBuffer: privateKeyBuffer
+                        privateKeyBuffer: privateKeyBuffer,
+                        userKey: context.userKey,
+                        isLegacyUserKey: context.isLegacyUserKey
                     )
                 }
             }
@@ -386,12 +399,14 @@ public actor VaultKeyring {
         organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> Data {
+        let context = try requireContext(for: accountID)
         let key = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
             cipherKey: cipherKey
         )
-        return try Self.decryptData(encString, using: key)
+        let allowLegacy = context.isLegacyUserKey && organizationID == nil && cipherKey == nil
+        return try Self.decryptData(encString, using: key, allowLegacyEnvelope: allowLegacy)
     }
 
     public func decryptString(
@@ -400,12 +415,14 @@ public actor VaultKeyring {
         organizationID: String? = nil,
         cipherKey: SymmetricCryptoKey? = nil
     ) throws -> String {
+        let context = try requireContext(for: accountID)
         let key = try resolveKey(
             accountID: accountID,
             organizationID: organizationID,
             cipherKey: cipherKey
         )
-        return try Self.decryptText(encString, using: key)
+        let allowLegacy = context.isLegacyUserKey && organizationID == nil && cipherKey == nil
+        return try Self.decryptText(encString, using: key, allowLegacyEnvelope: allowLegacy)
     }
 
     public func unwrapCipherKey(
@@ -1470,6 +1487,7 @@ public actor VaultKeyring {
     private func installContext(
         accountID: String,
         ownedUserKey: SymmetricCryptoKey,
+        isLegacyUserKey: Bool,
         protectedPrivateKey: EncString?,
         protectedOrgKeys: [String: EncString]
     ) throws -> UInt64 {
@@ -1482,7 +1500,11 @@ public actor VaultKeyring {
 
         do {
             if let protectedPrivateKey {
-                privateKeyBuffer = try decryptPrivateKey(protectedPrivateKey, using: ownedUserKey)
+                privateKeyBuffer = try decryptPrivateKey(
+                    protectedPrivateKey,
+                    using: ownedUserKey,
+                    allowLegacyEnvelope: isLegacyUserKey
+                )
             }
             if !protectedOrgKeys.isEmpty {
                 guard let buffer = privateKeyBuffer else {
@@ -1492,7 +1514,9 @@ public actor VaultKeyring {
                 for (orgID, encOrgKey) in protectedOrgKeys {
                     organizationKeys[orgID] = try unwrapOrganizationKey(
                         encOrgKey,
-                        privateKeyBuffer: buffer
+                        privateKeyBuffer: buffer,
+                        userKey: ownedUserKey,
+                        isLegacyUserKey: isLegacyUserKey
                     )
                 }
             }
@@ -1533,6 +1557,7 @@ public actor VaultKeyring {
 
         let context = AccountKeyContext(
             userKey: ownedUserKey,
+            isLegacyUserKey: isLegacyUserKey,
             privateKeyPKCS8: privateKeyBuffer,
             organizationKeys: organizationKeys,
             blindIndexKey: blindIndexKey,
@@ -1584,9 +1609,14 @@ public actor VaultKeyring {
 
     private func decryptPrivateKey(
         _ protectedPrivateKey: EncString,
-        using userKey: SymmetricCryptoKey
+        using userKey: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
     ) throws -> ErasableBuffer {
-        var pkcs8Data = try Self.decryptData(protectedPrivateKey, using: userKey)
+        var pkcs8Data = try Self.decryptData(
+            protectedPrivateKey,
+            using: userKey,
+            allowLegacyEnvelope: allowLegacyEnvelope
+        )
         defer { pkcs8Data.withUnsafeMutableBytes(SecureBytes.erase) }
         guard !pkcs8Data.isEmpty else {
             throw VaultKeyringError.decryptionFailed
@@ -1596,9 +1626,39 @@ public actor VaultKeyring {
 
     private func unwrapOrganizationKey(
         _ encOrgKey: EncString,
-        privateKeyBuffer: ErasableBuffer
+        privateKeyBuffer: ErasableBuffer,
+        userKey: SymmetricCryptoKey,
+        isLegacyUserKey: Bool
     ) throws -> SymmetricCryptoKey {
-        var rawOrgKey = try Self.decryptRSAWithBuffer(encOrgKey, privateKeyBuffer: privateKeyBuffer)
+        var macKeyData: Data?
+        defer { macKeyData?.withUnsafeMutableBytes(SecureBytes.erase) }
+        if encOrgKey.type == .rsa2048_OaepSha256_HmacSha256_B64
+            || encOrgKey.type == .rsa2048_OaepSha1_HmacSha256_B64 {
+            do {
+                if isLegacyUserKey {
+                    macKeyData = try userKey.withLiveEncryptionSpan { span in
+                        var copy = Data(count: span.count)
+                        copy.withUnsafeMutableBytes { dest in
+                            for i in 0..<span.count {
+                                dest[i] = span[unchecked: i]
+                            }
+                        }
+                        return copy
+                    }
+                } else {
+                    macKeyData = try userKey.withLiveCombinedBytes { bytes in
+                        Data(bytes[32..<64])
+                    }
+                }
+            } catch {
+                throw VaultKeyringError.decryptionFailed
+            }
+        }
+        var rawOrgKey = try Self.decryptRSAWithBuffer(
+            encOrgKey,
+            privateKeyBuffer: privateKeyBuffer,
+            macKey: macKeyData
+        )
         defer { rawOrgKey.withUnsafeMutableBytes(SecureBytes.erase) }
         if rawOrgKey.count == 64 {
             do {
@@ -1693,9 +1753,19 @@ public actor VaultKeyring {
         }
     }
 
-    private static func decryptData(_ encString: EncString, using key: SymmetricCryptoKey) throws -> Data {
+    private static func decryptData(
+        _ encString: EncString,
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
+    ) throws -> Data {
+        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
+            throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
+        }
         do {
-            return try CipherEnvelope.decrypt(encString, using: key)
+            if allowLegacyEnvelope {
+                return try CipherEnvelope.decrypt(encString, using: key)
+            }
+            return try SymmetricCrypto.decrypt(encString, using: key)
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):
@@ -1710,9 +1780,19 @@ public actor VaultKeyring {
         }
     }
 
-    private static func decryptText(_ encString: EncString, using key: SymmetricCryptoKey) throws -> String {
+    private static func decryptText(
+        _ encString: EncString,
+        using key: SymmetricCryptoKey,
+        allowLegacyEnvelope: Bool = false
+    ) throws -> String {
+        if !allowLegacyEnvelope, encString.type != .aesCbc256_HmacSha256_B64 {
+            throw VaultKeyringError.unsupportedEncryptionType(encString.type.rawValue)
+        }
         do {
-            return try CipherEnvelope.decryptString(encString, using: key)
+            if allowLegacyEnvelope {
+                return try CipherEnvelope.decryptString(encString, using: key)
+            }
+            return try SymmetricCrypto.decryptString(encString, using: key)
         } catch let cryptoError as CryptoError {
             switch cryptoError {
             case .unsupportedEncStringType(let raw):

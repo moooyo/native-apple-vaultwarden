@@ -25,6 +25,8 @@ extension VaultContainer {
 
         if outcome.accountKeyChanged {
             invalidateSummaryCache(accountID: accountID)
+            await keychain.disableBiometricUnlock(accountID: accountID)
+            _ = await lock(accountID: accountID)
             emit(.syncCompleted(accountID: accountID, outcome: outcome))
             throw VaultCoreError.keyChanged
         }
@@ -352,7 +354,9 @@ extension VaultContainer {
                    existingRow.archivedDate == nil,
                    existingRow.type == CipherType.login.rawValue,
                    existingRow.edit,
-                   var existingDetail = try? await decryptSingleRow(accountID: accountID, row: existingRow) {
+                   existingRow.reprompt == 0,
+                   var existingDetail = try? await decryptSingleRow(accountID: accountID, row: existingRow),
+                   Self.loginMatchesDomainOrRPID(existingDetail.login, targetHostOrRPID: registration.rpId) {
                     var login = existingDetail.login ?? PlaintextLogin(username: registration.userName)
                     if !login.passkeys.contains(where: { $0.credentialID == passkey.credentialID }) {
                         login.passkeys.append(passkey)
@@ -703,14 +707,16 @@ extension VaultContainer {
             if let existingRow,
                existingRow.deletedDate == nil,
                existingRow.archivedDate == nil,
-               existingRow.edit {
+               existingRow.edit,
+               existingRow.reprompt == 0 {
                 var detail: PlaintextCipher
                 do {
                     detail = try await decryptSingleRow(accountID: accountID, row: existingRow)
                 } catch {
                     return .transientFailure
                 }
-                if detail.type == .login {
+                if detail.type == .login,
+                   Self.loginMatchesDomainOrRPID(detail.login, targetHostOrRPID: normalizedHost) {
                     var login = detail.login ?? PlaintextLogin()
                     if let oldPassword = login.password, !oldPassword.isEmpty, oldPassword != entry.password {
                         var history = detail.passwordHistory
@@ -846,7 +852,7 @@ extension VaultContainer {
             }
             var mutated = false
             var hadTransientFailure = false
-            for row in rows {
+            for row in rows where row.edit && row.reprompt == 0 {
                 var detail: PlaintextCipher
                 do {
                     detail = try await decryptSingleRow(accountID: accountID, row: row)
@@ -899,7 +905,7 @@ extension VaultContainer {
             }
             var mutated = false
             var hadTransientFailure = false
-            for row in rows {
+            for row in rows where row.edit && row.reprompt == 0 {
                 var detail: PlaintextCipher
                 do {
                     detail = try await decryptSingleRow(accountID: accountID, row: row)
@@ -958,7 +964,7 @@ extension VaultContainer {
             }
             var mutated = false
             var hadTransientFailure = false
-            for row in rows {
+            for row in rows where row.edit && row.reprompt == 0 {
                 var detail: PlaintextCipher
                 do {
                     detail = try await decryptSingleRow(accountID: accountID, row: row)
@@ -1006,6 +1012,38 @@ extension VaultContainer {
             // Strictly non-destructive: never auto-delete a user's saved password based on an RP report.
             return .notFoundOrNoOp
         }
+    }
+
+    private static func loginMatchesDomainOrRPID(
+        _ login: PlaintextLogin?,
+        targetHostOrRPID: String
+    ) -> Bool {
+        guard let login else { return false }
+        let normalizedTarget = BlindIndex.normalizeDomain(targetHostOrRPID)
+        let normalizedTargetRPID = BlindIndex.normalizeRPID(targetHostOrRPID)
+        for uri in login.uris {
+            if uri.match == .never { continue }
+            guard let candidate = BlindIndex.normalizeDomain(uri.uri) else { continue }
+            if let normalizedTarget,
+               candidate.host == normalizedTarget.host
+                || candidate.registrableDomain == normalizedTarget.registrableDomain {
+                return true
+            }
+            if let normalizedTargetRPID,
+               candidate.host == normalizedTargetRPID
+                || candidate.host.hasSuffix(".\(normalizedTargetRPID)") {
+                return true
+            }
+        }
+        if let normalizedTargetRPID {
+            for passkey in login.passkeys {
+                if let rp = passkey.rpID,
+                   BlindIndex.normalizeRPID(rp) == normalizedTargetRPID {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func activeLoginRowsMatchingRPID(

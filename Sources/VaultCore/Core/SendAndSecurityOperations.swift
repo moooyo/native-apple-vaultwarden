@@ -224,9 +224,21 @@ extension VaultContainer {
 
             let encryptedTempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("openvault-send-\(UUID().uuidString).enc")
-            guard FileManager.default.createFile(atPath: encryptedTempURL.path, contents: nil) else {
+            let tempFD = Darwin.open(
+                encryptedTempURL.path,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600
+            )
+            guard tempFD >= 0 else {
                 throw VaultCoreError.storage("Unable to create temporary file for Send encryption.")
             }
+            _ = Darwin.close(tempFD)
+            #if os(iOS)
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: encryptedTempURL.path
+            )
+            #endif
             defer {
                 try? FileManager.default.removeItem(at: encryptedTempURL)
             }
@@ -850,6 +862,17 @@ extension VaultContainer {
         _ request: SSHBridgeSignRequest,
         approvalTimeout: Duration
     ) async throws -> SSHBridgeSignResponse {
+        // 0. Ensure `sshBridgeApprovalCache` is subscribed to `VaultKeyring` lock events
+        //    and verify SSH Agent is enabled in Core-private persisted policy.
+        if !sshBridgeApprovalCacheSubscribed {
+            sshBridgeApprovalCacheSubscribed = true
+            await sshBridgeApprovalCache.subscribe(to: keyring)
+        }
+        let persistedPolicy = try? await corePolicyPreferences()
+        guard persistedPolicy?.sshAgentEnabled ?? sshAgentEnabled else {
+            return .denied("SSH agent is disabled.")
+        }
+
         // 1. Validate public key blob, algorithm, and signature flags (reject RSA SHA-1 downgrade
         //    before prompting or touching any private key material).
         let expectedSignatureAlgorithm: String
@@ -866,8 +889,40 @@ extension VaultContainer {
             return .denied("Invalid SSH public key or unsupported signature flags.")
         }
 
-        // 2. If session-bound, strictly validate the SSH_MSG_USERAUTH_REQUEST payload against
-        //    the verified session-bind host key fingerprint, user public key, and signature algorithm.
+        // 2. Resolve authoritative active account, cipherID, and itemName strictly from Core-private
+        //    SQLCipher (never trusting user-writable `identities.bin` metadata relayed by the bridge),
+        //    and verify cipher eligibility BEFORE showing any interactive approval prompt.
+        guard let activeSession = try? await database.activeSession() else {
+            return .denied("No active vault account.")
+        }
+        let authoritativeAccountID = activeSession.accountID
+
+        let authoritativeIdentity: SSHPublicIdentityRow
+        if let rows = try? await database.sshPublicIdentities(accountID: authoritativeAccountID),
+           let matched = rows.first(where: {
+               (try? SSHKeyEncoding.parseAuthorizedPublicKey($0.publicKey))?.blob == request.publicKeyBlob
+           }) {
+            authoritativeIdentity = matched
+        } else {
+            return .denied("SSH key is not available in the active account.")
+        }
+
+        guard let precheckRow = try? await database.cipher(
+                  id: authoritativeIdentity.cipherID,
+                  accountID: authoritativeAccountID
+              ),
+              precheckRow.type == CipherType.sshKey.rawValue,
+              precheckRow.deletedDate == nil,
+              precheckRow.archivedDate == nil,
+              precheckRow.viewPassword,
+              precheckRow.reprompt == 0 else {
+            return .denied("SSH key is unavailable or restricted.")
+        }
+
+        // 3. If session-bound, strictly validate the SSH_MSG_USERAUTH_REQUEST payload against
+        //    the verified session-bind host key fingerprint, user public key, and signature algorithm,
+        //    and check `SSHKnownHosts` for `@revoked` keys and authoritative hostname display.
+        var resolvedVerifiedHostName: String? = request.verifiedHostName
         if let verifiedHostKeyFingerprint = request.verifiedHostKeyFingerprint {
             guard !verifiedHostKeyFingerprint.isEmpty,
                   verifiedHostKeyFingerprint.hasPrefix("SHA256:") else {
@@ -890,41 +945,68 @@ extension VaultContainer {
                     guard SSHKeyEncoding.fingerprint(forPublicKeyBlob: hostKeyBlob) == verifiedHostKeyFingerprint else {
                         return .denied("SSH userauth host key does not match verified session binding.")
                     }
+                    let knownHosts = SSHKnownHosts.load()
+                    if knownHosts.isRevoked(publicKeyBlob: hostKeyBlob) {
+                        return .denied("Remote host key is marked @revoked in ssh_known_hosts.")
+                    }
+                    if resolvedVerifiedHostName == nil {
+                        resolvedVerifiedHostName = knownHosts.hostNames(forPublicKeyBlob: hostKeyBlob).first
+                    }
                 }
             } catch {
                 return .denied("SSH userauth payload validation failed.")
             }
         }
 
-        let peer = SSHPeerIdentity(
-            uid: request.peerUID,
-            pid: request.peerPID,
-            signingIdentifier: request.peerSigningIdentifier,
-            teamIdentifier: request.peerTeamIdentifier,
-            executablePath: request.peerExecutablePath,
-            displayName: request.peerDisplayName,
-            isCodeSigned: request.peerIsCodeSigned
+        let authoritativeRequest = SSHBridgeSignRequest(
+            requestID: request.requestID,
+            accountID: authoritativeAccountID,
+            cipherID: authoritativeIdentity.cipherID,
+            itemName: authoritativeIdentity.name,
+            publicKeyBlob: request.publicKeyBlob,
+            publicKeyFingerprint: canonicalFingerprint,
+            dataToSign: request.dataToSign,
+            flags: request.flags,
+            peerUID: request.peerUID,
+            peerPID: request.peerPID,
+            peerSigningIdentifier: request.peerSigningIdentifier,
+            peerTeamIdentifier: request.peerTeamIdentifier,
+            peerExecutablePath: request.peerExecutablePath,
+            peerDisplayName: request.peerDisplayName,
+            peerIsCodeSigned: request.peerIsCodeSigned,
+            verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+            verifiedHostName: resolvedVerifiedHostName
         )
 
-        // 3. Fast path: unlocked vault + code-signed peer + cached approval.
+        let peer = SSHPeerIdentity(
+            uid: authoritativeRequest.peerUID,
+            pid: authoritativeRequest.peerPID,
+            signingIdentifier: authoritativeRequest.peerSigningIdentifier,
+            teamIdentifier: authoritativeRequest.peerTeamIdentifier,
+            executablePath: authoritativeRequest.peerExecutablePath,
+            displayName: authoritativeRequest.peerDisplayName,
+            isCodeSigned: authoritativeRequest.peerIsCodeSigned
+        )
+
+        // 4. Fast path: unlocked vault + code-signed peer + cached approval.
         // Unsigned or ad-hoc peers are never eligible for cached approvals.
-        let unlockedBeforePrompt = await keyring.isUnlocked(accountID: request.accountID)
+        let unlockedBeforePrompt = await keyring.isUnlocked(accountID: authoritativeRequest.accountID)
         let alreadyApproved: Bool
         if unlockedBeforePrompt && peer.isCodeSigned {
             alreadyApproved = await sshBridgeApprovalCache.isApproved(
-                accountID: request.accountID,
-                cipherID: request.cipherID,
-                verifiedHostKeyFingerprint: request.verifiedHostKeyFingerprint,
+                accountID: authoritativeRequest.accountID,
+                cipherID: authoritativeRequest.cipherID,
+                verifiedHostKeyFingerprint: authoritativeRequest.verifiedHostKeyFingerprint,
                 peer: peer
             )
         } else {
             alreadyApproved = false
         }
 
-        // 4. Slow path: FIFO-serialized interactive approval with bounded server-side timeout.
+        // 5. Slow path: FIFO-serialized interactive approval with bounded server-side timeout.
         if !alreadyApproved {
             let approvalError = await requestSerializedSSHBridgeApproval(
-                request: request,
+                request: authoritativeRequest,
                 canonicalFingerprint: canonicalFingerprint,
                 peer: peer,
                 approvalTimeout: approvalTimeout
@@ -934,13 +1016,16 @@ extension VaultContainer {
             }
         }
 
-        // 5. Confirm vault is unlocked, load eligible SSH cipher, and JIT-decrypt ONLY the target
+        // 6. Confirm vault is unlocked, load eligible SSH cipher, and JIT-decrypt ONLY the target
         //    SSH private key directly into Data -> SecretBox (zero immutable Swift String copies).
-        guard await keyring.isUnlocked(accountID: request.accountID) else {
+        guard await keyring.isUnlocked(accountID: authoritativeRequest.accountID) else {
             return .denied("Vault remains locked.")
         }
 
-        guard let row = try? await database.cipher(id: request.cipherID, accountID: request.accountID),
+        guard let row = try? await database.cipher(
+                  id: authoritativeRequest.cipherID,
+                  accountID: authoritativeRequest.accountID
+              ),
               row.type == CipherType.sshKey.rawValue,
               row.deletedDate == nil,
               row.archivedDate == nil,
@@ -957,7 +1042,7 @@ extension VaultContainer {
            let parsedCipherKey = try? EncString(parsing: rawCipherKey) {
             itemKey = try? await keyring.unwrapCipherKey(
                 parsedCipherKey,
-                accountID: request.accountID,
+                accountID: authoritativeRequest.accountID,
                 organizationID: row.organizationID
             )
         } else {
@@ -969,7 +1054,7 @@ extension VaultContainer {
         do {
             rawPEMData = try await keyring.decrypt(
                 encPrivateKey,
-                accountID: request.accountID,
+                accountID: authoritativeRequest.accountID,
                 organizationID: row.organizationID,
                 cipherKey: itemKey
             )
@@ -1291,6 +1376,13 @@ extension VaultContainer {
             resolvedAccountID = try? await database.activeSession()?.accountID
         }
 
+        let isVaultUnlocked: Bool
+        if let targetAccountID = resolvedAccountID {
+            isVaultUnlocked = await keyring.isUnlocked(accountID: targetAccountID)
+        } else {
+            isVaultUnlocked = false
+        }
+
         var snapshotEntries: [SSHPublicIdentityEntry] = []
         if effectiveEnabled,
            let targetAccountID = resolvedAccountID,
@@ -1300,22 +1392,16 @@ extension VaultContainer {
                     continue
                 }
                 let fp = SSHKeyEncoding.fingerprint(forPublicKeyBlob: parsed.blob)
+                // Omit plaintext vault item titles from disk while the vault is locked.
                 snapshotEntries.append(SSHPublicIdentityEntry(
                     accountID: row.accountID,
                     cipherID: row.cipherID,
-                    itemName: row.name,
+                    itemName: isVaultUnlocked ? row.name : "",
                     publicKey: row.publicKey,
                     publicKeyBlob: parsed.blob,
                     fingerprint: fp
                 ))
             }
-        }
-
-        let isVaultUnlocked: Bool
-        if let targetAccountID = resolvedAccountID {
-            isVaultUnlocked = await keyring.isUnlocked(accountID: targetAccountID)
-        } else {
-            isVaultUnlocked = false
         }
 
         _ = try? await store.publish(

@@ -48,6 +48,7 @@ final class IOSCompositionRoot {
     private var lastActivityRecordedAt: ContinuousClock.Instant?
     private var isDatabaseSuspended: Bool = false
     private var pendingScreenLockEnforcement: Bool = false
+    private var pendingScreenLockSignOutAccountID: String?
     /// Per-window scene phases so multi-window iPad scenes only suspend SQLCipher or
     /// raise the shared foreground gate when ALL windows leave active/foreground state.
     private var scenePhases: [UUID: ScenePhase] = [:]
@@ -239,6 +240,20 @@ final class IOSCompositionRoot {
         backgroundToken.begin(name: "OpenVault.SuspendSQLCipher")
         defer { backgroundToken.end() }
 
+        // If Auto-Lock is set to `.immediately` on background, enforce lock/sign-out BEFORE
+        // suspending SQLCipher so `VaultKeyring` is wiped and any `.activeAppSession` AutoFill
+        // lease is revoked immediately instead of surviving in the background.
+        if let sessionModel,
+           let settingsModel,
+           case .unlocked(let account) = sessionModel.phase,
+           settingsModel.shouldTriggerTimeout(for: .background) {
+            await enforceTimeoutAction(
+                for: account.id,
+                settingsModel: settingsModel,
+                sessionModel: sessionModel
+            )
+        }
+
         do {
             try await container.suspendForBackground()
             isDatabaseSuspended = true
@@ -324,8 +339,16 @@ final class IOSCompositionRoot {
         backgroundEnteredAt = nil
         let screenLocked = pendingScreenLockEnforcement
         pendingScreenLockEnforcement = false
+        let deferredSignOutAccountID = pendingScreenLockSignOutAccountID
+        pendingScreenLockSignOutAccountID = nil
 
-        if case .unlocked(let account) = sessionModel.phase {
+        if let deferredSignOutAccountID {
+            await enforceTimeoutAction(
+                for: deferredSignOutAccountID,
+                settingsModel: settingsModel,
+                sessionModel: sessionModel
+            )
+        } else if case .unlocked(let account) = sessionModel.phase {
             let expired = screenLocked || shouldExpireUnlockedSession(
                 accountID: account.id,
                 backgroundEnteredAt: enteredAt,
@@ -464,8 +487,9 @@ final class IOSCompositionRoot {
 
             if self.isDatabaseSuspended && settingsModel.timeoutAction == .signOut {
                 // SQLCipher is closed in background; clear in-memory state immediately and
-                // retain `pendingScreenLockEnforcement = true` so `prepareForeground()` completes
-                // database account deletion right after reopening SQLCipher.
+                // record `pendingScreenLockSignOutAccountID` so `prepareForeground()` completes
+                // database account deletion right after reopening SQLCipher even though phase is `.locked`.
+                self.pendingScreenLockSignOutAccountID = accountID
                 settingsModel.clearAllTimeouts()
                 self.clearUnlockedViewModels()
                 self.clipboard.clearIfOwned()
@@ -584,8 +608,12 @@ final class IOSCompositionRoot {
 
             let keyring = VaultKeyring()
             let autoFillLease = LockFreeAutoFillLease(keychain: keychain)
+            let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
             let snapshotsDirectory = sharedGroupDirectory.appendingPathComponent("snapshots", isDirectory: true)
-            let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+            let snapshotStore = AutoFillSnapshotStore(
+                directoryURL: snapshotsDirectory,
+                watermarkStore: watermarkStore
+            )
             let inboxDirectory = sharedGroupDirectory.appendingPathComponent("inbox", isDirectory: true)
             let eventInbox = AutoFillEventInbox(
                 directoryURL: inboxDirectory,
@@ -712,9 +740,13 @@ final class IOSCompositionRoot {
             withIntermediateDirectories: true,
             attributes: [
                 .posixPermissions: NSNumber(value: 0o700),
-                .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+                .protectionKey: FileProtectionType.complete,
             ]
         )
+        var mutableDirectory = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableDirectory.setResourceValues(values)
         return directory
     }
 

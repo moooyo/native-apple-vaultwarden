@@ -582,16 +582,11 @@ public actor AutoFillEventInbox {
 
             let rawBytes: Data
             do {
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                guard values.isRegularFile == true,
-                      let size = values.fileSize,
-                      size > 0,
-                      size <= Self.maximumWireBytes else {
-                    quarantineFile(url, accountDirectory: accountDir)
-                    quarantinedCount += 1
-                    continue
-                }
-                rawBytes = try Data(contentsOf: url)
+                rawBytes = try Self.readRegularFileNoFollow(at: url, maxBytes: Self.maximumWireBytes)
+            } catch SecurityBridgeError.invalidHandoffEnvelope {
+                quarantineFile(url, accountDirectory: accountDir)
+                quarantinedCount += 1
+                continue
             } catch {
                 unreadableCount += 1
                 continue
@@ -777,10 +772,10 @@ public actor AutoFillEventInbox {
         accountID: String,
         keyring: VaultKeyring
     ) async -> UInt32? {
-        guard FileManager.default.fileExists(atPath: url.path),
-              !Self.isSymlink(url),
-              let rawBytes = try? Data(contentsOf: url),
-              rawBytes.count <= Self.maximumWireBytes else {
+        guard let rawBytes = try? Self.readRegularFileNoFollow(
+            at: url,
+            maxBytes: Self.maximumWireBytes
+        ) else {
             return nil
         }
         let decoder = JSONDecoder()
@@ -811,6 +806,59 @@ public actor AutoFillEventInbox {
         return existing.signCount
     }
 
+    private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) throws -> Data {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= Int64(maxBytes) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        let expectedSize = Int(st.st_size)
+        var buffer = Data(capacity: expectedSize)
+        var chunk = [UInt8](repeating: 0, count: min(65_536, max(1024, expectedSize)))
+        while true {
+            let count = chunk.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress, raw.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw SecurityBridgeError.storageUnavailable
+            }
+            if count == 0 {
+                break
+            }
+            if buffer.count + count > maxBytes {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            buffer.append(contentsOf: chunk.prefix(count))
+        }
+        guard !buffer.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        return buffer
+    }
+
+    private static func applyBackupExclusionAndProtection(to url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.path
+        )
+        #endif
+    }
+
     private func prepareAccountDirectory(accountTag: String) throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: directoryURL.path), Self.isSymlink(directoryURL) {
@@ -821,6 +869,7 @@ public actor AutoFillEventInbox {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
         )
+        Self.applyBackupExclusionAndProtection(to: directoryURL)
         let accountDir = directoryURL.appendingPathComponent(accountTag, isDirectory: true)
         if fm.fileExists(atPath: accountDir.path), Self.isSymlink(accountDir) {
             throw SecurityBridgeError.storageUnavailable
@@ -830,6 +879,7 @@ public actor AutoFillEventInbox {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
         )
+        Self.applyBackupExclusionAndProtection(to: accountDir)
         return accountDir
     }
 
@@ -873,6 +923,7 @@ public actor AutoFillEventInbox {
             _ = Darwin.unlink(tempURL.path)
             throw SecurityBridgeError.storageUnavailable
         }
+        Self.applyBackupExclusionAndProtection(to: targetURL)
     }
 
     private func quarantineFile(_ fileURL: URL, accountDirectory: URL) {

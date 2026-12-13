@@ -181,7 +181,12 @@ struct Argon2AndKDFTests {
             try KDF.validate(.argon2id(iterations: 3, memoryMiB: 64, parallelism: 17))
         }
         try KDF.validate(.argon2id(iterations: 1, memoryMiB: 15, parallelism: 1))
-        try KDF.validate(.argon2id(iterations: 100, memoryMiB: 1024, parallelism: 16))
+        try KDF.validate(.argon2id(iterations: 4, memoryMiB: 1024, parallelism: 16))
+        try KDF.validate(.argon2id(iterations: 64, memoryMiB: 64, parallelism: 4))
+        // Combined work factor (100 * 1024 = 102,400 > 4,096 MiB-passes) is rejected as pre-auth DoS.
+        #expect(throws: CryptoError.excessiveKdfParameters) {
+            try KDF.validate(.argon2id(iterations: 100, memoryMiB: 1024, parallelism: 16))
+        }
 
         let variants: [KdfParameters] = [
             .pbkdf2(iterations: 600_000),

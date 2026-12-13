@@ -54,7 +54,11 @@ actor AutoFillExtensionEnvironment {
         let snapshotsDir = groupURL.appendingPathComponent("snapshots", isDirectory: true)
         let inboxDir = groupURL.appendingPathComponent("inbox", isDirectory: true)
         let lease = LockFreeAutoFillLease(keychain: keychain)
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDir)
+        let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
+        let snapshotStore = AutoFillSnapshotStore(
+            directoryURL: snapshotsDir,
+            watermarkStore: watermarkStore
+        )
         let inbox = AutoFillEventInbox(directoryURL: inboxDir, keychain: keychain)
 
         let created = VaultReader(

@@ -421,13 +421,64 @@ extension SyncEngine {
             return normalizedFullURLString(from: uriEntry.uri)
         case .host:
             guard let normalized = BlindIndex.normalizeDomain(uriEntry.uri) else { return nil }
-            if let originURL = normalizedOriginURLWithNonDefaultPort(from: uriEntry.uri) {
+            // Whenever a `.host` URI specifies an explicit scheme (`http://` / `https://`) or
+            // non-default port, publish a normalized origin URL so `ASCredentialIdentityStore`
+            // registers it as `.URL` and strictly enforces scheme, exact host, and port.
+            if let originURL = normalizedOriginURLForHostMatch(from: uriEntry.uri) {
                 return originURL
             }
             return normalized.host
-        case .domain, .regex:
+        case .domain:
             return BlindIndex.normalizeDomain(uriEntry.uri)?.host
+        case .regex:
+            // Do not blindly publish regex rules containing explicit scheme/path anchors as
+            // `.domain` QuickType suggestions; manual AutoFill discovery evaluates the regex.
+            let raw = uriEntry.uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.contains("://") || raw.contains("\\/") {
+                return nil
+            }
+            return BlindIndex.normalizeDomain(raw)?.host
         }
+    }
+
+    private static func normalizedOriginURLForHostMatch(from rawURI: String) -> String? {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let hasScheme = trimmed.contains("://")
+        let candidate = hasScheme ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              var host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme = (components.scheme ?? "https").lowercased()
+        guard scheme == "http" || scheme == "https" else { return nil }
+
+        let explicitNonDefaultPort: Int?
+        if let port = components.port {
+            if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+                explicitNonDefaultPort = nil
+            } else {
+                explicitNonDefaultPort = port
+            }
+        } else {
+            explicitNonDefaultPort = nil
+        }
+
+        guard hasScheme || explicitNonDefaultPort != nil else {
+            return nil
+        }
+
+        host = host.lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = explicitNonDefaultPort
+        return origin.string
     }
 
     private static func normalizedFullURLString(from rawURI: String) -> String? {
@@ -453,32 +504,5 @@ extension SyncEngine {
             }
         }
         return components.string
-    }
-
-    private static func normalizedOriginURLWithNonDefaultPort(from rawURI: String) -> String? {
-        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let hasScheme = trimmed.contains("://")
-        let candidate = hasScheme ? trimmed : "https://\(trimmed)"
-        guard let components = URLComponents(string: candidate),
-              let port = components.port,
-              var host = components.host,
-              !host.isEmpty else {
-            return nil
-        }
-        let scheme = (components.scheme ?? "https").lowercased()
-        if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-            return nil
-        }
-        host = host.lowercased()
-        while host.hasSuffix(".") {
-            host.removeLast()
-        }
-        guard !host.isEmpty else { return nil }
-        var origin = URLComponents()
-        origin.scheme = scheme
-        origin.host = host
-        origin.port = port
-        return origin.string
     }
 }

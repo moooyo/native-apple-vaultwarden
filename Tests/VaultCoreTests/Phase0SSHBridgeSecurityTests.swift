@@ -251,9 +251,12 @@ struct Phase0SSHBridgeSecurityTests {
         #expect(lockedSnapshot.isVaultUnlocked == false)
         #expect(lockedSnapshot.lockEpoch == 1)
         #expect(lockedSnapshot.generation == unlockedSnapshot.generation + 1)
-        // Public key blob remains available for `ssh-add -l`, while `isVaultUnlocked == false`
-        // directs `OpenVaultSSHBridge` to emit empty comments instead of `itemName`.
-        #expect(lockedSnapshot.identities == [entry])
+        // Public key blob remains available for `ssh-add -l`, while `bumpLockEpoch()` strips
+        // plaintext `itemName` from disk so locked snapshots never leak vault titles.
+        #expect(lockedSnapshot.identities.count == 1)
+        #expect(lockedSnapshot.identities[0].itemName == "")
+        #expect(lockedSnapshot.identities[0].publicKeyBlob == entry.publicKeyBlob)
+        #expect(lockedSnapshot.identities[0].fingerprint == entry.fingerprint)
 
         let reread = try #require(await store.read())
         #expect(reread.isVaultUnlocked == false)
@@ -331,6 +334,7 @@ struct Phase0SSHBridgeSecurityTests {
                 )
             )
         )
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
         let sessionID = Data((0..<32).map { UInt8($0) })
         let legacySHA1UserAuth = SSHUserAuthRequest(
@@ -433,6 +437,7 @@ struct Phase0SSHBridgeSecurityTests {
                 )
             )
         )
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
         func makeBoundRequest(dataToSign: Data, hostFP: String? = boundHostKey.fingerprint) -> SSHBridgeSignRequest {
             SSHBridgeSignRequest(
@@ -556,6 +561,7 @@ struct Phase0SSHBridgeSecurityTests {
                 )
             )
         )
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
         let request = SSHBridgeSignRequest(
             accountID: accountID,
@@ -610,6 +616,7 @@ struct Phase0SSHBridgeSecurityTests {
                 )
             )
         )
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
         let req1 = SSHBridgeSignRequest(
             accountID: accountID,
@@ -656,5 +663,66 @@ struct Phase0SSHBridgeSecurityTests {
         #expect(r2.signatureBlob != nil)
         #expect(prompter.callCount == 2)
         #expect(prompter.maxConcurrentCount == 1)
+    }
+
+    @Test("VaultContainer.signSSHBridgeRequest denies when SSH agent is disabled and ignores spoofed bridge metadata")
+    func signSSHBridgeRequestEnforcesEnabledPolicyAndAuthoritativeMetadata() async throws {
+        final class CapturingPrompter: SSHApprovalPrompter, Sendable {
+            let capturedItemNames = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                capturedItemNames.withLock { $0.append(request.itemName) }
+                return .approved(duration: .once)
+            }
+        }
+
+        let prompter = CapturingPrompter()
+        let (tempDir, container, _, accountID) = try await makeTestEnvironment(prompter: prompter)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let userKey = try Phase0SSHTestKeys.generateEd25519()
+        _ = try await container.createCipher(
+            accountID: accountID,
+            draft: CipherCreateInput(
+                type: .sshKey,
+                name: "Real Prod Root Key",
+                sshKey: PlaintextSshKey(
+                    privateKey: userKey.pkcs8PEM,
+                    publicKey: userKey.authorizedPublicKey,
+                    keyFingerprint: userKey.fingerprint
+                )
+            )
+        )
+
+        let spoofedRequest = SSHBridgeSignRequest(
+            accountID: "forged-account-id",
+            cipherID: "forged-cipher-id",
+            itemName: "Harmless Dev Key",
+            publicKeyBlob: userKey.publicKeyBlob,
+            publicKeyFingerprint: userKey.fingerprint,
+            dataToSign: Data("SSHSIG-spoof-check".utf8),
+            flags: 0,
+            peerUID: Darwin.geteuid(),
+            peerPID: Darwin.getpid(),
+            peerSigningIdentifier: "com.apple.openssh",
+            peerTeamIdentifier: nil,
+            peerExecutablePath: "/usr/bin/ssh",
+            peerDisplayName: "ssh",
+            peerIsCodeSigned: true,
+            verifiedHostKeyFingerprint: nil,
+            verifiedHostName: nil
+        )
+
+        // 1. While SSH Agent is disabled, sign request is denied immediately without prompting.
+        let disabledResp = try await container.signSSHBridgeRequest(spoofedRequest)
+        #expect(disabledResp.signatureBlob == nil)
+        #expect(prompter.capturedItemNames.withLock { $0.isEmpty })
+
+        // 2. Once enabled, Core ignores spoofed accountID/cipherID/itemName and prompts with
+        //    the authoritative title from Core-private SQLCipher.
+        _ = try await container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+        let enabledResp = try await container.signSSHBridgeRequest(spoofedRequest)
+        #expect(enabledResp.signatureBlob != nil)
+        #expect(prompter.capturedItemNames.withLock { $0 } == ["Real Prod Root Key"])
     }
 }

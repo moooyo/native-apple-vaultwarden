@@ -642,14 +642,10 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
         destinationFolderID: String?
     ) async throws -> TransferImportSummary {
         // Stream import payloads via FileHandle so large exports never inline into the 4 MiB XPC frame.
-        var tempURL: URL?
         var fileHandle: FileHandle?
         defer {
             if let fileHandle {
                 try? fileHandle.close()
-            }
-            if let tempURL {
-                try? FileManager.default.removeItem(at: tempURL)
             }
         }
 
@@ -661,7 +657,9 @@ final class XPCVaultCoreClient: VaultCoreServicing, CoreRPCClientTransport, @unc
             guard fd >= 0 else {
                 throw VaultCoreError.storage("Unable to stage import file for XPC transfer (errno=\(errno)).")
             }
-            tempURL = url
+            // Immediately unlink the directory entry so the kernel reclaims the plaintext file
+            // even if the process crashes or receives SIGKILL before transfer completes.
+            _ = Darwin.unlink(url.path)
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             try handle.write(contentsOf: data)
             try handle.seek(toOffset: 0)

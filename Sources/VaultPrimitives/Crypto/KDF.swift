@@ -25,6 +25,10 @@ public enum KDF {
     public static let argon2MemoryMiBBounds = 15...1024
     public static let argon2ParallelismBounds = 1...16
 
+    /// Combined Argon2id work-factor ceiling (`iterations * memoryMiB <= 4096` MiB-passes)
+    /// to prevent pre-authentication CPU/RAM DoS from malicious `prelogin` or encrypted export KDFs.
+    public static let maximumArgon2WorkMiBPasses: Int = 4_096
+
     /// Default upper bound on Argon2id memory in KiB (1 GiB = 1,048,576 KiB).
     public static let defaultMaximumMemoryKiB: Int = argon2MemoryMiBBounds.upperBound * 1024
 
@@ -66,10 +70,13 @@ public enum KDF {
                 throw CryptoError.insufficientKdfParameters
             }
             let effectiveMaximumMemoryKiB = min(defaultMaximumMemoryKiB, maximumMemoryKiB)
+            let (workMiBPasses, workOverflow) = iterations.multipliedReportingOverflow(by: memoryMiB)
             guard iterations <= argon2IterationsBounds.upperBound,
                   memoryMiB <= argon2MemoryMiBBounds.upperBound,
                   memoryMiB * 1024 <= effectiveMaximumMemoryKiB,
-                  parallelism <= argon2ParallelismBounds.upperBound else {
+                  parallelism <= argon2ParallelismBounds.upperBound,
+                  !workOverflow,
+                  workMiBPasses <= maximumArgon2WorkMiBPasses else {
                 throw CryptoError.excessiveKdfParameters
             }
         }

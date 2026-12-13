@@ -151,8 +151,16 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Embedded SSH agent server state (and approval cache for external SSH bridge signing).
     var sshAgentServer: SSHAgentServer?
     let sshBridgeApprovalCache = SSHApprovalCache()
+    var sshBridgeApprovalCacheSubscribed: Bool = false
     var sshAgentEnabled: Bool = false
     var sshAgentUseBitwardenCompatPath: Bool = false
+    /// Monotonic counter incremented exclusively by `unlockWithMasterPassword` per account
+    /// so locked-vault SSH approval fallback can verify a fresh master-password unlock occurred.
+    var masterPasswordUnlockGenerations: [String: UInt64] = [:]
+
+    public func masterPasswordUnlockGeneration(for accountID: String) -> UInt64 {
+        masterPasswordUnlockGenerations[accountID] ?? 0
+    }
 
     /// Active SignalR push listeners per unlocked account.
     var pushTasks: [String: Task<Void, Never>] = [:]
@@ -200,7 +208,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.apiClientFactory = apiClientFactory ?? { environment, auth in
             BitwardenAPIClient(
                 environment: environment,
-                transport: HTTPTransport(pinnedSPKISHA256: environment.pinnedSPKISHA256),
+                transport: HTTPTransport(environment: environment),
                 authMiddleware: auth
             )
         }

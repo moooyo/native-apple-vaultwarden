@@ -138,23 +138,41 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        switch status {
-        case errSecSuccess:
-            guard let data = item as? Data else {
-                throw SecurityBridgeError.unexpected(errSecDecode)
+        return try autoreleasepool {
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &item)
+            switch status {
+            case errSecSuccess:
+                guard let cfData = item, CFGetTypeID(cfData) == CFDataGetTypeID() else {
+                    throw SecurityBridgeError.unexpected(errSecDecode)
+                }
+                // Copy into uniquely-owned mutable Swift `Data` so callers' `SecureBytes.erase`
+                // wipes the live buffer in place without triggering CoW on bridged `CFData`.
+                return Self.copyMutableData(from: cfData as! CFData)
+            case errSecItemNotFound:
+                return nil
+            case errSecUserCanceled:
+                throw SecurityBridgeError.userCanceled
+            case errSecAuthFailed:
+                throw SecurityBridgeError.authenticationFailed
+            default:
+                throw SecurityBridgeError.unexpected(status)
             }
-            return data
-        case errSecItemNotFound:
-            return nil
-        case errSecUserCanceled:
-            throw SecurityBridgeError.userCanceled
-        case errSecAuthFailed:
-            throw SecurityBridgeError.authenticationFailed
-        default:
-            throw SecurityBridgeError.unexpected(status)
         }
+    }
+
+    private static func copyMutableData(from cfData: CFData) -> Data {
+        let count = CFDataGetLength(cfData)
+        guard count > 0, let bytes = CFDataGetBytePtr(cfData) else {
+            return Data()
+        }
+        var copy = Data(count: count)
+        copy.withUnsafeMutableBytes { dest in
+            if let base = dest.baseAddress {
+                memcpy(base, bytes, count)
+            }
+        }
+        return copy
     }
 
     public func remove(account: String, accessGroup: String) throws {
@@ -183,7 +201,7 @@ public struct DataProtectionKeychainItemStore: KeychainItemStore {
         guard let access = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
-            [.userPresence],
+            [.biometryCurrentSet],
             &acError
         ) else {
             acError?.release()
@@ -325,18 +343,32 @@ public struct DataProtectionSecureEnclaveKeyStore: SecureEnclaveKeyStore {
                             guard SecKeyIsAlgorithmSupported(privateKey, .decrypt, Self.algorithm) else {
                                 throw SecurityBridgeError.unavailable
                             }
-                            var error: Unmanaged<CFError>?
-                            guard let decrypted = SecKeyCreateDecryptedData(
-                                privateKey,
-                                Self.algorithm,
-                                ciphertext as CFData,
-                                &error
-                            ) else {
-                                let mapped = error.map { Self.mapAuthenticationError($0.takeRetainedValue() as Error) }
-                                    ?? .unavailable
-                                throw mapped
+                            return try autoreleasepool {
+                                var error: Unmanaged<CFError>?
+                                guard let decrypted = SecKeyCreateDecryptedData(
+                                    privateKey,
+                                    Self.algorithm,
+                                    ciphertext as CFData,
+                                    &error
+                                ) else {
+                                    let mapped = error.map { Self.mapAuthenticationError($0.takeRetainedValue() as Error) }
+                                        ?? .unavailable
+                                    throw mapped
+                                }
+                                let length = CFDataGetLength(decrypted)
+                                guard length > 0, let ptr = CFDataGetBytePtr(decrypted) else {
+                                    return Data()
+                                }
+                                // Copy into uniquely-owned mutable Swift `Data` so `SecureBytes.erase`
+                                // overwrites the buffer in place instead of CoW-allocating a new copy.
+                                var owned = Data(count: length)
+                                owned.withUnsafeMutableBytes { dest in
+                                    if let base = dest.baseAddress {
+                                        memcpy(base, ptr, length)
+                                    }
+                                }
+                                return owned
                             }
-                            return decrypted as Data
                         })
                     }
                 }

@@ -85,7 +85,7 @@ final class SSHBridgeListener: @unchecked Sendable {
             let fd = try SSHWireSocketLifecycle.bindUnixSocket(at: socketPath)
             newFDs.append(fd)
             didBindSelf = true
-            logger.notice("Bound OpenVaultSSHBridge Unix socket at \(self.socketPath, privacy: .public).")
+            logger.notice("Bound OpenVaultSSHBridge Unix socket at \(self.socketPath, privacy: .private).")
         }
 
         let identity = SSHWireSocketLifecycle.statOwnedSocketIdentity(at: socketPath)

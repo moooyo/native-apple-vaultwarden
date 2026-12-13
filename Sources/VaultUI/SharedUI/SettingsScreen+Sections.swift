@@ -272,7 +272,7 @@ extension SettingsScreen {
         } footer: {
             if hasInvalidEndpoint {
                 Text(
-                    "Enter a valid http:// or https:// URL (or leave blank to derive endpoints from the server URL).",
+                    "Enter a valid https:// URL (or leave blank to derive endpoints from the server URL).",
                     bundle: .module
                 )
                 .foregroundStyle(VaultTokens.Colors.weak)

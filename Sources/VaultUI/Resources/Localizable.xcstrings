@@ -9527,6 +9527,16 @@
           }
         }
       }
+    },
+    "Enter a valid https:// URL (or leave blank to derive endpoints from the server URL).": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入有效的 https:// 地址（留空则自动从服务器地址推导）。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

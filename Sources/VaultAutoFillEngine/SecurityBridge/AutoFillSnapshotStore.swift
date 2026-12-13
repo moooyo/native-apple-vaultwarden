@@ -1518,22 +1518,21 @@ public actor AutoFillSnapshotStore {
             return nil
         }
 
-        let fd = Darwin.open(recentsURL.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else {
-            if errno == ENOENT { return nil }
+        let sealed: Data
+        do {
+            guard let bytes = try Self.readRegularFileNoFollow(
+                at: recentsURL,
+                maxBytes: OVSnapFormat.maxRecentsBytes,
+                allowMissing: true
+            ) else {
+                return nil
+            }
+            sealed = bytes
+        } catch SecurityBridgeError.invalidHandoffEnvelope {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        } catch {
             throw SecurityBridgeError.storageUnavailable
         }
-        defer { _ = Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0,
-              st.st_size <= Int64(OVSnapFormat.maxRecentsBytes) else {
-            throw SecurityBridgeError.invalidHandoffEnvelope
-        }
-
-        let sealed = try Data(contentsOf: recentsURL)
         var plaintext = try OVSnapFormat.open(
             sealed,
             rawKey: rawKey,
@@ -1554,14 +1553,75 @@ public actor AutoFillSnapshotStore {
 
     private func readPointer(in accountDir: URL) -> CurrentPointer? {
         let pointerURL = accountDir.appendingPathComponent(Self.pointerFileName, isDirectory: false)
-        guard !OVSnapFormat.isSymlink(pointerURL),
-              let bytes = try? Data(contentsOf: pointerURL),
+        guard let bytes = try? Self.readRegularFileNoFollow(
+                at: pointerURL,
+                maxBytes: 4096,
+                allowMissing: true
+              ),
               let pointer = try? JSONDecoder().decode(CurrentPointer.self, from: bytes),
               pointer.version == CurrentPointer.currentVersion,
               !pointer.filename.isEmpty else {
             return nil
         }
         return pointer
+    }
+
+    private static func readRegularFileNoFollow(
+        at url: URL,
+        maxBytes: Int,
+        allowMissing: Bool
+    ) throws -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            if allowMissing && errno == ENOENT { return nil }
+            throw SecurityBridgeError.storageUnavailable
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= Int64(maxBytes) else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+
+        let expectedSize = Int(st.st_size)
+        var buffer = Data(capacity: expectedSize)
+        var chunk = [UInt8](repeating: 0, count: min(65_536, max(1024, expectedSize)))
+        while true {
+            let count = chunk.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress, raw.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw SecurityBridgeError.storageUnavailable
+            }
+            if count == 0 {
+                break
+            }
+            if buffer.count + count > maxBytes {
+                throw SecurityBridgeError.invalidHandoffEnvelope
+            }
+            buffer.append(contentsOf: chunk.prefix(count))
+        }
+        guard !buffer.isEmpty else {
+            throw SecurityBridgeError.invalidHandoffEnvelope
+        }
+        return buffer
+    }
+
+    private static func applyBackupExclusionAndProtection(to url: URL) {
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.path
+        )
+        #endif
     }
 
     private func prepareAccountDirectory(accountTagHex: String) throws -> URL {
@@ -1574,6 +1634,7 @@ public actor AutoFillSnapshotStore {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
         )
+        Self.applyBackupExclusionAndProtection(to: directoryURL)
         let accountDir = directoryURL.appendingPathComponent(accountTagHex, isDirectory: true)
         if fm.fileExists(atPath: accountDir.path), OVSnapFormat.isSymlink(accountDir) {
             throw SecurityBridgeError.storageUnavailable
@@ -1583,6 +1644,7 @@ public actor AutoFillSnapshotStore {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
         )
+        Self.applyBackupExclusionAndProtection(to: accountDir)
         return accountDir
     }
 
@@ -1626,6 +1688,7 @@ public actor AutoFillSnapshotStore {
             _ = Darwin.unlink(tempURL.path)
             throw SecurityBridgeError.storageUnavailable
         }
+        Self.applyBackupExclusionAndProtection(to: targetURL)
     }
 
     private static func writeAll(fd: Int32, data: Data) throws {

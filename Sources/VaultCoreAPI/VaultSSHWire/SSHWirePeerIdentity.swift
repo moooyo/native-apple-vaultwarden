@@ -97,8 +97,7 @@ public struct SSHWirePeerIdentity: Sendable, Equatable, Hashable {
             }
         }
 
-        let execPath = resolvedPID > 0 ? resolveExecutablePath(pid: resolvedPID) : nil
-
+        var execPath: String?
         var signingID: String?
         var teamID: String?
         var isCodeSigned = false
@@ -112,6 +111,14 @@ public struct SSHWirePeerIdentity: Sendable, Equatable, Hashable {
                 let validStatus = SecCodeCheckValidity(guestCode, SecCSFlags(), nil)
                 var staticCode: SecStaticCode?
                 let staticStatus = SecCodeCopyStaticCode(guestCode, SecCSFlags(), &staticCode)
+
+                if staticStatus == errSecSuccess, let staticCode {
+                    var pathCF: CFURL?
+                    if SecCodeCopyPath(staticCode, SecCSFlags(), &pathCF) == errSecSuccess,
+                       let pathURL = pathCF as URL? {
+                        execPath = pathURL.path
+                    }
+                }
 
                 if validStatus == errSecSuccess,
                    staticStatus == errSecSuccess,
@@ -149,6 +156,8 @@ public struct SSHWirePeerIdentity: Sendable, Equatable, Hashable {
                     }
                 }
             }
+        } else if resolvedPID > 0 {
+            execPath = resolveExecutablePath(pid: resolvedPID)
         }
 
         let displayName: String

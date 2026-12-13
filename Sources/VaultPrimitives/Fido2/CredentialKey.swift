@@ -403,9 +403,12 @@ enum ASN1DER {
             tag: tagSequence,
             content: encodeTLV(tag: tagObjectIdentifier, content: oidEd25519)
         )
-        let curvePrivateKey = encodeTLV(tag: tagOctetString, content: seed)
-        let privateKeyField = encodeTLV(tag: tagOctetString, content: curvePrivateKey)
+        var curvePrivateKey = encodeTLV(tag: tagOctetString, content: seed)
+        defer { curvePrivateKey.withUnsafeMutableBytes(SecureBytes.erase) }
+        var privateKeyField = encodeTLV(tag: tagOctetString, content: curvePrivateKey)
+        defer { privateKeyField.withUnsafeMutableBytes(SecureBytes.erase) }
         var body = Data()
+        defer { body.withUnsafeMutableBytes(SecureBytes.erase) }
         body.append(version)
         body.append(algID)
         body.append(privateKeyField)
@@ -419,8 +422,10 @@ enum ASN1DER {
         algBody.append(encodeTLV(tag: tagObjectIdentifier, content: oidRSAEncryption))
         algBody.append(encodeTLV(tag: tagNull, content: Data()))
         let algID = encodeTLV(tag: tagSequence, content: algBody)
-        let privateKeyField = encodeTLV(tag: tagOctetString, content: pkcs1PrivateKey)
+        var privateKeyField = encodeTLV(tag: tagOctetString, content: pkcs1PrivateKey)
+        defer { privateKeyField.withUnsafeMutableBytes(SecureBytes.erase) }
         var body = Data()
+        defer { body.withUnsafeMutableBytes(SecureBytes.erase) }
         body.append(version)
         body.append(algID)
         body.append(privateKeyField)

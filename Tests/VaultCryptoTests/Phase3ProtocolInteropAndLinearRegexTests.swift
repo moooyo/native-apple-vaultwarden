@@ -123,11 +123,15 @@ struct Phase3ProtocolInteropAndLinearRegexTests {
         let type5 = try EncString(parsing: EncString(type: .rsa2048_OaepSha256_HmacSha256_B64, iv: nil, ciphertext: type3.ciphertext, mac: mac5).stringValue)
         let type6 = try EncString(parsing: EncString(type: .rsa2048_OaepSha1_HmacSha256_B64, iv: nil, ciphertext: type4.ciphertext, mac: mac6).stringValue)
 
-        // Unwrap with MAC verification AND without MAC key.
+        // Unwrap with MAC verification succeeds; omitting macKey fails closed with invalidKeyLength.
         #expect(try CipherEnvelope.decryptRSA(type5, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: macKey) == orgKeyBytes)
         #expect(try CipherEnvelope.decryptRSA(type6, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: macKey) == orgKeyBytes)
-        #expect(try CipherEnvelope.decryptRSA(type5, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: Data?.none) == orgKeyBytes)
-        #expect(try CipherEnvelope.decryptRSA(type6, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: Data?.none) == orgKeyBytes)
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try CipherEnvelope.decryptRSA(type5, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: Data?.none)
+        }
+        #expect(throws: CryptoError.invalidKeyLength) {
+            _ = try CipherEnvelope.decryptRSA(type6, privateKeyPKCS8: keyPair.privateKeyPKCS8, macKey: Data?.none)
+        }
 
         // Wrong MAC key rejects Type 5 and Type 6 with macMismatch.
         let wrongMACKey = try SecureRandom.bytes(32)

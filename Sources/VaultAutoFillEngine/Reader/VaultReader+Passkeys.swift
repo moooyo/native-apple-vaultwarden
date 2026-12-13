@@ -313,6 +313,10 @@ extension VaultReader {
             throw VaultReaderError.invalidCredentialMaterial
         }
 
+        var pkcs8DER = regResult.credentialKey.pkcs8Representation
+        defer { pkcs8DER.withUnsafeMutableBytes(SecureBytes.erase) }
+        let pkcs8Base64URL = Base64URL.encode(pkcs8DER)
+
         let stagedUUID = UUID()
         let stagedID = stagedUUID.uuidString.lowercased()
         let staged = StagedPasskeyRegistration(
@@ -326,7 +330,7 @@ extension VaultReader {
             userDisplayName: userDisplayName.isEmpty ? nil : userDisplayName,
             credentialID: regResult.credentialId,
             algorithm: selectedAlgorithm.rawValue,
-            pkcs8PrivateKeyBase64URL: Base64URL.encode(regResult.credentialKey.pkcs8Representation),
+            pkcs8PrivateKeyBase64URL: pkcs8Base64URL,
             creationDate: Date()
         )
 

@@ -78,6 +78,7 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
     private let activeBiometricTasks = OSAllocatedUnfairLock<[UUID: Task<Void, Never>]>(initialState: [:])
+    private let registrationState = OSAllocatedUnfairLock<UUID?>(initialState: nil)
 
     init(
         compositionRoot: CoreServiceCompositionRoot,
@@ -88,12 +89,53 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
         super.init()
     }
 
+    /// Registers this UI connection in `compositionRoot` lazily on the first dispatched incoming
+    /// message — AFTER `libxpc` has cryptographically enforced `setCodeSigningRequirement(_:)`.
+    /// Prevents unauthenticated same-UID processes from hijacking the single-PID slot or receiving
+    /// outbound reverse callbacks before code-signing verification executes.
+    @discardableResult
+    private func ensureAuthenticatedRegistration() -> Bool {
+        if registrationState.withLock({ $0 != nil }) {
+            return true
+        }
+        guard let conn = connection else { return false }
+        let pid = conn.processIdentifier
+        guard let handle = compositionRoot.tryRegisterUIClient(connection: conn, pid: pid) else {
+            conn.invalidate()
+            return false
+        }
+        let installed = registrationState.withLock { current -> Bool in
+            if current != nil { return false }
+            current = handle.id
+            return true
+        }
+        if !installed {
+            compositionRoot.handleUIClientDisconnected(id: handle.id)
+        }
+        return true
+    }
+
+    func takeRegisteredClientID() -> UUID? {
+        registrationState.withLock { current in
+            defer { current = nil }
+            return current
+        }
+    }
+
     func invoke(
         _ requestData: Data,
         fileHandle: FileHandle?,
         reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
         let transferredHandle = fileHandle.map(UncheckedSendableFileHandle.init)
+
+        guard ensureAuthenticatedRegistration() else {
+            if let transferredHandle {
+                try? transferredHandle.handle.close()
+            }
+            Self.replyCoreError(.locked, opcode: 0, to: reply)
+            return
+        }
 
         guard requestData.count <= Self.maximumRequestBytes else {
             if let transferredHandle {
@@ -218,10 +260,18 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     }
 
     func ping(_ reply: @escaping @Sendable (Bool) -> Void) {
+        guard ensureAuthenticatedRegistration() else {
+            reply(false)
+            return
+        }
         reply(true)
     }
 
     func handshake(_ reply: @escaping @Sendable (UInt16, UInt64, String) -> Void) {
+        guard ensureAuthenticatedRegistration() else {
+            reply(0, 0, "0")
+            return
+        }
         let bundleVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "0"
         reply(
             CoreUIServiceMethodDescriptor.schemaVersion,
@@ -231,12 +281,17 @@ final class CoreUIXPCExportedObject: NSObject, OpenVaultCoreXPCProtocol, @unchec
     }
 
     func cancelBiometricAuth(_ requestID: String) {
+        guard ensureAuthenticatedRegistration() else { return }
         guard let uuid = UUID(uuidString: requestID) else { return }
         let task = activeBiometricTasks.withLock { $0.removeValue(forKey: uuid) }
         task?.cancel()
     }
 
     func shutdownForLock(_ reply: @escaping @Sendable () -> Void) {
+        guard ensureAuthenticatedRegistration() else {
+            reply()
+            return
+        }
         compositionRoot.requestLockShutdownFromUI()
 
         Task { [compositionRoot] in
@@ -396,6 +451,7 @@ final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @un
 
     private let compositionRoot: CoreServiceCompositionRoot
     private weak var connection: NSXPCConnection?
+    private let registrationState = OSAllocatedUnfairLock<UUID?>(initialState: nil)
 
     init(
         compositionRoot: CoreServiceCompositionRoot,
@@ -406,10 +462,43 @@ final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @un
         super.init()
     }
 
+    @discardableResult
+    private func ensureAuthenticatedRegistration() -> Bool {
+        if registrationState.withLock({ $0 != nil }) {
+            return true
+        }
+        guard let conn = connection else { return false }
+        let pid = conn.processIdentifier
+        guard let bridgeID = compositionRoot.tryRegisterSSHBridgeClient(pid: pid) else {
+            conn.invalidate()
+            return false
+        }
+        let installed = registrationState.withLock { current -> Bool in
+            if current != nil { return false }
+            current = bridgeID
+            return true
+        }
+        if !installed {
+            compositionRoot.unregisterSSHBridgeClient(id: bridgeID)
+        }
+        return true
+    }
+
+    func takeRegisteredBridgeID() -> UUID? {
+        registrationState.withLock { current in
+            defer { current = nil }
+            return current
+        }
+    }
+
     func invokeSSH(
         _ requestData: Data,
         reply: @escaping @Sendable (Data?, String?) -> Void
     ) {
+        guard ensureAuthenticatedRegistration() else {
+            Self.replyCoreError(.locked, opcode: 0, to: reply)
+            return
+        }
         guard requestData.count <= Self.maximumRequestBytes else {
             Self.replyWireError(
                 .frameTooLarge(actualBytes: requestData.count, maxBytes: Self.maximumRequestBytes),
@@ -475,6 +564,7 @@ final class CoreSSHXPCExportedObject: NSObject, OpenVaultCoreSSHXPCProtocol, @un
     }
 
     func cancelSSHRequest(_ requestID: String) {
+        guard ensureAuthenticatedRegistration() else { return }
         guard let uuid = UUID(uuidString: requestID) else { return }
         compositionRoot.cancelSSHSignRequest(requestID: uuid)
     }
@@ -552,27 +642,25 @@ final class CoreUIListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked 
         newConnection.exportedObject = exportedObject
         newConnection.remoteObjectInterface = NSXPCInterface(with: OpenVaultClientCallbackXPCProtocol.self)
 
-        let pid = newConnection.processIdentifier
-        guard let clientHandle = compositionRoot.tryRegisterUIClient(connection: newConnection, pid: pid) else {
-            logger.error("Rejected core-ui connection from PID \(pid) (shutting down or secondary PID)")
-            return false
-        }
-
-        let clientID = clientHandle.id
         let root = compositionRoot
         let weakConn = WeakXPCConnection(newConnection)
 
-        // Release PID slot on BOTH interruptionHandler and invalidationHandler so a crashed or
-        // restarted UI process is never blocked by a stale slot and triggers unconditional lock teardown.
-        newConnection.interruptionHandler = { [logger] in
-            logger.notice("core-ui connection interrupted (id=\(clientID.uuidString, privacy: .public))")
-            root.handleUIClientDisconnected(id: clientID)
+        // Defer registration until the first authenticated incoming message arrives so unverified
+        // same-UID peers cannot hijack the single-PID slot, receive reverse callbacks, or trigger
+        // disconnect-lock teardown.
+        newConnection.interruptionHandler = { [logger, exportedObject] in
+            if let clientID = exportedObject.takeRegisteredClientID() {
+                logger.notice("core-ui connection interrupted (id=\(clientID.uuidString, privacy: .public))")
+                root.handleUIClientDisconnected(id: clientID)
+            }
             weakConn.value?.invalidate()
         }
 
-        newConnection.invalidationHandler = { [logger] in
-            logger.notice("core-ui connection invalidated (id=\(clientID.uuidString, privacy: .public))")
-            root.handleUIClientDisconnected(id: clientID)
+        newConnection.invalidationHandler = { [logger, exportedObject] in
+            if let clientID = exportedObject.takeRegisteredClientID() {
+                logger.notice("core-ui connection invalidated (id=\(clientID.uuidString, privacy: .public))")
+                root.handleUIClientDisconnected(id: clientID)
+            }
         }
 
         newConnection.resume()
@@ -583,7 +671,7 @@ final class CoreUIListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked 
 // MARK: - Listener B Delegate (`core-ssh`)
 
 /// Authenticates `OpenVaultSSHBridge` connections on `core-ssh` by UID, Team ID + Bridge Bundle ID
-/// code-signing requirement, and single active PID (releasing on both interruption and invalidation).
+/// code-signing requirement, and single active PID (registered lazily on first authenticated message).
 final class CoreSSHListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     private let compositionRoot: CoreServiceCompositionRoot
     private let logger = Logger(
@@ -627,24 +715,22 @@ final class CoreSSHListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked
         newConnection.exportedInterface = NSXPCInterface(with: OpenVaultCoreSSHXPCProtocol.self)
         newConnection.exportedObject = exportedObject
 
-        let pid = newConnection.processIdentifier
-        guard let bridgeID = compositionRoot.tryRegisterSSHBridgeClient(pid: pid) else {
-            logger.error("Rejected core-ssh connection from PID \(pid) (shutting down or secondary Bridge PID)")
-            return false
-        }
-
         let root = compositionRoot
         let weakConn = WeakXPCConnection(newConnection)
 
-        newConnection.interruptionHandler = { [logger] in
-            logger.notice("core-ssh connection interrupted (id=\(bridgeID.uuidString, privacy: .public))")
-            root.unregisterSSHBridgeClient(id: bridgeID)
+        newConnection.interruptionHandler = { [logger, exportedObject] in
+            if let bridgeID = exportedObject.takeRegisteredBridgeID() {
+                logger.notice("core-ssh connection interrupted (id=\(bridgeID.uuidString, privacy: .public))")
+                root.unregisterSSHBridgeClient(id: bridgeID)
+            }
             weakConn.value?.invalidate()
         }
 
-        newConnection.invalidationHandler = { [logger] in
-            logger.notice("core-ssh connection invalidated (id=\(bridgeID.uuidString, privacy: .public))")
-            root.unregisterSSHBridgeClient(id: bridgeID)
+        newConnection.invalidationHandler = { [logger, exportedObject] in
+            if let bridgeID = exportedObject.takeRegisteredBridgeID() {
+                logger.notice("core-ssh connection invalidated (id=\(bridgeID.uuidString, privacy: .public))")
+                root.unregisterSSHBridgeClient(id: bridgeID)
+            }
         }
 
         newConnection.resume()

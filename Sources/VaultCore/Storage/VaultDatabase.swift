@@ -463,7 +463,7 @@ public actor VaultDatabase {
         let paths = [openPath, walPath, shmPath]
         #if os(iOS)
         let attributes: [FileAttributeKey: Any] = [
-            .protectionKey: FileProtectionType.completeUntilFirstUserAuthentication,
+            .protectionKey: FileProtectionType.complete,
             .posixPermissions: 0o600,
         ]
         #else

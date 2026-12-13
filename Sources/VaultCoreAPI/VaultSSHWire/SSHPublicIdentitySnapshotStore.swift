@@ -22,15 +22,50 @@ public actor SSHPublicIdentitySnapshotStore {
         Self.readSynchronously(from: fileURL)
     }
 
+    /// Maximum accepted size of `identities.bin` (4 MiB).
+    private static let maximumSnapshotBytes = 4 * 1024 * 1024
+
     /// Synchronous read helper for low-latency non-actor callers inside `OpenVaultSSHBridge`.
+    /// Opens with `O_NOFOLLOW | O_CLOEXEC`, verifies `S_IFREG` + size cap on the open `fd`,
+    /// and reads directly from `fd` to eliminate symlink/FIFO/OOM TOCTOU races.
     public static func readSynchronously(from url: URL) -> SSHPublicIdentitySnapshot? {
-        guard !isSymlink(url),
-              let data = try? Data(contentsOf: url),
+        guard let data = readRegularFileNoFollow(at: url, maxBytes: maximumSnapshotBytes),
               let snapshot = try? JSONDecoder().decode(SSHPublicIdentitySnapshot.self, from: data),
               snapshot.version == SSHPublicIdentitySnapshot.currentVersion else {
             return nil
         }
         return snapshot
+    }
+
+    private static func readRegularFileNoFollow(at url: URL, maxBytes: Int) -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= Int64(maxBytes) else {
+            return nil
+        }
+
+        let expectedSize = Int(st.st_size)
+        var buffer = Data(capacity: expectedSize)
+        var chunk = [UInt8](repeating: 0, count: min(65_536, max(1024, expectedSize)))
+        while true {
+            let count = chunk.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress, raw.count)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if count == 0 { break }
+            if buffer.count + count > maxBytes { return nil }
+            buffer.append(contentsOf: chunk.prefix(count))
+        }
+        return buffer.isEmpty ? nil : buffer
     }
 
     /// Atomically publishes an updated snapshot, advancing `generation` monotonically
@@ -61,19 +96,29 @@ public actor SSHPublicIdentitySnapshotStore {
         return snapshot
     }
 
-    /// Increments `lockEpoch` and marks `isVaultUnlocked = false` while preserving published
-    /// public identities and enabled policy so `OpenVaultSSHBridge` keeps answering `ssh-add -l`
-    /// with empty comments after Core locks and exits.
+    /// Increments `lockEpoch`, marks `isVaultUnlocked = false`, and strips plaintext `itemName`
+    /// titles from disk while preserving published public key blobs so `OpenVaultSSHBridge` keeps
+    /// answering `ssh-add -l` with empty comments after Core locks and exits.
     @discardableResult
     public func bumpLockEpoch() throws -> SSHPublicIdentitySnapshot? {
         guard let existing = read() else { return nil }
+        let scrubbedIdentities = existing.identities.map { entry in
+            SSHPublicIdentityEntry(
+                accountID: entry.accountID,
+                cipherID: entry.cipherID,
+                itemName: "",
+                publicKey: entry.publicKey,
+                publicKeyBlob: entry.publicKeyBlob,
+                fingerprint: entry.fingerprint
+            )
+        }
         let updated = SSHPublicIdentitySnapshot(
             generation: existing.generation + 1,
             lockEpoch: existing.lockEpoch + 1,
             isEnabled: existing.isEnabled,
             useBitwardenCompatPath: existing.useBitwardenCompatPath,
             activeAccountID: existing.activeAccountID,
-            identities: existing.identities,
+            identities: scrubbedIdentities,
             isVaultUnlocked: false
         )
         try writeAtomically(updated)
@@ -109,6 +154,11 @@ public actor SSHPublicIdentitySnapshotStore {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int(0o700))]
         )
+        var mutableDirURL = directoryURL
+        var dirValues = URLResourceValues()
+        dirValues.isExcludedFromBackup = true
+        try? mutableDirURL.setResourceValues(dirValues)
+
         let targetURL = fileURL
         if Self.isSymlink(targetURL) {
             throw CocoaError(.fileWriteNoPermission)
@@ -147,6 +197,10 @@ public actor SSHPublicIdentitySnapshotStore {
             _ = Darwin.unlink(tempURL.path)
             throw CocoaError(.fileWriteUnknown)
         }
+        var mutableTargetURL = targetURL
+        var targetValues = URLResourceValues()
+        targetValues.isExcludedFromBackup = true
+        try? mutableTargetURL.setResourceValues(targetValues)
     }
 
     private static func isSymlink(_ url: URL) -> Bool {

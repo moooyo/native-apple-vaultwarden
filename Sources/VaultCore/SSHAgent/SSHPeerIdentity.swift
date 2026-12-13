@@ -114,8 +114,7 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
             }
         }
 
-        let executablePath = resolvedPID > 0 ? resolveExecutablePath(pid: resolvedPID) : nil
-
+        var executablePath: String?
         var signingID: String?
         var teamID: String?
         var isCodeSigned = false
@@ -141,6 +140,14 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                 let validStatus = SecCodeCheckValidity(guestCode, SecCSFlags(), nil)
                 var staticCode: SecStaticCode?
                 let staticStatus = SecCodeCopyStaticCode(guestCode, SecCSFlags(), &staticCode)
+
+                if staticStatus == errSecSuccess, let staticCode {
+                    var pathCF: CFURL?
+                    if SecCodeCopyPath(staticCode, SecCSFlags(), &pathCF) == errSecSuccess,
+                       let pathURL = pathCF as URL? {
+                        executablePath = pathURL.path
+                    }
+                }
 
                 if validStatus == errSecSuccess,
                    staticStatus == errSecSuccess,
@@ -178,6 +185,8 @@ public struct SSHPeerIdentity: Sendable, Equatable, Hashable {
                     }
                 }
             }
+        } else if resolvedPID > 0 {
+            executablePath = resolveExecutablePath(pid: resolvedPID)
         }
 
         let displayName: String

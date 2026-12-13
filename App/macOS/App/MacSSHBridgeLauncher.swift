@@ -29,7 +29,7 @@ enum MacSSHBridgeServiceController {
                     try service.register()
                     logger.notice("Registered OpenVaultSSHBridge SMAppService LaunchAgent.")
                 } catch {
-                    logger.error("Failed to register OpenVaultSSHBridge LaunchAgent: \(error.localizedDescription, privacy: .public)")
+                    logger.error("Failed to register OpenVaultSSHBridge LaunchAgent: \(error.localizedDescription, privacy: .private)")
                 }
             }
         } else if service.status == .enabled || service.status == .requiresApproval {
@@ -37,7 +37,7 @@ enum MacSSHBridgeServiceController {
                 try service.unregister()
                 logger.notice("Unregistered OpenVaultSSHBridge SMAppService LaunchAgent.")
             } catch {
-                logger.error("Failed to unregister OpenVaultSSHBridge LaunchAgent: \(error.localizedDescription, privacy: .public)")
+                logger.error("Failed to unregister OpenVaultSSHBridge LaunchAgent: \(error.localizedDescription, privacy: .private)")
             }
         }
     }

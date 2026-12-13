@@ -447,6 +447,13 @@ final class CoreSSHApprovalPrompter: SSHApprovalPrompter, @unchecked Sendable {
 
         // Case 3: Master-password fallback (biometrics disabled or user selected fallback).
         guard !Task.isCancelled else { return .denied }
+        let container = containerBox.withLock { $0 }
+        let unlockGenBeforePrompt: UInt64
+        if let container {
+            unlockGenBeforePrompt = await container.masterPasswordUnlockGeneration(for: request.accountID)
+        } else {
+            unlockGenBeforePrompt = 0
+        }
 
         let targetClient: XPCClientHandle?
         if let existing = clientRegistry.activeClient() {
@@ -462,7 +469,27 @@ final class CoreSSHApprovalPrompter: SSHApprovalPrompter, @unchecked Sendable {
             return .denied
         }
 
-        return await requestUIApproval(request, on: targetClient)
+        let uiDecision = await requestUIApproval(request, on: targetClient)
+        guard case .approved(let duration) = uiDecision else {
+            return .denied
+        }
+        guard !Task.isCancelled else { return .denied }
+
+        // Bind Case 3 approval to proof of fresh Core-verified authentication during this request:
+        // either a fresh `unlockWithMasterPassword` incremented the monotonic generation, or Core
+        // enforces hardware Touch ID before accepting `.approved` (blocking concurrent-unlock spoofing).
+        if let container {
+            let unlockGenAfterPrompt = await container.masterPasswordUnlockGeneration(for: request.accountID)
+            if unlockGenAfterPrompt > unlockGenBeforePrompt {
+                return .approved(duration: duration)
+            }
+        }
+        do {
+            try await CoreBiometricPresenceEvaluator.evaluateForUnlockedSSHApproval(reason: reason)
+            return .approved(duration: duration)
+        } catch {
+            return .denied
+        }
     }
 
     private func requestUIApproval(
@@ -1056,7 +1083,7 @@ actor CoreServiceCompositionRoot {
             autoFillAccessMode: initialAutoFillMode
         )
 
-        return VaultContainer(
+        let container = VaultContainer(
             database: database,
             keyring: keyring,
             keychain: profile.keychain,
@@ -1069,6 +1096,10 @@ actor CoreServiceCompositionRoot {
             sshApprovalPrompter: prompter,
             configuration: configuration
         )
+        // Hydrate persisted SSH Agent enabled/compat policy on cold start so subsequent
+        // unlocks, syncs, and cipher mutations always keep `identities.bin` up to date.
+        await container.restoreSSHAgentListenerIfPersisted()
+        return container
     }
 
     private static func makeProfileDependencies(
@@ -1139,7 +1170,11 @@ actor CoreServiceCompositionRoot {
             storage: .shared(accessGroup: privateAccessGroup, service: service + ".core-db")
         )
         let snapshotsDirectory = groupURL.appendingPathComponent("snapshots", isDirectory: true)
-        let snapshotStore = AutoFillSnapshotStore(directoryURL: snapshotsDirectory)
+        let watermarkStore = SnapshotGenerationWatermarkStore(keychain: keychain)
+        let snapshotStore = AutoFillSnapshotStore(
+            directoryURL: snapshotsDirectory,
+            watermarkStore: watermarkStore
+        )
         let sshDirectory = groupURL.appendingPathComponent("ssh", isDirectory: true)
         let sshIdentitySnapshotStore = SSHPublicIdentitySnapshotStore(directoryURL: sshDirectory)
         let inboxDirectory = groupURL.appendingPathComponent("inbox", isDirectory: true)

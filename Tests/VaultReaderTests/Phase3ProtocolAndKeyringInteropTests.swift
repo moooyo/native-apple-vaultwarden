@@ -108,6 +108,21 @@ struct Phase3ProtocolAndKeyringInteropTests {
         )
         let orgEnc = try await keyring2.encryptString("org-secret", accountID: "acct-legacy-2", organizationID: "org-5")
         #expect(try SymmetricCrypto.decryptString(orgEnc, using: orgKey) == "org-secret")
+
+        // Modern 64-byte UserKey must strictly reject unauthenticated Type 0 and key-splitting Type 1 downgrade.
+        let modernKeyring = VaultKeyring()
+        let modernKey = try SymmetricCryptoKey.random()
+        defer { modernKey.erase() }
+        try await modernKeyring.unlock(accountID: "acct-modern", userKey: modernKey)
+        let modernEncHalf = modernKey.withCombinedBytes { Data($0.prefix(32)) }
+        let downgradedType0 = try Self.makeType0(Data("downgraded".utf8), key32: modernEncHalf)
+        let downgradedType1 = try Self.makeType1(Data("downgraded".utf8), key32: modernEncHalf)
+        await #expect(throws: VaultKeyringError.unsupportedEncryptionType(0)) {
+            _ = try await modernKeyring.decryptString(downgradedType0, accountID: "acct-modern")
+        }
+        await #expect(throws: VaultKeyringError.unsupportedEncryptionType(1)) {
+            _ = try await modernKeyring.decryptString(downgradedType1, accountID: "acct-modern")
+        }
     }
 
     // MARK: - Cross-Vault Cipher Re-Keying
