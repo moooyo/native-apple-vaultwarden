@@ -19,7 +19,7 @@ The [consistency-hardening runs](V5_EVIDENCE.md#consistency-hardening--2026-12-1
 
 ## Scope freshness qualification
 
-The [second-edition R23 rule](V5_BUSINESS_SEMANTICS.md#r23-shortcut-eligibility-before-reading) asks a different question from endpoint interoperability: can an unchanged account revision prove that a particular remote inventory has not changed? The existing shortcut and CRUD tests do not qualify this property. The [constant-marker probe](V5_EVIDENCE.md#second-edition-review--2026-12-15) used a stub only.
+The earlier R23 question asked whether an unchanged account revision proves that every remote inventory is unchanged. Under the [simplification plan](V5_SIMPLIFICATION.md), Sends and Folders are online-only and do not rely on account-revision shortcuts. The [constant-marker probe](V5_EVIDENCE.md#second-edition-review--2026-12-15) used a stub only.
 
 | Scope and required independent changes | 1.37.5 marker coverage | 1.34.3 marker coverage | Proposed default |
 | --- | --- | --- | --- |

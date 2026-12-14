@@ -4,7 +4,7 @@
 
 **Baseline:** `a981cbc` (v4, main database schema 8).
 
-**Companions:** [Original delivery plan and release gates](V5_DELIVERY.md), [convergence](V5_CONVERGENCE.md), [consistency hardening](V5_CONSISTENCY.md), [business semantics and recovery closure, second edition](V5_BUSINESS_SEMANTICS.md) and [host schema 12 implementation plan](V5_SCHEMA_12.md).
+**Companions:** [Simplification plan](V5_SIMPLIFICATION.md), [original delivery plan and release gates](V5_DELIVERY.md), [convergence](V5_CONVERGENCE.md) and [consistency hardening](V5_CONSISTENCY.md).
 
 **Current implementation:** [Architecture overview](ARCHITECTURE.md) and [v4 design record](ARCHITECTURE_V4_REDESIGN.md).
 
@@ -45,7 +45,7 @@ A local save protects against ordinary application interruption on the same devi
 | I14 | Automatic work without relevant progress has a bounded budget that restart, unrelated changes and new observers cannot silently reset. |
 | I15 | Derived maintenance is bounded by actual changes and necessary coverage work. Splitting the same input into batches cannot multiply full-inventory traversals without bound. |
 
-I11–I15 extend the original contract in the [second-edition R–Y plan](V5_BUSINESS_SEMANTICS.md). They are implementation requirements, not claims about the reviewed baseline.
+The [simplification plan](V5_SIMPLIFICATION.md) supersedes the earlier R–Y / schema 12 expansion for OpenVault's personal-vault scope.
 
 ## 2. Decisions and boundaries
 
