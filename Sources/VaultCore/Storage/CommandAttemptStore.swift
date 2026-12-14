@@ -2,37 +2,136 @@ import Foundation
 import VaultCoreAPI
 import VaultPrimitives
 
+enum DeliveryBackoffPolicy {
+    /// Deterministic test override for jitter fraction in `0...0.25`.
+    /// When `nil`, production backoff adds bounded random jitter in `0...0.25`.
+    @TaskLocal static var jitterFraction: Double?
+
+    static let maxBackoffSeconds: TimeInterval = 300
+    static let maxWakeupSleepSeconds: TimeInterval = 3600
+    static let maxJitterFraction: Double = 0.25
+
+    static func currentJitterFraction() -> Double {
+        if let override = jitterFraction {
+            return max(0, min(override, maxJitterFraction))
+        }
+        return Double.random(in: 0...maxJitterFraction)
+    }
+
+    static func computeRetryDelay(
+        attemptCount: Int,
+        minimumDelay: TimeInterval? = nil,
+        jitterFraction: Double = 0
+    ) -> TimeInterval {
+        let clampedAttempt = max(0, min(attemptCount, 9))
+        let base = min(maxBackoffSeconds, Double(1 << clampedAttempt))
+        let fraction = max(0, min(jitterFraction, maxJitterFraction))
+        let jittered = min(maxBackoffSeconds, base + base * fraction)
+        let serverDelay: TimeInterval
+        if let minimumDelay, minimumDelay.isFinite, minimumDelay > 0 {
+            serverDelay = minimumDelay
+        } else {
+            serverDelay = 0
+        }
+        return max(jittered, serverDelay)
+    }
+}
+
 struct CommandAttempt: Sendable {
     let commandID: Int64
     let accountID: String
     let id: UUID
-    let sessionID: UUID?
-    let runtime: AccountSessionLease?
+    let permit: SyncWritePermit
+    let folderID: String?
+}
+
+enum CommandClaimSkipReason: Sendable, Equatable {
+    case notFoundOrChanged
+    case blocked(OutboxIssue)
+    case predecessorPending
+    case missingParentFolder(String)
+    case alreadyInFlight
+    case uncertain
+    case retryNotDue(Date)
+}
+
+enum CommandClaimResult: Sendable {
+    case claimed(CommandAttempt)
+    case skipped(CommandClaimSkipReason)
+}
+
+enum DeliveryWakeupPlan: Sendable, Equatable {
+    case idle
+    case dueNow
+    case waitUntil(Date)
 }
 
 extension VaultDatabase {
     /// A command is identified by its monotonically allocated outbox ID. Confirming
     /// or superseding a command also removes its attempt record via the foreign key.
-    func beginAttempt(_ command: OutboxRow, sessionID: UUID?, runtime: AccountSessionLease? = nil) throws -> CommandAttempt? {
+    func beginAttempt(
+        _ command: OutboxRow,
+        permit: SyncWritePermit,
+        now: Date = Date()
+    ) throws -> CommandAttempt? {
+        switch try claimAttempt(command, permit: permit, now: now) {
+        case .claimed(let attempt):
+            return attempt
+        case .skipped:
+            return nil
+        }
+    }
+
+    /// Atomically verifies writer authority, command snapshot, same-entity FIFO order,
+    /// parent folder prerequisites, absence of a competing active/uncertain attempt, and
+    /// retry deadline (`next_attempt_at IS NULL OR next_attempt_at <= now`).
+    ///
+    /// Skipped work never creates a `command_attempt` row or increments `attempt_count`.
+    func claimAttempt(
+        _ command: OutboxRow,
+        permit: SyncWritePermit,
+        now: Date = Date()
+    ) throws -> CommandClaimResult {
         try transaction {
-            if let sessionID, try session(accountID: command.accountID)?.sessionID != sessionID {
-                throw VaultCoreError.notAuthenticated
-            }
-            if let runtime, try !accepts(runtime) { throw VaultCoreError.locked }
-            let attempt = UUID()
+            guard permit.accountID == command.accountID else { throw VaultCoreError.locked }
+            try requireSyncPermit(permit)
+            let attemptID = UUID()
+            let nowEpoch = now.timeIntervalSince1970
+
             let claim = try prepareWrite("""
                 INSERT INTO command_attempt(command_id, attempt_id, attempt_count, state)
                 SELECT id, ?1, 1, 'inFlight' FROM outbox
                  WHERE id = ?2 AND account_id = ?3 AND entity_type = ?4 AND entity_id = ?5
                    AND op_type = ?6 AND payload_json = ?7 AND issue IS NULL
                    AND last_known_revision_date IS ?8 AND base_payload_json IS ?9
-                   AND NOT EXISTS (SELECT 1 FROM outbox prior WHERE prior.account_id = ?3
-                       AND prior.entity_type = ?4 AND prior.entity_id = ?5 AND prior.id < ?2)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM outbox prior
+                        WHERE prior.account_id = ?3
+                          AND prior.entity_type = ?4
+                          AND prior.entity_id = ?5
+                          AND prior.id < ?2
+                   )
+                   AND (
+                       outbox.entity_type <> 'cipher'
+                       OR outbox.op_type NOT IN ('create', 'update')
+                       OR outbox.folder_id IS NULL
+                       OR NOT EXISTS (
+                           SELECT 1 FROM outbox folder_create
+                            WHERE folder_create.account_id = ?3
+                              AND folder_create.entity_type = 'folder'
+                              AND folder_create.entity_id = outbox.folder_id
+                              AND folder_create.op_type = 'create'
+                       )
+                   )
                 ON CONFLICT(command_id) DO UPDATE SET
-                    attempt_id = excluded.attempt_id, attempt_count = attempt_count + 1,
-                    state = 'inFlight', next_attempt_at = NULL WHERE command_attempt.state = 'retryScheduled';
+                    attempt_id = excluded.attempt_id,
+                    attempt_count = attempt_count + 1,
+                    state = 'inFlight',
+                    next_attempt_at = NULL
+                 WHERE command_attempt.state = 'retryScheduled'
+                   AND (command_attempt.next_attempt_at IS NULL OR command_attempt.next_attempt_at <= ?10);
                 """)
-            try claim.bind(attempt.uuidString, at: 1)
+            try claim.bind(attemptID.uuidString, at: 1)
             try claim.bind(command.id, at: 2)
             try claim.bind(command.accountID, at: 3)
             try claim.bind(command.entityType.rawValue, at: 4)
@@ -41,19 +140,125 @@ extension VaultDatabase {
             try claim.bind(command.payloadJSON, at: 7)
             try claim.bind(command.lastKnownRevisionDate, at: 8)
             try claim.bind(command.basePayloadJSON, at: 9)
+            try claim.bind(nowEpoch, at: 10)
             try claim.stepDone()
-            guard try changes() == 1 else { return nil }
-            return CommandAttempt(commandID: command.id, accountID: command.accountID, id: attempt, sessionID: sessionID, runtime: runtime)
+
+            if try changes() == 1 {
+                let claimedFolderID: String?
+                if command.entityType == .cipher && (command.opType == .create || command.opType == .update) {
+                    let folderStmt = try prepare("SELECT folder_id FROM outbox WHERE id = ?1 AND account_id = ?2 LIMIT 1;")
+                    try folderStmt.bind(command.id, at: 1)
+                    try folderStmt.bind(command.accountID, at: 2)
+                    claimedFolderID = (try folderStmt.step() == .row) ? folderStmt.text(at: 0) : nil
+                } else {
+                    claimedFolderID = nil
+                }
+                return .claimed(
+                    CommandAttempt(
+                        commandID: command.id,
+                        accountID: command.accountID,
+                        id: attemptID,
+                        permit: permit,
+                        folderID: claimedFolderID
+                    )
+                )
+            }
+
+            return .skipped(
+                try classifyClaimSkipInCurrentTransaction(
+                    command: command,
+                    nowEpoch: nowEpoch
+                )
+            )
         }
+    }
+
+    private func classifyClaimSkipInCurrentTransaction(
+        command: OutboxRow,
+        nowEpoch: TimeInterval
+    ) throws -> CommandClaimSkipReason {
+        let rowStmt = try prepare("""
+            SELECT op_type, entity_type, entity_id, payload_json,
+                   last_known_revision_date, base_payload_json, issue, folder_id
+              FROM outbox
+             WHERE id = ?1 AND account_id = ?2
+             LIMIT 1;
+            """)
+        try rowStmt.bind(command.id, at: 1)
+        try rowStmt.bind(command.accountID, at: 2)
+        guard try rowStmt.step() == .row else {
+            return .notFoundOrChanged
+        }
+
+        let opType = rowStmt.text(at: 0)
+        let entityType = rowStmt.text(at: 1)
+        let entityID = rowStmt.text(at: 2)
+        let payloadJSON = rowStmt.text(at: 3)
+        let lastKnownRevisionDate = rowStmt.text(at: 4)
+        let basePayloadJSON = rowStmt.text(at: 5)
+        let rawIssue = rowStmt.text(at: 6)
+        let folderID = rowStmt.text(at: 7)
+
+        guard opType == command.opType.rawValue,
+              entityType == command.entityType.rawValue,
+              entityID == command.entityID,
+              payloadJSON == command.payloadJSON,
+              lastKnownRevisionDate == command.lastKnownRevisionDate,
+              basePayloadJSON == command.basePayloadJSON else {
+            return .notFoundOrChanged
+        }
+        if let rawIssue, let issue = OutboxIssue(rawValue: rawIssue) {
+            return .blocked(issue)
+        }
+
+        let priorStmt = try prepare("""
+            SELECT 1 FROM outbox
+             WHERE account_id = ?1 AND entity_type = ?2 AND entity_id = ?3 AND id < ?4
+             LIMIT 1;
+            """)
+        try priorStmt.bind(command.accountID, at: 1)
+        try priorStmt.bind(command.entityType.rawValue, at: 2)
+        try priorStmt.bind(command.entityID, at: 3)
+        try priorStmt.bind(command.id, at: 4)
+        if try priorStmt.step() == .row {
+            return .predecessorPending
+        }
+
+        if command.entityType == .cipher,
+           command.opType == .create || command.opType == .update,
+           let folderID,
+           try hasPendingCreate(accountID: command.accountID, kind: .folder, localID: folderID) {
+            return .missingParentFolder(folderID)
+        }
+
+        let attemptStmt = try prepare("""
+            SELECT state, next_attempt_at FROM command_attempt WHERE command_id = ?1 LIMIT 1;
+            """)
+        try attemptStmt.bind(command.id, at: 1)
+        if try attemptStmt.step() == .row {
+            let state = attemptStmt.text(at: 0)
+            let nextAttempt = attemptStmt.double(at: 1)
+            switch state {
+            case "inFlight":
+                return .alreadyInFlight
+            case "uncertain":
+                return .uncertain
+            case "retryScheduled":
+                if let nextAttempt, nextAttempt > nowEpoch {
+                    return .retryNotDue(Date(timeIntervalSince1970: nextAttempt))
+                }
+            default:
+                break
+            }
+        }
+
+        return .notFoundOrChanged
     }
 
     func commitAttempt<T: Sendable>(_ attempt: CommandAttempt,
                                     _ body: @Sendable (isolated VaultDatabase) throws -> T) throws -> T {
         try transaction {
-            if let expected = attempt.sessionID, try session(accountID: attempt.accountID)?.sessionID != expected {
-                throw VaultCoreError.notAuthenticated
-            }
-            if let runtime = attempt.runtime, try !accepts(runtime) { throw VaultCoreError.locked }
+            try requireSyncPermit(attempt.permit)
             let check = try prepare("""
                 SELECT 1 FROM command_attempt WHERE command_id = ? AND attempt_id = ? AND state = 'inFlight';
                 """)
@@ -67,23 +272,66 @@ extension VaultDatabase {
 
     // Successful commands cascade-delete their attempts. A failed or skipped
     // command must leave inFlight even when the handler returned without throwing.
-    func deferAttempt(_ attempt: CommandAttempt, now: Date, ambiguous: Bool) throws {
+    @discardableResult
+    func deferAttempt(
+        _ attempt: CommandAttempt,
+        now: Date,
+        ambiguous: Bool,
+        minimumDelay: TimeInterval? = nil,
+        jitterFraction: Double = 0
+    ) throws -> Date? {
         try transaction {
-            let stmt = try prepareWrite("""
-                UPDATE command_attempt SET state = CASE WHEN EXISTS (
-                    SELECT 1 FROM outbox WHERE id = command_id AND
-                    (issue = 'unconfirmedCreate' OR (?1 AND op_type <> 'create' AND issue IS NULL))
-                ) THEN 'uncertain' ELSE 'retryScheduled' END,
-                next_attempt_at = ?2 + min(300, 1 << min(attempt_count, 9))
-                WHERE command_id = ?3 AND attempt_id = ?4 AND state = 'inFlight';
+            try requireSyncPermit(attempt.permit)
+
+            let lookup = try prepare("""
+                SELECT a.attempt_count, o.op_type, o.issue
+                  FROM command_attempt a
+                  JOIN outbox o ON o.id = a.command_id
+                 WHERE a.command_id = ?1 AND a.attempt_id = ?2 AND a.state = 'inFlight'
+                 LIMIT 1;
                 """)
-            try stmt.bind(ambiguous ? 1 : 0, at: 1)
-            try stmt.bind(now.timeIntervalSince1970, at: 2)
+            try lookup.bind(attempt.commandID, at: 1)
+            try lookup.bind(attempt.id.uuidString, at: 2)
+            guard try lookup.step() == .row,
+                  let attemptCount = lookup.int(at: 0),
+                  let rawOpType = lookup.text(at: 1) else {
+                return nil
+            }
+            let rawIssue = lookup.text(at: 2)
+            try lookup.reset()
+
+            let isUnconfirmedCreate = rawIssue == OutboxIssue.unconfirmedCreate.rawValue
+            let isAmbiguousMutation = ambiguous && rawOpType != OutboxOpType.create.rawValue && rawIssue == nil
+            let isUserBlocked = rawIssue != nil && !isUnconfirmedCreate
+
+            let newState = (isUnconfirmedCreate || isAmbiguousMutation) ? "uncertain" : "retryScheduled"
+            let nextAttemptAt: TimeInterval?
+            if isUserBlocked || isAmbiguousMutation {
+                // User-blocked conflicts and rejections never arm automatic retry timers.
+                nextAttemptAt = nil
+            } else {
+                let delay = DeliveryBackoffPolicy.computeRetryDelay(
+                    attemptCount: attemptCount,
+                    minimumDelay: minimumDelay,
+                    jitterFraction: jitterFraction
+                )
+                nextAttemptAt = now.timeIntervalSince1970 + delay
+            }
+
+            let stmt = try prepareWrite("""
+                UPDATE command_attempt
+                   SET state = ?1, next_attempt_at = ?2
+                 WHERE command_id = ?3 AND attempt_id = ?4 AND state = 'inFlight';
+                """)
+            try stmt.bind(newState, at: 1)
+            try stmt.bind(nextAttemptAt, at: 2)
             try stmt.bind(attempt.commandID, at: 3)
             try stmt.bind(attempt.id.uuidString, at: 4)
             try stmt.stepDone()
-            guard try changes() == 1 else { return }
+            guard try changes() == 1 else { return nil }
             try parkAmbiguousMutation(commandID: attempt.commandID)
+            if try changes() > 0 { try bumpSourceRevisionInCurrentTransaction(accountID: attempt.accountID) }
+            return nextAttemptAt.map { Date(timeIntervalSince1970: $0) }
         }
     }
 
@@ -95,6 +343,70 @@ extension VaultDatabase {
             """)
         try stmt.bind(commandID, at: 1)
         try stmt.stepDone()
+    }
+
+    /// Computes the next meaningful delivery wake-up from persisted outbox and attempt rows.
+    ///
+    /// User-blocked items (and any successors or dependent cipher writes blocked behind them)
+    /// return `.idle` so the scheduler never arms hot retry timers for user-blocked work.
+    func deliveryWakeupPlan(accountID: String, now: Date) throws -> DeliveryWakeupPlan {
+        let stmt = try prepare("""
+            SELECT o.issue, a.state, a.next_attempt_at
+              FROM outbox o
+              LEFT JOIN command_attempt a ON a.command_id = o.id
+             WHERE o.account_id = ?1
+               AND (o.issue IS NULL OR o.issue = 'unconfirmedCreate')
+               AND NOT EXISTS (
+                   SELECT 1 FROM outbox prior
+                    WHERE prior.account_id = o.account_id
+                      AND prior.entity_type = o.entity_type
+                      AND prior.entity_id = o.entity_id
+                      AND prior.id < o.id
+               )
+               AND (
+                   o.entity_type <> 'cipher'
+                   OR o.op_type NOT IN ('create', 'update')
+                   OR o.folder_id IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM outbox folder_create
+                        WHERE folder_create.account_id = o.account_id
+                          AND folder_create.entity_type = 'folder'
+                          AND folder_create.entity_id = o.folder_id
+                          AND folder_create.op_type = 'create'
+                   )
+               )
+             ORDER BY o.id ASC;
+            """)
+        try stmt.bind(accountID, at: 1)
+        let nowEpoch = now.timeIntervalSince1970
+        var earliestFuture: TimeInterval?
+
+        while try stmt.step() == .row {
+            let issue = stmt.text(at: 0)
+            let state = stmt.text(at: 1)
+            let nextAttemptAt = stmt.double(at: 2)
+
+            if state == "inFlight" {
+                continue
+            }
+            if issue == nil && state == "uncertain" {
+                continue
+            }
+            if let nextAttemptAt, nextAttemptAt > nowEpoch {
+                if let current = earliestFuture {
+                    earliestFuture = min(current, nextAttemptAt)
+                } else {
+                    earliestFuture = nextAttemptAt
+                }
+            } else {
+                return .dueNow
+            }
+        }
+
+        if let earliestFuture {
+            return .waitUntil(Date(timeIntervalSince1970: earliestFuture))
+        }
+        return .idle
     }
 
     // The sole writer has restarted. Only an unmarked create is known not to

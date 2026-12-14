@@ -4,6 +4,27 @@ import VaultPrimitives
 struct LocalEntityID: RawRepresentable, Sendable, Hashable { let rawValue: String }
 struct RemoteEntityID: RawRepresentable, Sendable, Hashable { let rawValue: String }
 
+/// Carry both kind and namespace as types until the DTO boundary. The
+/// account travels with the key so resolution cannot borrow a sibling's map.
+protocol EntityKind: Sendable { static var type: OutboxEntityType { get } }
+enum ItemKind: EntityKind { static let type = OutboxEntityType.cipher }
+enum FolderKind: EntityKind { static let type = OutboxEntityType.folder }
+enum SendKind: EntityKind { static let type = OutboxEntityType.send }
+
+struct EntityKey<Kind: EntityKind, Namespace: Sendable & Hashable>: Sendable, Hashable {
+    let account: LocalAccountID
+    let id: Namespace
+}
+
+typealias LocalItemKey = EntityKey<ItemKind, LocalEntityID>
+typealias RemoteItemKey = EntityKey<ItemKind, RemoteEntityID>
+
+extension EntityKey where Namespace == LocalEntityID {
+    init(_ id: String, accountID: String) {
+        self.init(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: id))
+    }
+}
+
 /// Remote-origin records use their original ID as an implicit identity mapping.
 /// Local creates get a single, immutable edge, never a chain of replacements.
 struct IncomingEntityMap: Sendable, Equatable {
@@ -103,24 +124,31 @@ extension VaultDatabase {
         }
     }
 
-    private func wire(_ local: LocalEntityID, accountID: String, kind: OutboxEntityType) throws -> RemoteEntityID {
-        guard let pair = try binding(for: local.rawValue, accountID: accountID, kind: kind) else {
-            return RemoteEntityID(rawValue: local.rawValue)
-        }
-        guard pair.local == local else { throw VaultStorageError.constraintViolation("Expected a local entity ID") }
-        return pair.remote
+    func wire<K>(_ key: EntityKey<K, LocalEntityID>) throws -> EntityKey<K, RemoteEntityID> {
+        let pair = try binding(for: key.id.rawValue, accountID: key.account.rawValue, kind: K.type)
+        guard pair == nil || pair?.local == key.id else { throw VaultStorageError.constraintViolation("Expected a local entity ID") }
+        return EntityKey(account: key.account, id: pair?.remote ?? RemoteEntityID(rawValue: key.id.rawValue))
+    }
+
+    /// Wire targets are resolved only for the claimed account and kind, on
+    /// the same writer turn as the last route check before an update/delete.
+    func dispatchID<K: EntityKind>(for kind: K.Type, row: OutboxRow, attempt: CommandAttempt) throws -> String {
+        try requireSyncPermit(attempt.permit)
+        guard row.entityType == kind.type, row.accountID == attempt.permit.accountID,
+              row.id == attempt.commandID else { throw VaultStorageError.constraintViolation("Unexpected command target") }
+        return try wire(EntityKey<K, LocalEntityID>(row.entityID, accountID: row.accountID)).id.rawValue
     }
 
     public func resolveCipherID(_ id: String, accountID: String) throws -> String {
-        try wire(.init(rawValue: id), accountID: accountID, kind: .cipher).rawValue
+        try wire(LocalItemKey(id, accountID: accountID)).id.rawValue
     }
 
     package func resolveFolderID(_ id: String?, accountID: String) throws -> String? {
-        try id.map { try wire(.init(rawValue: $0), accountID: accountID, kind: .folder).rawValue }
+        try id.map { try wire(EntityKey<FolderKind, LocalEntityID>($0, accountID: accountID)).id.rawValue }
     }
 
     package func resolveSendID(_ id: String, accountID: String) throws -> String {
-        try wire(.init(rawValue: id), accountID: accountID, kind: .send).rawValue
+        try wire(EntityKey<SendKind, LocalEntityID>(id, accountID: accountID)).id.rawValue
     }
 
     private func incomingID(_ remote: RemoteEntityID, accountID: String, kind: OutboxEntityType) throws -> LocalEntityID {

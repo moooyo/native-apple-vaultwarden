@@ -94,6 +94,7 @@ struct Phase7PendingHandoffStatusCoreTests {
         #expect(queuedOutbox[0].opType == .create)
 
         // Reconnect and sync -> queued outbox operation flushes to the server.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let syncOutcome = try await harness.container.sync(accountID: accountA.id, forceFullSync: false)
         #expect(syncOutcome.flushedOutboxOperations == 1)

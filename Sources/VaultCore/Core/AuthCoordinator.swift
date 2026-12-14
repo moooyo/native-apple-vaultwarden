@@ -298,7 +298,7 @@ extension VaultContainer {
 
         var protectedOrgKeys: [String: EncString] = [:]
         if let profile {
-            for org in profile.organizations where org.enabled {
+            for org in profile.organizations where org.enabled && org.status == 2 {
                 if let orgKey = org.key {
                     protectedOrgKeys[org.id] = orgKey
                 }
@@ -982,6 +982,17 @@ extension VaultContainer {
         }
     }
 
+    /// Check inside the serialized transition, not before waiting behind a login.
+    func lockForRemoteChange(lease: AccountSessionLease, permit: SyncWritePermit, changedKey: Bool) async throws {
+        let id = lease.accountID
+        let actor = sessionActor(for: id)
+        try await actor.runSerializedTransition(priority: .lock) { [self] _ in
+            try await database.withSyncPermit(permit) { db in db.fenceWriter(accountID: id) }
+            if changedKey { await keychain.disableBiometricUnlock(accountID: id) }
+            _ = await self.performLock(accountID: id, sessionActor: actor)
+        }
+    }
+
     private func performLock(
         accountID: String,
         sessionActor: AccountSessionActor
@@ -1465,7 +1476,7 @@ extension VaultContainer {
 
         var protectedOrgKeys: [String: EncString] = [:]
         let organizations = (try? await database.organizations(accountID: accountRow.id)) ?? []
-        for org in organizations where org.enabled {
+        for org in organizations where org.enabled && org.status == 2 {
             if let rawOrgKey = org.encOrgKey,
                let parsed = try? EncString(parsing: rawOrgKey) {
                 protectedOrgKeys[org.id] = parsed

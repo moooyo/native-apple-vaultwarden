@@ -9,6 +9,7 @@ public struct SyncStatusScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
     @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
@@ -49,6 +50,10 @@ public struct SyncStatusScreen: View {
                 }
 
                 syncSummaryCard
+
+                if viewModel.statusReport.publication.hasAnyLag {
+                    localPublicationCard
+                }
 
                 if !viewModel.conflictedOutbox.isEmpty {
                     conflictsCard
@@ -133,6 +138,34 @@ public struct SyncStatusScreen: View {
                 pendingResumeRepromptUpload = nil
             }
         }
+        .onChange(of: viewModel.statusReport) { oldReport, newReport in
+            guard !viewModel.isSyncing, oldReport != newReport else { return }
+            if let key = Self.announcementKey(for: newReport) {
+                VaultAccessibility.announce(VaultSharedStrings.localized(key, locale: locale))
+            }
+        }
+    }
+
+    private static func announcementKey(for report: SyncStatusReport) -> String? {
+        if report.pull == .accountKeyChanged {
+            return "Account encryption key changed on the server. Local changes were paused for review."
+        }
+        if report.delivery.interrupted {
+            return "Delivery interrupted before all local changes could be confirmed."
+        }
+        if case .partial = report.pull {
+            return "Partial sync · Retry needed"
+        }
+        if report.pull == .refreshRequired {
+            return "Refresh Required"
+        }
+        if report.publication.searchIndexStatus == .unavailable {
+            return "Local search index is unavailable and needs repair."
+        }
+        if report.isFullySynchronized {
+            return "Up to Date"
+        }
+        return nil
     }
 
     // MARK: - Sync Summary Card
@@ -172,40 +205,10 @@ public struct SyncStatusScreen: View {
                         Spacer()
                     }
 
-                    if viewModel.hasOutboxIssues
-                        || viewModel.hasFileUploadIssues
-                        || viewModel.isAutoFillStatusIndeterminate
-                        || viewModel.pendingAutoFillStatus.hasQuarantinedEvents {
-                        StatusPillBadge(
-                            text: Text("Attention Needed", bundle: .module),
-                            systemImage: "exclamationmark.triangle.fill",
-                            tint: VaultTokens.Colors.weak
-                        )
-                    } else if viewModel.hasPendingServerDelivery
-                        || viewModel.hasPendingFileUploads
-                        || viewModel.pendingAutoFillStatus.hasPendingEvents {
-                        StatusPillBadge(
-                            text: Text("Waiting to Sync", bundle: .module),
-                            systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
-                            tint: VaultTokens.Colors.fair
-                        )
-                    }
+                    syncStatusBadge(for: viewModel.statusReport)
                 }
 
-                if let health = viewModel.projectionHealth {
-                    if health.snapshotPending {
-                        Text("AutoFill data on this device is waiting to refresh.", bundle: .module)
-                            .foregroundStyle(VaultTokens.Colors.fair)
-                    }
-                    if health.suggestionsPending {
-                        Text("System suggestions are not up to date. Sync again to retry.", bundle: .module)
-                            .foregroundStyle(VaultTokens.Colors.fair)
-                    }
-                }
-
-                if let outcome = viewModel.lastOutcome {
-                    outcomeSummaryView(outcome: outcome)
-                }
+                outcomeSummaryView(report: viewModel.statusReport)
 
                 actionsLayout {
                     ProminentActionButton(
@@ -218,6 +221,9 @@ public struct SyncStatusScreen: View {
                             _ = try? await viewModel.sync(accountID: accountID, forceFullSync: false)
                         }
                     }
+                    #if os(macOS)
+                    .keyboardShortcut("r", modifiers: .command)
+                    #endif
 
                     Button {
                         Task {
@@ -240,50 +246,381 @@ public struct SyncStatusScreen: View {
         }
     }
 
-    private func outcomeSummaryView(outcome: SyncOutcome) -> some View {
-        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
-            if outcome.accountKeyChanged {
+    @ViewBuilder
+    private func syncStatusBadge(for report: SyncStatusReport) -> some View {
+        if report.pull == .accountKeyChanged
+            || report.pull == .failed
+            || report.delivery.interrupted
+            || report.delivery.needsUserAttentionCount > 0
+            || report.hasAutoFillHandoffIssues {
+            StatusPillBadge(
+                text: Text("Attention Needed", bundle: .module),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: VaultTokens.Colors.weak
+            )
+        } else if case .partial = report.pull {
+            StatusPillBadge(
+                text: Text("Partial Sync", bundle: .module),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: VaultTokens.Colors.fair
+            )
+        } else if report.pull == .refreshRequired {
+            StatusPillBadge(
+                text: Text("Refresh Required", bundle: .module),
+                systemImage: "arrow.clockwise.circle.fill",
+                tint: VaultTokens.Colors.fair
+            )
+        } else if report.delivery.hasPendingWork || report.hasStagedAutoFillHandoffs {
+            StatusPillBadge(
+                text: Text("Waiting to Sync", bundle: .module),
+                systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
+                tint: VaultTokens.Colors.fair
+            )
+        } else if report.publication.hasAnyLag {
+            StatusPillBadge(
+                text: Text("Updating Device", bundle: .module),
+                systemImage: "iphone.and.arrow.forward.inward",
+                tint: VaultTokens.Colors.fair
+            )
+        } else if report.isFullySynchronized {
+            StatusPillBadge(
+                text: Text("Up to Date", bundle: .module),
+                systemImage: "checkmark.circle.fill",
+                tint: VaultTokens.Colors.strong
+            )
+        }
+    }
+
+    private func outcomeSummaryView(report: SyncStatusReport) -> some View {
+        VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+            pullStatusRow(report.pull)
+            deliveryStatusRow(report.delivery, pull: report.pull)
+        }
+    }
+
+    @ViewBuilder
+    private func pullStatusRow(_ pull: SyncPullReport) -> some View {
+        switch pull {
+        case .notRun:
+            EmptyView()
+        case .refreshRequired:
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                    .accessibilityHidden(true)
+                Text(
+                    "Some server data could not be confirmed in a previous sync. Permitted local data was kept. Run Full Sync to refresh.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(VaultTokens.Colors.fair)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        case .upToDate:
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "checkmark.icloud.fill")
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
+                Text("Server data is up to date.", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.strong)
+            }
+            .accessibilityElement(children: .combine)
+        case .completed(let syncedCiphers, let syncedFolders, _):
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "icloud.and.arrow.down.fill")
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
+                Text(
+                    "Server refresh complete: \(syncedCiphers) items, \(syncedFolders) folders.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        case .partial(let syncedCiphers, let syncedFolders, let droppedCount):
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        "Partial refresh: \(syncedCiphers) items, \(syncedFolders) folders refreshed; \(droppedCount) server records could not be loaded.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        "Permitted local data was retained. Retry sync to refresh missing records.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        case .accountKeyChanged:
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "key.slash.fill")
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .accessibilityHidden(true)
                 Text(
                     "Account encryption key changed on the server. Local changes were paused for review.",
                     bundle: .module
                 )
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(VaultTokens.Colors.weak)
-            } else if viewModel.hasOutboxIssues {
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        case .failed:
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "exclamationmark.icloud.fill")
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .accessibilityHidden(true)
                 Text(
-                    "Review conflict before all local changes can be confirmed on the server.",
+                    "Could not refresh from the server. Saved data on this device was kept.",
                     bundle: .module
                 )
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(VaultTokens.Colors.weak)
-            } else if viewModel.hasPendingServerDelivery {
-                Text(
-                    "Saved on this device. Waiting for server confirmation (\(viewModel.queuedOutbox.count) pending).",
-                    bundle: .module
-                )
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    @ViewBuilder
+    private func deliveryStatusRow(_ delivery: SyncDeliveryReport, pull: SyncPullReport) -> some View {
+        if delivery.interrupted {
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    if delivery.flushedCount > 0 && delivery.totalPendingOutboxCount > 0 {
+                        Text(
+                            "Delivery interrupted: \(delivery.flushedCount) change(s) confirmed, \(delivery.totalPendingOutboxCount) still waiting on this device.",
+                            bundle: .module
+                        )
+                    } else if delivery.totalPendingOutboxCount > 0 {
+                        Text(
+                            "Delivery interrupted: \(delivery.totalPendingOutboxCount) local change(s) could not be confirmed on the server.",
+                            bundle: .module
+                        )
+                    } else {
+                        Text(
+                            "Delivery interrupted before all local changes could be confirmed.",
+                            bundle: .module
+                        )
+                    }
+                }
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(VaultTokens.Colors.weak)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        } else if delivery.needsUserAttentionCount > 0 {
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                    .accessibilityHidden(true)
+                if delivery.flushedCount > 0 {
+                    Text(
+                        "\(delivery.flushedCount) change(s) confirmed on the server; \(delivery.needsUserAttentionCount) change(s) need review.",
+                        bundle: .module
+                    )
+                } else {
+                    Text(
+                        "Review \(delivery.needsUserAttentionCount) item(s) before all local changes can be confirmed on the server.",
+                        bundle: .module
+                    )
+                }
+            }
+            .font(VaultTokens.Typography.footnote)
+            .foregroundStyle(VaultTokens.Colors.weak)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+        } else if delivery.hasPendingWork {
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "clock.fill")
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    if delivery.totalPendingOutboxCount > 0 {
+                        Text(
+                            "Saved on this device. Waiting for server confirmation (\(delivery.totalPendingOutboxCount) pending).",
+                            bundle: .module
+                        )
+                    }
+                    if delivery.waitingForRetryCount > 0 {
+                        if let earliest = delivery.earliestRetryAt {
+                            Text(
+                                "\(delivery.waitingForRetryCount) change(s) scheduled to retry \(earliest, style: .relative).",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        } else {
+                            Text(
+                                "\(delivery.waitingForRetryCount) change(s) waiting to retry.",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    if delivery.waitingOnPrerequisiteCount > 0 {
+                        Text(
+                            "\(delivery.waitingOnPrerequisiteCount) change(s) waiting on an earlier change.",
+                            bundle: .module
+                        )
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    if delivery.pendingFileUploadCount > 0 {
+                        Text("Pending File Uploads (\(delivery.pendingFileUploadCount))", bundle: .module)
+                            .font(VaultTokens.Typography.caption)
+                    }
+                }
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(VaultTokens.Colors.fair)
-            } else if viewModel.hasPendingFileUploads {
-                Text("Pending File Uploads (\(viewModel.pendingFileUploads.count))", bundle: .module)
-                    .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(VaultTokens.Colors.fair)
-            } else if outcome.skippedUnchanged {
-                Text("Vault is already up to date.", bundle: .module)
-                    .font(VaultTokens.Typography.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+        } else if delivery.flushedCount > 0 {
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(VaultTokens.Colors.strong)
-            } else {
+                    .accessibilityHidden(true)
                 Text(
-                    "Synced \(outcome.syncedCiphers) items, \(outcome.syncedFolders) folders · Flushed \(outcome.flushedOutboxOperations) changes",
+                    "Server delivery confirmed (\(delivery.flushedCount) change(s)).",
                     bundle: .module
                 )
                 .font(VaultTokens.Typography.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VaultTokens.Colors.strong)
             }
+            .accessibilityElement(children: .combine)
+        } else if pull.isComplete {
+            HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
+                Text("All local changes confirmed on the server.", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
 
-            if !outcome.droppedMessages.isEmpty {
-                Text("Skipped \(outcome.droppedMessages.count) malformed server records.", bundle: .module)
-                    .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(VaultTokens.Colors.fair)
+    // MARK: - On-Device Publication Card
+
+    private var localPublicationCard: some View {
+        let publication = viewModel.statusReport.publication
+        let report = viewModel.statusReport
+
+        return ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack {
+                    Image(systemName: "iphone.and.arrow.forward.inward")
+                        .foregroundStyle(
+                            publication.searchIndexStatus == .unavailable
+                                ? VaultTokens.Colors.weak
+                                : VaultTokens.Colors.fair
+                        )
+                        .accessibilityHidden(true)
+                    Text("On-Device Data", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    StatusPillBadge(
+                        text: publication.searchIndexStatus == .unavailable
+                            ? Text("Local Repair Needed", bundle: .module)
+                            : Text("Updating Locally", bundle: .module),
+                        systemImage: publication.searchIndexStatus == .unavailable
+                            ? "wrench.and.screwdriver.fill"
+                            : "arrow.triangle.2.circlepath",
+                        tint: publication.searchIndexStatus == .unavailable
+                            ? VaultTokens.Colors.weak
+                            : VaultTokens.Colors.fair
+                    )
+                }
+
+                if report.delivery.isConfirmed && report.pull.isComplete {
+                    Text(
+                        "Server changes are confirmed, but derived data on this device is still catching up.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if publication.autoFillSnapshotPending {
+                    Text("AutoFill data on this device is waiting to refresh.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(VaultTokens.Colors.fair)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if publication.systemSuggestionsPending {
+                    Text("System suggestions are not up to date. Sync again to retry.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(VaultTokens.Colors.fair)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let searchStatus = publication.searchIndexStatus, searchStatus != .ready {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        switch searchStatus {
+                        case .rebuilding(let completed, let total):
+                            if total > 0 {
+                                Text(
+                                    "Local search index is rebuilding (\(min(max(completed, 0), total))/\(total)).",
+                                    bundle: .module
+                                )
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(VaultTokens.Colors.fair)
+                            } else {
+                                Text("Local search index is rebuilding on this device.", bundle: .module)
+                                    .font(VaultTokens.Typography.footnote)
+                                    .foregroundStyle(VaultTokens.Colors.fair)
+                            }
+                        case .unavailable:
+                            Text("Local search index is unavailable and needs repair.", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(VaultTokens.Colors.weak)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Button {
+                                Task {
+                                    await viewModel.retrySearchIndex(accountID: accountID)
+                                }
+                            } label: {
+                                HStack(spacing: VaultTokens.Spacing.xs) {
+                                    if viewModel.isRetryingSearchIndex {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "magnifyingglass")
+                                    }
+                                    Text("Retry Search Index", bundle: .module)
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isRetryingSearchIndex)
+                        case .ready:
+                            EmptyView()
+                        }
+                    }
+                }
             }
         }
     }
@@ -325,10 +662,26 @@ public struct SyncStatusScreen: View {
                         }
                         .accessibilityElement(children: .combine)
 
+                        let reason = viewModel.pendingReason(for: row)
+                        HStack(spacing: VaultTokens.Spacing.xs) {
+                            pendingReasonPill(for: reason)
+                            Spacer(minLength: 0)
+                        }
+
                         if let issue = row.issue {
                             issue.labelText
                                 .font(VaultTokens.Typography.footnote)
                                 .foregroundStyle(VaultTokens.Colors.fair)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if issue == .unconfirmedCreate {
+                                Text(
+                                    "Sync to verify whether this item already reached the server. OpenVault will not blindly create a duplicate.",
+                                    bundle: .module
+                                )
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
 
                         let conflictActionsLayout = dynamicTypeSize.isAccessibilitySize
@@ -674,7 +1027,8 @@ public struct SyncStatusScreen: View {
                         if index > 0 {
                             Divider()
                         }
-                        HStack {
+                        let reason = viewModel.pendingReason(for: row)
+                        HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: VaultTokens.Spacing.xs) {
                                     row.opType.labelText
@@ -684,17 +1038,40 @@ public struct SyncStatusScreen: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Group {
-                                    switch row.status {
-                                    case .inFlight: Text("Sending to server", bundle: .module)
-                                    case .retryScheduled: Text("Waiting to retry", bundle: .module)
-                                    case .uncertain: Text("Waiting for server confirmation", bundle: .module)
-                                    case .blocked, .conflict: Text("Needs attention", bundle: .module)
-                                    case .queued: Text("Queued for sync", bundle: .module)
+                                    switch reason {
+                                    case .inFlight:
+                                        if row.issue == .unconfirmedCreate {
+                                            Text("Checking server for earlier creation", bundle: .module)
+                                        } else {
+                                            Text("Sending to server", bundle: .module)
+                                        }
+                                    case .readyToSend:
+                                        Text("Saved on this device · Ready to send", bundle: .module)
+                                    case .waitingForRetryTime(let retryAt):
+                                        if let retryAt {
+                                            HStack(spacing: VaultTokens.Spacing.xxs) {
+                                                Text("Waiting to retry", bundle: .module)
+                                                Text("·")
+                                                    .accessibilityHidden(true)
+                                                Text(retryAt, style: .relative)
+                                            }
+                                        } else {
+                                            Text("Waiting to retry", bundle: .module)
+                                        }
+                                    case .waitingOnPrerequisite:
+                                        Text("Waiting on an earlier change", bundle: .module)
+                                    case .unknownResultNeedsVerification:
+                                        Text("Unknown server result · Sync to verify", bundle: .module)
+                                    case .needsConflictReview:
+                                        Text("Needs review · Conflict with server", bundle: .module)
+                                    case .blockedByAccountKeyChange:
+                                        Text("Sign-in or review required · Encryption key changed", bundle: .module)
+                                    case .blockedByPermissionOrValidation:
+                                        Text("Blocked · Rejected by server or permission", bundle: .module)
                                     }
                                     if row.attemptCount > 0 {
                                         Text("Attempts: \(row.attemptCount)", bundle: .module)
                                     }
-                                    if let retryAt = row.retryAt { Text(retryAt, style: .relative) }
                                 }
                                 .font(VaultTokens.Typography.caption)
                                 .foregroundStyle(.secondary)
@@ -885,6 +1262,61 @@ public struct SyncStatusScreen: View {
             )
             .font(VaultTokens.Typography.caption)
             .foregroundStyle(VaultTokens.Colors.strong)
+        }
+    }
+
+    // MARK: - Pending Reason Pills
+
+    private func pendingReasonPill(for reason: PendingDeliveryReason) -> some View {
+        switch reason {
+        case .inFlight:
+            return StatusPillBadge(
+                text: Text("In Progress", bundle: .module),
+                systemImage: "arrow.triangle.2.circlepath",
+                tint: .blue
+            )
+        case .readyToSend:
+            return StatusPillBadge(
+                text: Text("Ready to Send", bundle: .module),
+                systemImage: "icloud.and.arrow.up",
+                tint: VaultTokens.Colors.fair
+            )
+        case .waitingForRetryTime:
+            return StatusPillBadge(
+                text: Text("Waiting for Retry", bundle: .module),
+                systemImage: "clock.fill",
+                tint: VaultTokens.Colors.fair
+            )
+        case .waitingOnPrerequisite:
+            return StatusPillBadge(
+                text: Text("Waiting on Prerequisite", bundle: .module),
+                systemImage: "link",
+                tint: VaultTokens.Colors.fair
+            )
+        case .unknownResultNeedsVerification:
+            return StatusPillBadge(
+                text: Text("Unknown Result", bundle: .module),
+                systemImage: "questionmark.circle.fill",
+                tint: VaultTokens.Colors.fair
+            )
+        case .needsConflictReview:
+            return StatusPillBadge(
+                text: Text("Needs Review", bundle: .module),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: VaultTokens.Colors.weak
+            )
+        case .blockedByAccountKeyChange:
+            return StatusPillBadge(
+                text: Text("Key Changed", bundle: .module),
+                systemImage: "key.slash.fill",
+                tint: VaultTokens.Colors.weak
+            )
+        case .blockedByPermissionOrValidation:
+            return StatusPillBadge(
+                text: Text("Rejected by Server", bundle: .module),
+                systemImage: "hand.raised.fill",
+                tint: VaultTokens.Colors.weak
+            )
         }
     }
 

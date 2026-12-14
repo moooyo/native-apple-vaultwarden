@@ -140,3 +140,63 @@ At `f008c62` the standard local suite passed (17 targets, 703 cases, 10 skips), 
 | R10 | Defer one of two independent deletes, then sync at the same fixed time. One command was due, two were flushed and none remained. | The later retry ran early. |
 
 The probes recorded observations, not correctness assertions. Their successful exit is not a pass for these behaviors. The temporary copy was removed. All three findings remain open at this baseline; [work packages A–C](V5_CONVERGENCE.md#3-execution-order) specify permanent checks and ownership.
+
+## Convergence implementation — 2026-12-15
+
+Implementation `7983092`, based on `58194f8`. The [plan](V5_CONVERGENCE.md) is the decision record, not a completion certificate. This delivery keeps the main schema at 11 and the disposable search schema at 5. No existing vault was converted. Results use synthetic inputs on arm64 macOS with Xcode selected via `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+
+### Implementation versus the plan
+
+| Area | Evidence and remaining boundary |
+| --- | --- |
+| A | [Authority tests](../Tests/VaultSyncTests/V5ConvergenceAuthorityTests.swift) cover actual JSON missing/null/empty/invalid, case collisions, partial pages, dependent scopes, duplicate rejection, writer rejection and reopen. One account-wide rescan is deliberately more conservative than per-scope watermarks. A degraded pull can defer unrelated delivery until the next complete pull. |
+| B | [Route tests](../Tests/VaultCoreTests/V5ConvergenceRouteTests.swift) and [attempt tests](../Tests/VaultStorageTests/V5CommandAttemptTests.swift) exercise retired contexts, a configuration replacement in the same session, background generation renewal, reactivation, rollback and process exit. The host uses immutable profile/subject plus the existing configuration version and login/unlock incarnation. A fenced callback cannot settle a new attempt. This is not an exhaustive interruption drill for every OS service or a proof that changed wrapping implies a different underlying key. |
+| C–D | [Delivery scenarios](../Tests/VaultSyncTests/V5ConvergenceDeliveryTests.swift) and [writer tests](../Tests/VaultStorageTests/V5ConvergenceAttemptTests.swift) cover clock rollback, deadline equality, manual and fast delivery, restart, competition, FIFO, parent prerequisites, uncertainty, throttling and independent failures. The [host supervisor](../Sources/VaultCore/Sync/AccountSyncSupervisor.swift) coalesces queued refreshes; pull, delivery, publication and inbox results remain distinct. Retry-After is a floor for the affected command, not a negotiated server-wide rate-limit model. |
+| E | **Retain serial command delivery per account.** [Capacity tests](../Tests/VaultSyncTests/V5ConvergenceCapacityTests.swift) compare widths 1/2/4 across four independent accounts, eight commands each, with exact transport inventory and empty outboxes. Separate barriers exercise cancellation and binary capacity. These are correctness experiments, not evidence for parallel writes within one account. |
+| F | [Storage](../Tests/VaultStorageTests/V5ConvergenceDerivedStorageTests.swift) and [host](../Tests/VaultCoreTests/V5ConvergenceDerivedCoverageTests.swift) oracles cover dropped notifications, folder fan-out, access changes, transaction rollback, source-only changes, cold sinks, compacted markers and cross-account identity coverage. |
+| G | Kind- and namespace-typed dispatch targets protect the repository and file paths. Sync pull and merge decisions are separate, and the mixed Send/transfer/tools extension was split by responsibility. [Feature tests](../Tests/VaultViewModelsTests/V5ConvergenceSyncAndCapabilityTests.swift) cover narrow doubles and multi-window outcomes. Raw strings remain in DTOs and parts of the public API. |
+| H | [Transfer tests](../Tests/VaultCoreTests/V5ConvergenceTransferTests.swift) and [handoff tests](../Tests/VaultViewModelsTests/V5ConvergenceTransferViewModelTests.swift) cover stable source revision, byte and row ceilings, mid-export mutation, cancellation, low disk, lock, file ownership, interrupted staging and checkpoint receipts. The user-facing export path hands off a protected file. Import parsing still retains the bounded source and plan, and encrypted JSON must fit its whole-document cap. File unlink is not a physical erasure guarantee. |
+| I–J | See [pinned server matrix](V5_INTEROP.md). Independent client, self-hosted network matrix, signed provider, physical-device measurements, accessibility qualification and channel approval are **not established**. No distribution action was taken. |
+
+### Failures and corrections
+
+R8 and R9 originally produced ten failing expectations. R10 initially sent two deletes when only one was due. The new assertions test the intended outcomes, not successful execution of observation probes. Duplicate Pascal/camel spelling required preserving sync scope keys before decoder normalization. Older tests assumed immediate delivery after reconnect; the test clocks now advance explicitly, with separate assertions that real claim deadlines cannot be bypassed. The first dependency-chain test also exposed a stale successor snapshot after update acknowledgement; dispatch now reloads rebased successors. Pending issue commits advance search coverage, so the crash oracle now expects two source commits and one snapshot obligation, not an unqualified revision of one. Tests that resumed an active host by reopening SQLCipher directly now exercise the host suspension and recovery protocol.
+
+Intermediate builds failed on changed route and attempt arguments, transfer limit and model definitions, session capability wiring, and fixture labels. A red test indexed a queue after a failed count expectation; the prerequisite is now required before indexing. Other intermediate failures involved folder search fixtures and transfer fixtures signing in while offline. The final runs below supersede those intermediate checks; the negative server matrix is not superseded.
+
+A loaded full-suite run observed the 40 ms acceptance window ending with an attempt still in flight and a delayed create acknowledgement changing the baseline of a recent-use-only test. The fixtures now wait for the network gate or finish a full sync before measuring those specific transitions. A separate full run failed when trash immediately followed a still-unconfirmed creation. The writer now preserves immutable create bytes and coalesces only unsent successors, including visibility changes. A deterministic storage regression covers the sequence without relying on request timing.
+
+### Resource observations
+
+- Release R7, 20k summary fixture, 100 warm samples per query, first page of 50, ordered results checked: `生产` 0.05 ms, `生产线` 0.06 ms, `银行` 2.23 ms, `银行卡` 1.54 ms P95. `se` took 28.41 ms via bounded scan. The 100k stress tier took 58.12 ms for `银行`. These are index workloads, not device unlock times.
+- A 10k import plus sync and a second account's interactive reads initially took 60 s with 5,260 concurrent samples. Replacing repeated whole-account SSH inventory reads with primary-key probes reduced the run to 30 s, 2,714 samples, P95 0.029 ms alone and 0.219 ms under load. These are development observations, not controlled thermal or device tests.
+- Initial H9 at 200/10k/20k records: 4/157/313 pages, 64 rows maximum, export durations 0.008/2.869/11.035 s, cancellation 38.6 ms. The final implementation uses the stable primary key for bounded pages and the transactional folder/source revision instead of a full folder scan at every page. H9 samples the whole test process's cumulative peak RSS including data generation, import, caches and index work. Its instrumented page and flush buffers are not a substitute for physical-device memory evidence.
+
+The revised H9 run passed with 0.67 ms cancellation latency after the third page started and no leftover staged files. Timings below exclude fixture import. The higher process peaks include the preceding fixture imports and do not show constant end-to-end memory.
+
+| Items | Pages | Max rows | Peak tracked buffer bytes | File bytes | Cumulative process peak RSS (bytes) | Export time (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 4 | 64 | 89,767 | 21,259 | 70,860,800 | 0.007 |
+| 10,000 | 157 | 64 | 136,026 | 1,134,019 | 175,079,424 | 0.362 |
+| 20,000 | 313 | 64 | 136,023 | 2,269,579 | 249,626,624 | 0.629 |
+
+### Convergence reproduction
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+env -u OPENVAULT_INTEGRATION_URL -u OPENVAULT_SCALE -u OPENVAULT_TEST_RELOCATION swift test --disable-automatic-resolution
+swift test --disable-automatic-resolution --filter V5Convergence
+./Scripts/verify-security-boundaries.sh
+OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultStorageTests --filter 'v5IndexScaleTiers|r7TwentyThousandEntriesBenchmarkAndOracle'
+OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultCoreTests --filter v5AccountInterference
+OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultCoreTests --filter scaleExportResidencyAndCancellationBenchmark
+./Scripts/test-ui-regression.sh
+```
+
+Use the unsigned builds in [Reproduction](#reproduction) and only the authorized disposable environments in the [server matrix](V5_INTEROP.md#reproduction). Do not mix builds into qualification timings. Development runs used separate temporary DerivedData directories and some overlapped other checks.
+
+### Checked development results and decision
+
+- `7983092`: three consecutive standard runs, each 17 test products and 759 reported cases, 11 opt-in skips and zero recorded issues. The 55-case convergence filter passed with its H9 scale case skipped; the three final full runs additionally include the claimed-create visibility regression. The eight live and three scale skips were exercised separately during development. Final Vaultwarden 1.37.5 run: 8/8 in 13.962 s. The two 1.34.3 failures in the matrix remain outside the verified scope.
+- Static boundary script, shell syntax and whitespace checks passed. Both unsigned host builds succeeded and included their AutoFill `.appex`. Existing AVFoundation Sendable warnings remain in the iOS scanner. Interface regression: Mac offscreen checks with 13 boards and 26 images, iPhone 7 cases including one optional skip, iPad 5 including one optional skip, no failures. The 45 added English and Simplified Chinese strings have matching format arguments. Builds, interface and scale runs were development snapshots before the final queue correction, not a signed release-candidate rerun.
+- **Release decision: not qualified.** Engineering must still complete the broader interruption and device budget matrix. Protocol owners need independent-client and network evidence. Platform owners need real lifecycle, accessibility and signed-provider checks. Release owners need separately authorized channel artifacts and recovery drills. Do not infer release approval from this merge.

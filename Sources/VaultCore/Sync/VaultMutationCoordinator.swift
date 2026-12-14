@@ -1,11 +1,8 @@
 import Foundation
 
-/// Cancellable FIFO serializer for short local state mutations and CAS commits.
-///
-/// Architectural invariant: callers MUST NEVER hold `VaultMutationCoordinator` across
-/// network I/O. Perform network requests outside the coordinator and acquire it only
-/// for brief Read-Execute-CAS local database commits so slow network calls never starve
-/// local writes or passkey handoffs.
+/// Cancellable FIFO serializer. Use distinct instances for distinct resources.
+/// Never hold the local mutation gate across I/O. The separate per-account
+/// sync gate serializes remote rounds; it is not needed to accept a local edit.
 public actor VaultMutationCoordinator {
     private struct Waiter {
         let id: UUID

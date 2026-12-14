@@ -32,16 +32,18 @@ public actor VaultDatabase {
     private let isInMemory: Bool
     private let resolvedParentDirectory: URL
     private let resolvedDatabasePath: String
-    private var isInTransaction: Bool = false
+    var isInTransaction: Bool = false
     private var savepointDepth: Int = 0
     // A persisted session can outlive many lock/unlock cycles. This writer-local
     // fence must match as well before an old runtime may commit any result.
     var activeWriterLeases: [String: AccountSessionLease] = [:]
     // Scoped to the outer transaction, including nested repository calls.
     var transactionRevisions: [String: UInt64] = [:]
+    var transactionSearchRevisions: [String: UInt64] = [:]
     // Publish only committed revision numbers, never item data. A warm read on
     // account B should not wait behind account A's import or sync transaction.
     private nonisolated let committedRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
+    private nonisolated let committedSearchRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
 
     nonisolated func committedRevision(accountID: String) async throws -> UInt64 {
         if let revision = committedRevisions.withLock({ $0[accountID] }) { return revision }
@@ -52,6 +54,24 @@ public actor VaultDatabase {
         let value = try vaultRevisionState(accountID: accountID).revision
         committedRevisions.withLock { $0[accountID] = value }
         return value
+    }
+
+    nonisolated func committedSearchRevision(accountID: String) async throws -> UInt64 {
+        if let revision = committedSearchRevisions.withLock({ $0[accountID] }) { return revision }
+        return try await loadCommittedSearchRevision(accountID: accountID)
+    }
+
+    private func loadCommittedSearchRevision(accountID: String) throws -> UInt64 {
+        let value = try searchRequiredRevision(accountID: accountID)
+        committedSearchRevisions.withLock { $0[accountID] = value }
+        return value
+    }
+
+    func clearCommittedRevision(accountID: String) {
+        transactionRevisions.removeValue(forKey: accountID)
+        transactionSearchRevisions.removeValue(forKey: accountID)
+        _ = committedRevisions.withLock { $0.removeValue(forKey: accountID) }
+        _ = committedSearchRevisions.withLock { $0.removeValue(forKey: accountID) }
     }
 
     private var sidecarsProtected: Bool = false
@@ -113,12 +133,15 @@ public actor VaultDatabase {
     /// Checkpoints WAL (in `.readWrite` mode) and closes the underlying SQLCipher handle.
     /// Designed for iOS backgrounding to release shared-container file locks and prevent `0xdead10cc`.
     public func suspendAndClose() throws {
+        activeWriterLeases.removeAll()
         guard let handle = db else { return }
 
         if isInTransaction {
             try? Self.exec(handle, "ROLLBACK;")
             isInTransaction = false
             savepointDepth = 0
+            transactionRevisions.removeAll(keepingCapacity: true)
+            transactionSearchRevisions.removeAll(keepingCapacity: true)
         }
 
         // 1. Finalize every cached prepared statement on the handle before closing.
@@ -134,6 +157,7 @@ public actor VaultDatabase {
         sqlite3_close_v2(handle)
         db = nil
         committedRevisions.withLock { $0.removeAll() }
+        committedSearchRevisions.withLock { $0.removeAll() }
         sidecarsProtected = false
     }
 
@@ -221,9 +245,10 @@ public actor VaultDatabase {
 
         if isInTransaction {
             let priorRevisions = transactionRevisions
+            let priorSearchRevisions = transactionSearchRevisions
             let savepoint = "ov_sp_\(savepointDepth)"
-            savepointDepth += 1
             try Self.exec(handle, "SAVEPOINT \(savepoint);")
+            savepointDepth += 1
             do {
                 let value = try body()
                 try Self.exec(handle, "RELEASE SAVEPOINT \(savepoint);")
@@ -231,6 +256,7 @@ public actor VaultDatabase {
                 return value
             } catch {
                 transactionRevisions = priorRevisions
+                transactionSearchRevisions = priorSearchRevisions
                 try? Self.exec(handle, "ROLLBACK TO SAVEPOINT \(savepoint);")
                 try? Self.exec(handle, "RELEASE SAVEPOINT \(savepoint);")
                 savepointDepth -= 1
@@ -240,13 +266,20 @@ public actor VaultDatabase {
 
         try Self.exec(handle, "BEGIN IMMEDIATE TRANSACTION;")
         isInTransaction = true
-        defer { transactionRevisions.removeAll(keepingCapacity: true) }
+        defer {
+            transactionRevisions.removeAll(keepingCapacity: true)
+            transactionSearchRevisions.removeAll(keepingCapacity: true)
+        }
         do {
             let value = try body()
             try Self.exec(handle, "COMMIT;")
             if !transactionRevisions.isEmpty {
                 let updates = transactionRevisions
                 committedRevisions.withLock { $0.merge(updates) { _, next in next } }
+            }
+            if !transactionSearchRevisions.isEmpty {
+                let searchUpdates = transactionSearchRevisions
+                committedSearchRevisions.withLock { $0.merge(searchUpdates) { _, next in next } }
             }
             isInTransaction = false
             ensureSidecarProtectionIfNeeded()

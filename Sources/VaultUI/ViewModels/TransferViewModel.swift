@@ -17,27 +17,33 @@ public final class TransferViewModel {
     public private(set) var review: ImportReview?
     public private(set) var unfinished: [UnfinishedImport] = []
     public private(set) var progress: (completed: Int, total: Int)?
-    @ObservationIgnored private var reviewedInput: (account: String, data: Data, format: TransferImportFormat, destination: String?)?
+    @ObservationIgnored private var reviewedInput: (account: String, data: Data, format: TransferImportFormat, destination: String?, fingerprint: String)?
 
     public var selectedExportFormat: TransferExportFormat = .bitwardenJSON
     public var exportMasterPassword: String = ""
     public var exportEncryptionPassword: String = ""
     public private(set) var isExporting: Bool = false
     public private(set) var lastExportPayload: TransferExportPayload?
+    public private(set) var activeExportFile: TransferExportFile?
 
     public var errorMessage: String?
 
-    private let core: any VaultCoreServicing
+    private let core: any VaultTransferServicing
     private var generation: UInt64 = 0
     private var reviewGeneration: UInt64 = 0
     private var activeImportTask: Task<TransferImportSummary, Error>?
     private var activeExportTask: Task<TransferExportPayload, Error>?
+    private var fileRequestID: UUID?
+    private var activeFileExportTask: Task<TransferExportFile, Error>?
 
-    public init(core: any VaultCoreServicing) {
+    public init(core: any VaultTransferServicing) {
         self.core = core
     }
 
     public func refreshJobs(accountID: String) async {
+        if let fileService = core as? any TransferExportServicing {
+            _ = await fileService.sweepInterruptedExportFiles()
+        }
         guard let service = core as? any ImportReviewServicing else { return }
         let captured = generation
         do {
@@ -69,7 +75,7 @@ public final class TransferViewModel {
         guard captured == reviewGeneration, !Task.isCancelled, format == selectedImportFormat, destination == destinationFolderID else {
             throw CancellationError()
         }
-        reviewedInput = (accountID, data, format, destination)
+        reviewedInput = (accountID, data, format, destination, preview.sourceFingerprint)
         review = preview
     }
 
@@ -80,8 +86,16 @@ public final class TransferViewModel {
     }
 
     func confirmReview(accountID: String) async {
-        guard let input = reviewedInput, accountID == input.account,
-              selectedImportFormat == input.format, destinationFolderID == input.destination else { return }
+        guard let input = reviewedInput,
+              let activeReview = review,
+              accountID == input.account,
+              selectedImportFormat == input.format,
+              destinationFolderID == input.destination,
+              activeReview.sourceFingerprint == input.fingerprint,
+              (activeReview.format == nil || activeReview.format == input.format),
+              (activeReview.destinationFolderID == input.destination || activeReview.destinationFolderID == nil && (input.destination?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)) else {
+            return
+        }
         cancelReview()
         _ = try? await importVault(accountID: accountID, data: input.data)
         await refreshJobs(accountID: accountID)
@@ -233,15 +247,121 @@ public final class TransferViewModel {
         }
     }
 
-    /// Cooperatively cancels any in-flight export and releases buffered export bytes immediately.
+    /// Streams a personal vault export into a protected temporary file without materializing
+    /// unencrypted exports in UI memory. Enforces single-owner file lifetime and scrubs secrets
+    /// before suspension.
+    @discardableResult
+    public func exportVaultToFile(accountID: String) async throws -> TransferExportFile {
+        let capturedMasterPassword = exportMasterPassword
+        let capturedExportPassword = exportEncryptionPassword
+        exportMasterPassword = ""
+        exportEncryptionPassword = ""
+        errorMessage = nil
+
+        let format = selectedExportFormat
+
+        guard !capturedMasterPassword.isEmpty else {
+            let error = VaultCoreError.invalidInput("Master password is required to export the vault.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        if format == .bitwardenEncryptedJSON && capturedExportPassword.isEmpty {
+            let error = VaultCoreError.transfer("A non-empty password is required for encrypted transfers.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+
+        guard let fileService = core as? any TransferExportServicing else {
+            let error = VaultCoreError.invalidInput("File export is unavailable.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+
+        releaseExportFile()
+        clearExportPayload()
+
+        let requestID = UUID()
+        fileRequestID = requestID
+        let opGeneration = generation
+        isExporting = true
+        let task = Task<TransferExportFile, Error> {
+            try await fileService.exportVaultToFile(
+                accountID: accountID,
+                masterPassword: capturedMasterPassword,
+                format: format,
+                exportPassword: capturedExportPassword.isEmpty ? nil : capturedExportPassword
+            )
+        }
+        activeFileExportTask?.cancel()
+        activeFileExportTask = task
+
+        defer {
+            if generation == opGeneration, fileRequestID == requestID {
+                isExporting = false
+                activeFileExportTask = nil
+                fileRequestID = nil
+            }
+        }
+
+        do {
+            let file = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard generation == opGeneration, fileRequestID == requestID, !Task.isCancelled else {
+                releaseExportFile(file)
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                throw VaultCoreError.locked
+            }
+            activeExportFile = file
+            return file
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if generation == opGeneration, fileRequestID == requestID {
+                errorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    /// Releases and removes a single-owner staged export file.
+    public func releaseExportFile(_ file: TransferExportFile? = nil) {
+        guard let target = file ?? activeExportFile else { return }
+        if activeExportFile?.id == target.id {
+            activeExportFile = nil
+        }
+        TransferFileHandoff.secureDelete(at: target.fileURL)
+        if let fileService = core as? any TransferExportServicing {
+            let id = target.id
+            Task { await fileService.releaseExportFile(id: id) }
+        }
+    }
+
+    /// Sweeps any interrupted temporary export files left by a prior terminated process.
+    @discardableResult
+    public func sweepInterruptedExports() async -> Int {
+        guard let fileService = core as? any TransferExportServicing else { return 0 }
+        return await fileService.sweepInterruptedExportFiles()
+    }
+
+    /// Cooperatively cancels any in-flight export and releases buffered export bytes or staged files immediately.
     public func cancelExport() {
         activeExportTask?.cancel()
         activeExportTask = nil
+        activeFileExportTask?.cancel()
+        activeFileExportTask = nil
+        fileRequestID = nil
+        isExporting = false
         clearExportPayload()
+        releaseExportFile()
     }
 
     /// Scrubs entered credentials, cancels any in-flight export, and releases buffered export bytes
-    /// when the scene leaves the foreground so plaintext exports never linger while backgrounded.
+    /// and staged temporary files when the scene leaves the foreground.
     public func handleSceneDeactivation() {
         cancelReview()
         importPassword = ""
@@ -262,8 +382,7 @@ public final class TransferViewModel {
         generation &+= 1
         activeImportTask?.cancel()
         activeImportTask = nil
-        activeExportTask?.cancel()
-        activeExportTask = nil
+        cancelExport()
         importPassword = ""
         exportMasterPassword = ""
         exportEncryptionPassword = ""

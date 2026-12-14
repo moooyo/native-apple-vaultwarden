@@ -26,6 +26,11 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Presents a platform file exporter to save `data` with `suggestedName`.
     func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool
 
+    /// Presents a platform file exporter to save a finalized protected file at `sourceURL`
+    /// without loading the entire export into UI memory. The caller retains ownership of
+    /// `sourceURL` and cleans it up once this call finishes or cancels.
+    func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool
+
     /// Presents a file picker for Send file upload and returns a security-scoped URL.
     func pickSendFileURL() async throws -> URL?
 
@@ -53,6 +58,10 @@ public protocol PlatformBridge: AnyObject, Sendable {
 }
 
 public extension PlatformBridge {
+    func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
+        _ = (sourceURL, suggestedName)
+        throw VaultCoreError.invalidInput("File export handoff is unavailable on this platform.")
+    }
     func cleanupStagedSendFile(at url: URL?) {}
     func performWebAuthnTwoFactorAssertion(_ challenge: WebAuthnTwoFactorChallenge) async throws -> String? {
         _ = challenge
@@ -82,6 +91,10 @@ public final class PreviewPlatformBridge: PlatformBridge {
     public func copyPlaintext(_ value: String) {}
     public func pickImportFile() async throws -> (data: Data, fileName: String)? { nil }
     public func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool { false }
+    public func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
+        _ = (sourceURL, suggestedName)
+        return false
+    }
     public func pickSendFileURL() async throws -> URL? { nil }
 }
 

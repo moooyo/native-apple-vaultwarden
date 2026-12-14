@@ -123,6 +123,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Actor State
 
     internal let computePool = NonCooperativeWorkerPool()
+    nonisolated let deliveryCapacity = DeliveryCapacity()
 
     /// Cached decrypted folder, organization, and collection metadata per unlocked account.
     struct SnapshotMetadataCache: Sendable {
@@ -261,11 +262,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 try await database.loadAllPublishedCredentialIdentities()
             },
             onAccountIdentitiesCommitted: { [database, now] accountID, identities in
-                try await database.savePublishedCredentialIdentities(
-                    accountID: accountID,
-                    identities: identities,
-                    at: now()
-                )
+                guard let lease = IdentityPublicationContext.lease,
+                      lease.accountID == accountID else { throw VaultCoreError.locked }
+                try await database.withSyncPermit(.session(lease)) { db in
+                    try db.savePublishedCredentialIdentities(accountID: accountID, identities: identities, at: now())
+                }
             },
             onAccountIdentitiesCleared: { [database] accountID in
                 try await database.clearPublishedCredentialIdentities(accountID: accountID)
@@ -289,6 +290,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.hibpChecker = hibpChecker
         self.projectionCoordinator = ProjectionCoordinator(database: database, now: now)
         self.now = now
+        let directory = exportStagingDirectory()
+        _ = TransferExportStagingRegistry.shared.sweepInterrupted(in: directory)
     }
 
     // MARK: - Website Icons
@@ -455,6 +458,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down all unlocked runtime resources for `accountID` (SignalR push,
     /// `UserKey` search index DB, metadata cache, session lease, and generation fences).
     nonisolated func teardownRuntimeForLock(accountID: String) async {
+        _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         guard let engine = existingAccountEngine(for: accountID) else { return }
         let detached = await engine.detachResourcesForLock()
         detached.pushTask?.cancel()
@@ -484,6 +488,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
         var detachedList: [AccountEngine.DetachedLockResources] = []
         for engine in allAccountEngines() {
+            _ = TransferExportStagingRegistry.shared.releaseAll(accountID: engine.accountID)
             detachedList.append(await engine.detachResourcesForLock())
         }
         for detached in detachedList {
@@ -507,6 +512,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     /// Atomically tears down and removes the entire `AccountEngine` on sign-out, deleting the
     /// derived per-account search index files from disk and returning any detached `SyncEngine`.
     nonisolated func teardownAndRemoveRuntimeForSignOut(accountID: String) async -> SyncEngine? {
+        _ = TransferExportStagingRegistry.shared.releaseAll(accountID: accountID)
         let engine = removeAccountEngine(for: accountID)
         let detached = await engine?.detachResourcesForSignOut()
         detached?.pushTask?.cancel()
@@ -605,7 +611,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     public func suspendForBackground() async throws {
         relocationTickets.removeAll()
-        for runtime in allAccountEngines() { await runtime.cancelDelivery() }
+        await database.fenceAllWriters()
+        for runtime in allAccountEngines() {
+            _ = TransferExportStagingRegistry.shared.releaseAll(accountID: runtime.accountID)
+            await runtime.cancelDelivery()
+        }
         await stopAllRealtimePush()
         await closeAllSearchIndexDatabases()
         do {
@@ -625,9 +635,18 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         // Restart SignalR real-time push for any accounts that remained unlocked across backgrounding.
         for engine in allAccountEngines() {
             await engine.resumeSearch()
-            if let lease = await engine.currentSessionLease(),
-               await keyring.isUnlocked(accountID: engine.accountID) {
-                await startRealtimePushIfEnabled(accountID: engine.accountID, lease: lease)
+            let id = engine.accountID
+            try await engine.sessionActor.runSerializedTransition(cancellable: false) { [self] _ in
+                guard let old = await engine.currentSessionLease(),
+                      await keyring.isUnlocked(accountID: id),
+                      try await database.session(accountID: id)?.sessionID == old.sessionID else { return }
+                let generation = try await keyring.renewGeneration(accountID: id, expected: old.generation)
+                let lease = AccountSessionLease(accountID: id, sessionID: old.sessionID,
+                                                generation: generation, issuedAt: now())
+                try await database.activateWriter(lease)
+                await engine.setSessionLease(lease)
+                await authMiddleware.registerLease(accountID: id, lease: lease)
+                await startRealtimePushIfEnabled(accountID: id, lease: lease)
                 await scheduleDelivery(lease: lease)
             }
         }
@@ -852,6 +871,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 guard try db.session(accountID: accountID)?.sessionID == sessionID else {
                     throw VaultCoreError.notAuthenticated
                 }
+                try db.recoverRetiredWriter(accountID: accountID)
                 try db.setPreferenceJSON(json, forKey: key, at: date)
             }
         } catch {
@@ -965,10 +985,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         // Capture the runtime before any suspension. A delayed route lookup
         // cannot install a client into a replacement runtime after relocation.
         let acctEngine = accountEngine(for: accountID)
+        let route = try await database.syncRoute(accountID: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
         let environment = try await serverEnvironment(for: accountRow)
 
-        if let cached = await acctEngine.currentSyncEngine(for: environment) {
+        if let cached = await acctEngine.currentSyncEngine(for: environment), cached.route == route {
             return cached
         }
 
@@ -980,9 +1001,12 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             mutationCoordinator: acctEngine.mutationCoordinator,
             identityPublisher: identityCoordinator.publisher(for: accountID),
             managedProjections: true,
-            boundSubject: try await database.remoteUserID(for: accountID),
+            route: route,
+            capacity: deliveryCapacity,
+            hostGate: acctEngine.syncGate,
             now: now
         )
+        guard try await database.syncRoute(accountID: accountID) == route else { throw VaultCoreError.locked }
         return try await acctEngine.installSyncEngine(engine, environment: environment)
     }
 

@@ -4,7 +4,7 @@ OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden
 
 This is an implementation overview, not a release certificate. See the [v4 design record](ARCHITECTURE_V4_REDESIGN.md), [v5 contract](ARCHITECTURE_V5.md), [delivery gates](V5_DELIVERY.md) and [observed results and open work](V5_EVIDENCE.md).
 
-**Known limits at `f008c62`.** Synthetic tests showed that a missing or null item list could remove a confirmed local row, a retired writer could still flag pending work on the key-change path, and a sync could dispatch a retry before its deadline. See the [observations](V5_EVIDENCE.md#convergence-review--2026-12-14) and [proposed fixes](V5_CONVERGENCE.md). The safeguards below do not yet cover every path.
+**Convergence.** See the [original findings](V5_EVIDENCE.md#convergence-review--2026-12-14), [convergence plan](V5_CONVERGENCE.md) and [version-specific interoperability matrix](V5_INTEROP.md). R8–R10 now have permanent regression tests. These checks do not qualify every server, operation or platform.
 
 ## Ownership and recovery
 
@@ -28,7 +28,17 @@ The host records reservation and binary dispatch separately before network I/O. 
 
 The interactive list can read directly from SQLCipher while that worker runs or after a failure. It filters by scope and metadata, orders by descending revision date and ascending ID, and decrypts only the requested page or bounded overview previews. A direct cursor cannot continue an indexed query, and a cursor from an earlier index handle cannot silently resume against a replacement. Text queries wait for indexed results; there is no plaintext search cache or unfiltered substitute for a search. Callers requiring complete indexed results use the separate blocking API.
 
-**Bulk work.** Imports use bounded transactions and stable row receipts to avoid duplicate work if the checkpoint lags. An account runtime owns its session, network clients, projection coordinator, retry task and index. Shared resource budgets reserve interactive work; cross-account latency is a measurement, not an isolation guarantee.
+**Bulk work.** Import planning checks record sizes and destination ownership. The runner limits transactions by rows and estimated bytes, and compares checkpoints with durable receipts. Parsing the bounded source still uses memory. Personal export pins the session, mapping and source revision, then reads up to 64 rows and 2 MiB of encrypted data per page. Folder metadata is bounded separately. The host stages a protected file for the platform save picker and releases it on completion, cancellation or teardown. Plain JSON and CSV stream; password-protected JSON requires whole-document encryption with explicit size limits. Page metrics are not process memory measurements.
+
+## Sync decisions and recovery
+
+**Pull authority.** The [pull reconciler](../Sources/VaultCore/Sync/SyncEngine+Pull.swift) distinguishes missing, null, malformed, paged and complete inventories. The [writer](../Sources/VaultCore/Storage/SyncCommitStore.swift) checks scope evidence before allowing replacements or omission deletes. A rejected or incomplete pull leaves no global revision shortcut; the next sync must fetch data even at an unchanged server revision. This uses the existing global watermark, not additional per-scope watermarks. Top-level item and login fields outside the modeled set and known server metadata make the item read-only. This is not recursive coverage of every nested protocol extension.
+
+**Session and route.** The host binds sync work to the originating lease, profile, subject and versioned network configuration. Full and incremental writes, key-change parking, merge results, attempt transitions, conflict review and upload receipts check their context in the writer. Background resume renews the generation for still-unlocked accounts. A replacement writer recovers interrupted claims without relying on an app restart. A changed wrapped key is a reason to pause, not proof of a different unwrapped key.
+
+**Scheduling.** The [account supervisor](../Sources/VaultCore/Sync/AccountSyncSupervisor.swift) combines compatible requests still waiting to start. A hint arriving during an active pull requires a later pass. A separate network gate leaves local commits available during remote I/O. The host admits up to four delivery lanes, at most two for binary work and one of each kind per account. Commands within an account remain serial. A timer only wakes the scheduler: the writer checks the deadline, command snapshot, predecessor and parent folder in the claim transaction. One unresolved entity need not stop other entities. A committed pull can report interrupted delivery, and neither result acknowledges OS publication.
+
+**Derived coverage.** Search has a durable required source revision distinct from the external target cursors. Folder changes, pending issue changes and organization access changes invalidate affected readers at commit; recent-use-only transactions do not force search backfill. A cold external target needs a complete base before deltas. The host publishes only committed revision numbers to the cross-account read fast path; rollback and close do not expose uncommitted coverage.
 
 ## 5-Library Module Dependency Graph
 

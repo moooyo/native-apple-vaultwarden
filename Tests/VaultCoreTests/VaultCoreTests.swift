@@ -499,6 +499,7 @@ struct VaultCoreTests {
         #expect(queued[0].entityID == createdSummary.id)
 
         // Come back online and sync: flushes outbox and maps local placeholder ID -> server ID.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let flushSync = try await harness.container.sync(accountID: info.id, forceFullSync: true)
         #expect(flushSync.flushedOutboxOperations == 1)
@@ -527,6 +528,7 @@ struct VaultCoreTests {
             newName: "Remote Authoritative Title"
         )
         harness.server.setConflict(cipherID: "existing-server-id", enabled: true)
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
 
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
@@ -558,6 +560,7 @@ struct VaultCoreTests {
             accountID: info.id,
             patch: CipherPatch(cipherID: "existing-server-id", name: "Discardable Local Edit")
         )
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
 

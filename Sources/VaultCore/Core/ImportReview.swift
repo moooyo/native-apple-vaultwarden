@@ -5,9 +5,26 @@ import VaultPrimitives
 extension VaultContainer: ImportReviewServicing {
     nonisolated func prepareImportPlan(
         accountID: String, data: Data, format: TransferImportFormat, password: String?,
-        destinationFolderID: String?, batchSize: Int
+        destinationFolderID: String?, batchSize: Int,
+        maxBatchBytes: Int = TransferImportLimits.defaultMaxBatchBytes,
+        maxRecordBytes: Int = TransferImportLimits.defaultMaxRecordBytes
     ) async throws -> TransferImportPlan {
         try await requireUnlocked(accountID: accountID)
+        let normalizedDestination = TransferHelpers.nonEmptyTrimmed(destinationFolderID)
+        if let normalizedDestination {
+            let exists: Bool
+            do {
+                exists = try await database.validateImportDestinationFolder(
+                    accountID: accountID,
+                    folderID: normalizedDestination
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            guard exists else {
+                throw VaultCoreError.invalidInput("The selected destination folder no longer exists.")
+            }
+        }
         let plan: TransferImportPlan
         do {
             let accountKey: SymmetricCryptoKey?
@@ -25,8 +42,10 @@ extension VaultContainer: ImportReviewServicing {
                     format: format,
                     password: password,
                     accountKey: accountKey,
-                    destinationFolderID: destinationFolderID,
-                    batchSize: effectiveBatchSize
+                    destinationFolderID: normalizedDestination,
+                    batchSize: effectiveBatchSize,
+                    maxBatchBytes: maxBatchBytes,
+                    maxRecordBytes: maxRecordBytes
                 )
             }
         } catch is CancellationError {
@@ -44,17 +63,51 @@ extension VaultContainer: ImportReviewServicing {
     public nonisolated func reviewImport(
         accountID: String, data: Data, format: TransferImportFormat, password: String?, destination: String?
     ) async throws -> ImportReview {
-        let preview = try await prepareImportPlan(
+        let plan = try await prepareImportPlan(
             accountID: accountID, data: data, format: format, password: password,
             destinationFolderID: destination, batchSize: TransferImportLimits.defaultBatchSize
-        ).preview
-        let checkpoint = try transferCheckpointStore()?.readCheckpoint(
-            accountID: accountID, sourceFingerprint: preview.sourceFingerprint
         )
+        let preview = plan.preview
+        var previouslyCommitted = 0
+        if let checkpoint = try transferCheckpointStore()?.readCheckpoint(
+            accountID: accountID, sourceFingerprint: preview.sourceFingerprint
+        ), checkpoint.isResumable {
+            do {
+                try TransferImportRunner.validateCheckpoint(checkpoint, accountID: accountID, against: plan)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+            var committedRowIDs = Set(checkpoint.committedRowIDs)
+            let pendingRows = plan.rows.filter { !committedRowIDs.contains($0.rowID) }
+            if !pendingRows.isEmpty {
+                let pendingReceipts = pendingRows.map {
+                    TransferImportRunner.rowReceiptID(jobID: checkpoint.jobID, rowID: $0.rowID)
+                }
+                let persisted = try await database.existingImportRowReceipts(
+                    accountID: accountID,
+                    receiptIDs: pendingReceipts
+                )
+                for row in pendingRows {
+                    let receiptID = TransferImportRunner.rowReceiptID(jobID: checkpoint.jobID, rowID: row.rowID)
+                    if persisted.contains(receiptID) {
+                        committedRowIDs.insert(row.rowID)
+                    }
+                }
+            }
+            previouslyCommitted = committedRowIDs.count
+        }
         return ImportReview(
-            items: preview.cipherCount, folders: preview.folderCount, skipped: preview.skippedCount,
+            items: preview.cipherCount,
+            folders: preview.folderCount,
+            skipped: preview.skippedCount,
             organizationBindingsRemoved: preview.strippedOrganizationBindingCount,
-            previouslyCommitted: checkpoint?.committedCipherCount ?? 0
+            previouslyCommitted: previouslyCommitted,
+            sourceFingerprint: plan.sourceFingerprint,
+            format: plan.format,
+            destinationFolderID: plan.destinationFolderID,
+            maxBatchRows: plan.batchSize,
+            maxBatchBytes: plan.maxBatchBytes,
+            maxRecordBytes: plan.maxRecordBytes
         )
     }
 

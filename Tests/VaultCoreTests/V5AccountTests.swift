@@ -44,6 +44,7 @@ struct V5AccountTests {
         #expect(try await reopened.session(accountID: id) == nil)
         try await reopened.suspendAndClose()
         try await h.database.reopen(passphrase: h.databasePassphrase)
+        try await h.advancePastRetries()
         h.server.setOffline(false)
         #expect(try await login(h, request) == id)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
@@ -64,6 +65,7 @@ struct V5AccountTests {
             type: .login, name: "Nebula", folderID: folder.id, favorite: true
         ))
         #expect(item.hasPendingChanges)
+        try await h.advancePastRetries()
         h.server.setOffline(false)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
         let wireID = try await h.database.resolveCipherID(item.id, accountID: id)
@@ -107,6 +109,7 @@ struct V5AccountTests {
         #expect(try await h.database.outboxFolderID(id: change.id, accountID: id) == folder.id)
         #expect(try OutboxCipherPayload.decode(from: change.payloadJSON).folderId == folder.id)
         #expect(pending.contains { $0.entityType == .folder && $0.entityID == folder.id })
+        try await h.advancePastRetries()
         h.server.setOffline(false)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
@@ -157,6 +160,7 @@ struct V5AccountTests {
         #expect(dirty.queued == 1)
         await #expect(throws: VaultCoreError.self) { try await h.container.removeFromDevice(dirty) }
         #expect(try await h.database.outbox(accountID: id).count == 1)
+        try await h.advancePastRetries()
         h.server.setOffline(false)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
         let confirmed = try await h.container.assessRemoval(accountID: id)
@@ -243,12 +247,12 @@ struct V5AccountTests {
         let f = try h.server.addAccount(email: "stale@example.test", password: "test-only")
         let request = LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password)
         let id = try await login(h, request)
-        let old = try #require(try await h.database.session(accountID: id))
+        let old = try await h.container.activeLease(for: id)
         try await h.container.signOut(accountID: id)
         #expect(try await login(h, request) == id)
         let stale = SyncBatch(accountID: id, account: AccountRow(id: id, email: "obsolete@example.test"))
-        await #expect(throws: VaultStorageError.self) {
-            try await h.database.applySyncBatch(stale, expectedSessionID: old.sessionID)
+        await #expect(throws: VaultCoreError.locked) {
+            try await h.database.applySyncBatch(stale, permit: .session(old), coverage: nil)
         }
         #expect(try await h.database.account(id: id)?.email == f.email)
     }
@@ -261,6 +265,9 @@ struct V5AccountTests {
         let id = try await login(h, LoginRequest(serverURL: h.server.baseURLString, email: f.email, password: f.password))
         h.server.setOffline(true)
         let saved = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .login, name: "Initial"))
+        // Local acceptance does not imply a completed offline transport attempt.
+        let engine = try await h.container.syncEngine(for: id)
+        try await engine.runExclusiveWithSync(accountID: id) {}
         let pending = try #require(try await h.container.pendingChanges(accountID: id).first)
         #expect(pending.attemptCount == 1)
         #expect(pending.status == .retryScheduled)
@@ -274,6 +281,7 @@ struct V5AccountTests {
         #expect(rows.map(\.opType) == [.create, .update])
         #expect(rows.first?.payloadJSON == create.payloadJSON)
         #expect(try await h.container.cipherDetail(accountID: id, cipherID: saved.id).name == "Edit 2")
+        try await h.advancePastRetries()
         h.server.setOffline(false)
         _ = try await h.container.sync(accountID: id, forceFullSync: true)
         #expect(h.server.ciphers(forEmail: f.email).isEmpty)

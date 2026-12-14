@@ -682,6 +682,10 @@ struct Phase2FTS5SearchAndRelevanceTests {
             )
         )
 
+        // Settle the independent create acknowledgement and publication before
+        // measuring the effect of recordUse alone, even under a slow test host.
+        _ = try await container.sync(accountID: info.id, forceFullSync: true)
+        try #require(try await db.outbox(accountID: info.id).isEmpty)
         let snapKey1 = try await keyring.deriveAutoFillSnapshotKey(accountID: info.id)
         defer { snapKey1.erase() }
         let reader1 = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)

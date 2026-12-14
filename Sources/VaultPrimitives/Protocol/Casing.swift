@@ -6,11 +6,16 @@ public enum BitwardenJSON {
     ///
     /// Handles PascalCase and camelCase coding keys as well as ISO-8601 timestamps
     /// with or without fractional seconds (including high-precision .NET / Chrono sub-second digits).
-    public static func decoder() -> JSONDecoder {
+    public static func decoder(preservingSyncScopes: Bool = false) -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .custom { codingPath in
             guard let last = codingPath.last else {
                 return AnyCodingKey(stringValue: "")
+            }
+            // Folding before a keyed container sees both spellings can turn
+            // conflicting inventories into a seemingly authoritative empty one.
+            if preservingSyncScopes, codingPath.count == 1 || (codingPath.count == 2 && codingPath[0].stringValue.lowercased() == "profile") {
+                return AnyCodingKey(stringValue: last.stringValue)
             }
             return AnyCodingKey(stringValue: foldPascalToCamel(last.stringValue))
         }
@@ -184,6 +189,22 @@ struct CaseInsensitiveDecodingContainer {
 
     private func resolvedKey(for name: String) -> AnyCodingKey? {
         keyMap[name.lowercased()]
+    }
+
+    /// Ignore absent values, but not future fields a full replacement could lose.
+    func hasValuesOutside(_ known: Set<String>) throws -> Bool {
+        for (key, actual) in keyMap where !known.contains(key) {
+            if try !container.decodeNil(forKey: actual) { return true }
+        }
+        return false
+    }
+
+    func presence(of key: some CodingKey) throws -> FieldPresence {
+        guard let actual = resolvedKey(for: key.stringValue) else { return .missing }
+        guard container.allKeys.lazy.filter({ $0.stringValue.lowercased() == actual.stringValue.lowercased() }).count == 1 else {
+            throw DecodingError.dataCorruptedError(forKey: actual, in: container, debugDescription: "Ambiguous field casing")
+        }
+        return try container.decodeNil(forKey: actual) ? .null : .present
     }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: some CodingKey) throws -> T {

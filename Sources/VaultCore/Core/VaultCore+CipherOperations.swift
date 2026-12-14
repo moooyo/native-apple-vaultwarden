@@ -523,7 +523,8 @@ extension VaultContainer {
         collectionIDs: [String],
         repromptPassword: String? = nil
     ) async throws -> CipherSummary {
-        try await requireUnlocked(accountID: accountID)
+        let lease = try await activeLease(for: accountID)
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let normalizedIDs = Array(
             Set(collectionIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         ).sorted()
@@ -571,18 +572,17 @@ extension VaultContainer {
             }
         }
 
-        let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
+        try await database.requireSyncPermit(permit)
         // Access changes are not effective until acknowledged by the server.
         try await client.updateCipherCollections(
             id: try await database.resolveCipherID(existing.id, accountID: accountID),
             collectionIDs: normalizedIDs, accountID: accountID, lease: lease
         )
         let updatedRow = try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.inTransaction { db in
-                guard try db.accepts(lease),
-                      try db.cipher(id: existing.id, accountID: accountID) == existing else {
+            try await database.withSyncPermit(permit) { db in
+                guard try db.cipher(id: existing.id, accountID: accountID) == existing else {
                     throw VaultCoreError.conflict("Collections changed on the server. Sync before editing again.")
                 }
                 var payload = try existing.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
@@ -658,18 +658,20 @@ extension VaultContainer {
 
     public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
         _ = try await permanentlyDeleteCipherInternal(
-            accountID: accountID,
+            lease: try await activeLease(for: accountID),
             cipherID: cipherID,
             refreshAfterMutation: true
         )
     }
 
     private func permanentlyDeleteCipherInternal(
-        accountID: String,
+        lease: AccountSessionLease,
         cipherID: String,
-        refreshAfterMutation: Bool
+        refreshAfterMutation: Bool,
+        expectedTrashRow: CipherRow? = nil
     ) async throws -> String {
-        try await requireUnlocked(accountID: accountID)
+        let accountID = lease.accountID
+        try await database.requireSyncPermit(.session(lease))
 
         let existingRow: CipherRow?
         do {
@@ -687,7 +689,9 @@ extension VaultContainer {
             }
         }
 
-        let lease = try await activeLease(for: accountID)
+        if let expectedTrashRow, expectedTrashRow != existingRow {
+            throw VaultCoreError.conflict("Trash changed before deletion. Refresh and retry.")
+        }
         let outboxOp = OutboxDraft(
             accountID: accountID,
             opType: .delete,
@@ -719,7 +723,7 @@ extension VaultContainer {
     }
 
     public func emptyTrash(accountID: String) async throws -> Int {
-        try await requireUnlocked(accountID: accountID)
+        let lease = try await activeLease(for: accountID)
 
         let trashedRows: [CipherRow]
         do {
@@ -733,9 +737,10 @@ extension VaultContainer {
         do {
             for row in trashedRows {
                 let resolvedID = try await permanentlyDeleteCipherInternal(
-                    accountID: accountID,
+                    lease: lease,
                     cipherID: row.id,
-                    refreshAfterMutation: false
+                    refreshAfterMutation: false,
+                    expectedTrashRow: row
                 )
                 deletedIDs.append(resolvedID)
             }
@@ -758,12 +763,11 @@ extension VaultContainer {
         context: String
     ) async throws {
         do {
-            try await database.recordUse(
-                of: cipherID,
-                accountID: accountID,
-                context: context,
-                at: now()
-            )
+            let lease = try await activeLease(for: accountID)
+            let date = now()
+            try await database.withSyncPermit(.session(lease)) { db in
+                try db.recordUse(of: cipherID, accountID: accountID, context: context, at: date)
+            }
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -1090,34 +1094,40 @@ extension VaultContainer {
     nonisolated func reconcileProjections(
         accountID: String,
         targets: Set<ProjectionTarget>? = nil,
-        forceTargets: Set<ProjectionTarget> = []
+        forceTargets: Set<ProjectionTarget> = [],
+        expectedLease: AccountSessionLease? = nil
     ) async {
         guard let runtime = existingAccountEngine(for: accountID),
-              let lease = await runtime.currentSessionLease() else { return }
+              let lease = await runtime.currentSessionLease(),
+              expectedLease?.matches(lease) != false else { return }
         let handlers = ProjectionCoordinator.Handlers(
             publishAutoFillSnapshot: { [weak self] acctID in
-                guard let self else { return false }
+                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
                 return await self.performAutoFillSnapshotPublish(accountID: acctID)
             },
             publishAutoFillRecents: { [weak self] acctID in
-                guard let self else { return false }
+                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
                 return await self.performAutoFillRecentsPublish(accountID: acctID)
             },
             publishSSHIdentities: { [weak self] acctID in
-                guard let self else { return false }
+                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
                 return await self.performSSHIdentitiesProjectionPublish(accountID: acctID)
             },
             publishOSCredentialStore: { [weak self] acctID in
-                guard let self else { return false }
-                return await self.performOSCredentialStoreProjectionPublish(accountID: acctID)
+                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
+                return await IdentityPublicationContext.$lease.withValue(lease) {
+                    await self.performOSCredentialStoreProjectionPublish(accountID: acctID)
+                }
             },
             publishDelta: { [weak self] acctID, target, ids in
-                guard let self else { return false }
+                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
                 if target == .autofillSnapshot {
                     return await self.performAutoFillSnapshotDeltaPublish(accountID: acctID, changedCipherIDs: ids)
                 }
                 guard let engine = try? await self.syncEngine(for: acctID) else { return false }
-                return await engine.publishIncrementalDiff(accountID: acctID, changedCipherIDs: ids)
+                return await IdentityPublicationContext.$lease.withValue(lease) {
+                    await engine.publishIncrementalDiff(accountID: acctID, changedCipherIDs: ids)
+                }
             }
         )
         await runtime.projectionCoordinator.reconcile(

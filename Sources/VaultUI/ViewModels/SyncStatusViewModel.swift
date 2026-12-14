@@ -26,8 +26,15 @@ public final class SyncStatusViewModel {
     public private(set) var isSyncing: Bool = false
     public private(set) var lastOutcome: SyncOutcome?
     public private(set) var lastSyncedAt: Date?
+    public private(set) var lastSyncAttemptFailed: Bool = false
     public private(set) var projectionHealth: ProjectionHealth?
-    public private(set) var pendingOutbox: [PendingChangeSummary] = []
+    public private(set) var searchIndexStatus: SearchIndexStatus?
+    public private(set) var isRetryingSearchIndex: Bool = false
+    public private(set) var pendingOutbox: [PendingChangeSummary] = [] {
+        didSet {
+            earliestPendingIDByEntity = PendingDeliveryReason.earliestCommandIDs(in: pendingOutbox)
+        }
+    }
     public private(set) var pendingFileUploads: [PendingFileUpload] = []
     public private(set) var activeFileUploadID: UUID?
     public private(set) var isResolvingOutbox: Bool = false
@@ -83,15 +90,166 @@ public final class SyncStatusViewModel {
         pendingAutoFillStatus.hasAnyPendingWork || isAutoFillStatusIndeterminate
     }
 
-    private let core: any VaultCoreServicing
+    /// Classifies why `row` is still awaiting server confirmation in O(1) using precomputed queue order.
+    public func pendingReason(for row: PendingChangeSummary) -> PendingDeliveryReason {
+        let key = PendingDeliveryReason.EntityKey(entityType: row.entityType, entityID: row.entityID)
+        return PendingDeliveryReason.classify(row, earliestCommandIDForEntity: earliestPendingIDByEntity[key])
+    }
+
+    /// Independent pull, delivery, publication, and AutoFill handoff status report.
+    public var statusReport: SyncStatusReport {
+        let pull: SyncPullReport
+        if lastSyncAttemptFailed {
+            pull = .failed
+        } else if let outcome = lastOutcome {
+            if outcome.accountKeyChanged {
+                pull = .accountKeyChanged
+            } else if outcome.partialPull {
+                pull = .partial(
+                    syncedCiphers: outcome.syncedCiphers,
+                    syncedFolders: outcome.syncedFolders,
+                    droppedCount: outcome.droppedMessages.count
+                )
+            } else if projectionHealth?.requiresFullRefresh == true {
+                pull = .refreshRequired
+            } else if outcome.skippedUnchanged {
+                pull = .upToDate
+            } else {
+                pull = .completed(
+                    syncedCiphers: outcome.syncedCiphers,
+                    syncedFolders: outcome.syncedFolders,
+                    deletedCiphers: outcome.deletedCiphers
+                )
+            }
+        } else if projectionHealth?.requiresFullRefresh == true {
+            pull = .refreshRequired
+        } else {
+            pull = .notRun
+        }
+
+        var inFlightCount = 0
+        var readyToSendCount = 0
+        var waitingForRetryCount = 0
+        var waitingOnPrerequisiteCount = 0
+        var uncertainCount = 0
+        var conflictCount = 0
+        var keyChangedCount = 0
+        var rejectedCount = 0
+        var earliestRetryAt: Date?
+
+        for row in pendingOutbox {
+            let key = PendingDeliveryReason.EntityKey(entityType: row.entityType, entityID: row.entityID)
+            switch PendingDeliveryReason.classify(row, earliestCommandIDForEntity: earliestPendingIDByEntity[key]) {
+            case .inFlight:
+                inFlightCount += 1
+            case .readyToSend:
+                readyToSendCount += 1
+            case .waitingForRetryTime(let retryAt):
+                waitingForRetryCount += 1
+                if let retryAt {
+                    if let current = earliestRetryAt {
+                        earliestRetryAt = min(current, retryAt)
+                    } else {
+                        earliestRetryAt = retryAt
+                    }
+                }
+            case .waitingOnPrerequisite:
+                waitingOnPrerequisiteCount += 1
+            case .unknownResultNeedsVerification:
+                uncertainCount += 1
+            case .needsConflictReview:
+                conflictCount += 1
+            case .blockedByAccountKeyChange:
+                keyChangedCount += 1
+            case .blockedByPermissionOrValidation:
+                rejectedCount += 1
+            }
+        }
+
+        let delivery = SyncDeliveryReport(
+            flushedCount: lastSyncAttemptFailed ? 0 : (lastOutcome?.flushedOutboxOperations ?? 0),
+            interrupted: lastOutcome?.deliveryInterrupted == true,
+            inFlightCount: inFlightCount,
+            readyToSendCount: readyToSendCount,
+            waitingForRetryCount: waitingForRetryCount,
+            waitingOnPrerequisiteCount: waitingOnPrerequisiteCount,
+            uncertainCount: uncertainCount,
+            conflictCount: conflictCount,
+            keyChangedCount: keyChangedCount,
+            rejectedCount: rejectedCount,
+            pendingFileUploadCount: pendingFileUploads.count,
+            fileUploadIssueCount: fileUploadIssueCount,
+            earliestRetryAt: earliestRetryAt
+        )
+
+        let publication = SyncPublicationReport(
+            autoFillSnapshotPending: projectionHealth?.snapshotPending ?? false,
+            systemSuggestionsPending: projectionHealth?.suggestionsPending ?? false,
+            searchIndexStatus: searchIndexStatus
+        )
+
+        return SyncStatusReport(
+            pull: pull,
+            delivery: delivery,
+            publication: publication,
+            hasStagedAutoFillHandoffs: pendingAutoFillStatus.hasPendingEvents,
+            hasAutoFillHandoffIssues: isAutoFillStatusIndeterminate || pendingAutoFillStatus.hasQuarantinedEvents
+        )
+    }
+
+    public var hasPartialPull: Bool {
+        switch statusReport.pull {
+        case .partial, .refreshRequired:
+            return true
+        case .notRun, .upToDate, .completed, .accountKeyChanged, .failed:
+            return false
+        }
+    }
+
+    public var isDeliveryInterrupted: Bool {
+        statusReport.delivery.interrupted
+    }
+
+    public var hasPublicationLag: Bool {
+        statusReport.publication.hasAnyLag
+    }
+
+    @ObservationIgnored private var earliestPendingIDByEntity: [PendingDeliveryReason.EntityKey: Int64] = [:]
+    private let syncService: any VaultSyncServicing
+    private let eventStreamProvider: (@Sendable () async -> AsyncStream<VaultSessionEvent>)?
+    private let projectionHealthService: (any ProjectionHealthServicing)?
+    private let fileUploadRecoveryService: (any FileUploadRecoveryServicing)?
+    private let searchRecoveryService: (any SearchRecoveryServicing)?
     private var generation: UInt64 = 0
     private var scopedAccountID: String?
     private var uploadReadGeneration: UInt64 = 0
     private var queuedFollowUpSyncAccountID: String?
     private var pendingImportedCountForSync: Int = 0
 
-    public init(core: any VaultCoreServicing) {
-        self.core = core
+    public init(capabilities: SyncStatusCapabilities) {
+        self.syncService = capabilities.sync
+        self.eventStreamProvider = capabilities.eventStream
+        self.projectionHealthService = capabilities.projectionHealth
+        self.fileUploadRecoveryService = capabilities.fileUploadRecovery
+        self.searchRecoveryService = capabilities.searchRecovery
+    }
+
+    public convenience init(
+        core: any VaultSyncServicing,
+        events: (any VaultEventServicing)? = nil,
+        projectionHealth: (any ProjectionHealthServicing)? = nil,
+        fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil,
+        searchRecovery: (any SearchRecoveryServicing)? = nil
+    ) {
+        self.init(
+            capabilities: SyncStatusCapabilities(
+                sync: core,
+                events: events,
+                projectionHealth: projectionHealth,
+                fileUploadRecovery: fileUploadRecovery,
+                searchRecovery: searchRecovery
+            )
+        )
     }
 
     private func ensureAccountScope(_ accountID: String) {
@@ -107,6 +265,7 @@ public final class SyncStatusViewModel {
         ensureAccountScope(accountID)
         let opGeneration = generation
         isSyncing = true
+        lastSyncAttemptFailed = false
         errorMessage = nil
         defer {
             if generation == opGeneration {
@@ -115,12 +274,15 @@ public final class SyncStatusViewModel {
         }
 
         do {
-            var outcome = try await core.sync(accountID: accountID, forceFullSync: forceFullSync)
+            var outcome = try await syncService.sync(accountID: accountID, forceFullSync: forceFullSync)
             guard generation == opGeneration else {
                 return outcome
             }
             lastOutcome = outcome
-            lastSyncedAt = Date()
+            lastSyncAttemptFailed = false
+            if !outcome.accountKeyChanged {
+                lastSyncedAt = Date()
+            }
             await loadOutbox(accountID: accountID, preserveExistingError: true)
             _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
             guard generation == opGeneration else {
@@ -135,13 +297,16 @@ public final class SyncStatusViewModel {
                queuedFollowUpSyncAccountID == accountID {
                 queuedFollowUpSyncAccountID = nil
                 do {
-                    let followUpOutcome = try await core.sync(accountID: accountID, forceFullSync: false)
+                    let followUpOutcome = try await syncService.sync(accountID: accountID, forceFullSync: false)
                     guard generation == opGeneration else {
                         return followUpOutcome
                     }
                     outcome = followUpOutcome
                     lastOutcome = followUpOutcome
-                    lastSyncedAt = Date()
+                    lastSyncAttemptFailed = false
+                    if !followUpOutcome.accountKeyChanged {
+                        lastSyncedAt = Date()
+                    }
                     await loadOutbox(accountID: accountID, preserveExistingError: true)
                     _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
                     if generation == opGeneration {
@@ -149,6 +314,7 @@ public final class SyncStatusViewModel {
                     }
                 } catch {
                     if generation == opGeneration {
+                        lastSyncAttemptFailed = true
                         errorMessage = error.localizedDescription
                         await loadOutbox(accountID: accountID, preserveExistingError: true)
                         _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
@@ -162,6 +328,7 @@ public final class SyncStatusViewModel {
             return outcome
         } catch {
             if generation == opGeneration {
+                lastSyncAttemptFailed = true
                 errorMessage = error.localizedDescription
                 await loadOutbox(accountID: accountID, preserveExistingError: true)
                 _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
@@ -180,7 +347,8 @@ public final class SyncStatusViewModel {
         return try? await sync(accountID: accountID, forceFullSync: forceFullSync)
     }
 
-    /// Loads pending and conflicted outbox rows, projection health, and pending file uploads for `accountID`.
+    /// Loads pending and conflicted outbox rows, projection health, search index status,
+    /// and pending file uploads for `accountID`.
     public func loadOutbox(accountID: String) async {
         await loadOutbox(accountID: accountID, preserveExistingError: false)
     }
@@ -192,13 +360,15 @@ public final class SyncStatusViewModel {
             errorMessage = nil
         }
         do {
-            let rows = try await core.pendingChanges(accountID: accountID)
+            let rows = try await syncService.pendingChanges(accountID: accountID)
             guard generation == opGeneration else { return }
             pendingOutbox = rows
             projectionHealth = nil
-            if let service = core as? any ProjectionHealthServicing {
+            if let service = projectionHealthService {
                 let health = try await service.projectionHealth(accountID: accountID)
-                if generation == opGeneration { projectionHealth = health }
+                if generation == opGeneration {
+                    projectionHealth = health
+                }
             }
         } catch {
             if generation == opGeneration && (!preserveExistingError || errorMessage == nil) {
@@ -206,24 +376,89 @@ public final class SyncStatusViewModel {
             }
         }
         guard generation == opGeneration else { return }
+        if let service = searchRecoveryService {
+            do {
+                let status = try await service.searchIndexStatus(accountID: accountID)
+                if generation == opGeneration {
+                    searchIndexStatus = status
+                }
+            } catch let coreError as VaultCoreError where coreError == .locked {
+                if generation == opGeneration {
+                    searchIndexStatus = nil
+                }
+            } catch {
+                if generation == opGeneration {
+                    searchIndexStatus = .unavailable
+                }
+            }
+        } else {
+            searchIndexStatus = nil
+        }
+        guard generation == opGeneration else { return }
         await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
     }
 
-    /// Subscribe before reading so an upload completing in another scene cannot
-    /// leave a disabled row visible until the next manual refresh.
+    /// Retries rebuilding only the local disposable search index for `accountID`
+    /// without triggering a network sync or modifying server delivery state.
+    public func retrySearchIndex(accountID: String) async {
+        ensureAccountScope(accountID)
+        guard let service = searchRecoveryService, !isRetryingSearchIndex else { return }
+        let opGeneration = generation
+        isRetryingSearchIndex = true
+        errorMessage = nil
+        defer {
+            if generation == opGeneration {
+                isRetryingSearchIndex = false
+            }
+        }
+        do {
+            try await service.retrySearchIndex(accountID: accountID)
+            guard generation == opGeneration else { return }
+            let status = try await service.searchIndexStatus(accountID: accountID)
+            if generation == opGeneration {
+                searchIndexStatus = status
+            }
+        } catch {
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Subscribe before reading so an upload, outbox update, or sync completing in another scene
+    /// cannot leave stale status visible until the next manual refresh.
     func observeSyncStatus(accountID: String) async {
         ensureAccountScope(accountID)
         let captured = generation
-        let events = await core.events()
+        let events: AsyncStream<VaultSessionEvent>?
+        if let eventStreamProvider {
+            events = await eventStreamProvider()
+        } else {
+            events = nil
+        }
         guard !Task.isCancelled, generation == captured else { return }
         await loadOutbox(accountID: accountID)
         guard !Task.isCancelled, generation == captured else { return }
         await refreshPendingAutoFillHandoffs(accountID: accountID)
+        guard let events else { return }
         for await event in events {
             guard !Task.isCancelled, generation == captured else { return }
             switch event {
+            case .syncCompleted(let id, let outcome) where id == accountID:
+                if !isSyncing {
+                    lastOutcome = outcome
+                    lastSyncAttemptFailed = false
+                    if !outcome.accountKeyChanged {
+                        lastSyncedAt = Date()
+                    }
+                    await loadOutbox(accountID: accountID, preserveExistingError: true)
+                    _ = await refreshPendingAutoFillHandoffs(accountID: accountID, isAccountLocked: false)
+                    if generation == captured {
+                        reconcilePostSyncHandoffState()
+                    }
+                }
             case .vaultChanged(let id) where id == accountID:
-                await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+                await loadOutbox(accountID: accountID, preserveExistingError: true)
             case .locked(let id) where id == accountID, .signedOut(let id) where id == accountID:
                 clear()
                 return
@@ -245,7 +480,7 @@ public final class SyncStatusViewModel {
         if !preserveExistingError {
             errorMessage = nil
         }
-        guard let service = core as? any FileUploadRecoveryServicing else {
+        guard let service = fileUploadRecoveryService else {
             if generation == opGeneration && uploadReadGeneration == read {
                 pendingFileUploads = []
             }
@@ -275,7 +510,7 @@ public final class SyncStatusViewModel {
             return
         }
         guard activeFileUploadID == nil else { return }
-        guard let service = core as? any FileUploadRecoveryServicing else { return }
+        guard let service = fileUploadRecoveryService else { return }
 
         let opGeneration = generation
         activeFileUploadID = jobID
@@ -314,7 +549,7 @@ public final class SyncStatusViewModel {
             return
         }
         guard activeFileUploadID == nil else { return }
-        guard let service = core as? any FileUploadRecoveryServicing else { return }
+        guard let service = fileUploadRecoveryService else { return }
 
         let opGeneration = generation
         activeFileUploadID = jobID
@@ -350,7 +585,7 @@ public final class SyncStatusViewModel {
         ensureAccountScope(accountID)
         let opGeneration = generation
         do {
-            let status = try await core.pendingAutoFillHandoffStatus(accountID: accountID)
+            let status = try await syncService.pendingAutoFillHandoffStatus(accountID: accountID)
             guard generation == opGeneration else {
                 return status
             }
@@ -406,14 +641,19 @@ public final class SyncStatusViewModel {
         }
 
         do {
-            try await core.resolveOutboxIssue(
+            try await syncService.resolveOutboxIssue(
                 accountID: accountID,
                 outboxID: outboxID,
                 action: action
             )
-            let rows = try await core.pendingChanges(accountID: accountID)
+            let rows = try await syncService.pendingChanges(accountID: accountID)
             if generation == opGeneration {
                 pendingOutbox = rows
+                if let service = projectionHealthService,
+                   let health = try? await service.projectionHealth(accountID: accountID),
+                   generation == opGeneration {
+                    projectionHealth = health
+                }
                 reconcilePostSyncHandoffState()
             }
         } catch {
@@ -438,7 +678,7 @@ public final class SyncStatusViewModel {
 
         let count: Int
         do {
-            count = try await core.drainPasskeyHandoffs(accountID: accountID)
+            count = try await syncService.drainPasskeyHandoffs(accountID: accountID)
             guard generation == opGeneration else {
                 return count
             }
@@ -518,10 +758,13 @@ public final class SyncStatusViewModel {
         isSyncing = false
         lastOutcome = nil
         lastSyncedAt = nil
+        lastSyncAttemptFailed = false
         pendingOutbox = []
         pendingFileUploads = []
         activeFileUploadID = nil
         projectionHealth = nil
+        searchIndexStatus = nil
+        isRetryingSearchIndex = false
         isResolvingOutbox = false
         isDrainingPasskeys = false
         lastDrainedPasskeyCount = 0
@@ -593,6 +836,8 @@ public final class SyncStatusViewModel {
                 && !hasOutboxIssues
                 && !pendingAutoFillStatus.hasQuarantinedEvents
                 && errorMessage == nil
+                && !lastSyncAttemptFailed
+                && lastOutcome?.deliveryInterrupted != true
                 && queuedFollowUpSyncAccountID == nil {
                 lastHandoffOutcome = .importedAndSynced(importedCount: pendingImportedCountForSync)
                 pendingImportedCountForSync = 0
@@ -602,7 +847,10 @@ public final class SyncStatusViewModel {
                     importedCount: pendingImportedCountForSync,
                     queuedOutboxCount: queuedOutbox.count
                 )
-                hasQueuedPostImportSync = hasPendingServerDelivery || queuedFollowUpSyncAccountID != nil || errorMessage != nil
+                hasQueuedPostImportSync = hasPendingServerDelivery
+                    || queuedFollowUpSyncAccountID != nil
+                    || errorMessage != nil
+                    || lastOutcome?.deliveryInterrupted == true
             }
             return
         }

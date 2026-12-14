@@ -8,13 +8,37 @@ public struct ImportReview: Sendable, Equatable {
     public let skipped: Int
     public let organizationBindingsRemoved: Int
     public let previouslyCommitted: Int
+    public let sourceFingerprint: String
+    public let format: TransferImportFormat?
+    public let destinationFolderID: String?
+    public let maxBatchRows: Int
+    public let maxBatchBytes: Int
+    public let maxRecordBytes: Int
 
-    public init(items: Int, folders: Int, skipped: Int, organizationBindingsRemoved: Int, previouslyCommitted: Int) {
+    public init(
+        items: Int,
+        folders: Int,
+        skipped: Int,
+        organizationBindingsRemoved: Int,
+        previouslyCommitted: Int,
+        sourceFingerprint: String = "",
+        format: TransferImportFormat? = nil,
+        destinationFolderID: String? = nil,
+        maxBatchRows: Int = 250,
+        maxBatchBytes: Int = 2 * 1_024 * 1_024,
+        maxRecordBytes: Int = 1 * 1_024 * 1_024
+    ) {
         self.items = items
         self.folders = folders
         self.skipped = skipped
         self.organizationBindingsRemoved = organizationBindingsRemoved
         self.previouslyCommitted = previouslyCommitted
+        self.sourceFingerprint = sourceFingerprint
+        self.format = format
+        self.destinationFolderID = destinationFolderID
+        self.maxBatchRows = maxBatchRows
+        self.maxBatchBytes = maxBatchBytes
+        self.maxRecordBytes = maxRecordBytes
     }
 }
 

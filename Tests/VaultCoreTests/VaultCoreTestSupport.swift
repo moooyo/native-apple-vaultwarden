@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import os
-import VaultCore
+@testable import VaultCore
 import VaultPrimitives
 import VaultAutoFillEngine
 
@@ -1668,7 +1668,29 @@ final class MockBitwardenServer: Sendable {
 
 // MARK: - Test Harness Builder
 
+/// Advance only at an explicit test boundary. Reconnecting or manually
+/// refreshing the server never grants early delivery in the application.
+final class DeliveryTestClock: Sendable {
+    private let offset = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+    func now() -> Date { Date().addingTimeInterval(offset.withLock { $0 }) }
+    func advance(to deadline: Date) {
+        offset.withLock { $0 = max($0, deadline.timeIntervalSinceNow + 0.001) }
+    }
+}
+
 struct VaultCoreTestHarness {
+    let clock = DeliveryTestClock()
+
+    func advancePastRetries() async throws {
+        for account in try await database.allAccounts() {
+            if await container.isAccountUnlocked(accountID: account.id) {
+                let engine = try await container.syncEngine(for: account.id)
+                try await engine.runExclusiveWithSync(accountID: account.id) {}
+            }
+            let rows = try await database.pendingChangeSummaries(accountID: account.id)
+            if let deadline = rows.compactMap(\.retryAt).max() { clock.advance(to: deadline) }
+        }
+    }
     let tempDirectory: URL
     let sshSocketDirectory: URL
     let databaseURL: URL
@@ -1772,7 +1794,8 @@ struct VaultCoreTestHarness {
             identityPublisher: identityPublisher,
             configuration: config,
             apiClientFactory: apiFactory,
-            hibpChecker: hibpChecker
+            hibpChecker: hibpChecker,
+            now: clock.now
         )
 
         self.tempDirectory = tempDir

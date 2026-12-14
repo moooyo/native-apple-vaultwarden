@@ -19,15 +19,26 @@ import VaultAutoFillEngine
 ///   key body, `passkeys[].keyValue`, `type == .hidden` custom fields, `passwordHistory`, and
 ///   any `notes` or custom fields on `reprompt != 0` items.
 public enum SearchIndexDocumentBuilder {
-    private static let hashVersionTag = Data("ov-search-index-v3".utf8)
+    private static let hashVersionTag = Data("ov-search-index-v4".utf8)
+
+    static func organizationAccessState(
+        for organizationID: String?,
+        organizationsByID: [String: OrganizationRow]
+    ) -> String? {
+        guard let organizationID else { return nil }
+        guard let org = organizationsByID[organizationID] else { return "missing" }
+        return "\(org.enabled ? 1 : 0):\(org.status):\(org.encOrgKey ?? "")"
+    }
 
     /// Computes a deterministic SHA-256 content hash over all encrypted columns, folder metadata,
-    /// and outbox state that affect the derived summary + search index document for `row`.
+    /// organization access state, and outbox state that affect the derived summary + search index
+    /// document for `row`.
     public static func contentHash(
         for row: CipherRow,
         folderName: String?,
         hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        pendingIssue: OutboxIssue? = nil,
+        organizationAccessState: String? = nil
     ) -> Data {
         var hasher = SHA256()
         hasher.update(data: hashVersionTag)
@@ -40,6 +51,7 @@ public enum SearchIndexDocumentBuilder {
         updateOptionalField(&hasher, row.accountID)
         updateOptionalField(&hasher, row.id)
         updateOptionalField(&hasher, row.organizationID)
+        updateOptionalField(&hasher, organizationAccessState)
         hasher.update(data: Data([row.edit ? 1 : 0, row.viewPassword ? 1 : 0]))
         updateOptionalField(&hasher, pendingIssue?.rawValue)
         updateOptionalField(&hasher, row.encName)
@@ -651,7 +663,7 @@ extension VaultContainer {
         let accountID = lease.accountID
         for _ in 0..<3 {
             try Task.checkCancellation()
-            let revision = try await database.committedRevision(accountID: accountID)
+            let revision = try await database.committedSearchRevision(accountID: accountID)
             try await engine.checkSearchCoverage(revision, lease: lease)
             if let task = try await engine.startSearchPass(core: self, lease: lease) { try await task.value }
             let status = try await engine.indexStatus(for: lease)
@@ -661,9 +673,18 @@ extension VaultContainer {
         throw VaultCoreError.conflict("Search is catching up with changes.")
     }
 
-    private nonisolated func cachedSnapshotMetadata(accountID: String) async throws -> SnapshotMetadataCache {
+    private nonisolated func cachedSnapshotMetadata(
+        accountID: String,
+        expectedSearchRevision: UInt64? = nil
+    ) async throws -> SnapshotMetadataCache {
         let engine = accountEngine(for: accountID)
-        if let cached = await engine.currentMetadataCache() {
+        let searchRevision: UInt64
+        if let expectedSearchRevision {
+            searchRevision = expectedSearchRevision
+        } else {
+            searchRevision = try await database.committedSearchRevision(accountID: accountID)
+        }
+        if let cached = await engine.freshMetadataCache(for: searchRevision) {
             return cached
         }
 
@@ -769,9 +790,11 @@ extension VaultContainer {
             try Task.checkCancellation()
             guard try await database.accepts(lease) else { throw VaultCoreError.locked }
             let generation = await engine.currentIndexState().generation
-            let revision = try await database.vaultRevisionState(accountID: id).revision
-            let metadata = try await cachedSnapshotMetadata(accountID: id)
+            let revision = try await database.searchRequiredRevision(accountID: id)
+            let metadata = try await cachedSnapshotMetadata(accountID: id, expectedSearchRevision: revision)
             let folders = Dictionary(uniqueKeysWithValues: metadata.folders.map { ($0.id, $0.name) })
+            let orgRows = try await database.organizations(accountID: id)
+            let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
             let total = try await database.searchRowCount(accountID: id)
             await engine.reportSearchProgress(0, total: total, pass: pass)
             var hashes = try await index.contentHashes()
@@ -789,8 +812,17 @@ extension VaultContainer {
                     let folder = row.folderID.flatMap { folders[$0] }
                     let hasPending = flags.ids.contains(row.id)
                     let issue = flags.issues[row.id]
-                    let hash = SearchIndexDocumentBuilder.contentHash(for: row, folderName: folder,
-                                                                       hasPendingChanges: hasPending, pendingIssue: issue)
+                    let orgState = SearchIndexDocumentBuilder.organizationAccessState(
+                        for: row.organizationID,
+                        organizationsByID: organizationsByID
+                    )
+                    let hash = SearchIndexDocumentBuilder.contentHash(
+                        for: row,
+                        folderName: folder,
+                        hasPendingChanges: hasPending,
+                        pendingIssue: issue,
+                        organizationAccessState: orgState
+                    )
                     guard hashes.removeValue(forKey: row.id) != hash else { continue }
                     guard let entry = await buildSearchIndexEntryBestEffort(
                         accountID: id, row: row, folderName: folder, contentHash: hash,
@@ -806,7 +838,7 @@ extension VaultContainer {
                 await Task.yield()
             }
             guard completed == total, await engine.currentIndexState().generation == generation,
-                  try await database.vaultRevisionState(accountID: id).revision == revision else { continue }
+                  try await database.searchRequiredRevision(accountID: id) == revision else { continue }
             let stale = Array(hashes.keys)
             for offset in stride(from: 0, to: stale.count, by: Self.searchIndexBackfillBatchSize) {
                 try Task.checkCancellation()
@@ -815,7 +847,7 @@ extension VaultContainer {
             try await index.finishBackfill(sourceRevision: revision, expectedRows: total)
             try Task.checkCancellation()
             guard try await database.accepts(lease) else { throw VaultCoreError.locked }
-            guard try await database.vaultRevisionState(accountID: id).revision == revision else { continue }
+            guard try await database.searchRequiredRevision(accountID: id) == revision else { continue }
             await engine.markSearchIndexSyncedIfGenerationMatches(expectedGeneration: generation, sourceRevision: revision)
             if await engine.currentIndexState().syncedGeneration == generation { return }
         }
@@ -849,7 +881,7 @@ extension VaultContainer {
                 }
                 let patchGeneration = began.patchGeneration
                 let indexDB = began.indexDB
-                let revision = try await self.database.vaultRevisionState(accountID: accountID).revision
+                let revision = try await self.database.searchRequiredRevision(accountID: accountID)
                 var updatedRows: [CipherRow] = []
                 updatedRows.reserveCapacity(uniqueIDs.count)
                 for id in uniqueIDs {
@@ -863,11 +895,19 @@ extension VaultContainer {
                             uniqueKeysWithValues: cachedMeta.folders.map { ($0.id, $0.name) }
                         )
                     } else {
-                        let loadedMeta = try await self.cachedSnapshotMetadata(accountID: accountID)
+                        let loadedMeta = try await self.cachedSnapshotMetadata(
+                            accountID: accountID,
+                            expectedSearchRevision: revision
+                        )
                         folderNameByID = Dictionary(
                             uniqueKeysWithValues: loadedMeta.folders.map { ($0.id, $0.name) }
                         )
                     }
+                }
+                var organizationsByID: [String: OrganizationRow] = [:]
+                if updatedRows.contains(where: { $0.organizationID != nil }) {
+                    let orgRows = try await self.database.organizations(accountID: accountID)
+                    organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
                 }
 
                 var searchEntries: [CipherSearchIndexEntry] = []
@@ -876,11 +916,16 @@ extension VaultContainer {
                     let folderName = row.folderID.flatMap { folderNameByID[$0] }
                     let hasPending = flags.ids.contains(row.id)
                     let issue = flags.issues[row.id]
+                    let orgState = SearchIndexDocumentBuilder.organizationAccessState(
+                        for: row.organizationID,
+                        organizationsByID: organizationsByID
+                    )
                     let hash = SearchIndexDocumentBuilder.contentHash(
                         for: row,
                         folderName: folderName,
                         hasPendingChanges: hasPending,
-                        pendingIssue: issue
+                        pendingIssue: issue,
+                        organizationAccessState: orgState
                     )
                     guard let entry = await self.buildSearchIndexEntryBestEffort(
                         accountID: accountID,
@@ -895,6 +940,11 @@ extension VaultContainer {
 
                 let updatedRowIDs = Set(updatedRows.map(\.id))
                 let removedIDs = Array(uniqueIDs.subtracting(updatedRowIDs))
+
+                guard try await self.database.searchRequiredRevision(accountID: accountID) == revision else {
+                    await engine.invalidateSearchIndex()
+                    return
+                }
 
                 if !searchEntries.isEmpty || !removedIDs.isEmpty {
                     try await indexDB.upsertEntries(

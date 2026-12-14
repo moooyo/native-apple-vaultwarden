@@ -7,21 +7,17 @@ extension SyncEngine {
 
     func installOrganizationKeysIfUnlocked(
         accountID: String,
-        profile: ProfileResponse
+        profile: ProfileResponse, generation: UInt64?
     ) async -> [String] {
-        guard await keyring.isUnlocked(accountID: accountID) else {
+        guard let generation else {
             return []
         }
 
         var protectedOrgKeys: [String: EncString] = [:]
-        for org in profile.organizations where org.enabled {
+        for org in profile.organizations where org.enabled && org.status == 2 {
             if let key = org.key {
                 protectedOrgKeys[org.id] = key
             }
-        }
-
-        guard profile.privateKey != nil || !protectedOrgKeys.isEmpty else {
-            return []
         }
 
         do {
@@ -29,12 +25,17 @@ extension SyncEngine {
                 accountID: accountID,
                 protectedPrivateKey: profile.privateKey,
                 protectedOrgKeys: protectedOrgKeys,
-                replaceExisting: true
+                replaceExisting: true,
+                expectedGeneration: generation
             )
             return []
         } catch {
             // Fall back to installing private key first and then each organization key individually
             // so one malformed organization key never blocks valid organizations.
+            // Revoke old keys even when a different membership failed to
+            // unwrap. A fallback must never retain an obsolete membership.
+            try? await keyring.installOrganizationKeys(accountID: accountID, protectedOrgKeys: [:],
+                                                       replaceExisting: true, expectedGeneration: generation)
             var warnings: [String] = []
             if let privateKey = profile.privateKey {
                 do {
@@ -42,7 +43,8 @@ extension SyncEngine {
                         accountID: accountID,
                         protectedPrivateKey: privateKey,
                         protectedOrgKeys: [:],
-                        replaceExisting: true
+                        replaceExisting: true,
+                        expectedGeneration: generation
                     )
                 } catch {
                     warnings.append("Failed to unwrap account private key for organization decryption")
@@ -56,7 +58,8 @@ extension SyncEngine {
                         accountID: accountID,
                         protectedPrivateKey: nil,
                         protectedOrgKeys: [orgID: encOrgKey],
-                        replaceExisting: false
+                        replaceExisting: false,
+                        expectedGeneration: generation
                     )
                 } catch {
                     warnings.append("Failed to unwrap organization key for \(LogRedaction.redact(orgID))")
@@ -196,6 +199,11 @@ extension SyncEngine {
 
     static func collectRawDecodeDrops(from response: SyncResponse) -> [String] {
         var drops: [String] = []
+        if response.hasContinuation { drops.append("Incomplete paged inventory") }
+        if response.droppedPolicies { drops.append("Incomplete policy listing") }
+        for scope in SyncResponse.Scope.allCases where scope != .policies && response.presence(scope) != .present {
+            drops.append("Incomplete \(scope.rawValue) listing")
+        }
         for err in response.droppedCipherErrors {
             drops.append("Dropped cipher: \(LogRedaction.redact(err))")
         }
@@ -470,5 +478,23 @@ extension SyncEngine {
             }
             return lhs.recordIdentifier < rhs.recordIdentifier
         }
+    }
+}
+
+
+extension SyncResponse {
+    /// Reject ambiguous input before touching keys, bindings, or durable state.
+    func validateInventoryIdentities() throws {
+        func check(_ ids: [String]) throws {
+            guard !ids.contains(where: { $0.isEmpty }), Set(ids).count == ids.count else {
+                throw VaultStorageError.constraintViolation("Ambiguous inventory identity")
+            }
+        }
+        try check(ciphers.map(\.id))
+        try check(folders.map(\.id))
+        try check(collections.map(\.id))
+        try check(profile.organizations.map(\.id))
+        try check(sends.map(\.id))
+        try check((policies ?? []).map(\.id))
     }
 }

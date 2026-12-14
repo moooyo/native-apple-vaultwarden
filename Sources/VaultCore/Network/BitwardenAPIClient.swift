@@ -1577,7 +1577,7 @@ public actor BitwardenAPIClient {
     /// so parsing multi-MB `SyncResponse` payloads never blocks concurrent API calls.
     private nonisolated func decodeJSON<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
         do {
-            return try BitwardenJSON.decoder().decode(T.self, from: data)
+            return try BitwardenJSON.decoder(preservingSyncScopes: T.self == SyncResponse.self).decode(T.self, from: data)
         } catch {
             throw NetworkingError.decodingFailed(String(describing: error))
         }

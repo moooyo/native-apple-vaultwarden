@@ -14,7 +14,9 @@ extension VaultDatabase {
     public func enqueueOutbox(_ op: OutboxDraft, folderID: String? = nil) throws -> Int64 {
         try transaction {
             let resolvedFolder = resolveOutboxFolderID(explicit: folderID, localCipher: nil, operation: op)
-            return try insertOutboxInCurrentTransaction(op, folderID: resolvedFolder)
+            let id = try insertOutboxInCurrentTransaction(op, folderID: resolvedFolder)
+            if op.entityType == .cipher { try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID) }
+            return id
         }
     }
 
@@ -66,6 +68,7 @@ extension VaultDatabase {
             if let localCipher {
                 try upsertCiphersInCurrentTransaction([localCipher])
             } else if op.opType == .delete && op.entityType == .cipher {
+                let wasRecent = try hasRecentUseInCurrentTransaction(cipherID: op.entityID, accountID: op.accountID)
                 let removeCipher = try prepareWrite("""
                 DELETE FROM cipher WHERE account_id = ?1 AND id = ?2;
                 """)
@@ -73,8 +76,10 @@ extension VaultDatabase {
                 try removeCipher.bind(op.entityID, at: 2)
                 try removeCipher.stepDone()
                 try bumpVaultRevisionInCurrentTransaction(
-                    accountID: op.accountID, dirtyTargets: .allCipherProjections, changedIDs: [op.entityID]
+                    accountID: op.accountID, dirtyTargets: wasRecent ? .all : .allCipherProjections, changedIDs: [op.entityID]
                 )
+            } else if op.entityType == .cipher {
+                try bumpSourceRevisionInCurrentTransaction(accountID: op.accountID)
             }
 
             try normalizeOutboxEntityInCurrentTransaction(
@@ -168,6 +173,7 @@ extension VaultDatabase {
             if try changes() == 0 {
                 throw VaultStorageError.notFound
             }
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }
 
@@ -235,7 +241,11 @@ extension VaultDatabase {
                 try stmt.bind(expectedFolderID, at: 11)
             }
             try stmt.stepDone()
-            return try changes() == 1
+            guard try changes() == 1 else { return false }
+            if expected.entityType == .cipher, expected.issue != issue {
+                try bumpSourceRevisionInCurrentTransaction(accountID: expected.accountID)
+            }
+            return true
         }
     }
 
@@ -379,6 +389,7 @@ extension VaultDatabase {
             try stmt.bind(OutboxIssue.accountKeyChanged.rawValue, at: 1)
             try stmt.bind(accountID, at: 2)
             try stmt.stepDone()
+            if try changes() != 0 { try bumpSourceRevisionInCurrentTransaction(accountID: accountID) }
         }
     }
 
@@ -389,6 +400,7 @@ extension VaultDatabase {
             if try changes() == 0 {
                 throw VaultStorageError.notFound
             }
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }
 
@@ -831,15 +843,24 @@ extension VaultDatabase {
         guard let first = rows.first else { return }
         let firstID = first.row.id
 
-        // Once a create may have left this device its bytes are immutable. Keep
-        // the newest edit as a successor, never fold it back into the claimed POST.
-        if entityType == .cipher || entityType == .folder, first.row.opType == .create, first.row.issue == .unconfirmedCreate,
-           rows.count > 1, let latest = rows.last, latest.row.issue == nil,
-           latest.row.opType == .update || latest.row.opType == .delete,
-           rows.dropFirst().dropLast().allSatisfy({ $0.row.issue == nil && $0.row.opType == .update }) {
+        // A claimed creation has immutable bytes. A quick trash/archive is a
+        // successor just like an edit, even when the response missed the fast
+        // save window. Coalesce only unsent successors, never the claimed POST.
+        if entityType == .cipher || entityType == .folder, first.row.opType == .create,
+           first.row.issue == .unconfirmedCreate, rows.count > 1 {
+            let successors = rows.dropFirst()
+            guard successors.allSatisfy({ $0.row.issue == nil && $0.row.opType != .create }) else {
+                throw VaultStorageError.stepFailed("Resolve the pending outbox issue before editing")
+            }
+            var keep: Set<Int64> = [firstID]
+            if let deletion = successors.last(where: { $0.row.opType == .delete }) {
+                keep.insert(deletion.row.id)
+            } else {
+                if let update = successors.last(where: { $0.row.opType == .update }) { keep.insert(update.row.id) }
+                keep.formUnion(Self.coalescedCommandRowIDs(from: Array(successors)))
+            }
             try deleteOutboxEntityRowsExceptInCurrentTransaction(
-                accountID: accountID, entityType: entityType, entityID: entityID,
-                keepingIDs: [firstID, latest.row.id]
+                accountID: accountID, entityType: entityType, entityID: entityID, keepingIDs: keep
             )
             return
         }

@@ -30,7 +30,7 @@ public actor VaultKeyring {
         let passkeyHandoffKey: SymmetricCryptoKey
         let passwordSaveHandoffKey: SymmetricCryptoKey
         let writeOnlyBoxKey: SymmetricCryptoKey
-        let generation: UInt64
+        var generation: UInt64
 
         func handoffKey(for purpose: HandoffKeyPurpose) -> SymmetricCryptoKey {
             switch purpose {
@@ -131,6 +131,15 @@ public actor VaultKeyring {
 
     public func generation(for accountID: String) -> UInt64? {
         contexts[accountID]?.generation
+    }
+
+    /// A resumed host may retain unlocked keys, but not the authority of a
+    /// callback that started before its database was closed.
+    package func renewGeneration(accountID: String, expected: UInt64) throws -> UInt64 {
+        guard contexts[accountID]?.generation == expected else { throw VaultKeyringError.locked }
+        generationCounter &+= 1
+        contexts[accountID]?.generation = generationCounter
+        return generationCounter
     }
 
     // MARK: - Unlock / Lock Lifecycle
@@ -297,9 +306,11 @@ public actor VaultKeyring {
         accountID: String,
         protectedPrivateKey: EncString? = nil,
         protectedOrgKeys: [String: EncString],
-        replaceExisting: Bool = false
+        replaceExisting: Bool = false,
+        expectedGeneration: UInt64? = nil
     ) throws {
         var context = try requireContext(for: accountID)
+        if let expectedGeneration, expectedGeneration != context.generation { throw VaultKeyringError.locked }
 
         var newPrivateKey: ErasableBuffer?
         if let protectedPrivateKey {

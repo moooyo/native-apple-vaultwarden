@@ -17,13 +17,17 @@ struct V5CommandAttemptTests {
         try await db.upsertAccount(TestDBFactory.makeAccount())
         let id = "acct-1"
         let session = UUID()
+        let lease = AccountSessionLease(accountID: id, sessionID: session)
         try await db.upsertSession(AccountSessionRow(accountID: id, sessionID: session))
+        try await db.activateWriter(lease)
         try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .update, entityType: .cipher, entityID: "a", payloadJSON: "{}"))
         let row = try #require(try await db.outbox(accountID: id).first)
-        let first = try #require(try await db.beginAttempt(row, sessionID: session))
-        #expect(try await db.beginAttempt(row, sessionID: session) == nil)
-        try await db.deferAttempt(first, now: Date(), ambiguous: false)
-        let second = try #require(try await db.beginAttempt(row, sessionID: session))
+        let t0 = Date(timeIntervalSince1970: 1_767_225_600)
+        let first = try #require(try await db.beginAttempt(row, permit: .session(lease), now: t0))
+        #expect(try await db.beginAttempt(row, permit: .session(lease), now: t0) == nil)
+        try await db.deferAttempt(first, now: t0, ambiguous: false)
+        #expect(try await db.beginAttempt(row, permit: .session(lease), now: t0.addingTimeInterval(1.999)) == nil)
+        let second = try #require(try await db.beginAttempt(row, permit: .session(lease), now: t0.addingTimeInterval(2)))
         await #expect(throws: VaultCoreError.self) {
             try await db.commitAttempt(first) { try $0.clearOutbox(id: row.id, accountID: id) }
         }
@@ -49,16 +53,36 @@ struct V5CommandAttemptTests {
                                                    entityID: "entity-\(index)", payloadJSON: "{}"))
         }
         let rows = try await db.outbox(accountID: id)
-        for row in rows { #expect(try await db.beginAttempt(row, sessionID: nil) != nil) }
+        for row in rows { #expect(try await db.beginAttempt(row, permit: .isolatedStore(id)) != nil) }
         #expect(try await db.setOutboxIssue(expected: rows[1], issue: .unconfirmedCreate))
         try await db.suspendAndClose()
         let reopened = try VaultDatabase(databaseURL: url, passphrase: key)
         let work = try await reopened.pendingChangeSummaries(accountID: id)
         #expect(work.map(\.status) == [.retryScheduled, .uncertain, .conflict, .conflict])
         #expect(work.map(\.issue) == [nil, .unconfirmedCreate, .updateConflict, .deleteConflict])
-        #expect(try await reopened.beginAttempt(rows[0], sessionID: nil) != nil)
-        for row in rows.dropFirst() { #expect(try await reopened.beginAttempt(row, sessionID: nil) == nil) }
+        #expect(try await reopened.beginAttempt(rows[0], permit: .isolatedStore(id)) != nil)
+        for row in rows.dropFirst() { #expect(try await reopened.beginAttempt(row, permit: .isolatedStore(id)) == nil) }
         try await reopened.suspendAndClose()
+    }
+
+    @Test func visibilityWhileCreateIsUnconfirmed() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("db"), passphrase: TestDBFactory.makePassphrase())
+        try await db.upsertAccount(TestDBFactory.makeAccount())
+        let id = "acct-1"
+        let original = TestDBFactory.makeCipher(id: "creating")
+        try await db.enqueueAndCoalesceOutbox(OutboxDraft(accountID: id, opType: .create, entityType: .cipher,
+            entityID: original.id, payloadJSON: "original", issue: .unconfirmedCreate), localCipher: original)
+        let create = try #require(try await db.outbox(accountID: id).first)
+        for action in [OutboxOpType.trash, .restore, .update, .archive, .trash] {
+            try await db.enqueueAndCoalesceOutbox(OutboxDraft(accountID: id, opType: action, entityType: .cipher,
+                                                            entityID: original.id, payloadJSON: "successor"))
+        }
+        let work = try await db.outbox(accountID: id)
+        #expect(work.first == create)
+        #expect(work.map(\.opType) == [.create, .update, .archive, .trash])
+        try await db.suspendAndClose()
     }
 
     @Test("A delete after a possibly accepted create never restores the item during reconciliation")
@@ -100,7 +124,7 @@ struct V5CommandAttemptTests {
         try await db.activateWriter(first)
         try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .update, entityType: .cipher, entityID: "a", payloadJSON: "{}"))
         let row = try #require(try await db.outbox(accountID: id).first)
-        let attempt = try #require(try await db.beginAttempt(row, sessionID: first.sessionID, runtime: first))
+        let attempt = try #require(try await db.beginAttempt(row, permit: .session(first)))
         await db.fenceWriter(accountID: id)
         #expect(try await !db.accepts(first))
         let next = AccountSessionLease(accountID: id, sessionID: first.sessionID, generation: 2)
@@ -109,7 +133,10 @@ struct V5CommandAttemptTests {
         await #expect(throws: VaultCoreError.locked) {
             try await db.commitAttempt(attempt) { try $0.clearOutbox(id: row.id, accountID: id) }
         }
-        #expect(try await db.outbox(accountID: id) == [row])
+        let retained = try #require(try await db.outbox(accountID: id).first)
+        #expect(retained.id == row.id && retained.payloadJSON == row.payloadJSON)
+        #expect(retained.issue == .updateConflict)
+        #expect(try await !db.hasActiveAttempt(commandID: row.id))
         try await db.suspendAndClose()
     }
 
@@ -126,7 +153,7 @@ struct V5CommandAttemptTests {
             let op = OutboxDraft(accountID: id, opType: .create, entityType: .cipher, entityID: "kept", payloadJSON: "{}")
             try await db.enqueueAndCoalesceOutbox(op, localCipher: TestDBFactory.makeCipher(id: "kept"))
             guard let row = try await db.outbox(accountID: id).first,
-                  let attempt = try await db.beginAttempt(row, sessionID: nil) else { return }
+                  let attempt = try await db.beginAttempt(row, permit: .isolatedStore(id)) else { return }
             try await db.commitAttempt(attempt) { db in
                 guard try db.setOutboxIssue(expected: row, issue: .unconfirmedCreate) else { throw VaultStorageError.notFound }
             }
@@ -139,7 +166,12 @@ struct V5CommandAttemptTests {
         let db = try VaultDatabase(databaseURL: url, passphrase: TestDBFactory.makePassphrase())
         #expect(try await db.ciphers(accountID: "acct-1", scope: .all).map(\.id) == ["kept"])
         #expect(try await db.pendingChangeSummaries(accountID: "acct-1").map(\.status) == [.uncertain])
-        #expect(try await db.vaultRevisionState(accountID: "acct-1").revision == 1)
+        // One accepted create, one visible issue transition. The interrupted
+        // clear and unfinished row must advance neither source nor publication.
+        let revisions = try await db.vaultRevisionState(accountID: "acct-1")
+        #expect(revisions.revision == 2)
+        #expect(try await db.searchRequiredRevision(accountID: "acct-1") == 2)
+        #expect(revisions.autofillSnapshotRevision == 1)
         try await db.suspendAndClose()
     }
     #endif

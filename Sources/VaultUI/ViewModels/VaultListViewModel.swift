@@ -228,7 +228,8 @@ public final class VaultListViewModel {
         }
     }
 
-    private let core: any VaultCoreServicing
+    private let listService: any VaultListServicing
+    private let searchRecoveryCore: (any SearchRecoveryServicing)?
     private let searchIndexPollInterval: Duration
     private let maxSearchIndexPollAttempts: Int
     private var rawSummaries: [CipherSummary] = []
@@ -248,18 +249,41 @@ public final class VaultListViewModel {
     private var searchIndexPollAccountID: String?
     private var searchIndexPollSessionGeneration: UInt64 = 0
 
-    private var searchRecoveryCore: (any SearchRecoveryServicing)? {
-        core as? any SearchRecoveryServicing
-    }
-
     public init(
-        core: any VaultCoreServicing,
+        capabilities: VaultListCapabilities,
         searchIndexPollInterval: Duration = .milliseconds(500),
         maxSearchIndexPollAttempts: Int = 240
     ) {
-        self.core = core
+        self.listService = capabilities.list
+        self.searchRecoveryCore = capabilities.searchRecovery
         self.searchIndexPollInterval = searchIndexPollInterval
         self.maxSearchIndexPollAttempts = max(0, maxSearchIndexPollAttempts)
+    }
+
+    public convenience init(
+        service: any VaultListServicing,
+        searchRecovery: (any SearchRecoveryServicing)? = nil,
+        searchIndexPollInterval: Duration = .milliseconds(500),
+        maxSearchIndexPollAttempts: Int = 240
+    ) {
+        self.init(
+            capabilities: VaultListCapabilities(list: service, searchRecovery: searchRecovery),
+            searchIndexPollInterval: searchIndexPollInterval,
+            maxSearchIndexPollAttempts: maxSearchIndexPollAttempts
+        )
+    }
+
+    public convenience init(
+        core: any VaultItemServicing,
+        searchRecovery: (any SearchRecoveryServicing)? = nil,
+        searchIndexPollInterval: Duration = .milliseconds(500),
+        maxSearchIndexPollAttempts: Int = 240
+    ) {
+        self.init(
+            capabilities: VaultListCapabilities(items: core, searchRecovery: searchRecovery),
+            searchIndexPollInterval: searchIndexPollInterval,
+            maxSearchIndexPollAttempts: maxSearchIndexPollAttempts
+        )
     }
 
     isolated deinit {
@@ -692,9 +716,9 @@ public final class VaultListViewModel {
                 ?? pinnedSummaries.first(where: { $0.id == cipherID }) {
                 currentFavorite = summary.favorite
             } else {
-                currentFavorite = try await core.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
+                currentFavorite = try await listService.cipherDetail(accountID: accountID, cipherID: cipherID).favorite
             }
-            _ = try await core.patchCipher(
+            _ = try await listService.patchCipher(
                 accountID: accountID,
                 patch: CipherPatch(cipherID: cipherID, favorite: !currentFavorite)
             )
@@ -717,7 +741,7 @@ public final class VaultListViewModel {
         }
         errorMessage = nil
         do {
-            let created = try await core.createFolder(accountID: accountID, name: trimmed)
+            let created = try await listService.createFolder(accountID: accountID, name: trimmed)
             await load(accountID: accountID)
             return created
         } catch {
@@ -736,7 +760,7 @@ public final class VaultListViewModel {
         }
         errorMessage = nil
         do {
-            let renamed = try await core.renameFolder(accountID: accountID, folderID: folderID, name: trimmed)
+            let renamed = try await listService.renameFolder(accountID: accountID, folderID: folderID, name: trimmed)
             await load(accountID: accountID)
             return renamed
         } catch {
@@ -748,7 +772,7 @@ public final class VaultListViewModel {
     public func deleteFolder(accountID: String, folderID: String) async throws {
         errorMessage = nil
         do {
-            try await core.deleteFolder(accountID: accountID, folderID: folderID)
+            try await listService.deleteFolder(accountID: accountID, folderID: folderID)
             if folderFilter == folderID {
                 folderFilter = nil
             }
@@ -765,7 +789,7 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await core.archiveCipher(accountID: accountID, cipherID: cipherID)
+            try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .active {
                 selectedCipherID = nil
@@ -785,7 +809,7 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await core.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+            try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .archived {
                 selectedCipherID = nil
@@ -805,7 +829,7 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await core.trashCipher(accountID: accountID, cipherID: cipherID)
+            try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope != .trashed {
                 selectedCipherID = nil
@@ -825,7 +849,7 @@ public final class VaultListViewModel {
         let name = cipherName(for: cipherID)
         errorMessage = nil
         do {
-            try await core.restoreCipher(accountID: accountID, cipherID: cipherID)
+            try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID && scope == .trashed {
                 selectedCipherID = nil
@@ -844,7 +868,7 @@ public final class VaultListViewModel {
     public func permanentlyDeleteCipher(accountID: String, cipherID: String) async throws {
         errorMessage = nil
         do {
-            try await core.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
+            try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: cipherID)
             selectedCipherIDs.remove(cipherID)
             if selectedCipherID == cipherID {
                 selectedCipherID = nil
@@ -863,7 +887,7 @@ public final class VaultListViewModel {
     public func emptyTrash(accountID: String) async throws -> Int {
         errorMessage = nil
         do {
-            let deletedCount = try await core.emptyTrash(accountID: accountID)
+            let deletedCount = try await listService.emptyTrash(accountID: accountID)
             if scope == .trashed {
                 selectedCipherID = nil
                 exitMultiSelectMode()
@@ -886,13 +910,13 @@ public final class VaultListViewModel {
         do {
             switch banner.kind {
             case .trashed(let cipherID, _):
-                try await core.restoreCipher(accountID: accountID, cipherID: cipherID)
+                try await listService.restoreCipher(accountID: accountID, cipherID: cipherID)
             case .restored(let cipherID, _):
-                try await core.trashCipher(accountID: accountID, cipherID: cipherID)
+                try await listService.trashCipher(accountID: accountID, cipherID: cipherID)
             case .archived(let cipherID, _):
-                try await core.unarchiveCipher(accountID: accountID, cipherID: cipherID)
+                try await listService.unarchiveCipher(accountID: accountID, cipherID: cipherID)
             case .unarchived(let cipherID, _):
-                try await core.archiveCipher(accountID: accountID, cipherID: cipherID)
+                try await listService.archiveCipher(accountID: accountID, cipherID: cipherID)
             }
             await load(accountID: accountID)
         } catch {
@@ -923,7 +947,7 @@ public final class VaultListViewModel {
         let capturedSession = sessionGeneration
         errorMessage = nil
         do {
-            let cloned = try await core.cloneCipher(
+            let cloned = try await listService.cloneCipher(
                 accountID: accountID,
                 cipherID: cipherID,
                 repromptPassword: repromptPassword
@@ -988,7 +1012,7 @@ public final class VaultListViewModel {
                 cipherID: id,
                 folderID: folderPatch
             )
-            _ = try await core.patchCipher(accountID: accountID, patch: patch)
+            _ = try await listService.patchCipher(accountID: accountID, patch: patch)
         }
     }
 
@@ -999,7 +1023,7 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
         await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await core.archiveCipher(accountID: accountID, cipherID: id)
+            try await listService.archiveCipher(accountID: accountID, cipherID: id)
         }
     }
 
@@ -1010,7 +1034,7 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
         await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await core.unarchiveCipher(accountID: accountID, cipherID: id)
+            try await listService.unarchiveCipher(accountID: accountID, cipherID: id)
         }
     }
 
@@ -1021,7 +1045,7 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
         await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await core.trashCipher(accountID: accountID, cipherID: id)
+            try await listService.trashCipher(accountID: accountID, cipherID: id)
         }
     }
 
@@ -1032,7 +1056,7 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
         await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await core.restoreCipher(accountID: accountID, cipherID: id)
+            try await listService.restoreCipher(accountID: accountID, cipherID: id)
         }
     }
 
@@ -1043,7 +1067,7 @@ public final class VaultListViewModel {
         cipherIDs: Set<String>
     ) async -> BulkOperationResult {
         await runBulkOperation(accountID: accountID, cipherIDs: cipherIDs) { id in
-            try await core.permanentlyDeleteCipher(accountID: accountID, cipherID: id)
+            try await listService.permanentlyDeleteCipher(accountID: accountID, cipherID: id)
         }
     }
 
@@ -1110,7 +1134,7 @@ public final class VaultListViewModel {
         if let recovery = searchRecoveryCore {
             return try await recovery.interactiveVaultOverview(accountID: accountID)
         }
-        return try await core.vaultOverview(accountID: accountID)
+        return try await listService.vaultOverview(accountID: accountID)
     }
 
     private func fetchSummaryPage(
@@ -1120,7 +1144,7 @@ public final class VaultListViewModel {
         if let recovery = searchRecoveryCore {
             return try await recovery.interactiveSummaries(accountID: accountID, request: request)
         }
-        let page = try await core.querySummaries(accountID: accountID, request: request)
+        let page = try await listService.querySummaries(accountID: accountID, request: request)
         return InteractiveSummaryPage(page: page, status: .ready)
     }
 

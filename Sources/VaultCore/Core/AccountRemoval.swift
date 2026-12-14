@@ -67,6 +67,7 @@ extension VaultContainer: AccountRemovalServicing {
             try prefs.bind(Self.homelabConfigPreferenceKey(for: id), at: 2)
             try prefs.stepDone()
         }
+        await database.clearCommittedRevision(accountID: id)
         await resumeRemovalCleanup()
     }
 

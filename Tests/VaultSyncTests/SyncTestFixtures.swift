@@ -1,4 +1,5 @@
 import Foundation
+import os
 import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCore
@@ -303,6 +304,7 @@ struct SyncTestHarness {
     let lease: AccountSessionLease
     let userKey: SymmetricCryptoKey
     let protectedUserKey: EncString
+    private let clock: OSAllocatedUnfairLock<Date>
 
     init(accountID: String = "acct-sync-1") async throws {
         let dir = FileManager.default.temporaryDirectory
@@ -326,13 +328,14 @@ struct SyncTestHarness {
         let api = FakeVaultSyncAPI()
         let publisher = FakeCredentialIdentityPublisher()
         let fixedNow = Date(timeIntervalSince1970: 1_767_225_600)
+        let clock = OSAllocatedUnfairLock(initialState: fixedNow)
         let engine = SyncEngine(
             api: api,
             database: db,
             keyring: keyring,
             mutationCoordinator: coordinator,
             identityPublisher: publisher,
-            now: { fixedNow }
+            now: { clock.withLock { $0 } }
         )
 
         self.tempDir = dir
@@ -346,6 +349,11 @@ struct SyncTestHarness {
         self.lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
         self.userKey = userKey
         self.protectedUserKey = protectedUserKey
+        self.clock = clock
+    }
+
+    func advanceClock(by seconds: TimeInterval) {
+        clock.withLock { $0 = $0.addingTimeInterval(seconds) }
     }
 
     func cleanup() async {

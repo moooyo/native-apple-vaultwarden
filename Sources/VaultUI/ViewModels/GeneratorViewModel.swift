@@ -56,17 +56,31 @@ public final class GeneratorViewModel {
     public private(set) var isLoadingHistory: Bool = false
     public var errorMessage: String?
 
-    private let core: (any VaultCoreServicing)?
+    private let historyService: (any GeneratorHistoryServicing)?
     private let random: any RandomSource
     private var lastPlusTag: String?
     private var lastCatchAllLocalPart: String?
     private var requestID: UInt64 = 0
 
     public init(
-        core: (any VaultCoreServicing)? = nil,
+        historyService: any GeneratorHistoryServicing,
         random: any RandomSource = SystemRandomSource()
     ) {
-        self.core = core
+        self.historyService = historyService
+        self.random = random
+    }
+
+    public init(
+        core: (any VaultToolsServicing)? = nil,
+        random: any RandomSource = SystemRandomSource()
+    ) {
+        if let direct = core as? any GeneratorHistoryServicing {
+            self.historyService = direct
+        } else if let core {
+            self.historyService = VaultGeneratorHistoryServiceAdapter(tools: core)
+        } else {
+            self.historyService = nil
+        }
         self.random = random
     }
 
@@ -214,13 +228,13 @@ public final class GeneratorViewModel {
 
     /// Loads encrypted generator history for `accountID`.
     public func loadHistory(accountID: String) async {
-        guard let core else { return }
+        guard let historyService else { return }
         requestID &+= 1
         let currentRequestID = requestID
         isLoadingHistory = true
         errorMessage = nil
         do {
-            let loaded = try await core.generatorHistory(accountID: accountID)
+            let loaded = try await historyService.generatorHistory(accountID: accountID)
             guard currentRequestID == requestID else { return }
             history = loaded
             isLoadingHistory = false
@@ -239,14 +253,14 @@ public final class GeneratorViewModel {
 
     /// Persists `value` into encrypted generator history and refreshes `history`.
     public func recordSecret(_ value: String, accountID: String) async {
-        guard let core, !value.isEmpty else { return }
+        guard let historyService, !value.isEmpty else { return }
         requestID &+= 1
         let currentRequestID = requestID
         errorMessage = nil
         do {
-            try await core.recordGeneratedSecret(accountID: accountID, value: value)
+            try await historyService.recordGeneratedSecret(accountID: accountID, value: value)
             guard currentRequestID == requestID else { return }
-            let loaded = try await core.generatorHistory(accountID: accountID)
+            let loaded = try await historyService.generatorHistory(accountID: accountID)
             guard currentRequestID == requestID else { return }
             history = loaded
         } catch {
@@ -259,13 +273,13 @@ public final class GeneratorViewModel {
     public func clearHistory(accountID: String) async {
         requestID &+= 1
         let currentRequestID = requestID
-        guard let core else {
+        guard let historyService else {
             history = []
             return
         }
         errorMessage = nil
         do {
-            try await core.clearGeneratorHistory(accountID: accountID)
+            try await historyService.clearGeneratorHistory(accountID: accountID)
             guard currentRequestID == requestID else { return }
             history = []
         } catch {

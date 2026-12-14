@@ -53,13 +53,21 @@ public final class CodesViewModel {
         }
     }
 
-    private let core: any VaultCoreServicing
+    private let service: any CodesServicing
     private var activeAccountID: String?
     private var summariesByID: [String: CipherSummary] = [:]
     private var requestID: UInt64 = 0
 
-    public init(core: any VaultCoreServicing) {
-        self.core = core
+    public init(service: any CodesServicing) {
+        self.service = service
+    }
+
+    public convenience init(core: any VaultItemServicing) {
+        if let direct = core as? any CodesServicing {
+            self.init(service: direct)
+        } else {
+            self.init(service: VaultCodesServiceAdapter(items: core))
+        }
     }
 
     /// Loads active TOTP-enabled cipher summaries and generates their live TOTP snapshots at `date`.
@@ -74,7 +82,7 @@ public final class CodesViewModel {
             var summaryMap: [String: CipherSummary] = [:]
             var cursor: SummaryPageCursor?
             repeat {
-                let page = try await core.querySummaries(
+                let page = try await service.querySummaries(
                     accountID: accountID,
                     request: SummaryQueryRequest(
                         scope: .active,
@@ -90,7 +98,7 @@ public final class CodesViewModel {
                 cursor = page.nextCursor
             } while cursor != nil
 
-            let codes = try await core.activeTOTPCodes(accountID: accountID, at: date)
+            let codes = try await service.activeTOTPCodes(accountID: accountID, at: date)
             guard currentRequestID == requestID else { return }
 
             summariesByID = summaryMap
@@ -156,7 +164,7 @@ public final class CodesViewModel {
         errorMessage = nil
 
         do {
-            let codes = try await core.activeTOTPCodes(accountID: accountID, at: date)
+            let codes = try await service.activeTOTPCodes(accountID: accountID, at: date)
             guard currentRequestID == requestID else { return }
 
             let nextEntries = buildEntries(codes: codes, summariesByID: summariesByID)

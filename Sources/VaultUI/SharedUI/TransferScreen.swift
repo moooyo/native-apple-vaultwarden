@@ -305,6 +305,15 @@ public struct TransferScreen: View {
                 .font(VaultTokens.Typography.caption)
                 .foregroundStyle(.secondary)
 
+            if viewModel.selectedExportFormat.requiresFullMaterialization {
+                Text(
+                    "Encrypted JSON exports must fit within 24 MiB of plaintext (32 MiB encrypted).",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.caption)
+                .foregroundStyle(.secondary)
+            }
+
             if viewModel.selectedExportFormat.isUnencrypted {
                 HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -457,24 +466,22 @@ public struct TransferScreen: View {
                 viewModel.clearExportPayload()
             }
             do {
-                let payload = try await viewModel.exportVault(accountID: accountID)
-                // Release the ViewModel's reference immediately so export bytes exist only
-                // in this local scope while the OS save sheet is presented.
-                viewModel.clearExportPayload()
-                let suggestedName = "openvault-export.\(payload.suggestedFileExtension)"
+                let staged = try await viewModel.exportVaultToFile(accountID: accountID)
+                defer { viewModel.releaseExportFile(staged) }
+                let suggestedName = "openvault-export.\(staged.suggestedFileExtension)"
                 let saved = try await platformBridge.saveExportFile(
-                    payload.data,
+                    at: staged.fileURL,
                     suggestedName: suggestedName
                 )
                 lastExportSaved = saved
                 if saved {
                     lastExportSummary = (
-                        excludedAttachments: payload.excludedAttachmentsCount,
-                        excludedTrash: payload.excludedTrashCount
+                        excludedAttachments: staged.excludedAttachmentsCount,
+                        excludedTrash: staged.excludedTrashCount
                     )
                 }
             } catch is CancellationError {
-                // Export cancelled before completion; no partial file is published.
+                // Export cancelled before completion; staged temporary file is securely removed.
             } catch {
                 if viewModel.errorMessage == nil {
                     fileOperationError = error.localizedDescription

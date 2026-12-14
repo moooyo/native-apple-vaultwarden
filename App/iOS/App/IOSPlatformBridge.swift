@@ -34,6 +34,7 @@ final class IOSPlatformBridge: PlatformBridge {
     private var activeWebAuthnSession: IOSWebAuthnAssertionSession?
     private weak var activeQRScanner: IOSQRCodeScannerViewController?
     private var trackedStagedSendFileURLs: Set<URL> = []
+    private var trackedStagedExportDirectories: Set<URL> = []
 
     var supportsCameraQRScanning: Bool {
         AVCaptureDevice.default(for: .video) != nil
@@ -137,6 +138,44 @@ final class IOSPlatformBridge: PlatformBridge {
         return exportedURLs != nil
     }
 
+    func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
+        let startGeneration = contentGenerationProvider?()
+        dismissActivePicker()
+
+        guard let presenter = Self.topmostViewController() else {
+            return false
+        }
+
+        let (tempDirectory, tempFileURL) = try Self.stagePrivateExportFile(
+            from: sourceURL,
+            suggestedName: suggestedName
+        )
+        let standardizedDir = tempDirectory.standardizedFileURL
+        trackedStagedExportDirectories.insert(standardizedDir)
+        defer {
+            trackedStagedExportDirectories.remove(standardizedDir)
+            TransferFileHandoff.secureDelete(at: tempFileURL)
+            try? FileManager.default.removeItem(at: standardizedDir)
+        }
+
+        let exportedURLs: [URL]? = await withCheckedContinuation { continuation in
+            let picker = UIDocumentPickerViewController(
+                forExporting: [tempFileURL],
+                asCopy: true
+            )
+            let session = DocumentPickerSession(picker: picker) { [weak self] urls in
+                self?.activePickerSession = nil
+                continuation.resume(returning: urls)
+            }
+            self.activePickerSession = session
+            presenter.present(picker, animated: true)
+        }
+
+        return exportedURLs != nil
+            && !Task.isCancelled
+            && contentGenerationProvider?() == startGeneration
+    }
+
     func pickSendFileURL() async throws -> URL? {
         dismissActivePicker()
 
@@ -200,6 +239,11 @@ final class IOSPlatformBridge: PlatformBridge {
         activeWebAuthnSession?.cancel()
         activeWebAuthnSession = nil
         cleanupStagedSendFile(at: nil)
+        let exportDirs = trackedStagedExportDirectories
+        trackedStagedExportDirectories.removeAll()
+        for dir in exportDirs {
+            Self.secureRemoveDirectory(dir)
+        }
     }
 
     // MARK: - TOTP QR Code Scanning (Camera, Image Picker, Clipboard)
@@ -414,6 +458,47 @@ final class IOSPlatformBridge: PlatformBridge {
             ofItemAtPath: fileURL.path
         )
         return (tempDirectory, fileURL)
+    }
+
+    private static func stagePrivateExportFile(
+        from sourceURL: URL,
+        suggestedName: String
+    ) throws -> (directory: URL, fileURL: URL) {
+        let tempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openvault-export-staging", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+
+        try FileManager.default.createDirectory(
+            at: tempDirectory,
+            withIntermediateDirectories: true,
+            attributes: [
+                .posixPermissions: NSNumber(value: 0o700),
+                .protectionKey: FileProtectionType.complete,
+            ]
+        )
+
+        let sanitizedName = URL(fileURLWithPath: suggestedName).lastPathComponent
+        let fileName = sanitizedName.isEmpty || sanitizedName == "/" ? "openvault-export.json" : sanitizedName
+        let fileURL = tempDirectory.appendingPathComponent(fileName, isDirectory: false)
+        try TransferFileHandoff.copyToPrivateFile(from: sourceURL, to: fileURL)
+        try? FileManager.default.setAttributes(
+            [
+                .posixPermissions: NSNumber(value: 0o600),
+                .protectionKey: FileProtectionType.complete,
+            ],
+            ofItemAtPath: fileURL.path
+        )
+        return (tempDirectory, fileURL)
+    }
+
+    private static func secureRemoveDirectory(_ directoryURL: URL) {
+        let fm = FileManager.default
+        if let contents = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) {
+            for item in contents {
+                TransferFileHandoff.secureDelete(at: item)
+            }
+        }
+        try? fm.removeItem(at: directoryURL)
     }
 
     /// Copies a security-scoped document picker URL into an app-private temporary directory

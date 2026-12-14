@@ -19,11 +19,19 @@ public final class AuditViewModel {
     public var errorMessage: String?
     public var breachErrorMessage: String?
 
-    private let core: any VaultCoreServicing
+    private let service: any VaultAuditServicing
     private var generation: UInt64 = 0
 
-    public init(core: any VaultCoreServicing) {
-        self.core = core
+    public init(service: any VaultAuditServicing) {
+        self.service = service
+    }
+
+    public convenience init(core: any VaultToolsServicing) {
+        if let direct = core as? any VaultAuditServicing {
+            self.init(service: direct)
+        } else {
+            self.init(service: VaultToolsAuditServiceAdapter(tools: core))
+        }
     }
 
     /// Runs offline vault health diagnostics for `accountID`.
@@ -39,7 +47,7 @@ public final class AuditViewModel {
         }
 
         do {
-            let generated = try await core.healthReport(accountID: accountID)
+            let generated = try await service.healthReport(accountID: accountID)
             guard generation == opGeneration else {
                 return nil
             }
@@ -67,13 +75,13 @@ public final class AuditViewModel {
         }
 
         do {
-            let summary = try await core.upgradeLegacyCipherKeys(accountID: accountID)
+            let summary = try await service.upgradeLegacyCipherKeys(accountID: accountID)
             guard generation == opGeneration else {
                 return summary
             }
             lastUpgradeSummary = summary
             if report != nil {
-                let refreshed = try? await core.healthReport(accountID: accountID)
+                let refreshed = try? await service.healthReport(accountID: accountID)
                 if generation == opGeneration {
                     report = refreshed
                     auditedAccountID = refreshed == nil ? nil : accountID
@@ -101,7 +109,7 @@ public final class AuditViewModel {
         }
 
         do {
-            let result = try await core.checkVaultBreaches(accountID: accountID)
+            let result = try await service.checkVaultBreaches(accountID: accountID)
             guard generation == opGeneration else {
                 return nil
             }

@@ -43,10 +43,10 @@ public final class SendWorkspaceViewModel {
         }
     }
 
-    private let core: any VaultCoreServicing
+    private let core: any VaultSendServicing
     private var requestID: UInt64 = 0
 
-    public init(core: any VaultCoreServicing) {
+    public init(core: any VaultSendServicing) {
         self.core = core
     }
 

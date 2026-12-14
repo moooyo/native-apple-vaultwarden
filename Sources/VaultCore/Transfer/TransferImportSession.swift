@@ -9,6 +9,29 @@ public enum TransferImportLimits {
 
     /// Default batch size used by `VaultContainer.importVault` and `TransferImportPlan`.
     public static let defaultBatchSize: Int = 250
+
+    /// Default maximum buffered plaintext bytes per import batch (2 MiB).
+    public static let defaultMaxBatchBytes: Int = 2 * 1_024 * 1_024
+
+    /// Maximum permitted plaintext byte footprint for any single imported record (1 MiB).
+    public static let defaultMaxRecordBytes: Int = 1 * 1_024 * 1_024
+}
+
+/// Residency metrics captured across a bounded-batch import run.
+public struct TransferImportPipelineMetrics: Sendable, Equatable {
+    public let maxBufferedBatchRows: Int
+    public let maxBufferedBatchBytes: Int
+    public let batchesCommitted: Int
+
+    public init(
+        maxBufferedBatchRows: Int = 0,
+        maxBufferedBatchBytes: Int = 0,
+        batchesCommitted: Int = 0
+    ) {
+        self.maxBufferedBatchRows = maxBufferedBatchRows
+        self.maxBufferedBatchBytes = maxBufferedBatchBytes
+        self.batchesCommitted = batchesCommitted
+    }
 }
 
 /// A sanitized import row paired with a deterministic source-row identifier scoped to its
@@ -16,10 +39,12 @@ public enum TransferImportLimits {
 public struct TransferImportSourceRow: Sendable, Equatable {
     public let rowID: String
     public let cipher: PlaintextCipher
+    public let estimatedBytes: Int
 
-    public init(rowID: String, cipher: PlaintextCipher) {
+    public init(rowID: String, cipher: PlaintextCipher, estimatedBytes: Int? = nil) {
         self.rowID = rowID
         self.cipher = cipher
+        self.estimatedBytes = max(0, estimatedBytes ?? TransferImportPlan.estimatedRecordBytes(for: cipher))
     }
 }
 
@@ -72,6 +97,8 @@ public struct TransferImportPlan: Sendable, Equatable {
     public let warnings: [String]
     public let strippedOrganizationBindingCount: Int
     public let batchSize: Int
+    public let maxBatchBytes: Int
+    public let maxRecordBytes: Int
 
     public init(
         sourceFingerprint: String,
@@ -82,7 +109,9 @@ public struct TransferImportPlan: Sendable, Equatable {
         skippedCount: Int,
         warnings: [String],
         strippedOrganizationBindingCount: Int,
-        batchSize: Int = TransferImportLimits.defaultBatchSize
+        batchSize: Int = TransferImportLimits.defaultBatchSize,
+        maxBatchBytes: Int = TransferImportLimits.defaultMaxBatchBytes,
+        maxRecordBytes: Int = TransferImportLimits.defaultMaxRecordBytes
     ) {
         self.sourceFingerprint = sourceFingerprint
         self.format = format
@@ -93,11 +122,114 @@ public struct TransferImportPlan: Sendable, Equatable {
         self.warnings = warnings
         self.strippedOrganizationBindingCount = strippedOrganizationBindingCount
         self.batchSize = Self.clampedBatchSize(batchSize)
+        self.maxBatchBytes = max(1, maxBatchBytes)
+        self.maxRecordBytes = max(1, maxRecordBytes)
     }
 
     /// Clamps any caller-supplied batch size into `1...TransferImportLimits.maxBatchSize`.
     public static func clampedBatchSize(_ requested: Int) -> Int {
         max(1, min(requested, TransferImportLimits.maxBatchSize))
+    }
+
+    /// Estimates the UTF-8 plaintext byte footprint of a single `PlaintextCipher`.
+    public static func estimatedRecordBytes(for cipher: PlaintextCipher) -> Int {
+        var total = cipher.name.utf8.count
+            + (cipher.id?.utf8.count ?? 0)
+            + (cipher.notes?.utf8.count ?? 0)
+            + (cipher.folderID?.utf8.count ?? 0)
+            + (cipher.organizationID?.utf8.count ?? 0)
+        for col in cipher.collectionIDs { total += col.utf8.count }
+        if let login = cipher.login {
+            total += (login.username?.utf8.count ?? 0)
+                + (login.password?.utf8.count ?? 0)
+                + (login.totp?.utf8.count ?? 0)
+            for uri in login.uris { total += uri.uri.utf8.count }
+            for pk in login.passkeys {
+                total += (pk.credentialID?.utf8.count ?? 0)
+                    + (pk.keyType?.utf8.count ?? 0)
+                    + (pk.keyAlgorithm?.utf8.count ?? 0)
+                    + (pk.keyCurve?.utf8.count ?? 0)
+                    + (pk.keyValue?.utf8.count ?? 0)
+                    + (pk.rpID?.utf8.count ?? 0)
+                    + (pk.rpName?.utf8.count ?? 0)
+                    + (pk.userHandle?.utf8.count ?? 0)
+                    + (pk.userName?.utf8.count ?? 0)
+                    + (pk.userDisplayName?.utf8.count ?? 0)
+                    + (pk.counter?.utf8.count ?? 0)
+                    + (pk.discoverable?.utf8.count ?? 0)
+            }
+        }
+        if let card = cipher.card {
+            total += (card.cardholderName?.utf8.count ?? 0)
+                + (card.brand?.utf8.count ?? 0)
+                + (card.number?.utf8.count ?? 0)
+                + (card.expMonth?.utf8.count ?? 0)
+                + (card.expYear?.utf8.count ?? 0)
+                + (card.code?.utf8.count ?? 0)
+        }
+        if let identity = cipher.identity {
+            total += (identity.title?.utf8.count ?? 0)
+                + (identity.firstName?.utf8.count ?? 0)
+                + (identity.middleName?.utf8.count ?? 0)
+                + (identity.lastName?.utf8.count ?? 0)
+                + (identity.address1?.utf8.count ?? 0)
+                + (identity.address2?.utf8.count ?? 0)
+                + (identity.address3?.utf8.count ?? 0)
+                + (identity.city?.utf8.count ?? 0)
+                + (identity.state?.utf8.count ?? 0)
+                + (identity.postalCode?.utf8.count ?? 0)
+                + (identity.country?.utf8.count ?? 0)
+                + (identity.company?.utf8.count ?? 0)
+                + (identity.email?.utf8.count ?? 0)
+                + (identity.phone?.utf8.count ?? 0)
+                + (identity.ssn?.utf8.count ?? 0)
+                + (identity.username?.utf8.count ?? 0)
+                + (identity.passportNumber?.utf8.count ?? 0)
+                + (identity.licenseNumber?.utf8.count ?? 0)
+        }
+        if let sshKey = cipher.sshKey {
+            total += (sshKey.privateKey?.utf8.count ?? 0)
+                + (sshKey.publicKey?.utf8.count ?? 0)
+                + (sshKey.keyFingerprint?.utf8.count ?? 0)
+        }
+        for field in cipher.fields {
+            total += (field.name?.utf8.count ?? 0) + (field.value?.utf8.count ?? 0)
+        }
+        for attachment in cipher.attachments {
+            total += attachment.id.utf8.count + attachment.fileName.utf8.count
+        }
+        for history in cipher.passwordHistory {
+            total += history.password.utf8.count
+        }
+        return total
+    }
+
+    /// Computes the number of bounded batches needed for `rows` under both row and byte limits.
+    static func countBoundedBatches(
+        rows: [TransferImportSourceRow],
+        maxRows: Int,
+        maxBytes: Int
+    ) -> Int {
+        guard !rows.isEmpty else { return 0 }
+        let rowCap = clampedBatchSize(maxRows)
+        let byteCap = max(1, maxBytes)
+        var batches = 0
+        var start = 0
+        while start < rows.count {
+            var count = 0
+            var bytes = 0
+            while start + count < rows.count && count < rowCap {
+                let rowBytes = rows[start + count].estimatedBytes
+                if count > 0 && bytes + rowBytes > byteCap {
+                    break
+                }
+                bytes += rowBytes
+                count += 1
+            }
+            batches += 1
+            start += max(1, count)
+        }
+        return batches
     }
 
     /// Computes a deterministic SHA-256 fingerprint for the raw import input, format, and target folder.
@@ -118,16 +250,19 @@ public struct TransferImportPlan: Sendable, Equatable {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Parses raw transfer bytes via `TransferEngine.importData` and builds a sanitized,
-    /// deterministically indexed `TransferImportPlan`.
+    /// Parses raw transfer bytes via `TransferEngine.importData`, enforces per-record byte limits,
+    /// and builds a sanitized, deterministically indexed `TransferImportPlan`.
     public static func build(
         from data: Data,
         format: TransferImportFormat,
         password: String? = nil,
         accountKey: SymmetricCryptoKey? = nil,
         destinationFolderID: String? = nil,
-        batchSize: Int = TransferImportLimits.defaultBatchSize
+        batchSize: Int = TransferImportLimits.defaultBatchSize,
+        maxBatchBytes: Int = TransferImportLimits.defaultMaxBatchBytes,
+        maxRecordBytes: Int = TransferImportLimits.defaultMaxRecordBytes
     ) throws -> TransferImportPlan {
+        let effectiveMaxRecordBytes = max(1, maxRecordBytes)
         let parsed = try TransferEngine.importData(
             data,
             format: format,
@@ -141,6 +276,13 @@ public struct TransferImportPlan: Sendable, Equatable {
             format: format,
             destinationFolderID: normalizedDestination
         )
+
+        for folder in parsed.folders {
+            let folderBytes = folder.id.utf8.count + folder.name.utf8.count
+            guard folderBytes <= effectiveMaxRecordBytes else {
+                throw TransferError.recordTooLarge(maxBytes: effectiveMaxRecordBytes)
+            }
+        }
 
         var strippedOrgCount = 0
         var rows: [TransferImportSourceRow] = []
@@ -157,10 +299,15 @@ public struct TransferImportPlan: Sendable, Equatable {
             // never fail with missing organization keys or collection authorization errors.
             cipher.organizationID = nil
             cipher.collectionIDs = []
+            let rowBytes = estimatedRecordBytes(for: cipher)
+            guard rowBytes <= effectiveMaxRecordBytes else {
+                throw TransferError.recordTooLarge(maxBytes: effectiveMaxRecordBytes)
+            }
             rows.append(
                 TransferImportSourceRow(
                     rowID: "row-\(index)",
-                    cipher: cipher
+                    cipher: cipher,
+                    estimatedBytes: rowBytes
                 )
             )
         }
@@ -174,7 +321,9 @@ public struct TransferImportPlan: Sendable, Equatable {
             skippedCount: parsed.skippedCount,
             warnings: parsed.warnings,
             strippedOrganizationBindingCount: strippedOrgCount,
-            batchSize: batchSize
+            batchSize: batchSize,
+            maxBatchBytes: maxBatchBytes,
+            maxRecordBytes: effectiveMaxRecordBytes
         )
     }
 
@@ -184,7 +333,11 @@ public struct TransferImportPlan: Sendable, Equatable {
         for row in rows {
             countsByType[row.cipher.type, default: 0] += 1
         }
-        let estimatedBatches = rows.isEmpty ? 0 : ((rows.count + batchSize - 1) / batchSize)
+        let estimatedBatches = Self.countBoundedBatches(
+            rows: rows,
+            maxRows: batchSize,
+            maxBytes: maxBatchBytes
+        )
         return TransferImportPreview(
             sourceFingerprint: sourceFingerprint,
             format: format,
@@ -341,6 +494,7 @@ public struct TransferImportJobReport: Sendable, Equatable {
     public let skippedCount: Int
     public let batchesCommittedInRun: Int
     public let warnings: [String]
+    public let metrics: TransferImportPipelineMetrics
 
     public init(
         jobID: String,
@@ -355,7 +509,8 @@ public struct TransferImportJobReport: Sendable, Equatable {
         remainingCipherCount: Int,
         skippedCount: Int,
         batchesCommittedInRun: Int,
-        warnings: [String]
+        warnings: [String],
+        metrics: TransferImportPipelineMetrics = TransferImportPipelineMetrics()
     ) {
         self.jobID = jobID
         self.status = status
@@ -370,6 +525,7 @@ public struct TransferImportJobReport: Sendable, Equatable {
         self.skippedCount = skippedCount
         self.batchesCommittedInRun = batchesCommittedInRun
         self.warnings = warnings
+        self.metrics = metrics
     }
 
     public func toImportSummary() -> TransferImportSummary {
@@ -513,17 +669,68 @@ public enum TransferImportRunner {
         "import:\(jobID):\(rowID)"
     }
 
+    /// Builds a stable, non-sensitive `(jobID, sourceFolderID)` receipt identifier suitable for
+    /// folder replay protection in `VaultContainer.saveFolder`.
+    public static func folderReceiptID(jobID: String, folderID: String) -> String {
+        "import-folder:\(jobID):\(folderID)"
+    }
+
+    /// Reconciles durable SQLCipher receipt records against a checkpoint before resuming.
+    public struct ExistingReceipts: Sendable, Equatable {
+        public let committedRowReceiptIDs: Set<String>
+        public let committedFolderIDsByReceipt: [String: String]
+
+        public init(
+            committedRowReceiptIDs: Set<String> = [],
+            committedFolderIDsByReceipt: [String: String] = [:]
+        ) {
+            self.committedRowReceiptIDs = committedRowReceiptIDs
+            self.committedFolderIDsByReceipt = committedFolderIDsByReceipt
+        }
+    }
+
+    /// Validates that an existing checkpoint matches the exact account, source identity, format,
+    /// destination folder, counts, and row/folder IDs of `plan` before resumption.
+    static func validateCheckpoint(
+        _ checkpoint: TransferImportCheckpoint,
+        accountID: String,
+        against plan: TransferImportPlan
+    ) throws {
+        guard checkpoint.accountID == accountID,
+              checkpoint.sourceFingerprint == plan.sourceFingerprint,
+              checkpoint.format == plan.format,
+              checkpoint.destinationFolderID == plan.destinationFolderID,
+              checkpoint.totalFolderCount == plan.folders.count,
+              checkpoint.totalCipherCount == plan.rows.count else {
+            throw TransferError.invalidFormat("Import checkpoint does not match this source or destination.")
+        }
+        let validRowIDs = Set(plan.rows.map(\.rowID))
+        guard checkpoint.committedRowIDs.allSatisfy({ validRowIDs.contains($0) }) else {
+            throw TransferError.invalidFormat("Import checkpoint contains unrecognized row identifiers.")
+        }
+        let validFolderIDs = Set(plan.folders.map(\.id))
+        guard checkpoint.folderIDMap.keys.allSatisfy({ validFolderIDs.contains($0) }) else {
+            throw TransferError.invalidFormat("Import checkpoint contains unrecognized folder identifiers.")
+        }
+    }
+
     public static func execute(
         accountID: String,
         plan: TransferImportPlan,
         checkpointStore: TransferImportCheckpointStore? = nil,
         resumeIfAvailable: Bool = true,
         now: @escaping @Sendable () -> Date = { Date() },
+        loadExistingReceipts: (@Sendable (_ jobID: String, _ rowReceiptIDs: [String], _ folderReceiptIDs: [String]) async throws -> ExistingReceipts)? = nil,
         createFolder: @escaping @Sendable (PlaintextFolder, String) async throws -> String,
         commitCipherBatch: @escaping @Sendable ([PlaintextCipher], [String]) async throws -> Void,
         onProgress: (@Sendable (TransferImportProgress) async -> Void)? = nil
     ) async throws -> TransferImportJobReport {
         try Task.checkCancellation()
+
+        // Enforce per-record byte ceiling defensively even on directly constructed plans.
+        for row in plan.rows where row.estimatedBytes > plan.maxRecordBytes {
+            throw TransferError.recordTooLarge(maxBytes: plan.maxRecordBytes)
+        }
 
         var checkpoint: TransferImportCheckpoint
         let resumedFromCheckpoint: Bool
@@ -532,9 +739,8 @@ public enum TransferImportRunner {
                accountID: accountID,
                sourceFingerprint: plan.sourceFingerprint
            ),
-           existing.isResumable,
-           existing.totalFolderCount == plan.folders.count,
-           existing.totalCipherCount == plan.rows.count {
+           existing.isResumable {
+            try validateCheckpoint(existing, accountID: accountID, against: plan)
             checkpoint = existing
             checkpoint.state = .inProgress
             checkpoint.updatedAt = now()
@@ -555,11 +761,38 @@ public enum TransferImportRunner {
             resumedFromCheckpoint = false
         }
 
+        // Reconcile durable SQLCipher receipts before resuming so rows/folders committed during a
+        // prior crash window (before the external checkpoint file updated) are never re-submitted.
+        if resumedFromCheckpoint, let loadExistingReceipts {
+            let unmappedFolders = plan.folders.filter { checkpoint.folderIDMap[$0.id] == nil }
+            let folderReceiptIDs = unmappedFolders.map { Self.folderReceiptID(jobID: checkpoint.jobID, folderID: $0.id) }
+            var committedSetSnapshot = Set(checkpoint.committedRowIDs)
+            let pendingRows = plan.rows.filter { !committedSetSnapshot.contains($0.rowID) }
+            let rowReceiptIDs = pendingRows.map { Self.rowReceiptID(jobID: checkpoint.jobID, rowID: $0.rowID) }
+
+            let receipts = try await loadExistingReceipts(checkpoint.jobID, rowReceiptIDs, folderReceiptIDs)
+            for folder in unmappedFolders {
+                let receiptID = Self.folderReceiptID(jobID: checkpoint.jobID, folderID: folder.id)
+                if let existingLocalID = receipts.committedFolderIDsByReceipt[receiptID] {
+                    checkpoint.folderIDMap[folder.id] = existingLocalID
+                }
+            }
+            for row in pendingRows {
+                let receiptID = Self.rowReceiptID(jobID: checkpoint.jobID, rowID: row.rowID)
+                if receipts.committedRowReceiptIDs.contains(receiptID),
+                   committedSetSnapshot.insert(row.rowID).inserted {
+                    checkpoint.committedRowIDs.append(row.rowID)
+                }
+            }
+        }
+
         let previouslyCommittedFolderCount = checkpoint.committedFolderCount
         let previouslyCommittedCipherCount = checkpoint.committedCipherCount
         var newlyCommittedFolderCount = 0
         var newlyCommittedCipherCount = 0
         var batchesCommittedInRun = 0
+        var maxBufferedBatchRows = 0
+        var maxBufferedBatchBytes = 0
         func persistCheckpoint(state: TransferImportCheckpoint.State) throws {
             checkpoint.state = state
             checkpoint.updatedAt = now()
@@ -580,7 +813,7 @@ public enum TransferImportRunner {
             }
             do {
                 try Task.checkCancellation()
-                let createdID = try await createFolder(folder, "import-folder:\(checkpoint.jobID):\(folder.id)")
+                let createdID = try await createFolder(folder, Self.folderReceiptID(jobID: checkpoint.jobID, folderID: folder.id))
                 checkpoint.folderIDMap[folder.id] = createdID
                 newlyCommittedFolderCount += 1
                 try persistCheckpoint(state: .inProgress)
@@ -593,17 +826,31 @@ public enum TransferImportRunner {
             }
         }
 
-        // 2. Cipher batch phase: skip rows already committed in a prior interrupted attempt.
+        // 2. Cipher batch phase: skip rows already committed in a prior interrupted attempt,
+        //    and bound each batch by BOTH row count (<= 250) AND byte budget (<= maxBatchBytes).
         var committedSet = Set(checkpoint.committedRowIDs)
         let remainingRows = plan.rows.filter { !committedSet.contains($0.rowID) }
         let batchSize = TransferImportPlan.clampedBatchSize(plan.batchSize)
-        let totalBatchesInRun = remainingRows.isEmpty
-            ? 0
-            : ((remainingRows.count + batchSize - 1) / batchSize)
+        let maxBatchBytes = max(1, plan.maxBatchBytes)
+        let totalBatchesInRun = TransferImportPlan.countBoundedBatches(
+            rows: remainingRows,
+            maxRows: batchSize,
+            maxBytes: maxBatchBytes
+        )
 
         var startIndex = 0
         while startIndex < remainingRows.count {
-            let endIndex = min(startIndex + batchSize, remainingRows.count)
+            var count = 0
+            var batchBytes = 0
+            while startIndex + count < remainingRows.count && count < batchSize {
+                let rowBytes = remainingRows[startIndex + count].estimatedBytes
+                if count > 0 && batchBytes + rowBytes > maxBatchBytes {
+                    break
+                }
+                batchBytes += rowBytes
+                count += 1
+            }
+            let endIndex = startIndex + max(1, count)
             let slice = remainingRows[startIndex..<endIndex]
 
             do {
@@ -612,6 +859,9 @@ public enum TransferImportRunner {
                 try? persistCheckpoint(state: .cancelled)
                 throw error
             }
+
+            maxBufferedBatchRows = max(maxBufferedBatchRows, slice.count)
+            maxBufferedBatchBytes = max(maxBufferedBatchBytes, batchBytes)
 
             let drafts = slice.map { plan.resolvedDraft(for: $0, folderIDMap: checkpoint.folderIDMap) }
             let rowReceiptIDs = slice.map { row in
@@ -681,7 +931,12 @@ public enum TransferImportRunner {
             remainingCipherCount: 0,
             skippedCount: plan.skippedCount,
             batchesCommittedInRun: batchesCommittedInRun,
-            warnings: warnings
+            warnings: warnings,
+            metrics: TransferImportPipelineMetrics(
+                maxBufferedBatchRows: maxBufferedBatchRows,
+                maxBufferedBatchBytes: maxBufferedBatchBytes,
+                batchesCommitted: batchesCommittedInRun
+            )
         )
     }
 }

@@ -36,6 +36,7 @@ public actor AccountEngine {
     public nonisolated let mutationCoordinator: VaultMutationCoordinator
     public nonisolated let projectionCoordinator: ProjectionCoordinator
     nonisolated let importGate = VaultMutationCoordinator()
+    nonisolated let syncGate = VaultMutationCoordinator()
 
     var autoFillAccessMode: AutoFillAccessMode?
     var sessionLease: AccountSessionLease?
@@ -213,7 +214,7 @@ public actor AccountEngine {
 
     func installSyncEngine(_ engine: SyncEngine, environment: ServerEnvironment) throws -> SyncEngine {
         guard apiClient?.environment == environment, sessionLease != nil else { throw VaultCoreError.locked }
-        if let current = currentSyncEngine(for: environment) { return current }
+        if let current = currentSyncEngine(for: environment), current.route == engine.route { return current }
         syncEngine = (environment, engine)
         return engine
     }
