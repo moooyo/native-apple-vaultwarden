@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCore
+import VaultCoreAPI
 import VaultUI
 import VaultPrimitives
 

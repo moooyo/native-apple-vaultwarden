@@ -31,7 +31,7 @@ public struct VaultItemRow: View, Equatable {
     public init(
         summary: CipherSummary,
         showUsername: Bool = true,
-        showWebsiteIcons: Bool = true,
+        showWebsiteIcons: Bool = false,
         subtitleOverride: String? = nil,
         isSelected: Bool = false
     ) {

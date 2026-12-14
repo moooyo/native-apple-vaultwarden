@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
-import VaultCore
+import VaultCoreAPI
 import VaultUI
 import VaultPrimitives
 
@@ -294,7 +294,7 @@ private struct IOSRootView: View {
                     await root.retryBootstrap()
                 }
             }
-        } else if let container = root.container,
+        } else if let coreService = root.coreService,
                   let sessionModel = root.sessionModel,
                   let settingsModel = root.settingsModel,
                   let generatorModel = root.generatorModel,
@@ -303,7 +303,7 @@ private struct IOSRootView: View {
                   let syncModel = root.syncModel {
             IOSSessionRouterView(
                 root: root,
-                core: container,
+                core: coreService,
                 scenePlatformBridge: platformBridge,
                 sessionModel: sessionModel,
                 settingsModel: settingsModel,

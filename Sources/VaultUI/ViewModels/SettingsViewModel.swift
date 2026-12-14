@@ -262,6 +262,9 @@ public final class SettingsViewModel {
     public var twoFactorErrorMessage: String?
     public private(set) var isUpdatingAccountCredentials: Bool = false
     public var credentialChangeErrorMessage: String?
+    public private(set) var homelabConfig: HomelabNetworkConfig = HomelabNetworkConfig()
+    public private(set) var isUpdatingHomelabConfig: Bool = false
+    public var homelabConfigErrorMessage: String?
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
@@ -315,7 +318,7 @@ public final class SettingsViewModel {
         if defaults.object(forKey: Self.showWebsiteIconsKey) != nil {
             self.showWebsiteIcons = defaults.bool(forKey: Self.showWebsiteIconsKey)
         } else {
-            self.showWebsiteIcons = true
+            self.showWebsiteIcons = false
         }
 
         if defaults.object(forKey: Self.showUsernamesInListKey) != nil {
@@ -367,6 +370,12 @@ public final class SettingsViewModel {
     public func loadStatus(for account: AccountInfo?) async {
         biometricEnabled = account?.biometricEnabled ?? false
         sshAgentStatus = await core.sshAgentStatus()
+        if let accountID = account?.id {
+            await loadHomelabConfig(accountID: accountID)
+        } else {
+            homelabConfig = HomelabNetworkConfig()
+            homelabConfigErrorMessage = nil
+        }
         if let policy = try? await core.corePolicyPreferences() {
             isHydratingCorePolicy = true
             defer { isHydratingCorePolicy = false }
@@ -792,6 +801,35 @@ public final class SettingsViewModel {
             if twoFactorSessionGeneration == capturedSession && twoFactorSecretGeneration == capturedSecret {
                 twoFactorErrorMessage = error.localizedDescription
             }
+            throw error
+        }
+    }
+
+    /// Loads the redacted per-account Homelab networking configuration from Core.
+    public func loadHomelabConfig(accountID: String) async {
+        do {
+            homelabConfig = try await core.homelabNetworkConfig(accountID: accountID)
+            homelabConfigErrorMessage = nil
+        } catch {
+            homelabConfigErrorMessage = error.localizedDescription
+        }
+    }
+
+    /// Validates, persists, and live-applies per-account Homelab networking overrides.
+    @discardableResult
+    public func updateHomelabConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        isUpdatingHomelabConfig = true
+        homelabConfigErrorMessage = nil
+        defer { isUpdatingHomelabConfig = false }
+        do {
+            let updated = try await core.updateHomelabNetworkConfig(accountID: accountID, patch: patch)
+            homelabConfig = updated
+            return updated
+        } catch {
+            homelabConfigErrorMessage = error.localizedDescription
             throw error
         }
     }

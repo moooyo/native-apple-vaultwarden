@@ -71,6 +71,25 @@ public extension CipherType {
     var labelText: Text {
         Text(localizationKey, bundle: .module)
     }
+
+    var pluralLocalizationKey: LocalizedStringKey {
+        switch self {
+        case .login:
+            return "Logins"
+        case .secureNote:
+            return "Secure Notes"
+        case .card:
+            return "Cards"
+        case .identity:
+            return "Identities"
+        case .sshKey:
+            return "SSH Keys"
+        }
+    }
+
+    var pluralLabelText: Text {
+        Text(pluralLocalizationKey, bundle: .module)
+    }
 }
 
 extension TwoFactorProvider {

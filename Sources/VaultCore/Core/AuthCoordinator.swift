@@ -110,10 +110,18 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Master password is required.")
         }
 
+        let homelab = request.homelabConfig
         let environment = try makeServerEnvironment(
             serverURL: request.serverURL,
             identityURL: request.identityURL,
-            apiURL: request.apiURL
+            apiURL: request.apiURL,
+            notificationsURL: homelab?.notificationsURL ?? nil,
+            iconsURL: homelab?.iconsURL ?? nil,
+            pinnedSPKISHA256Strings: homelab?.pinnedSPKISHA256 ?? [],
+            customRootCADER: homelab?.customRootCADER ?? [],
+            customHeaders: homelab?.customHeaders ?? [:],
+            clientCertificatePKCS12: homelab?.clientCertificatePKCS12 ?? nil,
+            clientCertificatePassword: homelab?.clientCertificatePassword ?? nil
         )
         let client = apiClientFactory(environment, authMiddleware)
         await wireRefreshHandler(on: client)
@@ -433,6 +441,9 @@ extension VaultContainer {
                !rememberedToken.isEmpty,
                request.rememberTwoFactor {
                 try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
+            }
+            if let homelabPatch = request.homelabConfig {
+                _ = try await updateHomelabNetworkConfig(accountID: accountID, patch: homelabPatch)
             }
 
             guard await sessionActor.isCurrent(epoch: epoch) else {
@@ -1020,6 +1031,7 @@ extension VaultContainer {
         }
         await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
+        await clearHomelabPublicConfigOnSignOut(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
         await resetAutoFillAccessModeOnSignOut(for: accountID)
 

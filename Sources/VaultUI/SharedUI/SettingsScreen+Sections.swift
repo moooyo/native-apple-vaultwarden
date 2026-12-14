@@ -267,6 +267,32 @@ extension SettingsScreen {
             .textInputAutocapitalization(.never)
             .keyboardType(.URL)
             #endif
+
+            Button {
+                showHomelabNetworkSheet = true
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Homelab Networking", bundle: .module)
+                            .foregroundStyle(.primary)
+                        Text(homelabSummaryText(settingsModel.homelabConfig))
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    if settingsModel.homelabConfig.hasCustomConfiguration {
+                        StatusPillBadge(
+                            text: Text("Configured", bundle: .module),
+                            tint: VaultTokens.Colors.strong
+                        )
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain)
         } header: {
             Text("Custom Server Endpoints", bundle: .module)
         } footer: {
@@ -278,11 +304,34 @@ extension SettingsScreen {
                 .foregroundStyle(VaultTokens.Colors.weak)
             } else {
                 Text(
-                    "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.",
+                    "Optional overrides for split-host Bitwarden, Cloudflare Access headers, custom Root CA, SPKI pins, or mTLS client certificates.",
                     bundle: .module
                 )
             }
         }
+    }
+
+    private func homelabSummaryText(_ config: HomelabNetworkConfig) -> String {
+        var parts: [String] = []
+        if let notif = config.notificationsURL, !notif.isEmpty {
+            parts.append("Push: \(displayHost(notif))")
+        }
+        if let icons = config.iconsURL, !icons.isEmpty {
+            parts.append("Icons: \(displayHost(icons))")
+        }
+        if !config.pinnedSPKISHA256.isEmpty {
+            parts.append("\(config.pinnedSPKISHA256.count) SPKI pin(s)")
+        }
+        if !config.customRootCADER.isEmpty {
+            parts.append("\(config.customRootCADER.count) Root CA(s)")
+        }
+        if !config.customHeaderNames.isEmpty {
+            parts.append("Headers: \(config.customHeaderNames.joined(separator: ", "))")
+        }
+        if config.hasClientCertificate {
+            parts.append("mTLS client cert")
+        }
+        return parts.isEmpty ? "Default TLS & endpoints" : parts.joined(separator: " · ")
     }
 
     // MARK: - Security Section

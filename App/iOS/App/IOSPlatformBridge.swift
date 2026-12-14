@@ -5,7 +5,6 @@ import Observation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import VaultCore
 import VaultCoreAPI
 import VaultPrimitives
 import VaultUI

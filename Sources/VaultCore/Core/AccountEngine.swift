@@ -196,6 +196,14 @@ public actor AccountEngine {
         syncEngine = (environment, engine)
     }
 
+    func invalidateNetworkClients() -> WebsiteIconFetcher? {
+        apiClient = nil
+        syncEngine = nil
+        let oldIconFetcher = iconFetcher?.fetcher
+        iconFetcher = nil
+        return oldIconFetcher
+    }
+
     func currentIconFetcher(for environment: ServerEnvironment) -> WebsiteIconFetcher? {
         guard let cached = iconFetcher, cached.environment == environment else { return nil }
         return cached.fetcher

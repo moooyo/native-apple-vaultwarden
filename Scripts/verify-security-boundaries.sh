@@ -182,7 +182,22 @@ else:
         if re.search(rf"product:\s*{re.escape(forbidden)}\b", af_block):
             fail(f"Config/project.yml: AutoFillExtensionBase must not depend on '{forbidden}'")
 
-# 9. Optional live signed `.app` bundle entitlement & packaging verification.
+# 9. Thin UI Shell invariant: non-composition-root UI views & bridges must depend ONLY on VaultCoreAPI/VaultUI, never import VaultCore directly.
+allowed_vaultcore_importers = {
+    "App/iOS/App/IOSCompositionRoot.swift",
+    "App/macOS/App/MacCompositionRoot.swift",
+    "App/macOS/App/MacInProcessSSHPrompter.swift",
+    "App/macOS/App/MacSSHApprovalPanel.swift",
+}
+for swift_file in sorted((repo / "App").rglob("*.swift")):
+    rel_path = swift_file.relative_to(repo).as_posix()
+    if rel_path in allowed_vaultcore_importers:
+        continue
+    text = swift_file.read_text(encoding="utf-8")
+    if re.search(r"^\s*(?:@testable\s+)?import\s+VaultCore\b", text, re.M):
+        fail(f"{rel_path}: UI shell file must not import VaultCore directly (depend on VaultCoreAPI instead)")
+
+# 10. Optional live signed `.app` bundle entitlement & packaging verification.
 if app_bundle is not None:
     if not app_bundle.exists():
         fail(f"--app bundle does not exist: {app_bundle}")

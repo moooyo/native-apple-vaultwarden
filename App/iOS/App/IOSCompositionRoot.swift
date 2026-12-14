@@ -5,6 +5,7 @@ import os
 import SwiftUI
 import UIKit
 import VaultCore
+import VaultCoreAPI
 import VaultPrimitives
 import VaultAutoFillEngine
 import VaultUI
@@ -24,6 +25,7 @@ final class IOSCompositionRoot {
     // MARK: - Observable State
 
     private(set) var container: VaultContainer?
+    var coreService: (any VaultCoreServicing)? { container }
     private(set) var sessionModel: AppSessionViewModel?
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
