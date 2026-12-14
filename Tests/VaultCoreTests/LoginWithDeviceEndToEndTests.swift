@@ -81,7 +81,8 @@ struct LoginWithDeviceEndToEndTests {
             apiURL: nil,
             email: fixture.email
         )
-        #expect(pendingReq.fingerprintPhrase.split(separator: "-").count == 5)
+        let fingerprintWords = try #require(try parseEFFFingerprintWords(pendingReq.fingerprintPhrase))
+        #expect(fingerprintWords.count == 5)
 
         // 2. Polling before approval returns `.pending`.
         let beforePoll = try await requesterContainer.pollDeviceLogin(requestID: pendingReq.requestID)
@@ -195,5 +196,13 @@ struct LoginWithDeviceEndToEndTests {
         await harness.container.cancelDeviceLogin(requestID: req2.requestID)
         let afterCancel = try await harness.container.pollDeviceLogin(requestID: req2.requestID)
         #expect(afterCancel == .expired)
+    }
+
+    @Test("EFF fingerprint phrase parser handles hyphenated EFF wordlist entries accurately")
+    func effFingerprintParserHandlesHyphenatedWords() throws {
+        let phrase = "drop-down-felt-tip-t-shirt-yo-yo-abacus"
+        let parsed = try #require(try parseEFFFingerprintWords(phrase))
+        #expect(parsed == ["drop-down", "felt-tip", "t-shirt", "yo-yo", "abacus"])
+        #expect(try parseEFFFingerprintWords("not-a-real-eff-word-zzz") == nil)
     }
 }

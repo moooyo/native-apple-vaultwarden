@@ -1731,3 +1731,31 @@ struct VaultCoreTestHarness {
         try? FileManager.default.removeItem(at: sshSocketDirectory)
     }
 }
+
+/// Parses a hyphen-joined EFF large wordlist fingerprint phrase back into its constituent
+/// wordlist entries, accurately handling the 4 official hyphenated EFF words
+/// (`drop-down`, `felt-tip`, `t-shirt`, `yo-yo`). Returns `nil` if the phrase cannot be
+/// partitioned exclusively into valid EFF wordlist entries.
+func parseEFFFingerprintWords(_ phrase: String) throws -> [String]? {
+    let wordlist = Set(try PassphraseGenerator.wordlist())
+    let parts = phrase.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+    guard !parts.isEmpty else { return nil }
+
+    // Dynamic programming over `parts[0..<n]` to reconstruct valid 1- or 2-segment EFF words.
+    var dp = Array<[String]?>(repeating: nil, count: parts.count + 1)
+    dp[0] = []
+    for i in 0..<parts.count {
+        guard let prefix = dp[i] else { continue }
+        let single = parts[i]
+        if wordlist.contains(single), dp[i + 1] == nil {
+            dp[i + 1] = prefix + [single]
+        }
+        if i + 1 < parts.count {
+            let compound = "\(parts[i])-\(parts[i + 1])"
+            if wordlist.contains(compound) {
+                dp[i + 2] = prefix + [compound]
+            }
+        }
+    }
+    return dp[parts.count]
+}
