@@ -604,17 +604,28 @@ struct MacVaultDetailColumnView: View {
                         pendingPermanentDeleteID = selectedID
                     },
                     onCloned: { cloned in
-                        if appState.sidebarSelection == .archive || appState.sidebarSelection == .favorites {
-                            appState.sidebarSelection = .allItems
-                        } else if case .organization = appState.sidebarSelection {
-                            appState.sidebarSelection = .allItems
-                        } else if case .collection = appState.sidebarSelection {
+                        let needsScopeSwitch: Bool = switch appState.sidebarSelection {
+                        case .archive, .favorites, .organization, .collection:
+                            true
+                        default:
+                            false
+                        }
+                        if needsScopeSwitch {
                             appState.sidebarSelection = .allItems
                         }
-                        appState.vaultListModel.selectedCipherID = cloned.id
-                        appState.vaultListModel.selectedCipherIDs = [cloned.id]
                         Task {
-                            await appState.vaultListModel.load(accountID: account.id)
+                            // Yield one tick when switching `sidebarSelection` so `.onChange` applies
+                            // filters first, then run a single full overview+list reload without racing.
+                            if needsScopeSwitch {
+                                await Task.yield()
+                            }
+                            await appState.applySidebarSelection(
+                                appState.sidebarSelection ?? .allItems,
+                                accountID: account.id,
+                                forceReload: true
+                            )
+                            appState.vaultListModel.selectedCipherID = cloned.id
+                            appState.vaultListModel.selectedCipherIDs = [cloned.id]
                             await appState.refreshRecentActiveSummaries(accountID: account.id)
                         }
                     },

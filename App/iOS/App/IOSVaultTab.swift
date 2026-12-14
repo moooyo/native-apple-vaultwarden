@@ -44,6 +44,7 @@ struct IOSVaultTab: View {
     var pendingCompactHiddenRoute: Binding<VaultScope?> = .constant(nil)
     var pendingAuditCipherID: Binding<String?> = .constant(nil)
     var editCommandTrigger: Int = 0
+    var onSwitchToVaultTab: (() -> Void)? = nil
     let onOpenSettings: () -> Void
     let onActivity: () -> Void
 
@@ -529,12 +530,16 @@ struct IOSVaultTab: View {
                 pendingPermanentDeleteCipherID = cipherID
             },
             onCloned: { cloned in
-                if vaultListModel.favoritesOnly || vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil {
+                let isInOrgOrCollectionTab = vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil
+                if vaultListModel.favoritesOnly || isInOrgOrCollectionTab {
                     vaultListModel.applyFilters(
                         scope: .active,
                         typeFilter: nil,
                         folderFilter: cloned.folderID
                     )
+                    if isInOrgOrCollectionTab {
+                        onSwitchToVaultTab?()
+                    }
                 }
                 vaultListModel.selectedCipherID = cloned.id
                 hasExplicitSelection = true

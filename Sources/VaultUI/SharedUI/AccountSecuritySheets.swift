@@ -131,7 +131,7 @@ public struct ChangeMasterPasswordSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        clearSensitiveFields()
+                        teardownOnDismiss()
                         onDismiss()
                     } label: {
                         Text("Close", bundle: .module)
@@ -141,11 +141,11 @@ public struct ChangeMasterPasswordSheet: View {
             }
             .interactiveDismissDisabled(isBusy)
             .onDisappear {
-                clearSensitiveFields()
+                teardownOnDismiss()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
-                    clearSensitiveFields()
+                    clearPlaintextInputs()
                 }
             }
         }
@@ -204,12 +204,16 @@ public struct ChangeMasterPasswordSheet: View {
         }
     }
 
-    private func clearSensitiveFields() {
-        sheetGeneration &+= 1
+    private func clearPlaintextInputs() {
         currentPassword = ""
         newPassword = ""
         confirmPassword = ""
         hint = ""
+    }
+
+    private func teardownOnDismiss() {
+        sheetGeneration &+= 1
+        clearPlaintextInputs()
         isSubmitting = false
         localErrorMessage = nil
         settingsModel.credentialChangeErrorMessage = nil
@@ -457,7 +461,7 @@ public struct KDFSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        clearSensitiveFields()
+                        teardownOnDismiss()
                         onDismiss()
                     } label: {
                         Text("Close", bundle: .module)
@@ -467,11 +471,11 @@ public struct KDFSettingsSheet: View {
             }
             .interactiveDismissDisabled(isBusy)
             .onDisappear {
-                clearSensitiveFields()
+                teardownOnDismiss()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
-                    clearSensitiveFields()
+                    clearPlaintextInputs()
                 }
             }
         }
@@ -539,9 +543,13 @@ public struct KDFSettingsSheet: View {
         }
     }
 
-    private func clearSensitiveFields() {
-        sheetGeneration &+= 1
+    private func clearPlaintextInputs() {
         masterPassword = ""
+    }
+
+    private func teardownOnDismiss() {
+        sheetGeneration &+= 1
+        clearPlaintextInputs()
         isSubmitting = false
         localErrorMessage = nil
         settingsModel.credentialChangeErrorMessage = nil

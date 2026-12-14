@@ -195,6 +195,7 @@ extension ItemDetailScreen {
     private func passkeyRow(_ passkey: PasskeyPublicView) -> some View {
         let fallbackLabel = passkey.userName ?? passkey.rpName ?? passkey.rpID ?? ""
         let canDelete = (viewModel.cipher?.edit ?? false)
+            && (viewModel.cipher?.viewPassword ?? false)
             && viewModel.cipher?.deletedDate == nil
             && !(passkey.credentialID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 

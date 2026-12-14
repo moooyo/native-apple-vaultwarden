@@ -229,6 +229,16 @@ public actor SyncEngine {
         return created
     }
 
+    /// Runs `operation` mutually exclusively with all `syncIfNeeded` / `flushOutbox` / SignalR
+    /// coalesced sync runs for `accountID` so credential rotations cannot race with an in-flight
+    /// full sync returning the pre-rotation `profile.key`.
+    public func runExclusiveWithSync<T: Sendable>(
+        accountID: String,
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        try await syncCoordinator(for: accountID).run(operation)
+    }
+
     /// Tracks the last published AutoFill credential identities per account and cipher.
     var publishedIdentitiesByCipher: [String: [String: Set<PublishedCredentialIdentity>]] = [:]
     /// Accounts whose OS credential store has been initialized via `replaceAll` in this process.
