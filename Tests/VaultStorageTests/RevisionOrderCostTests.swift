@@ -35,10 +35,10 @@ struct RevisionOrderCostTests {
         }
     }
 
-    private typealias Record = RevisionOrderScaleTests.Record
+    typealias Record = RevisionOrderScaleTests.Record
     private static let account = "acct-1"
     private static let passphrase = TestDBFactory.makePassphrase()
-    private static let blob = "{\"login\":{\"username\":\"" + TestDBFactory.makeEncString(String(repeating: "x", count: 384)).stringValue + "\"}}"
+    static let blob = "{\"login\":{\"username\":\"" + TestDBFactory.makeEncString(String(repeating: "x", count: 384)).stringValue + "\"}}"
     private static let blind = [BlindIndexEntry(scope: .domain, tokenHash: Data(repeating: 1, count: 32)),
                                 BlindIndexEntry(scope: .etldPlusOne, tokenHash: Data(repeating: 2, count: 32))]
 
@@ -61,7 +61,7 @@ struct RevisionOrderCostTests {
         }
     }
 
-    private static func row(_ record: Record, revision: String? = nil) -> CipherRow {
+    static func row(_ record: Record, revision: String? = nil) -> CipherRow {
         TestDBFactory.makeCipher(id: record.id, revisionDate: revision ?? record.token,
                                  encName: TestDBFactory.makeEncString(record.id).stringValue, encBlob: blob)
     }
@@ -376,7 +376,7 @@ struct RevisionOrderCostTests {
         try #require(try db.gateInt("SELECT count(*) FROM passkey_import_receipt WHERE completed=1;") == 1000)
     }
 
-    private static func accept(_ db: isolated VaultDatabase, _ row: CipherRow, base: String?) throws {
+    static func accept(_ db: isolated VaultDatabase, _ row: CipherRow, base: String?) throws {
         let op = OutboxDraft(accountID: account, opType: base == nil ? .create : .update, entityType: .cipher,
                              entityID: row.id, payloadJSON: blob, lastKnownRevisionDate: base)
         try db.enqueueAndCoalesceOutbox(op, localCipher: row)
