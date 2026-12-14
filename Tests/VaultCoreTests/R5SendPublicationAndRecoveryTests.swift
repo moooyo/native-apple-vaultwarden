@@ -16,7 +16,11 @@ private actor SendFaultSyncAPI: VaultSyncAPI {
 
     private(set) var createTextSendCalls: Int = 0
     private(set) var updateSendCalls: Int = 0
+    private(set) var removeSendPasswordCalls: Int = 0
     private(set) var deleteSendCalls: Int = 0
+    private(set) var updateSendWireIDs: [String] = []
+    private(set) var removeSendPasswordWireIDs: [String] = []
+    private(set) var deleteSendWireIDs: [String] = []
 
     init(accountID: String) {
         self.syncHandler = { id, _, _ in
@@ -44,6 +48,10 @@ private actor SendFaultSyncAPI: VaultSyncAPI {
 
     func setUpdateSendHandler(_ handler: @escaping @Sendable (String, SendRequest, String, AccountSessionLease) async throws -> SendResponse) {
         self.updateSendHandler = handler
+    }
+
+    func setRemoveSendPasswordHandler(_ handler: @escaping @Sendable (String, String, AccountSessionLease) async throws -> SendResponse) {
+        self.removeSendPasswordHandler = handler
     }
 
     func setDeleteSendHandler(_ handler: @escaping @Sendable (String, String, AccountSessionLease) async throws -> Void) {
@@ -92,15 +100,19 @@ private actor SendFaultSyncAPI: VaultSyncAPI {
 
     func updateSend(id: String, request requestBody: SendRequest, accountID: String, lease: AccountSessionLease) async throws -> SendResponse {
         updateSendCalls += 1
+        updateSendWireIDs.append(id)
         return try await updateSendHandler(id, requestBody, accountID, lease)
     }
 
     func removeSendPassword(id: String, accountID: String, lease: AccountSessionLease) async throws -> SendResponse {
-        try await removeSendPasswordHandler(id, accountID, lease)
+        removeSendPasswordCalls += 1
+        removeSendPasswordWireIDs.append(id)
+        return try await removeSendPasswordHandler(id, accountID, lease)
     }
 
     func deleteSend(id: String, accountID: String, lease: AccountSessionLease) async throws {
         deleteSendCalls += 1
+        deleteSendWireIDs.append(id)
         try await deleteSendHandler(id, accountID, lease)
     }
 
@@ -431,13 +443,18 @@ struct R5SendPublicationAndRecoveryTests {
             )
         }
 
-        // Verify durable agreement between cache and outbox on disk (I3).
+        // Verify durable agreement between cache and outbox on disk (I3) using permanent local IDs.
         let persistedRows = try await harness.database.sendRows(accountID: account.id)
         let persistedOutbox = try await harness.database.outbox(accountID: account.id)
         let wireID = try await harness.database.resolveSendID(created.id, accountID: account.id)
-        #expect(persistedRows.map(\.id) == [wireID])
+        #expect(wireID != created.id)
+        #expect(try await harness.database.localSendID(wireID, accountID: account.id) == created.id)
+        #expect(persistedRows.map(\.id) == [created.id])
+        #expect(try await harness.database.cachedSend(id: created.id, accountID: account.id)?.id == created.id)
+        #expect(try await harness.database.cachedSend(id: wireID, accountID: account.id) == nil)
         #expect(persistedOutbox.count == 1)
         #expect(persistedOutbox[0].entityType == .send)
+        #expect(persistedOutbox[0].entityID == created.id)
         #expect(persistedOutbox[0].opType == .delete)
 
         // Reconnect and sync -> server confirms deletion and cache + outbox clear atomically.
@@ -831,7 +848,7 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(await api.createTextSendCalls == callsBeforeReconcile)
         #expect((try await db.outbox(accountID: accountID)).first?.issue == .unconfirmedCreate)
 
-        // 6. Clean unique match reconciles atomically with ZERO extra POSTs!
+        // 6. Clean unique match reconciles atomically with ZERO extra POSTs and keeps permanent localID!
         await api.setSyncHandler { id, _, _ in
             SyncResponse(
                 profile: ProfileResponse(id: id, email: "sync@example.com"),
@@ -841,18 +858,21 @@ struct R5SendPublicationAndRecoveryTests {
         _ = try await engine.flushOutbox(accountID: accountID, lease: lease)
         #expect(await api.createTextSendCalls == callsBeforeReconcile)
         #expect((try await db.outbox(accountID: accountID)).isEmpty)
-        let confirmedRow = try #require(try await db.cachedSend(id: "srv-send-1", accountID: accountID))
+        let confirmedRow = try #require(try await db.cachedSend(id: localID, accountID: accountID))
+        #expect(confirmedRow.id == localID)
         #expect(confirmedRow.accessId == "acc-srv-1")
-        #expect(try await db.cachedSend(id: localID, accountID: accountID) == nil)
+        #expect(try await db.cachedSend(id: "srv-send-1", accountID: accountID) == nil)
+        #expect(try await db.resolveSendID(localID, accountID: accountID) == "srv-send-1")
+        #expect(try await db.localSendID("srv-send-1", accountID: accountID) == localID)
 
-        // 7. Rejected revocation (403) parks `.deleteConflict` and RETAINS cached Send (`.revocationFailed`).
+        // 7. Rejected revocation (403) dispatches wire ID, parks `.deleteConflict`, and RETAINS cached Send under localID.
         _ = try await db.enqueueSendMutation(
             accountID: accountID,
             draft: OutboxDraft(
                 accountID: accountID,
                 opType: .delete,
                 entityType: .send,
-                entityID: "srv-send-1",
+                entityID: localID,
                 payloadJSON: "{}"
             ),
             optimisticSend: nil
@@ -861,10 +881,12 @@ struct R5SendPublicationAndRecoveryTests {
             throw NetworkingError.httpStatus(403, message: "Forbidden", retryAfter: nil)
         }
         _ = try await engine.flushOutbox(accountID: accountID, lease: lease)
-        let deleteRows = try await db.sendOutboxRowsBySendID(accountID: accountID)["srv-send-1"] ?? []
+        #expect(await api.deleteSendWireIDs == ["srv-send-1"])
+        let deleteRows = try await db.sendOutboxRowsBySendID(accountID: accountID)[localID] ?? []
         #expect(deleteRows.count == 1)
+        #expect(deleteRows[0].entityID == localID)
         #expect(deleteRows[0].issue == .deleteConflict)
-        let retainedSend = try #require(try await db.cachedSend(id: "srv-send-1", accountID: accountID))
+        let retainedSend = try #require(try await db.cachedSend(id: localID, accountID: accountID))
         let derived = VaultDatabase.deriveSendPublicationState(send: retainedSend, outboxRows: deleteRows)
         #expect(derived.state == .revocationFailed)
         #expect(derived.issue == .deleteConflict)
@@ -948,12 +970,12 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(generationAfter == generationBefore + 1)
 
         // Cache is marked incomplete (`completeCachedSends == nil`), rebuildable `cleanSend` is gone,
-        // and all 3 pending working copies remain intact in SQLCipher!
+        // and all 3 pending working copies remain intact in SQLCipher under their permanent local IDs!
         #expect(try await harness.database.completeCachedSends(accountID: account.id) == nil)
-        #expect(try await harness.database.cachedSend(id: harness.database.resolveSendID(cleanSend.id, accountID: account.id), accountID: account.id) == nil)
+        #expect(try await harness.database.cachedSend(id: cleanSend.id, accountID: account.id) == nil)
         #expect(try await harness.database.cachedSend(id: offlineDraft.id, accountID: account.id) != nil)
-        #expect(try await harness.database.cachedSend(id: harness.database.resolveSendID(editedSend.id, accountID: account.id), accountID: account.id) != nil)
-        #expect(try await harness.database.cachedSend(id: harness.database.resolveSendID(revokingSend.id, accountID: account.id), accountID: account.id) != nil)
+        #expect(try await harness.database.cachedSend(id: editedSend.id, accountID: account.id) != nil)
+        #expect(try await harness.database.cachedSend(id: revokingSend.id, accountID: account.id) != nil)
 
         // Even while offline with an incomplete cache, `listSends` still surfaces all 3 pending Sends.
         let offlineListed = try await harness.container.listSends(accountID: account.id)
@@ -965,5 +987,580 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(offlineByID[editedSend.id]?.name == "Edited Send v2")
         #expect(offlineByID[revokingSend.id]?.publicationState == .revocationPending)
         #expect(offlineByID[revokingSend.id]?.shareURL == nil)
+    }
+
+    @Test("R5: Text Send keeps permanent local primary key across confirmation, sync pulls, cache clear, and mutations")
+    func persistentLocalSendPrimaryKeyAcrossSyncPullCacheClearAndEdits() async throws {
+        let harness = try VaultCoreTestHarness()
+        defer { harness.cleanup() }
+
+        let account = try await signInAccount(
+            in: harness,
+            email: "r5-stable-id@example.com",
+            password: "R5StableIDPassword!2026"
+        )
+
+        let accepted = try await harness.container.createSend(
+            accountID: account.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Persistent Primary Key v1",
+                text: "body v1",
+                deletionDate: Date().addingTimeInterval(3600),
+                password: "InitialPassword!1"
+            ),
+            fileURL: nil
+        )
+        let localID = accepted.id
+
+        // Confirm publication via full sync (flushes create and pulls raw wire listing into SyncCommitStore).
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+
+        let wireID = try await harness.database.resolveSendID(localID, accountID: account.id)
+        #expect(wireID != localID)
+        #expect(try await harness.database.localSendID(wireID, accountID: account.id) == localID)
+        #expect(try await harness.database.sendRows(accountID: account.id).map(\.id) == [localID])
+
+        let cachedAfterSync = try #require(try await harness.database.cachedSend(id: localID, accountID: account.id))
+        #expect(cachedAfterSync.id == localID)
+        #expect(!cachedAfterSync.accessId.isEmpty)
+        #expect(try await harness.database.cachedSend(id: wireID, accountID: account.id) == nil)
+
+        // A second full sync pull and online listSends must keep `localID` as the sole cached primary key.
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let listedAfterPull = try await harness.container.listSends(accountID: account.id)
+        #expect(listedAfterPull.count == 1)
+        #expect(listedAfterPull[0].id == localID)
+        #expect(listedAfterPull[0].accessID == cachedAfterSync.accessId)
+        #expect(listedAfterPull[0].hasConfirmedShareLink == true)
+        #expect(try await harness.database.sendRows(accountID: account.id).map(\.id) == [localID])
+
+        // Clearing the Send cache forces `resolveExistingSend` to re-fetch from raw remote listing by `localID`.
+        try await harness.database.clearSendCache(accountID: account.id)
+        #expect(try await harness.database.cachedSend(id: localID, accountID: account.id) == nil)
+
+        let updated = try await harness.container.updateSend(
+            accountID: account.id,
+            sendID: localID,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Persistent Primary Key v2",
+                text: "body v2",
+                deletionDate: Date().addingTimeInterval(3600)
+            )
+        )
+        #expect(updated.id == localID)
+
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        let noPassword = try await harness.container.removeSendPassword(accountID: account.id, sendID: localID)
+        #expect(noPassword.id == localID)
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+
+        let listedAfterEdits = try await harness.container.listSends(accountID: account.id)
+        #expect(listedAfterEdits.count == 1)
+        #expect(listedAfterEdits[0].id == localID)
+        #expect(listedAfterEdits[0].name == "Persistent Primary Key v2")
+        #expect(listedAfterEdits[0].text == "body v2")
+        #expect(listedAfterEdits[0].hasPassword == false)
+        #expect(listedAfterEdits[0].accessID == cachedAfterSync.accessId)
+        #expect(listedAfterEdits[0].hasConfirmedShareLink == true)
+        #expect(try await harness.database.sendRows(accountID: account.id).map(\.id) == [localID])
+
+        // Deleting by `localID` dispatches `wireID` and removes the local row cleanly.
+        try await harness.container.deleteSend(accountID: account.id, sendID: localID)
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        #expect(try await harness.database.sendRows(accountID: account.id).isEmpty)
+        #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
+    }
+
+    @Test("R5: Uncertain create with queued successors preserves permanent local ID and dispatches wire ID")
+    func uncertainCreateSuccessorsKeepLocalIDAndDispatchWireID() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("R5-SendSuccessors-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let accountID = "acct-r5-successors"
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("vault.sqlite"),
+            passphrase: Data(repeating: 0x66, count: 32),
+            mode: .readWrite
+        )
+        try await db.upsertAccount(AccountRow(id: accountID, email: "succ@example.com", serverURL: "https://vault.test"))
+        let userKey = try SymmetricCryptoKey(
+            encKey: try SecureRandom.bytes(32),
+            macKey: try SecureRandom.bytes(32)
+        )
+        defer { userKey.erase() }
+
+        let api = SendFaultSyncAPI(accountID: accountID)
+        let engine = SyncEngine(
+            api: api,
+            database: db,
+            keyring: VaultKeyring(),
+            identityPublisher: NoopCredentialIdentityPublisher()
+        )
+        let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
+
+        let localID = "local-send-succ-1"
+        let wireID = "srv-send-succ-1"
+        let reqV1 = try makeEncryptedSendRequest(name: "Succ v1", text: "body 1", password: "Secret!1", userKey: userKey)
+        let optimisticV1 = SendResponse(
+            id: localID,
+            accessId: "",
+            type: .text,
+            key: reqV1.key,
+            name: reqV1.name,
+            notes: nil,
+            text: reqV1.text,
+            file: nil,
+            password: reqV1.password,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: reqV1.deletionDate
+        )
+        _ = try await db.stageSendCreate(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .create,
+                entityType: .send,
+                entityID: localID,
+                payloadJSON: try OutboxSendPayload(request: reqV1).encodedJSON()
+            ),
+            optimisticSend: optimisticV1
+        )
+
+        // Park `.unconfirmedCreate` via post-connect timeout.
+        await api.setCreateTextSendHandler { _, _, _ in
+            throw NetworkingError.transport(code: URLError.timedOut.rawValue, description: "Timed out")
+        }
+        await #expect(throws: NetworkingError.self) {
+            try await engine.flushOutbox(accountID: accountID, lease: lease)
+        }
+
+        // Queue trailing `.update` and `.removePassword` behind the uncertain create under `localID`.
+        let reqV2 = try makeEncryptedSendRequest(name: "Succ v2", text: "body 2", password: "Secret!1", userKey: userKey)
+        let optimisticV2 = SendResponse(
+            id: localID,
+            accessId: "",
+            type: .text,
+            key: reqV2.key,
+            name: reqV2.name,
+            notes: nil,
+            text: reqV2.text,
+            file: nil,
+            password: reqV2.password,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: reqV2.deletionDate
+        )
+        _ = try await db.enqueueSendMutation(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .update,
+                entityType: .send,
+                entityID: localID,
+                payloadJSON: try OutboxSendPayload(request: reqV2).encodedJSON()
+            ),
+            optimisticSend: optimisticV2
+        )
+        let optimisticNoPass = SendResponse(
+            id: localID,
+            accessId: "",
+            type: .text,
+            key: reqV2.key,
+            name: reqV2.name,
+            notes: nil,
+            text: reqV2.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: reqV2.deletionDate
+        )
+        _ = try await db.enqueueSendMutation(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .removePassword,
+                entityType: .send,
+                entityID: localID,
+                payloadJSON: "{}"
+            ),
+            optimisticSend: optimisticNoPass
+        )
+
+        // Reconcile against raw wire listing via `reconcileRemoteSendsPreservingPending`.
+        let serverEchoV1 = SendResponse(
+            id: wireID,
+            accessId: "acc-succ-1",
+            type: .text,
+            key: reqV1.key,
+            name: reqV1.name,
+            notes: nil,
+            text: reqV1.text,
+            file: nil,
+            password: "server-hashed-password",
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: reqV1.deletionDate
+        )
+        let pullResult = try await db.reconcileRemoteSendsPreservingPending(
+            remoteSends: [serverEchoV1],
+            accountID: accountID
+        )
+        #expect(pullResult.reconciledCount == 1)
+        #expect(pullResult.sends.count == 1)
+        #expect(pullResult.sends[0].id == localID)
+        #expect(pullResult.sends[0].accessId == "acc-succ-1")
+        #expect(pullResult.sends[0].name == reqV2.name)
+        #expect(pullResult.sends[0].password == nil)
+        #expect(try await db.cachedSend(id: wireID, accountID: accountID) == nil)
+        #expect(try await db.resolveSendID(localID, accountID: accountID) == wireID)
+
+        // Trailing outbox rows MUST stay on `localID` (never remapped to `wireID`).
+        let trailingOutbox = try await db.outbox(accountID: accountID)
+        #expect(trailingOutbox.map(\.opType) == [.update, .removePassword])
+        #expect(trailingOutbox.allSatisfy { $0.entityID == localID })
+
+        // Flushing successors dispatches resolved `wireID` over the network and keeps `localID` in cache.
+        await api.setUpdateSendHandler { id, request, _, _ in
+            SendResponse(
+                id: id,
+                accessId: "acc-succ-1",
+                type: .text,
+                key: request.key,
+                name: request.name,
+                notes: request.notes,
+                text: request.text,
+                file: nil,
+                password: "server-hashed-password",
+                maxAccessCount: request.maxAccessCount,
+                accessCount: 0,
+                disabled: request.disabled,
+                hideEmail: request.hideEmail,
+                revisionDate: Date(),
+                expirationDate: request.expirationDate,
+                deletionDate: request.deletionDate
+            )
+        }
+        await api.setRemoveSendPasswordHandler { id, _, _ in
+            SendResponse(
+                id: id,
+                accessId: "acc-succ-1",
+                type: .text,
+                key: reqV2.key,
+                name: reqV2.name,
+                notes: nil,
+                text: reqV2.text,
+                file: nil,
+                password: nil,
+                maxAccessCount: nil,
+                accessCount: 0,
+                disabled: false,
+                hideEmail: false,
+                revisionDate: Date(),
+                expirationDate: nil,
+                deletionDate: reqV2.deletionDate
+            )
+        }
+
+        let flushed = try await engine.flushOutbox(accountID: accountID, lease: lease)
+        #expect(flushed == 2)
+        #expect(await api.updateSendWireIDs == [wireID])
+        #expect(await api.removeSendPasswordWireIDs == [wireID])
+        #expect((try await db.outbox(accountID: accountID)).isEmpty)
+
+        let cachedFinal = try #require(try await db.cachedSend(id: localID, accountID: accountID))
+        #expect(cachedFinal.id == localID)
+        #expect(cachedFinal.accessId == "acc-succ-1")
+        #expect(cachedFinal.name == reqV2.name)
+        #expect(cachedFinal.password == nil)
+        #expect(try await db.cachedSend(id: wireID, accountID: accountID) == nil)
+
+        // Queue and flush delete under `localID` -> dispatches `wireID` and evicts `localID`.
+        _ = try await db.enqueueSendMutation(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .delete,
+                entityType: .send,
+                entityID: localID,
+                payloadJSON: "{}"
+            ),
+            optimisticSend: nil
+        )
+        _ = try await engine.flushOutbox(accountID: accountID, lease: lease)
+        #expect(await api.deleteSendWireIDs == [wireID])
+        #expect(try await db.cachedSend(id: localID, accountID: accountID) == nil)
+        #expect((try await db.outbox(accountID: accountID)).isEmpty)
+    }
+
+    @Test("R5: Remote-origin Send pulls default to wire ID and reject cross-namespace collisions")
+    func remoteOriginPullsDefaultAndRejectCrossNamespaceCollisions() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("R5-SendCollisions-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let accountID = "acct-r5-collision"
+        let db = try VaultDatabase(
+            databaseURL: dir.appendingPathComponent("vault.sqlite"),
+            passphrase: Data(repeating: 0x77, count: 32),
+            mode: .readWrite
+        )
+        try await db.upsertAccount(AccountRow(id: accountID, email: "col@example.com", serverURL: "https://vault.test"))
+        let userKey = try SymmetricCryptoKey(
+            encKey: try SecureRandom.bytes(32),
+            macKey: try SecureRandom.bytes(32)
+        )
+        defer { userKey.erase() }
+
+        func makeWireSend(id: String, accessId: String, name: String) throws -> SendResponse {
+            let req = try makeEncryptedSendRequest(name: name, text: "body-\(name)", userKey: userKey)
+            return SendResponse(
+                id: id,
+                accessId: accessId,
+                type: .text,
+                key: req.key,
+                name: req.name,
+                notes: nil,
+                text: req.text,
+                file: nil,
+                password: nil,
+                maxAccessCount: nil,
+                accessCount: 0,
+                disabled: false,
+                hideEmail: false,
+                revisionDate: Date(),
+                expirationDate: nil,
+                deletionDate: req.deletionDate
+            )
+        }
+
+        // 1. Remote-origin Send defaults to its wire ID when there is no collision.
+        let remoteOrigin = try makeWireSend(id: "remote-only-1", accessId: "acc-remote-1", name: "Remote Only")
+        let initialPull = try await db.reconcileRemoteSendsPreservingPending(
+            remoteSends: [remoteOrigin],
+            accountID: accountID
+        )
+        #expect(initialPull.sends.map(\.id) == ["remote-only-1"])
+        #expect(try await db.resolveSendID("remote-only-1", accountID: accountID) == "remote-only-1")
+        #expect(try await db.localSendID("remote-only-1", accountID: accountID) == "remote-only-1")
+
+        // 2. Confirm a local Send `loc-bound-1` -> `srv-bound-1`.
+        let localBoundID = "loc-bound-1"
+        let serverBoundID = "srv-bound-1"
+        let boundReq = try makeEncryptedSendRequest(name: "Bound Local", text: "secret", userKey: userKey)
+        let boundDraft = SendResponse(
+            id: localBoundID,
+            accessId: "",
+            type: .text,
+            key: boundReq.key,
+            name: boundReq.name,
+            notes: nil,
+            text: boundReq.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: boundReq.deletionDate
+        )
+        let (boundRow, _) = try await db.stageSendCreate(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .create,
+                entityType: .send,
+                entityID: localBoundID,
+                payloadJSON: try OutboxSendPayload(request: boundReq).encodedJSON()
+            ),
+            optimisticSend: boundDraft
+        )
+        let serverBound = SendResponse(
+            id: serverBoundID,
+            accessId: "acc-bound-1",
+            type: .text,
+            key: boundReq.key,
+            name: boundReq.name,
+            notes: nil,
+            text: boundReq.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: boundReq.deletionDate
+        )
+        let finalized = try await db.finalizeSendOutboxCreate(expected: boundRow, serverSend: serverBound)
+        #expect(finalized?.sendID == localBoundID)
+
+        // 3. Cross-namespace collision: incoming remote Send whose wire ID equals `localBoundID` MUST be rejected!
+        let collidingWithBoundLocal = try makeWireSend(id: localBoundID, accessId: "acc-evil-1", name: "Colliding Bound")
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.reconcileRemoteSendsPreservingPending(
+                remoteSends: [remoteOrigin, serverBound, collidingWithBoundLocal],
+                accountID: accountID
+            )
+        }
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.cacheSends(
+                [collidingWithBoundLocal],
+                accountID: accountID,
+                update: .completeListing
+            )
+        }
+        #expect(try await db.cachedSend(id: localBoundID, accountID: accountID)?.accessId == "acc-bound-1")
+
+        // 4. Cross-namespace collision: incoming unrelated remote Send whose wire ID equals an unbound pending `.create` local ID MUST be rejected!
+        let localDraftID = "loc-draft-1"
+        let draftReq = try makeEncryptedSendRequest(name: "Pending Draft", text: "draft body", userKey: userKey)
+        let draftSend = SendResponse(
+            id: localDraftID,
+            accessId: "",
+            type: .text,
+            key: draftReq.key,
+            name: draftReq.name,
+            notes: nil,
+            text: draftReq.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: draftReq.deletionDate
+        )
+        let (draftRow, _) = try await db.stageSendCreate(
+            accountID: accountID,
+            draft: OutboxDraft(
+                accountID: accountID,
+                opType: .create,
+                entityType: .send,
+                entityID: localDraftID,
+                payloadJSON: try OutboxSendPayload(request: draftReq).encodedJSON()
+            ),
+            optimisticSend: draftSend
+        )
+        let collidingWithDraft = try makeWireSend(id: localDraftID, accessId: "acc-evil-2", name: "Colliding Draft")
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.reconcileRemoteSendsPreservingPending(
+                remoteSends: [remoteOrigin, serverBound, collidingWithDraft],
+                accountID: accountID
+            )
+        }
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.cacheSends(
+                [collidingWithDraft],
+                accountID: accountID,
+                update: .partialListing
+            )
+        }
+        #expect(try await db.cachedSend(id: localDraftID, accountID: accountID)?.accessId.isEmpty == true)
+
+        // 5. Cross-namespace collision: finalizing a local create against an already-cached remote-origin Send ID MUST be rejected!
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.finalizeSendOutboxCreate(expected: draftRow, serverSend: remoteOrigin)
+        }
+
+        // 6. Duplicate incoming wire Send IDs MUST be rejected!
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.reconcileRemoteSendsPreservingPending(
+                remoteSends: [remoteOrigin, remoteOrigin],
+                accountID: accountID
+            )
+        }
+        await #expect(throws: VaultStorageError.self) {
+            _ = try await db.cacheSends(
+                [remoteOrigin, remoteOrigin],
+                accountID: accountID,
+                update: .completeListing
+            )
+        }
+
+        // 7. Ambiguous echoes during pull must NOT be cached as remote-origin rows, so a later unique pull reconciles cleanly!
+        let marked = try await db.setOutboxIssue(expected: draftRow, issue: .unconfirmedCreate)
+        #expect(marked == true)
+        let echoA = SendResponse(
+            id: "srv-ambig-a",
+            accessId: "acc-ambig-a",
+            type: .text,
+            key: draftReq.key,
+            name: draftReq.name,
+            notes: nil,
+            text: draftReq.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: draftReq.deletionDate
+        )
+        let echoB = SendResponse(
+            id: "srv-ambig-b",
+            accessId: "acc-ambig-b",
+            type: .text,
+            key: draftReq.key,
+            name: draftReq.name,
+            notes: nil,
+            text: draftReq.text,
+            file: nil,
+            password: nil,
+            maxAccessCount: nil,
+            accessCount: 0,
+            disabled: false,
+            hideEmail: false,
+            revisionDate: Date(),
+            expirationDate: nil,
+            deletionDate: draftReq.deletionDate
+        )
+        let ambiguousPull = try await db.reconcileRemoteSendsPreservingPending(
+            remoteSends: [remoteOrigin, serverBound, echoA, echoB],
+            accountID: accountID
+        )
+        #expect(ambiguousPull.reconciledCount == 0)
+        #expect(try await db.cachedSend(id: "srv-ambig-a", accountID: accountID) == nil)
+        #expect(try await db.cachedSend(id: "srv-ambig-b", accountID: accountID) == nil)
+        #expect(try await db.cachedSend(id: localDraftID, accountID: accountID)?.accessId.isEmpty == true)
+
+        // Once ambiguity clears (only `echoA` remains), pull reconciles `localDraftID -> srv-ambig-a` cleanly!
+        let resolvedPull = try await db.reconcileRemoteSendsPreservingPending(
+            remoteSends: [remoteOrigin, serverBound, echoA],
+            accountID: accountID
+        )
+        #expect(resolvedPull.reconciledCount == 1)
+        #expect(try await db.resolveSendID(localDraftID, accountID: accountID) == "srv-ambig-a")
+        #expect(try await db.cachedSend(id: localDraftID, accountID: accountID)?.accessId == "acc-ambig-a")
+        #expect(try await db.cachedSend(id: "srv-ambig-a", accountID: accountID) == nil)
     }
 }

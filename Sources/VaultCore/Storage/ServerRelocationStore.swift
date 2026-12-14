@@ -118,7 +118,12 @@ extension VaultDatabase {
             SELECT id, revision_date, organization_id FROM cipher WHERE account_id = ?;
             """)
         try inventory.bind(accountID, at: 1)
-        let remote = Dictionary(uniqueKeysWithValues: response.ciphers.map { ($0.id, $0) })
+        let bindings = try incomingEntities(accountID: accountID)
+        var remote: [String: CipherResponse] = [:]
+        for record in response.ciphers {
+            let local = try bindings.cipher(record)
+            remote[local.id] = local
+        }
         while try inventory.step() == .row {
             guard let id = inventory.text(at: 0) else { throw VaultStorageError.notFound }
             if localCiphers.contains(id) { continue }
@@ -135,12 +140,12 @@ extension VaultDatabase {
             guard let owner = attachments.text(at: 0), let id = attachments.text(at: 1),
                   remote[owner]?.attachments?.contains(where: { $0.id == id }) == true else { throw missing }
         }
-        let folderDates = Dictionary(uniqueKeysWithValues: response.folders.map { ($0.id, $0.revisionDate) })
+        let folderDates = Dictionary(uniqueKeysWithValues: try response.folders.map { (try bindings.folder($0.id), $0.revisionDate) })
         for folder in try folders(accountID: accountID) where !localFolders.contains(folder.id) {
             guard let date = folderDates[folder.id], let revision = BitwardenJSON.parseISO8601Date(folder.revisionDate),
                   date.timeIntervalSince(revision) >= -0.001 else { throw missing }
         }
-        let sendDates = Dictionary(uniqueKeysWithValues: response.sends.map { ($0.id, $0.revisionDate) })
+        let sendDates = Dictionary(uniqueKeysWithValues: try response.sends.map { (try localSendID($0.id, accountID: accountID), $0.revisionDate) })
         let decoder = BitwardenJSON.decoder()
         for send in try sendRows(accountID: accountID) {
             let cached = try decoder.decode(SendResponse.self, from: Data(send.encBlob.utf8))

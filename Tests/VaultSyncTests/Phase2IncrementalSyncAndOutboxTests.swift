@@ -103,6 +103,8 @@ struct Phase2IncrementalSyncAndOutboxTests {
 
         try await harness.database.upsertAccount(AccountRow(id: harness.accountID, email: "user@example.com"))
 
+        try await harness.database.bindEntity(accountID: harness.accountID, kind: .cipher, localID: "local-inc", remoteID: "c-inc-1")
+        try await harness.database.bindEntity(accountID: harness.accountID, kind: .folder, localID: "local-folder", remoteID: "wire-folder")
         let t1 = Date(timeIntervalSince1970: 1_767_225_700)
         let encFileName = try SymmetricCrypto.encrypt("recovery.txt", using: harness.userKey)
         let baseCipher = try await harness.makeEncryptedLoginCipher(
@@ -116,7 +118,7 @@ struct Phase2IncrementalSyncAndOutboxTests {
         let cipherWithAttachment = CipherResponse(
             id: baseCipher.id,
             organizationId: baseCipher.organizationId,
-            folderId: baseCipher.folderId,
+            folderId: "wire-folder",
             type: baseCipher.type,
             name: baseCipher.name,
             notes: baseCipher.notes,
@@ -153,17 +155,19 @@ struct Phase2IncrementalSyncAndOutboxTests {
         #expect(await api.base.syncCallCount() == 0)
 
         // Cipher row persisted.
-        let persisted = try #require(try await harness.database.cipher(id: "c-inc-1", accountID: harness.accountID))
+        let persisted = try #require(try await harness.database.cipher(id: "local-inc", accountID: harness.accountID))
         #expect(persisted.favorite == true)
+        #expect(persisted.folderID == "local-folder")
+        #expect(try await harness.database.cipher(id: "c-inc-1", accountID: harness.accountID) == nil)
 
         // Attachment row persisted atomically.
-        let attachments = try await harness.database.attachments(accountID: harness.accountID, cipherID: "c-inc-1")
+        let attachments = try await harness.database.attachments(accountID: harness.accountID, cipherID: "local-inc")
         #expect(attachments.count == 1)
         #expect(attachments[0].id == "att-1")
 
         // Blind index persisted atomically.
         let activeBlind = try await harness.database.allActiveBlindIndexes(accountID: harness.accountID)
-        #expect(activeBlind.contains(where: { $0.cipherID == "c-inc-1" }))
+        #expect(activeBlind.contains(where: { $0.cipherID == "local-inc" }))
 
         // Incremental AutoFill identity diff published (no full replaceAll needed).
         let events = await harness.publisher.events

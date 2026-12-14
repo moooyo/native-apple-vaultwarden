@@ -173,7 +173,7 @@ extension VaultContainer {
 
                 // Inherit organization permissions and reprompt conservatively from both local and server rows
                 // so `.keepLocalCopy` can never elevate `viewPassword` or `edit` or clear `reprompt`.
-                let existingRow = try? await database.cipher(id: resolvedID, accountID: accountID)
+                let existingRow = try? await database.cipher(id: target.entityID, accountID: accountID)
                 let effectiveOrganizationID = outboxPayload.organizationId
                     ?? existingRow?.organizationID
                     ?? serverRow?.organizationID
@@ -947,7 +947,7 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let localID = row.id
                         let rowReceipt = receipt + ":" + localID
                         if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
                         _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
@@ -1010,7 +1010,7 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let localID = row.id
                         let rowReceipt = receipt + ":" + localID
                         if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
                         _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
@@ -1072,7 +1072,7 @@ extension VaultContainer {
                 if rowChanged {
                     detail.login = login
                     do {
-                        let localID = try await database.localCipherID(row.id, accountID: accountID)
+                        let localID = row.id
                         let rowReceipt = receipt + ":" + localID
                         if try await database.isPasskeyImportCompleted(id: rowReceipt, accountID: accountID) { continue }
                         _ = try await updatePlaintextCipher(accountID: accountID, cipher: detail, source: row,
@@ -1255,7 +1255,7 @@ extension VaultContainer {
                 type: detail.type,
                 name: encrypted.encName,
                 notes: encrypted.encNotes,
-                folderId: detail.folderID,
+                folderId: try await database.resolveFolderID(detail.folderID, accountID: accountID),
                 organizationId: nil,
                 favorite: detail.favorite,
                 reprompt: detail.reprompt,
@@ -1266,12 +1266,15 @@ extension VaultContainer {
             )
 
             do {
-                let response = try await client.updateCipher(
-                    id: row.id,
+                let wireID = try await database.resolveCipherID(row.id, accountID: accountID)
+                let remote = try await client.updateCipher(
+                    id: wireID,
                     request: request,
                     accountID: accountID,
                     lease: lease
                 )
+                guard remote.id == wireID else { throw VaultCoreError.conflict("Unexpected item response.") }
+                let response = try await database.localCipherResponse(remote, accountID: accountID)
                 let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
                 try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.upsertCiphers([serverRow])
@@ -1329,7 +1332,8 @@ extension VaultContainer {
             guard match != nil || syncResponse.droppedCipherErrors.isEmpty else {
                 throw VaultCoreError.conflict("Incomplete server listing. Sync again before resolving this change.")
             }
-            return match
+            guard let match else { return nil }
+            return try await database.localCipherResponse(match, accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
         }

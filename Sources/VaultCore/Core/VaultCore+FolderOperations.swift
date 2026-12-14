@@ -38,27 +38,25 @@ extension VaultContainer {
                     try entry.stepDone()
                     if saved != localID { return saved }
                 }
-                let id = try db.resolveFolderID(localID, accountID: accountID) ?? localID
-                let existing = try db.folder(id: id, accountID: accountID)
+                let existing = try db.folder(id: localID, accountID: accountID)
                 guard folderID == nil || existing != nil else { throw VaultStorageError.notFound }
                 try db.upsertFolders([FolderRow(
-                    id: id, accountID: accountID, encName: encrypted.stringValue,
+                    id: localID, accountID: accountID, encName: encrypted.stringValue,
                     revisionDate: BitwardenJSON.formatISO8601Date(timestamp)
                 )])
                 try db.enqueueAndCoalesceOutbox(OutboxDraft(
                     accountID: accountID, opType: folderID == nil ? .create : .update,
-                    entityType: .folder, entityID: id, payloadJSON: payload,
+                    entityType: .folder, entityID: localID, payloadJSON: payload,
                     lastKnownRevisionDate: existing?.revisionDate
                 ))
-                return id
+                return localID
             }
         }
         if receipt == nil { await startDelivery(lease: lease, kind: .folder, entityID: committedID) }
         else { await scheduleDelivery(lease: lease) }
         await invalidateMetadataCache(accountID: accountID)
         emit(.vaultChanged(accountID: accountID))
-        let id = folderID ?? committedID
-        return FolderSummary(id: id, accountID: accountID, name: trimmed, itemCount: 0, revisionDate: timestamp)
+        return FolderSummary(id: committedID, accountID: accountID, name: trimmed, itemCount: 0, revisionDate: timestamp)
     }
 
     public func deleteFolder(accountID: String, folderID: String) async throws {
@@ -68,7 +66,7 @@ extension VaultContainer {
                 guard try db.accepts(lease) else {
                     throw VaultCoreError.notAuthenticated
                 }
-                let id = try db.resolveFolderID(folderID, accountID: accountID) ?? folderID
+                let id = folderID
                 try db.deleteFolderInCurrentTransaction(id: id, accountID: accountID, requireExisting: false)
                 try db.enqueueAndCoalesceOutbox(OutboxDraft(
                     accountID: accountID, opType: .delete, entityType: .folder, entityID: id, payloadJSON: "{}"

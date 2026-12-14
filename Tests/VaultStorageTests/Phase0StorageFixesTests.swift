@@ -189,8 +189,10 @@ struct Phase0StorageFixesTests {
             DROP TABLE unverified_send_file;
             DROP TRIGGER forget_binding;
             DROP TABLE projection_change;
-            DROP TABLE send_alias;
-            DROP TABLE folder_alias;
+            DROP TABLE entity_binding;
+            DROP TRIGGER immutable_command_target;
+            CREATE TABLE entity_id_alias (account_id TEXT NOT NULL, local_id TEXT NOT NULL, server_id TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(account_id, local_id));
             DROP TABLE removal_cleanup;
             DROP TABLE import_folder_receipt;
             DROP TABLE command_attempt;

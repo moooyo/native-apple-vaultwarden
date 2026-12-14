@@ -194,14 +194,106 @@ struct FileUploadRecoveryTests {
             }
             #expect(h.server.reservationPosts == 0)
             _ = try await h.container.sync(accountID: id, forceFullSync: true)
-            #expect(try await h.database.resolveCipherID(owner.id, accountID: id) != owner.id)
+            let wireID = try await h.database.resolveCipherID(owner.id, accountID: id)
+            #expect(wireID != owner.id)
+            #expect(try await h.database.resolvedCipher(owner.id, accountID: id)?.id == owner.id)
+            #expect(try await h.database.resolvedCipher(wireID, accountID: id) == nil)
+            let persistedJob = try #require(try await h.database.fileUploads(accountID: id, id: job.id).first)
+            if case .attachment(let jobOwner, _, _, _, _) = persistedJob.document.request {
+                #expect(jobOwner == owner.id)
+            } else {
+                Issue.record("Expected staged attachment job")
+            }
             await #expect(throws: VaultCoreError.self) {
                 try await h.container.resumeFileUpload(accountID: id, jobID: job.id, repromptPassword: nil)
             }
             #expect(h.server.reservationPosts == 0)
             try await h.container.resumeFileUpload(accountID: id, jobID: job.id, repromptPassword: "synthetic-only")
             #expect(h.server.reservationPosts == 1 && h.server.binaryPosts == 1)
-            #expect(try await h.container.cipherDetail(accountID: id, cipherID: owner.id).attachments.count == 1)
+            let detail = try await h.container.cipherDetail(accountID: id, cipherID: owner.id)
+            #expect(detail.id == owner.id)
+            #expect(detail.attachments.count == 1)
+            let attachment = try #require(detail.attachments.first)
+            #expect(try await h.database.resolvedCipher(owner.id, accountID: id)?.id == owner.id)
+            #expect(try await h.database.resolvedCipher(wireID, accountID: id) == nil)
+            let storedAttachments = try await h.database.attachments(accountID: id, cipherID: owner.id)
+            #expect(storedAttachments.map(\.id) == [attachment.id])
+            #expect(storedAttachments.allSatisfy { $0.cipherID == owner.id })
+            #expect(try await h.database.attachments(accountID: id, cipherID: wireID).isEmpty)
+            #expect(h.server.uploadedAttachmentBytes(cipherID: wireID, attachmentID: attachment.id) != nil)
+            let downloaded = try await h.container.downloadAttachment(accountID: id, cipherID: owner.id,
+                                                                      attachmentID: attachment.id,
+                                                                      repromptPassword: "synthetic-only")
+            #expect(downloaded.data == Data("fixture".utf8))
+            _ = try await h.container.sync(accountID: id, forceFullSync: true)
+            #expect(try await h.container.cipherDetail(accountID: id, cipherID: owner.id).attachments.map(\.id) == [attachment.id])
+            #expect(try await h.database.resolvedCipher(wireID, accountID: id) == nil)
+        }
+    }
+
+    @Test("Reserved and ambiguous attachment recovery on an offline-created parent uses wire dispatch and keeps local ownership")
+    func offlineParentReservedAndAmbiguousRecovery() async throws {
+        try await withUploadHarness { h in
+            let id = try await login(h)
+            h.server.setOffline(true)
+            let folder = try await h.container.createFolder(accountID: id, name: "Recovery Folder")
+            let owner = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(
+                type: .secureNote, name: "Offline Recovery Owner", folderID: folder.id))
+            h.server.setOffline(false)
+            _ = try await h.container.sync(accountID: id, forceFullSync: true)
+            let wireID = try await h.database.resolveCipherID(owner.id, accountID: id)
+            #expect(wireID != owner.id)
+
+            // 1. Confirmed direct reservation (.beforeBinary) resumes at binary upload without a second reservation POST.
+            let firstURL = h.tempDirectory.appendingPathComponent("reserved.bin")
+            let firstBytes = Data("reserved-offline-parent".utf8)
+            try firstBytes.write(to: firstURL)
+            h.server.injectFileFault(.beforeBinary)
+            await #expect(throws: FileUploadPendingError.self) {
+                _ = try await h.container.uploadAttachment(accountID: id, cipherID: owner.id, fileURL: firstURL,
+                                                            fileName: nil, repromptPassword: nil)
+            }
+            let reservedJob = try #require(try await h.container.pendingFileUploads(accountID: id).first)
+            #expect(reservedJob.state == .reserved)
+            #expect(h.server.reservationPosts == 1 && h.server.binaryPosts == 0)
+            try await h.container.resumeFileUpload(accountID: id, jobID: reservedJob.id, repromptPassword: nil)
+            #expect(h.server.reservationPosts == 1 && h.server.binaryPosts == 1)
+            #expect(try await h.database.uploadCount(accountID: id) == 0)
+
+            // 2. Ambiguous binary reply (.loseBinaryReply) verifies exact ciphertext via wireID and commits under local ID.
+            let secondURL = h.tempDirectory.appendingPathComponent("ambiguous.bin")
+            let secondBytes = Data("ambiguous-offline-parent".utf8)
+            try secondBytes.write(to: secondURL)
+            h.server.injectFileFault(.loseBinaryReply)
+            await #expect(throws: FileUploadPendingError.self) {
+                _ = try await h.container.uploadAttachment(accountID: id, cipherID: owner.id, fileURL: secondURL,
+                                                            fileName: nil, repromptPassword: nil)
+            }
+            let ambiguousJob = try #require(try await h.database.fileUploads(accountID: id).first)
+            let ambiguousFileID = try #require(ambiguousJob.document.fileID)
+            let serverBytes = try #require(h.server.uploadedAttachmentBytes(cipherID: wireID, attachmentID: ambiguousFileID))
+            var tampered = serverBytes
+            tampered[tampered.index(before: tampered.endIndex)] ^= 0x01
+            h.server.setUploadedAttachmentBytes(tampered, cipherID: wireID, attachmentID: ambiguousFileID)
+            await #expect(throws: FileUploadPendingError.self) {
+                try await h.container.resumeFileUpload(accountID: id, jobID: ambiguousJob.id, repromptPassword: nil)
+            }
+            #expect(try await h.database.uploadCount(accountID: id) == 1)
+            h.server.setUploadedAttachmentBytes(serverBytes, cipherID: wireID, attachmentID: ambiguousFileID)
+            try await h.container.resumeFileUpload(accountID: id, jobID: ambiguousJob.id, repromptPassword: nil)
+            #expect(try await h.database.uploadCount(accountID: id) == 0)
+            #expect(h.server.reservationPosts == 2 && h.server.binaryPosts == 2)
+
+            let detail = try await h.container.cipherDetail(accountID: id, cipherID: owner.id)
+            #expect(detail.id == owner.id)
+            #expect(detail.folderID == folder.id)
+            #expect(detail.attachments.count == 2)
+            #expect(try await h.database.resolvedCipher(wireID, accountID: id) == nil)
+            #expect(try await h.database.attachments(accountID: id, cipherID: owner.id).count == 2)
+            #expect(try await h.database.attachments(accountID: id, cipherID: wireID).isEmpty)
+            let downloaded = try await h.container.downloadAttachment(accountID: id, cipherID: owner.id,
+                                                                      attachmentID: ambiguousFileID, repromptPassword: nil)
+            #expect(downloaded.data == secondBytes)
         }
     }
 

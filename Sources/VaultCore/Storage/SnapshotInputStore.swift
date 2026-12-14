@@ -4,7 +4,7 @@ import VaultPrimitives
 
 extension VaultDatabase {
     // One synchronous turn on the sole main database writer. A mutation cannot
-    // interleave the cipher read with its blind entries, aliases or metadata.
+    // interleave the cipher read with its blind entries or metadata.
     func snapshotBase(accountID: String, date: Date) throws -> AutoFillSnapshotBuildInput {
         guard let owner = try account(id: accountID) else { throw VaultStorageError.notFound }
         let orgs = try organizations(accountID: accountID).compactMap { row -> AutoFillSnapshotOrganization? in
@@ -15,7 +15,6 @@ extension VaultDatabase {
             accountID: accountID, encPrivateKey: owner.encPrivateKey, organizations: orgs,
             equivalentDomains: equivalentDomains(accountID: accountID),
             recentCipherIDs: recentItemIDs(accountID: accountID, limit: 100),
-            idAliases: allCipherIDAliases(accountID: accountID),
             ciphers: ciphers(accountID: accountID, scope: .active).compactMap(\.snapshotItem),
             blindEntries: allActiveBlindIndexes(accountID: accountID).map {
                 AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
@@ -37,9 +36,9 @@ extension VaultDatabase {
                 AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
             }
         }
-        return try AutoFillSnapshotDeltaInput(
+        return AutoFillSnapshotDeltaInput(
             accountID: accountID, upserts: upserts, tombstones: tombstones,
-            blindEntriesByCipherID: entries, idAliasesUpdate: allCipherIDAliases(accountID: accountID), publishedAt: date
+            blindEntriesByCipherID: entries, publishedAt: date
         )
     }
 }

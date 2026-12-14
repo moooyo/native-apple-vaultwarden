@@ -43,10 +43,8 @@ public enum VaultHealthAnalyzer {
         var expiringCardItems: [ExpiringCardFinding] = []
         var passwordDigestGroups: [Data: [ReusedCipherEntry]] = [:]
 
-        let aliases = try await database.allCipherIDAliases(accountID: accountID)
-        let localIDs = Dictionary(uniqueKeysWithValues: aliases.map { ($0.value, $0.key) })
         for row in activeRows {
-            let localID = localIDs[row.id] ?? row.id
+            let localID = row.id
             let isPersonal = (row.organizationID == nil || row.organizationID?.isEmpty == true)
             let hasPerItemKey = (row.encCipherKey != nil && row.encCipherKey?.isEmpty == false)
             if isPersonal && !hasPerItemKey {

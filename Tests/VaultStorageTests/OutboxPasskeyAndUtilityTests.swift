@@ -125,7 +125,7 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(try await db.outbox(accountID: "acct-1").first?.issue == .accountKeyChanged)
     }
 
-    @Test("finalizeOutboxWrite swaps placeholder ID, aliases, remaps recent_use, transfers blind indexes, and completes passkey receipt")
+    @Test("finalizeOutboxWrite preserves the local ID, recent use and blind indexes and completes the passkey receipt")
     func finalizeOutboxWriteAndPasskeyReceiptReplaySafety() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
@@ -176,12 +176,12 @@ struct OutboxPasskeyAndUtilityTests {
         )
 
         #expect(try await db.outbox(accountID: "acct-1").isEmpty)
-        #expect(try await db.cipher(id: "local-pk-1", accountID: "acct-1") == nil)
-        #expect(try await db.cipher(id: "server-pk-100", accountID: "acct-1") == serverCipher)
+        #expect(try await db.cipher(id: "local-pk-1", accountID: "acct-1")?.revisionDate == serverCipher.revisionDate)
+        #expect(try await db.cipher(id: "server-pk-100", accountID: "acct-1") == nil)
         #expect(try await db.resolveCipherID("local-pk-1", accountID: "acct-1") == "server-pk-100")
-        #expect(try await db.recentItemIDs(accountID: "acct-1", limit: 10) == ["server-pk-100"])
-        #expect(try await db.recentCredentialUses(accountID: "acct-1").first?.cipherID == "server-pk-100")
-        #expect(try await db.cipherIDsMatchingBlindTokens(accountID: "acct-1", scope: .rpID, tokenHashes: [token]) == ["server-pk-100"])
+        #expect(try await db.recentItemIDs(accountID: "acct-1", limit: 10) == ["local-pk-1"])
+        #expect(try await db.recentCredentialUses(accountID: "acct-1").first?.cipherID == "local-pk-1")
+        #expect(try await db.cipherIDsMatchingBlindTokens(accountID: "acct-1", scope: .rpID, tokenHashes: [token]) == ["local-pk-1"])
         #expect(try await db.isPasskeyImportCompleted(id: "receipt-1", accountID: "acct-1") == true)
 
         // Replaying the passkey import after finalization must be a safe no-op!
@@ -193,7 +193,7 @@ struct OutboxPasskeyAndUtilityTests {
         )
         #expect(replayed == false)
         #expect(try await db.outbox(accountID: "acct-1").isEmpty)
-        #expect(try await db.cipher(id: "local-pk-1", accountID: "acct-1") == nil)
+        #expect(try await db.cipher(id: "local-pk-1", accountID: "acct-1")?.revisionDate == serverCipher.revisionDate)
 
         // Fresh atomic passkey import succeeds once and ignores immediate replay.
         let placeholder2 = TestDBFactory.makeCipher(id: "local-pk-2")
@@ -441,8 +441,8 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(remaining[0].lastKnownRevisionDate == "2026-01-01T00:01:00Z")
     }
 
-    @Test("finalizeFolderOutboxWrite remaps folder_id on ciphers and outbox instead of nullifying")
-    func finalizeFolderOutboxWriteRemapsFolderReferences() async throws {
+    @Test("Folder acknowledgement preserves local cipher and outbox folder references")
+    func finalizeFolderOutboxWritePreservesFolderReferences() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
@@ -489,10 +489,15 @@ struct OutboxPasskeyAndUtilityTests {
             )
         )
 
-        #expect(try await db.folder(id: "local-folder", accountID: "acct-1") == nil)
-        #expect(try await db.folder(id: "server-folder", accountID: "acct-1") != nil)
-        #expect(try await db.cipher(id: "local-cipher", accountID: "acct-1")?.folderID == "server-folder")
-        #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == "server-folder")
+        #expect(try await db.folder(id: "local-folder", accountID: "acct-1") != nil)
+        #expect(try await db.folder(id: "server-folder", accountID: "acct-1") == nil)
+        #expect(try await db.cipher(id: "local-cipher", accountID: "acct-1")?.folderID == "local-folder")
+        #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == "local-folder")
+        #expect(try await db.resolveFolderID("local-folder", accountID: "acct-1") == "server-folder")
+        try await db.finalizeFolderOutboxWrite(expected: folderOp, serverFolder: FolderRow(
+            id: "server-folder", accountID: "acct-1", encName: "2.work|iv|mac", revisionDate: "2026-01-01T00:02:00Z"
+        ))
+        #expect(try await db.outbox(accountID: "acct-1") == [cipherOp])
     }
 
     @Test("finalizeFolderOutboxWrite clears folder_id when folder create was superseded by local delete")
@@ -579,6 +584,7 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(try await db.outboxFolderID(id: cipherOp.id, accountID: "acct-1") == nil)
         let remainingDelete = try #require(try await db.outbox(accountID: "acct-1").first { $0.id == deleteOp.id })
         #expect(remainingDelete.opType == .delete)
-        #expect(remainingDelete.entityID == "server-folder-doomed")
+        #expect(remainingDelete.entityID == "local-folder")
+        #expect(try await db.resolveFolderID(remainingDelete.entityID, accountID: "acct-1") == "server-folder-doomed")
     }
 }

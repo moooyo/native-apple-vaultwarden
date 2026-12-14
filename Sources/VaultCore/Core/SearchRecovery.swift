@@ -150,10 +150,9 @@ extension VaultContainer: SearchRecoveryServicing {
             for _ in 0..<3 {
                 let batch = try await database.directBrowse(lease: lease, request: request)
                 let items = try await directSummaries(batch.rows, accountID: accountID)
-                let local = try await database.localSummaries(items)
                 guard try await database.vaultRevisionState(accountID: accountID).revision == batch.revision else { continue }
                 return InteractiveSummaryPage(page: SummaryPageResponse(
-                    items: local, nextCursor: batch.cursor, totalMatchedCount: batch.total,
+                    items: items, nextCursor: batch.cursor, totalMatchedCount: batch.total,
                     didRestartPagination: batch.restarted), status: status)
             }
             throw VaultCoreError.conflict("The vault changed while browsing. Refresh the list.")

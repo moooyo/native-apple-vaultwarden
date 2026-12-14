@@ -56,16 +56,6 @@ extension VaultDatabase {
                 )
             }
 
-            if op.opType == .create && op.entityType == .cipher {
-                let clearAlias = try prepareWrite("""
-                DELETE FROM entity_id_alias
-                WHERE account_id = ?1 AND local_id = ?2;
-                """)
-                try clearAlias.bind(op.accountID, at: 1)
-                try clearAlias.bind(op.entityID, at: 2)
-                try clearAlias.stepDone()
-            }
-
             let resolvedFolder = resolveOutboxFolderID(
                 explicit: folderID,
                 localCipher: localCipher,
@@ -404,15 +394,8 @@ extension VaultDatabase {
 
     // MARK: - Finalize & Conflict Resolution
 
-    /// Atomically reconciles a successful server create/update response with its queued outbox
-    /// row: swaps placeholder ID -> server ID, records an `entity_id_alias`, remaps `recent_use`,
-    /// preserves or updates blind indexes, completes any linked `passkey_import_receipt`, remaps
-    /// any subsequent outbox rows, and deletes the finalized outbox row.
-    ///
-    /// When `expectedPayloadJSON` is provided and the outbox row was concurrently superseded in
-    /// place by a newer local edit or deletion while the network request was in flight, preserves
-    /// the newer optimistic local state and keeps the outbox row queued (updating its entity ID
-    /// and `last_known_revision_date`) instead of discarding the concurrent edit.
+    /// Record the wire identity and confirmed base without rewriting any local
+    /// primary or foreign keys. The response folder is already in local space.
     public func finalizeOutboxWrite(
         id: Int64,
         accountID: String,
@@ -479,236 +462,89 @@ extension VaultDatabase {
             }
         }
 
-        if serverCipher.id != localEntityID {
-            if !supersededInPlace {
-                guard rawOp == OutboxOpType.create.rawValue else {
-                    throw VaultStorageError.stepFailed("Outbox result would overwrite other pending work")
-                }
-            }
-            guard try !hasPendingOutbox(accountID: accountID, entityType: .cipher, entityID: serverCipher.id) else {
-                throw VaultStorageError.stepFailed("Outbox result would overwrite other pending work")
+        if rawOp == OutboxOpType.create.rawValue || (supersededInPlace && rawOp == OutboxOpType.delete.rawValue) {
+            try bindEntity(accountID: accountID, kind: .cipher, localID: localEntityID, remoteID: serverCipher.id)
+        } else if try resolveCipherID(localEntityID, accountID: accountID) != serverCipher.id {
+            throw VaultStorageError.constraintViolation("Unexpected update response identity")
+        }
+        let successors = try outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: localEntityID)
+            .filter { $0.id > id }
+        let deleted = rawOp == OutboxOpType.delete.rawValue || successors.contains { $0.opType == .delete }
+        let preserve = !successors.isEmpty || supersededInPlace
+        var confirmed = serverCipher
+        confirmed.id = localEntityID
+        if !deleted {
+            let working: CipherRow
+            if preserve {
+                guard let local = try cipher(id: localEntityID, accountID: accountID) else { throw VaultStorageError.notFound }
+                working = CipherRow(
+                    id: localEntityID, accountID: accountID, type: local.type, folderID: local.folderID,
+                    organizationID: local.organizationID, favorite: local.favorite, reprompt: local.reprompt,
+                    edit: local.edit, viewPassword: local.viewPassword, revisionDate: confirmed.revisionDate,
+                    creationDate: confirmed.creationDate, deletedDate: local.deletedDate, archivedDate: local.archivedDate,
+                    encName: local.encName, encNotes: local.encNotes, encBlob: local.encBlob, encCipherKey: local.encCipherKey
+                )
+            } else { working = confirmed }
+            try upsertCiphersInCurrentTransaction([working])
+            if !preserve, let blindIndexes {
+                try replaceBlindIndexesInCurrentTransaction(accountID: accountID, cipherID: localEntityID, entries: blindIndexes)
             }
         }
 
-        let laterStmt = try prepare("""
-        SELECT op_type
-        FROM outbox
-        WHERE account_id = ?1 AND entity_type = 'cipher' AND entity_id = ?2 AND id <> ?3
-        ORDER BY id LIMIT 1;
-        """)
-        try laterStmt.bind(accountID, at: 1)
-        try laterStmt.bind(localEntityID, at: 2)
-        try laterStmt.bind(id, at: 3)
-        let hasLaterMutation = try laterStmt.step() == .row
-
-        if hasLaterMutation, laterStmt.text(at: 0) == OutboxOpType.delete.rawValue {
-            // A queued tombstone must not flicker back into existence while its
-            // uncertain predecessor is reconciled. Only bind the delete target.
-            if serverCipher.id != localEntityID {
-                let binding = try prepareWrite("INSERT INTO entity_id_alias(account_id, local_id, server_id) VALUES (?, ?, ?);")
-                try binding.bind(accountID, at: 1)
-                try binding.bind(localEntityID, at: 2)
-                try binding.bind(serverCipher.id, at: 3)
-                try binding.stepDone()
-            }
-            let tombstone = try prepareWrite("""
-                UPDATE outbox SET entity_id = ?, last_known_revision_date = ?
-                WHERE account_id = ? AND entity_type = 'cipher' AND entity_id = ? AND op_type = 'delete';
+        // The command ID and dependency keys stay put. Only the acknowledged
+        // revision and encrypted common ancestor advance for a later mutation.
+        if preserve {
+            let rebase = try prepareWrite("""
+                UPDATE outbox SET last_known_revision_date = ?1,
+                    base_payload_json = CASE WHEN op_type IN ('update', 'create') THEN ?2 ELSE base_payload_json END,
+                    op_type = CASE WHEN op_type = 'create' THEN 'update' ELSE op_type END,
+                    issue = CASE WHEN id = ?3 THEN NULL ELSE issue END
+                WHERE account_id = ?4 AND entity_type = 'cipher' AND entity_id = ?5 AND id >= ?6;
                 """)
-            try tombstone.bind(serverCipher.id, at: 1)
-            try tombstone.bind(serverCipher.revisionDate, at: 2)
-            try tombstone.bind(accountID, at: 3)
-            try tombstone.bind(localEntityID, at: 4)
-            try tombstone.stepDone()
-            try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
-            return
+            try rebase.bind(confirmed.revisionDate, at: 1)
+            try rebase.bind(Self.makeBasePayloadJSON(from: confirmed), at: 2)
+            try rebase.bind(id, at: 3)
+            try rebase.bind(accountID, at: 4)
+            try rebase.bind(localEntityID, at: 5)
+            try rebase.bind(supersededInPlace ? id : id + 1, at: 6)
+            try rebase.stepDone()
         }
-
-        if supersededInPlace && rawOp == OutboxOpType.delete.rawValue {
-            if serverCipher.id != localEntityID {
-                let aliasStmt = try prepareWrite("""
-                INSERT INTO entity_id_alias (account_id, local_id, server_id)
-                VALUES (?1, ?2, ?3)
-                ON CONFLICT(account_id, local_id) DO UPDATE SET
-                    server_id = excluded.server_id,
-                    created_at = CURRENT_TIMESTAMP;
-                """)
-                try aliasStmt.bind(accountID, at: 1)
-                try aliasStmt.bind(localEntityID, at: 2)
-                try aliasStmt.bind(serverCipher.id, at: 3)
-                try aliasStmt.stepDone()
-            }
-
-            let remapDelete = try prepareWrite("""
-            UPDATE outbox
-            SET entity_id = ?1, issue = NULL
-            WHERE id = ?2 AND account_id = ?3;
-            """)
-            try remapDelete.bind(serverCipher.id, at: 1)
-            try remapDelete.bind(id, at: 2)
-            try remapDelete.bind(accountID, at: 3)
-            try remapDelete.stepDone()
-            return
-        }
-
-        let preserveOptimistic = hasLaterMutation || supersededInPlace
-        let rowToPersist: CipherRow
-        if preserveOptimistic,
-           let optimistic = try cipher(id: localEntityID, accountID: accountID) {
-            rowToPersist = CipherRow(
-                id: serverCipher.id,
-                accountID: accountID,
-                type: optimistic.type,
-                folderID: optimistic.folderID,
-                organizationID: optimistic.organizationID,
-                favorite: optimistic.favorite,
-                reprompt: optimistic.reprompt,
-                edit: optimistic.edit,
-                viewPassword: optimistic.viewPassword,
-                revisionDate: serverCipher.revisionDate,
-                creationDate: serverCipher.creationDate,
-                deletedDate: optimistic.deletedDate,
-                archivedDate: optimistic.archivedDate,
-                encName: optimistic.encName,
-                encNotes: optimistic.encNotes,
-                encBlob: optimistic.encBlob,
-                encCipherKey: optimistic.encCipherKey
-            )
-        } else {
-            rowToPersist = serverCipher
-        }
-
-        try upsertCiphersInCurrentTransaction([rowToPersist])
-
-        if !preserveOptimistic, let blindIndexes {
-            try replaceBlindIndexesInCurrentTransaction(
-                accountID: accountID,
-                cipherID: rowToPersist.id,
-                entries: blindIndexes
-            )
-        } else if serverCipher.id != localEntityID {
-            let copyBlind = try prepareWrite("""
-            INSERT OR IGNORE INTO cipher_blind_index (account_id, cipher_id, scope, token_hash)
-            SELECT account_id, ?1, scope, token_hash
-            FROM cipher_blind_index
-            WHERE account_id = ?2 AND cipher_id = ?3;
-            """)
-            try copyBlind.bind(serverCipher.id, at: 1)
-            try copyBlind.bind(accountID, at: 2)
-            try copyBlind.bind(localEntityID, at: 3)
-            try copyBlind.stepDone()
-        }
-
-        if serverCipher.id != localEntityID {
-            let aliasStmt = try prepareWrite("""
-            INSERT INTO entity_id_alias (account_id, local_id, server_id)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(account_id, local_id) DO UPDATE SET
-                server_id = excluded.server_id,
-                created_at = CURRENT_TIMESTAMP;
-            """)
-            try aliasStmt.bind(accountID, at: 1)
-            try aliasStmt.bind(localEntityID, at: 2)
-            try aliasStmt.bind(serverCipher.id, at: 3)
-            try aliasStmt.stepDone()
-
-            let remapUsage = try prepareWrite("""
-            UPDATE OR IGNORE recent_use
-            SET cipher_id = ?1
-            WHERE account_id = ?2 AND cipher_id = ?3;
-            """)
-            try remapUsage.bind(serverCipher.id, at: 1)
-            try remapUsage.bind(accountID, at: 2)
-            try remapUsage.bind(localEntityID, at: 3)
-            try remapUsage.stepDone()
-
-            let removePlaceholder = try prepareWrite("""
-            DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;
-            """)
-            try removePlaceholder.bind(localEntityID, at: 1)
-            try removePlaceholder.bind(accountID, at: 2)
-            try removePlaceholder.stepDone()
-            try bumpVaultRevisionInCurrentTransaction(
-                accountID: accountID, dirtyTargets: .allCipherProjections, changedIDs: [localEntityID]
-            )
-        }
-
-        let remapOutbox = try prepareWrite("""
-        UPDATE outbox
-        SET entity_id = ?1,
-            base_payload_json = CASE WHEN op_type = 'update' THEN ?6 ELSE base_payload_json END,
-            last_known_revision_date = CASE
-                WHEN op_type = 'update' THEN ?2
-                ELSE last_known_revision_date
-            END
-        WHERE account_id = ?3 AND entity_type = 'cipher' AND entity_id = ?4 AND id <> ?5;
-        """)
-        try remapOutbox.bind(serverCipher.id, at: 1)
-        try remapOutbox.bind(serverCipher.revisionDate, at: 2)
-        try remapOutbox.bind(accountID, at: 3)
-        try remapOutbox.bind(localEntityID, at: 4)
-        try remapOutbox.bind(id, at: 5)
-        try remapOutbox.bind(Self.makeBasePayloadJSON(from: serverCipher), at: 6)
-        try remapOutbox.stepDone()
-
-        if supersededInPlace {
-            let serverBasePayloadJSON = Self.makeBasePayloadJSON(from: serverCipher)
-            let advanceRow = try prepareWrite("""
-            UPDATE outbox
-            SET op_type = 'update',
-                entity_id = ?1,
-                last_known_revision_date = ?2,
-                base_payload_json = ?3,
-                issue = NULL
-            WHERE id = ?4 AND account_id = ?5;
-            """)
-            try advanceRow.bind(serverCipher.id, at: 1)
-            try advanceRow.bind(serverCipher.revisionDate, at: 2)
-            try advanceRow.bind(serverBasePayloadJSON, at: 3)
-            try advanceRow.bind(id, at: 4)
-            try advanceRow.bind(accountID, at: 5)
-            try advanceRow.stepDone()
-            return
-        }
-
-        // Complete any linked passkey receipt BEFORE deleting the outbox row so the FK
-        // `ON DELETE SET NULL` never leaves a pending receipt unlinked.
-        let completeReceipt = try prepareWrite("""
-        UPDATE passkey_import_receipt
-        SET completed = 1
-        WHERE outbox_id = ?1 AND account_id = ?2;
-        """)
-        try completeReceipt.bind(id, at: 1)
-        try completeReceipt.bind(accountID, at: 2)
-        try completeReceipt.stepDone()
-
+        guard !supersededInPlace else { return }
+        let complete = try prepareWrite("UPDATE passkey_import_receipt SET completed = 1 WHERE outbox_id = ? AND account_id = ?;")
+        try complete.bind(id, at: 1)
+        try complete.bind(accountID, at: 2)
+        try complete.stepDone()
         try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
     }
 
-    /// Match both sides uniquely on the original encrypted name. A duplicate
-    /// candidate or an incomplete listing leaves the create parked for review.
-    func reconcileFolderCreates(accountID: String, remote: [FolderRow]) throws {
+    /// Identify uncertain creates before translating the folder references of
+    /// incoming items. The planned bindings are committed with the pull, not here.
+    func folderCreateMatches(accountID: String, remote: [FolderResponse], clean: Bool,
+                             bindings: IncomingEntityMap) throws -> (matches: [(OutboxRow, FolderRow)], deferred: Set<String>) {
         let queued = try outbox(accountID: accountID).filter {
             $0.entityType == .folder && $0.opType == .create && $0.issue == .unconfirmedCreate
         }
-        guard !queued.isEmpty else { return }
-        let candidates = Dictionary(grouping: remote, by: \.encName)
-        let byName = Dictionary(grouping: queued) { row in
-            try? OutboxFolderPayload.decode(from: row.payloadJSON).name.stringValue
-        }
+        guard !queued.isEmpty else { return ([], []) }
+        let existing = Set(try folders(accountID: accountID).map(\.id))
+        let candidates = Dictionary(grouping: remote.filter {
+            bindings.folders[$0.id] == nil && !existing.contains($0.id)
+        }, by: { $0.name.stringValue })
+        let byName = Dictionary(grouping: queued) { try? OutboxFolderPayload.decode(from: $0.payloadJSON).name.stringValue }
+        var matches: [(OutboxRow, FolderRow)] = []
+        var deferred = Set<String>()
         for (name, group) in byName {
-            guard let name, group.count == 1, let command = group.first,
-                  let matches = candidates[name], matches.count == 1, let match = matches.first,
-                  match.accountID == accountID else { continue }
-            try finalizeFolderOutboxWrite(expected: command, serverFolder: match)
+            guard let name, let possible = candidates[name] else { continue }
+            guard clean, group.count == 1, let command = group.first,
+                  possible.count == 1, let match = possible.first else {
+                deferred.formUnion(possible.map(\.id))
+                continue
+            }
+            matches.append((command, FolderRow(id: match.id, accountID: accountID, encName: name,
+                                              revisionDate: BitwardenJSON.formatISO8601Date(match.revisionDate))))
         }
+        return (matches, deferred)
     }
 
-    /// Atomically reconciles a successful server folder create/update with its queued outbox row:
-    /// - Remaps `folder_id` from temporary local ID -> server ID across `cipher` and `outbox`
-    ///   without clearing assignments to `NULL`.
-    /// - Preserves any concurrent local folder rename or deletion that arrived while the request
-    ///   was in flight instead of silently overwriting or resurrecting the folder.
     public func finalizeFolderOutboxWrite(
         expected: OutboxRow,
         serverFolder: FolderRow
@@ -721,146 +557,42 @@ extension VaultDatabase {
         try transaction {
             let accountID = expected.accountID
             let localID = expected.entityID
-            let serverID = serverFolder.id
-
-            let queuedStmt = try prepare("""
-            SELECT op_type, payload_json
-            FROM outbox
-            WHERE id = ?1 AND account_id = ?2 AND entity_type = 'folder'
-            LIMIT 1;
-            """)
-            try queuedStmt.bind(expected.id, at: 1)
-            try queuedStmt.bind(accountID, at: 2)
-            let rowExists = try queuedStmt.step() == .row
-
-            if !rowExists {
-                if expected.opType == .create {
-                    try insertOutboxInCurrentTransaction(
-                        OutboxDraft(
-                            accountID: accountID,
-                            opType: .delete,
-                            entityType: .folder,
-                            entityID: serverID,
-                            payloadJSON: "{}"
-                        ),
-                        folderID: nil
-                    )
-                    try normalizeOutboxEntityInCurrentTransaction(
-                        accountID: accountID,
-                        entityType: .folder,
-                        entityID: serverID
-                    )
-                }
-                return
+            let commands = try outboxRowsForEntity(accountID: accountID, entityType: .folder, entityID: localID)
+            // A replayed acknowledgement is not evidence of a local deletion.
+            guard let current = commands.first(where: { $0.id == expected.id }) else { return }
+            if expected.opType == .create {
+                try bindEntity(accountID: accountID, kind: .folder, localID: localID, remoteID: serverFolder.id)
+            } else if try resolveFolderID(localID, accountID: accountID) != serverFolder.id {
+                throw VaultStorageError.constraintViolation("Unexpected folder response identity")
             }
-
-            let rawOp = queuedStmt.text(at: 0) ?? ""
-            let storedPayloadJSON = queuedStmt.text(at: 1) ?? ""
-            let superseded = rawOp != expected.opType.rawValue || storedPayloadJSON != expected.payloadJSON
-
-            if superseded && rawOp == OutboxOpType.delete.rawValue {
-                // Folder was deleted locally while create was in flight: clear any stale folder_id
-                // references instead of remapping ciphers onto a doomed server folder ID.
-                let clearCiphers = try prepareWrite("""
-                UPDATE cipher
-                SET folder_id = NULL
-                WHERE account_id = ?1 AND folder_id IN (?2, ?3);
-                """)
-                try clearCiphers.bind(accountID, at: 1)
-                try clearCiphers.bind(localID, at: 2)
-                try clearCiphers.bind(serverID, at: 3)
-                try clearCiphers.stepDone()
-
-                let clearCipherOutbox = try prepareWrite("""
-                UPDATE outbox
-                SET folder_id = NULL
-                WHERE account_id = ?1 AND entity_type = 'cipher' AND folder_id IN (?2, ?3);
-                """)
-                try clearCipherOutbox.bind(accountID, at: 1)
-                try clearCipherOutbox.bind(localID, at: 2)
-                try clearCipherOutbox.bind(serverID, at: 3)
-                try clearCipherOutbox.stepDone()
-
-                if serverID != localID {
-                    let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
-                    try removeLocal.bind(localID, at: 1)
-                    try removeLocal.bind(accountID, at: 2)
-                    try removeLocal.stepDone()
-                }
-                let remapDelete = try prepareWrite("""
-                UPDATE outbox
-                SET entity_id = ?1, issue = NULL
-                WHERE id = ?2 AND account_id = ?3;
-                """)
-                try remapDelete.bind(serverID, at: 1)
-                try remapDelete.bind(expected.id, at: 2)
-                try remapDelete.bind(accountID, at: 3)
-                try remapDelete.stepDone()
-                return
-            }
-
-            if superseded {
-                if let optimistic = try folder(id: localID, accountID: accountID) {
-                    let preserved = FolderRow(
-                        id: serverID,
-                        accountID: accountID,
-                        encName: optimistic.encName,
-                        revisionDate: serverFolder.revisionDate
-                    )
-                    try upsertFoldersInCurrentTransaction([preserved])
-                } else {
-                    try upsertFoldersInCurrentTransaction([serverFolder])
-                }
+            let superseded = current.opType != expected.opType || current.payloadJSON != expected.payloadJSON
+            let deleted = commands.contains { $0.opType == .delete }
+            if deleted {
+                try deleteFolderInCurrentTransaction(id: localID, accountID: accountID, requireExisting: false)
             } else {
-                try upsertFoldersInCurrentTransaction([serverFolder])
+                let name: String?
+                if superseded || commands.count > 1 {
+                    guard let local = try folder(id: localID, accountID: accountID) else { throw VaultStorageError.notFound }
+                    name = local.encName
+                } else { name = serverFolder.encName }
+                try upsertFoldersInCurrentTransaction([FolderRow(id: localID, accountID: accountID, encName: name,
+                                                                 revisionDate: serverFolder.revisionDate)])
             }
-
-            if serverID != localID {
-                let alias = try prepareWrite("INSERT INTO folder_alias(account_id, local_id, server_id) VALUES (?, ?, ?);")
-                try alias.bind(accountID, at: 1)
-                try alias.bind(localID, at: 2)
-                try alias.bind(serverID, at: 3)
-                try alias.stepDone()
-                let remapCiphers = try prepareWrite("""
-                UPDATE cipher
-                SET folder_id = ?1
-                WHERE account_id = ?2 AND folder_id = ?3;
-                """)
-                try remapCiphers.bind(serverID, at: 1)
-                try remapCiphers.bind(accountID, at: 2)
-                try remapCiphers.bind(localID, at: 3)
-                try remapCiphers.stepDone()
-
-                let remapCipherOutbox = try prepareWrite("""
-                UPDATE outbox
-                SET folder_id = ?1
-                WHERE account_id = ?2 AND entity_type = 'cipher' AND folder_id = ?3;
-                """)
-                try remapCipherOutbox.bind(serverID, at: 1)
-                try remapCipherOutbox.bind(accountID, at: 2)
-                try remapCipherOutbox.bind(localID, at: 3)
-                try remapCipherOutbox.stepDone()
-
-                let removeLocal = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
-                try removeLocal.bind(localID, at: 1)
-                try removeLocal.bind(accountID, at: 2)
-                try removeLocal.stepDone()
+            if superseded || commands.count > 1 {
+                let advance = try prepareWrite("""
+                    UPDATE outbox SET last_known_revision_date = ?1,
+                        op_type = CASE WHEN op_type = 'create' THEN 'update' ELSE op_type END,
+                        issue = CASE WHEN id = ?2 THEN NULL ELSE issue END
+                    WHERE account_id = ?3 AND entity_type = 'folder' AND entity_id = ?4 AND id >= ?5;
+                    """)
+                try advance.bind(serverFolder.revisionDate, at: 1)
+                try advance.bind(expected.id, at: 2)
+                try advance.bind(accountID, at: 3)
+                try advance.bind(localID, at: 4)
+                try advance.bind(superseded ? expected.id : expected.id + 1, at: 5)
+                try advance.stepDone()
             }
-
-            if superseded {
-                let advanceRow = try prepareWrite("""
-                UPDATE outbox
-                SET op_type = 'update', entity_id = ?1, issue = NULL
-                WHERE id = ?2 AND account_id = ?3;
-                """)
-                try advanceRow.bind(serverID, at: 1)
-                try advanceRow.bind(expected.id, at: 2)
-                try advanceRow.bind(accountID, at: 3)
-                try advanceRow.stepDone()
-                return
-            }
-
-            try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
+            if !superseded { try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID) }
         }
     }
 
@@ -1031,6 +763,7 @@ extension VaultDatabase {
         folderID: String?,
         createdAt: Date = Date()
     ) throws -> Int64 {
+        try validateCommandIdentity(op, folderID: folderID)
         let stmt = try prepareWrite("""
         INSERT INTO outbox (
             account_id, op_type, entity_type, entity_id, folder_id,
@@ -1100,7 +833,7 @@ extension VaultDatabase {
 
         // Once a create may have left this device its bytes are immutable. Keep
         // the newest edit as a successor, never fold it back into the claimed POST.
-        if entityType == .cipher, first.row.opType == .create, first.row.issue == .unconfirmedCreate,
+        if entityType == .cipher || entityType == .folder, first.row.opType == .create, first.row.issue == .unconfirmedCreate,
            rows.count > 1, let latest = rows.last, latest.row.issue == nil,
            latest.row.opType == .update || latest.row.opType == .delete,
            rows.dropFirst().dropLast().allSatisfy({ $0.row.issue == nil && $0.row.opType == .update }) {
@@ -1308,29 +1041,6 @@ extension VaultDatabase {
             try stmt.bind(rowID, at: Int32(idx + 4))
         }
         try stmt.stepDone()
-    }
-
-    /// Rewrites `entity_id` on any trailing outbox commands for `(accountID, entityType, oldEntityID)`
-    /// after an offline `.create` receives its authoritative server-assigned ID.
-    public func remapOutboxEntityID(
-        accountID: String,
-        entityType: OutboxEntityType,
-        from oldEntityID: String,
-        to newEntityID: String
-    ) throws {
-        guard !oldEntityID.isEmpty, !newEntityID.isEmpty, oldEntityID != newEntityID else { return }
-        try transaction {
-            let stmt = try prepareWrite("""
-            UPDATE outbox
-            SET entity_id = ?4
-            WHERE account_id = ?1 AND entity_type = ?2 AND entity_id = ?3;
-            """)
-            try stmt.bind(accountID, at: 1)
-            try stmt.bind(entityType.rawValue, at: 2)
-            try stmt.bind(oldEntityID, at: 3)
-            try stmt.bind(newEntityID, at: 4)
-            try stmt.stepDone()
-        }
     }
 
     private func updateOutboxRowInCurrentTransaction(

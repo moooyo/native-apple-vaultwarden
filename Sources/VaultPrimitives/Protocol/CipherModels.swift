@@ -2,9 +2,9 @@ import Foundation
 
 /// Wire representation of a Bitwarden/Vaultwarden cipher returned by `/api/sync` or `/api/ciphers`.
 public struct CipherResponse: Codable, Sendable, Equatable {
-    public let id: String
+    public package(set) var id: String
     public let organizationId: String?
-    public let folderId: String?
+    public package(set) var folderId: String?
     public let type: CipherType
     public let name: EncString
     public let notes: EncString?

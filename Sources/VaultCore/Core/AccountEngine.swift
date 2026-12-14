@@ -44,44 +44,7 @@ public actor AccountEngine {
     var iconFetcher: (environment: ServerEnvironment, fetcher: WebsiteIconFetcher)?
 
     var metadataCache: VaultContainer.SnapshotMetadataCache?
-    struct PageBinding: Sendable {
-        let localID: String
-        let sourceFolderID: String?
-        let folderID: String?
-    }
-
-    // One page of opaque identifiers, not item contents. Warm reads on account B
-    // need not queue behind an unrelated import transaction on account A.
-    private var pageBindings: [String: PageBinding] = [:]
-    var indexGeneration: UInt64 = 0 {
-        didSet { pageBindings.removeAll(keepingCapacity: true) }
-    }
-
-    func presentPage(_ items: [CipherSummary], database: VaultDatabase) async throws -> [CipherSummary] {
-        guard let lease = sessionLease else { throw VaultCoreError.locked }
-        let generation = indexGeneration
-        if items.allSatisfy({ item in
-            guard let binding = pageBindings[item.id] else { return false }
-            return binding.sourceFolderID == item.folderID
-        }) {
-            return items.map { item in
-                guard let binding = pageBindings[item.id] else { return item }
-                var copy = item
-                copy.id = binding.localID
-                copy.folderID = binding.folderID
-                return copy
-            }
-        }
-        let local = try await database.localSummaries(items)
-        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
-        if generation == indexGeneration {
-            pageBindings.removeAll(keepingCapacity: true)
-            for (wire, result) in zip(items, local) {
-                pageBindings[wire.id] = PageBinding(localID: result.id, sourceFolderID: wire.folderID, folderID: result.folderID)
-            }
-        }
-        return local
-    }
+    var indexGeneration: UInt64 = 0
     var coveredVaultRevision: UInt64?
     var syncedIndexGeneration: UInt64?
     var fullIndexSyncCount: Int = 0

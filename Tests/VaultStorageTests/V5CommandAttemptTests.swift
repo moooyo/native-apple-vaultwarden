@@ -82,7 +82,8 @@ struct V5CommandAttemptTests {
         ]))
         let pending = try await db.outbox(accountID: id)
         #expect(pending.map(\.opType) == [.delete])
-        #expect(pending.first?.entityID == remote.id)
+        #expect(pending.first?.entityID == original.id)
+        #expect(try await db.resolveCipherID(original.id, accountID: id) == remote.id)
         #expect(try await db.ciphers(accountID: id, scope: .all).isEmpty)
         try await db.suspendAndClose()
     }

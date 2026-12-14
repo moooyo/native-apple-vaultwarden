@@ -13,9 +13,7 @@ extension VaultContainer {
             try await self.requireUnlocked(accountID: accountID)
 
             let row = try await self.loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
-            var detail = try await self.decryptSingleRow(accountID: accountID, row: row)
-            detail.folderID = try await self.database.localFolderID(detail.folderID, accountID: accountID)
-            detail.id = try await self.database.localCipherID(row.id, accountID: accountID)
+            let detail = try await self.decryptSingleRow(accountID: accountID, row: row)
             return CipherDetailView(redacting: detail)
         }
     }
@@ -28,7 +26,7 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let row = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
-        var detail = try await decryptSingleRow(accountID: accountID, row: row)
+        let detail = try await decryptSingleRow(accountID: accountID, row: row)
         guard detail.edit else {
             throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
         }
@@ -37,8 +35,6 @@ extension VaultContainer {
             reprompt: detail.reprompt,
             repromptPassword: repromptPassword
         )
-        detail.folderID = try await database.localFolderID(detail.folderID, accountID: accountID)
-        detail.id = try await database.localCipherID(row.id, accountID: accountID)
         var draft = CipherEditDraft(redacting: detail)
         draft.baseVersion = SearchIndexDocumentBuilder.contentHash(for: row, folderName: nil)
         return draft
@@ -138,7 +134,7 @@ extension VaultContainer {
         let code = TOTP.code(for: config, at: date)
         let remaining = TOTP.secondsRemaining(for: config, at: date)
         return TOTPCodeSnapshot(
-            cipherID: try await database.localCipherID(row.id, accountID: accountID),
+            cipherID: row.id,
             code: code,
             secondsRemaining: remaining,
             period: config.period
@@ -181,10 +177,8 @@ extension VaultContainer {
         var snapshots: [TOTPCodeSnapshot] = []
         snapshots.reserveCapacity(totpIDs.count)
 
-        let aliases = try await database.allCipherIDAliases(accountID: accountID)
-        let localIDs = Dictionary(uniqueKeysWithValues: aliases.map { ($0.value, $0.key) })
         for row in activeRows {
-            let id = localIDs[row.id] ?? row.id
+            let id = row.id
             guard totpIDs.contains(id) else { continue }
             guard row.viewPassword, row.reprompt == 0 else {
                 continue
@@ -291,7 +285,6 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Personal items cannot be assigned to organization collections.")
         }
 
-        draft.folderID = try await database.resolveFolderID(draft.folderID, accountID: accountID)
         draft.organizationID = normalizedOrgID
         draft.collectionIDs = normalizedCollections
 
@@ -341,8 +334,6 @@ extension VaultContainer {
 
         let existing = try await loadResolvedCipherRow(accountID: accountID, cipherID: rawID)
         if let source, source != existing { throw VaultCoreError.conflict("Item changed while editing.") }
-        var cipher = cipher
-        cipher.folderID = try await database.resolveFolderID(cipher.folderID, accountID: accountID)
         let existingEncCipherKey = existing.encCipherKey.flatMap { try? EncString(parsing: $0) }
         let existingAttachments = existing.encBlob.flatMap { try? CipherPayload.decode(from: $0).attachments }
 
@@ -585,7 +576,8 @@ extension VaultContainer {
 
         // Access changes are not effective until acknowledged by the server.
         try await client.updateCipherCollections(
-            id: existing.id, collectionIDs: normalizedIDs, accountID: accountID, lease: lease
+            id: try await database.resolveCipherID(existing.id, accountID: accountID),
+            collectionIDs: normalizedIDs, accountID: accountID, lease: lease
         )
         let updatedRow = try await mutationCoordinator(for: accountID).run { [database] in
             try await database.inTransaction { db in
@@ -679,11 +671,9 @@ extension VaultContainer {
     ) async throws -> String {
         try await requireUnlocked(accountID: accountID)
 
-        let resolvedID: String
         let existingRow: CipherRow?
         do {
-            resolvedID = try await database.resolveCipherID(cipherID, accountID: accountID)
-            existingRow = try await database.cipher(id: resolvedID, accountID: accountID)
+            existingRow = try await database.cipher(id: cipherID, accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -702,7 +692,7 @@ extension VaultContainer {
             accountID: accountID,
             opType: .delete,
             entityType: .cipher,
-            entityID: resolvedID,
+            entityID: cipherID,
             payloadJSON: "{}",
             lastKnownRevisionDate: existingRow?.revisionDate,
             issue: nil
@@ -711,7 +701,7 @@ extension VaultContainer {
             try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.inTransaction { db in
                     guard try db.accepts(lease),
-                          try db.cipher(id: resolvedID, accountID: accountID) == existingRow else {
+                          try db.cipher(id: cipherID, accountID: accountID) == existingRow else {
                         throw VaultCoreError.conflict("Item changed before deletion.")
                     }
                     try db.enqueueAndCoalesceOutbox(outboxOp)
@@ -721,11 +711,11 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        await startDelivery(lease: lease, kind: .cipher, entityID: resolvedID)
+        await startDelivery(lease: lease, kind: .cipher, entityID: cipherID)
         if refreshAfterMutation {
-            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [resolvedID])
+            await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [cipherID])
         }
-        return resolvedID
+        return cipherID
     }
 
     public func emptyTrash(accountID: String) async throws -> Int {
@@ -792,19 +782,6 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Master password verification is required for this item.")
         }
         try await verifyMasterPassword(accountID: accountID, password: repromptPassword)
-    }
-
-    func requireNoPendingCreateOutbox(
-        accountID: String,
-        cipherID: String,
-        action: String
-    ) async throws {
-        let pendingOps = (try? await database.outbox(accountID: accountID)) ?? []
-        if pendingOps.contains(where: {
-            $0.entityType == .cipher && $0.entityID == cipherID && $0.opType == .create
-        }) {
-            throw VaultCoreError.invalidInput("Sync this item before \(action).")
-        }
     }
 
     nonisolated func loadResolvedCipherRow(accountID: String, cipherID: String) async throws -> CipherRow {
@@ -945,9 +922,8 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         if let expectedLease, !lease.matches(expectedLease) { throw VaultCoreError.notAuthenticated }
         var writes: [PreparedCipherWrite] = []
-        for var draft in drafts {
+        for draft in drafts {
             try Task.checkCancellation()
-            draft.folderID = try await database.resolveFolderID(draft.folderID, accountID: accountID)
             guard draft.organizationID == nil, draft.collectionIDs.isEmpty else {
                 throw VaultCoreError.invalidInput("Import requires a personal item.")
             }
@@ -1090,7 +1066,7 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        guard let summary = try await database.localSummaries(decrypted).first else {
+        guard let summary = decrypted.first else {
             throw VaultCoreError.crypto("Unable to build summary for mutated cipher.")
         }
         return summary
