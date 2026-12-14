@@ -61,7 +61,9 @@ struct V5ProjectionJournalTests {
             guard try stmt.step() == .row else { throw VaultStorageError.notFound }
             return stmt.int(at: 0)
         }
-        #expect(count == 2)
+        // One compacted structural rebuild marker each for autofill_snapshot, os_credential_store, and search_index.
+        #expect(count == 3)
+        #expect(try await db.searchJournalHasRebuildMarker(accountID: id))
         try await db.suspendAndClose()
     }
 }

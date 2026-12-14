@@ -38,14 +38,16 @@ enum DeliveryBackoffPolicy {
 }
 
 struct CommandAttempt: Sendable {
-    let commandID: Int64
-    let accountID: String
+    let command: OutboxRow
+    var commandID: Int64 { command.id }
+    var accountID: String { command.accountID }
     let id: UUID
     let permit: SyncWritePermit
     let folderID: String?
 }
 
 enum CommandClaimSkipReason: Sendable, Equatable {
+    case insufficientCoverage
     case notFoundOrChanged
     case blocked(OutboxIssue)
     case predecessorPending
@@ -90,11 +92,15 @@ extension VaultDatabase {
     func claimAttempt(
         _ command: OutboxRow,
         permit: SyncWritePermit,
+        evidence: DeliveryEvidence = .direct,
         now: Date = Date()
     ) throws -> CommandClaimResult {
         try transaction {
             guard permit.accountID == command.accountID else { throw VaultCoreError.locked }
             try requireSyncPermit(permit)
+            guard try permitsDelivery(command, evidence: evidence, permit: permit) else {
+                return .skipped(.insufficientCoverage)
+            }
             let attemptID = UUID()
             let nowEpoch = now.timeIntervalSince1970
 
@@ -155,8 +161,7 @@ extension VaultDatabase {
                 }
                 return .claimed(
                     CommandAttempt(
-                        commandID: command.id,
-                        accountID: command.accountID,
+                        command: command,
                         id: attemptID,
                         permit: permit,
                         folderID: claimedFolderID
@@ -260,10 +265,24 @@ extension VaultDatabase {
         try transaction {
             try requireSyncPermit(attempt.permit)
             let check = try prepare("""
-                SELECT 1 FROM command_attempt WHERE command_id = ? AND attempt_id = ? AND state = 'inFlight';
+                SELECT 1 FROM command_attempt a JOIN outbox o ON a.command_id = o.id
+                WHERE command_id = ?1 AND attempt_id = ?2 AND state = 'inFlight'
+                  AND o.account_id = ?3 AND o.entity_type = ?4 AND o.entity_id = ?5
+                  AND o.op_type = ?6 AND o.payload_json = ?7
+                  AND o.last_known_revision_date IS ?8 AND o.base_payload_json IS ?9
+                  AND (o.entity_type != 'cipher' OR o.op_type NOT IN ('create','update') OR o.folder_id IS ?10);
                 """)
             try check.bind(attempt.commandID, at: 1)
             try check.bind(attempt.id.uuidString, at: 2)
+            let command = attempt.command
+            try check.bind(command.accountID, at: 3)
+            try check.bind(command.entityType.rawValue, at: 4)
+            try check.bind(command.entityID, at: 5)
+            try check.bind(command.opType.rawValue, at: 6)
+            try check.bind(command.payloadJSON, at: 7)
+            try check.bind(command.lastKnownRevisionDate, at: 8)
+            try check.bind(command.basePayloadJSON, at: 9)
+            try check.bind(attempt.folderID, at: 10)
             guard try check.step() == .row else { throw VaultCoreError.conflict("Delivery attempt superseded.") }
             try check.reset()
             return try body(self)
@@ -284,7 +303,7 @@ extension VaultDatabase {
             try requireSyncPermit(attempt.permit)
 
             let lookup = try prepare("""
-                SELECT a.attempt_count, o.op_type, o.issue
+                SELECT a.attempt_count, o.op_type, o.issue, o.entity_type, o.entity_id
                   FROM command_attempt a
                   JOIN outbox o ON o.id = a.command_id
                  WHERE a.command_id = ?1 AND a.attempt_id = ?2 AND a.state = 'inFlight'
@@ -294,7 +313,9 @@ extension VaultDatabase {
             try lookup.bind(attempt.id.uuidString, at: 2)
             guard try lookup.step() == .row,
                   let attemptCount = lookup.int(at: 0),
-                  let rawOpType = lookup.text(at: 1) else {
+                  let rawOpType = lookup.text(at: 1),
+                  let entity = lookup.text(at: 3).flatMap(OutboxEntityType.init(rawValue:)),
+                  let localID = lookup.text(at: 4) else {
                 return nil
             }
             let rawIssue = lookup.text(at: 2)
@@ -330,7 +351,14 @@ extension VaultDatabase {
             try stmt.stepDone()
             guard try changes() == 1 else { return nil }
             try parkAmbiguousMutation(commandID: attempt.commandID)
-            if try changes() > 0 { try bumpSourceRevisionInCurrentTransaction(accountID: attempt.accountID) }
+            if try changes() > 0, entity == .cipher {
+                try bumpSourceRevisionInCurrentTransaction(accountID: attempt.accountID, changedIDs: [localID])
+            }
+            if newState == "retryScheduled", rawIssue == nil,
+               (entity == .send || [.create, .trash, .restore, .archive, .unarchive].contains(attempt.command.opType)) {
+                // An edit can arrive before the transport proves non-delivery.
+                try normalizeOutboxEntityInCurrentTransaction(accountID: attempt.accountID, entityType: entity, entityID: localID)
+            }
             return nextAttemptAt.map { Date(timeIntervalSince1970: $0) }
         }
     }
@@ -422,6 +450,13 @@ extension VaultDatabase {
               AND issue IS NULL AND op_type <> 'create';
             COMMIT;
             """)
+    }
+
+    /// The absence of an issue is not evidence that a command is still a draft.
+    func hasAttempt(commandID: Int64) throws -> Bool {
+        let stmt = try prepare("SELECT 1 FROM command_attempt WHERE command_id = ?;")
+        try stmt.bind(commandID, at: 1)
+        return try stmt.step() == .row
     }
 
     func hasActiveAttempt(commandID: Int64) throws -> Bool {

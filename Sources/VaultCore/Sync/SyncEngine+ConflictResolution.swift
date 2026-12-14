@@ -12,7 +12,7 @@ extension SyncEngine {
         remoteResponse: CipherResponse,
         remotePayload: CipherPayload,
         remoteRow: CipherRow
-    ) async throws -> Bool {
+    ) async throws -> OutboxRow? {
         struct ReloadedMergeRow: Sendable {
             let row: OutboxRow
             let folderID: String?
@@ -113,7 +113,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
             localOutbox.folderId = currentFolderID
 
@@ -154,7 +154,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
 
             let basePlaintext: PlaintextCipher
@@ -172,7 +172,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
 
             let mergeResult = CipherThreeWayMerger.merge(
@@ -189,7 +189,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
 
             // Re-encrypt using the remote cipher's key envelope and server-authoritative attachments
@@ -218,7 +218,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
 
             let mergedOutboxPayload = OutboxCipherPayload(
@@ -259,7 +259,7 @@ extension SyncEngine {
                     currentLocalArchivedDate = reloaded.localArchivedDate
                     continue
                 }
-                return false
+                return nil
             }
 
             let mergedRow = CipherRow(
@@ -288,9 +288,9 @@ extension SyncEngine {
 
             let rowSnapshot = currentRow
             let folderSnapshot = currentFolderID
-            let applied = try await mutationCoordinator.run { [database, rowSnapshot, folderSnapshot] in
+            let applied = try await mutationCoordinator.run { [database, rowSnapshot, folderSnapshot] () async throws -> OutboxRow? in
                 try await database.withSyncPermit(permit) { db in
-                    try db.applyMergedCipherOutbox(
+                    guard try db.applyMergedCipherOutbox(
                         expected: rowSnapshot,
                         expectedFolderID: folderSnapshot,
                         mergedPayloadJSON: mergedPayloadJSON,
@@ -299,12 +299,12 @@ extension SyncEngine {
                         newBasePayloadJSON: remoteBasePayloadJSON,
                         mergedCipherRow: mergedRow,
                         blindIndexes: mergedBlindIndexes
-                    )
+                    ) else { return nil }
+                    return try db.outboxRowsForEntity(accountID: accountID, entityType: .cipher,
+                                                       entityID: rowSnapshot.entityID).first
                 }
             }
-            if applied {
-                return true
-            }
+            if let applied { return applied }
 
             // CAS failed because a concurrent local edit modified the outbox row while merging.
             // Reload and retry if still eligible, or fail-closed by parking `.updateConflict` so
@@ -316,10 +316,10 @@ extension SyncEngine {
                 currentLocalArchivedDate = reloaded.localArchivedDate
                 continue
             }
-            return false
+            return nil
         }
 
-        return false
+        return nil
     }
 
     private static func makeRecordInput(

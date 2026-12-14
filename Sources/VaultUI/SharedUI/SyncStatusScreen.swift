@@ -44,14 +44,26 @@ public struct SyncStatusScreen: View {
                 if let error = viewModel.errorMessage {
                     ErrorBannerView(message: error) {
                         Task {
-                            _ = try? await viewModel.sync(accountID: accountID, forceFullSync: false)
+                            if SyncStatusPresentation.shouldRetryReadOnly(
+                                report: viewModel.statusReport,
+                                lastSyncAttemptFailed: viewModel.lastSyncAttemptFailed
+                            ) {
+                                await viewModel.retryUnavailableStatusReads(accountID: accountID)
+                            } else {
+                                _ = try? await viewModel.sync(accountID: accountID, forceFullSync: false)
+                            }
                         }
                     }
                 }
 
                 syncSummaryCard
 
-                if viewModel.statusReport.publication.hasAnyLag {
+                if viewModel.statusReport.hasUnavailableSources {
+                    unavailableSourcesCard
+                }
+
+                if viewModel.statusReport.publication.hasAnyLag
+                    || viewModel.statusReport.publication.hasUnavailableSources {
                     localPublicationCard
                 }
 
@@ -59,14 +71,20 @@ public struct SyncStatusScreen: View {
                     conflictsCard
                 }
 
-                if !viewModel.pendingFileUploads.isEmpty {
+                if !viewModel.pendingFileUploads.isEmpty || viewModel.fileUploadsObservation.isUnavailable {
                     pendingFileUploadsCard
                 }
 
-                if !queuedOutboxRows.isEmpty || (!viewModel.hasPendingFileUploads && !viewModel.hasOutboxIssues) {
+                if !viewModel.pendingCommandsObservation.isUnsupported,
+                   !queuedOutboxRows.isEmpty
+                    || viewModel.pendingCommandsObservation.isUnavailable
+                    || viewModel.pendingCommandsObservation.isLoading
+                    || (!viewModel.hasPendingFileUploads && !viewModel.hasOutboxIssues) {
                     pendingOutboxCard
                 }
-                passkeyHandoffCard
+                if !viewModel.autoFillInboxObservation.isUnsupported {
+                    passkeyHandoffCard
+                }
             }
             .frame(maxWidth: 600, alignment: .leading)
             .frame(maxWidth: .infinity)
@@ -139,33 +157,11 @@ public struct SyncStatusScreen: View {
             }
         }
         .onChange(of: viewModel.statusReport) { oldReport, newReport in
-            guard !viewModel.isSyncing, oldReport != newReport else { return }
-            if let key = Self.announcementKey(for: newReport) {
+            guard !viewModel.isSyncing, !newReport.isLoadingObservations, oldReport != newReport else { return }
+            if let key = SyncStatusPresentation.announcementKey(for: newReport) {
                 VaultAccessibility.announce(VaultSharedStrings.localized(key, locale: locale))
             }
         }
-    }
-
-    private static func announcementKey(for report: SyncStatusReport) -> String? {
-        if report.pull == .accountKeyChanged {
-            return "Account encryption key changed on the server. Local changes were paused for review."
-        }
-        if report.delivery.interrupted {
-            return "Delivery interrupted before all local changes could be confirmed."
-        }
-        if case .partial = report.pull {
-            return "Partial sync · Retry needed"
-        }
-        if report.pull == .refreshRequired {
-            return "Refresh Required"
-        }
-        if report.publication.searchIndexStatus == .unavailable {
-            return "Local search index is unavailable and needs repair."
-        }
-        if report.isFullySynchronized {
-            return "Up to Date"
-        }
-        return nil
     }
 
     // MARK: - Sync Summary Card
@@ -187,9 +183,24 @@ public struct SyncStatusScreen: View {
                             .font(VaultTokens.Typography.headline)
                             .accessibilityAddTraits(.isHeader)
 
-                        if let lastSynced = viewModel.lastSyncedAt {
+                        if let verifiedAt = viewModel.lastFullyVerifiedAt,
+                           viewModel.statusReport.isFullySynchronized {
                             Text(
-                                "Last synced \(lastSynced, format: .dateTime.month().day().hour().minute())",
+                                "Verified up to date \(verifiedAt, format: .dateTime.month().day().hour().minute())",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        } else if let pullAt = viewModel.lastSuccessfulPullAt {
+                            Text(
+                                "Last full pull \(pullAt, format: .dateTime.month().day().hour().minute())",
+                                bundle: .module
+                            )
+                            .font(VaultTokens.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        } else if let attemptedAt = viewModel.lastAttemptedSyncAt {
+                            Text(
+                                "Last sync attempt \(attemptedAt, format: .dateTime.month().day().hour().minute())",
                                 bundle: .module
                             )
                             .font(VaultTokens.Typography.caption)
@@ -246,49 +257,84 @@ public struct SyncStatusScreen: View {
         }
     }
 
+    // MARK: - Unavailable Sources Card
+
+    private var unavailableSourcesCard: some View {
+        let report = viewModel.statusReport
+        let unavailable = report.unavailableSources
+
+        return ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack {
+                    Image(systemName: "questionmark.circle.fill")
+                        .foregroundStyle(VaultTokens.Colors.weak)
+                        .accessibilityHidden(true)
+                    Text("Status Unavailable", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                }
+
+                Text(
+                    "Some sync status information could not be read. Previously loaded counts may be out of date and cannot confirm current status.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                ForEach(unavailable, id: \.self) { source in
+                    HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
+                        Image(systemName: "exclamationmark.circle")
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(LocalizedStringKey(SyncStatusPresentation.sourceLabelKey(source)), bundle: .module)
+                                .font(VaultTokens.Typography.subheadline.weight(.medium))
+                            if let reason = report.unavailableReason(for: source) {
+                                Text(LocalizedStringKey(SyncStatusPresentation.unavailableReasonKey(reason)), bundle: .module)
+                                    .font(VaultTokens.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+
+                Button {
+                    Task {
+                        await viewModel.retryUnavailableStatusReads(accountID: accountID)
+                    }
+                } label: {
+                    HStack(spacing: VaultTokens.Spacing.xs) {
+                        if viewModel.isRetryingStatusReads {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("Retry Status Check", bundle: .module)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isRetryingStatusReads)
+                #if os(macOS)
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                #endif
+            }
+        }
+    }
+
     @ViewBuilder
     private func syncStatusBadge(for report: SyncStatusReport) -> some View {
-        if report.pull == .accountKeyChanged
-            || report.pull == .failed
-            || report.delivery.interrupted
-            || report.delivery.needsUserAttentionCount > 0
-            || report.hasAutoFillHandoffIssues {
-            StatusPillBadge(
-                text: Text("Attention Needed", bundle: .module),
-                systemImage: "exclamationmark.triangle.fill",
-                tint: VaultTokens.Colors.weak
-            )
-        } else if case .partial = report.pull {
-            StatusPillBadge(
-                text: Text("Partial Sync", bundle: .module),
-                systemImage: "exclamationmark.triangle.fill",
-                tint: VaultTokens.Colors.fair
-            )
-        } else if report.pull == .refreshRequired {
-            StatusPillBadge(
-                text: Text("Refresh Required", bundle: .module),
-                systemImage: "arrow.clockwise.circle.fill",
-                tint: VaultTokens.Colors.fair
-            )
-        } else if report.delivery.hasPendingWork || report.hasStagedAutoFillHandoffs {
-            StatusPillBadge(
-                text: Text("Waiting to Sync", bundle: .module),
-                systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
-                tint: VaultTokens.Colors.fair
-            )
-        } else if report.publication.hasAnyLag {
-            StatusPillBadge(
-                text: Text("Updating Device", bundle: .module),
-                systemImage: "iphone.and.arrow.forward.inward",
-                tint: VaultTokens.Colors.fair
-            )
-        } else if report.isFullySynchronized {
-            StatusPillBadge(
-                text: Text("Up to Date", bundle: .module),
-                systemImage: "checkmark.circle.fill",
-                tint: VaultTokens.Colors.strong
-            )
-        }
+        let presentation = SyncStatusPresentation.badge(for: report)
+        StatusPillBadge(
+            text: Text(LocalizedStringKey(presentation.titleKey), bundle: .module),
+            systemImage: presentation.systemImage,
+            tint: presentation.tone.color
+        )
     }
 
     private func outcomeSummaryView(report: SyncStatusReport) -> some View {
@@ -483,6 +529,14 @@ public struct SyncStatusScreen: View {
                         .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
                     }
+                    if delivery.deferredForCoverageCount > 0 {
+                        Text(
+                            "\(delivery.deferredForCoverageCount) change(s) deferred until full server coverage is confirmed.",
+                            bundle: .module
+                        )
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                    }
                     if delivery.pendingFileUploadCount > 0 {
                         Text("Pending File Uploads (\(delivery.pendingFileUploadCount))", bundle: .module)
                             .font(VaultTokens.Typography.caption)
@@ -493,7 +547,7 @@ public struct SyncStatusScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
-        } else if delivery.flushedCount > 0 {
+        } else if delivery.flushedCount > 0 && delivery.isVerified {
             HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(VaultTokens.Colors.strong)
@@ -506,7 +560,7 @@ public struct SyncStatusScreen: View {
                 .foregroundStyle(VaultTokens.Colors.strong)
             }
             .accessibilityElement(children: .combine)
-        } else if pull.isComplete {
+        } else if pull.isComplete && delivery.isConfirmed {
             HStack(alignment: .top, spacing: VaultTokens.Spacing.xs) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(VaultTokens.Colors.strong)
@@ -524,13 +578,15 @@ public struct SyncStatusScreen: View {
     private var localPublicationCard: some View {
         let publication = viewModel.statusReport.publication
         let report = viewModel.statusReport
+        let isRepairOrUnavailable = publication.searchIndexObservation == .known(.unavailable)
+            || publication.hasUnavailableSources
 
         return ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
                 HStack {
                     Image(systemName: "iphone.and.arrow.forward.inward")
                         .foregroundStyle(
-                            publication.searchIndexStatus == .unavailable
+                            isRepairOrUnavailable
                                 ? VaultTokens.Colors.weak
                                 : VaultTokens.Colors.fair
                         )
@@ -540,19 +596,29 @@ public struct SyncStatusScreen: View {
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
                     StatusPillBadge(
-                        text: publication.searchIndexStatus == .unavailable
+                        text: publication.searchIndexObservation == .known(.unavailable)
                             ? Text("Local Repair Needed", bundle: .module)
-                            : Text("Updating Locally", bundle: .module),
-                        systemImage: publication.searchIndexStatus == .unavailable
+                            : publication.hasUnavailableSources
+                                ? Text("Status Unavailable", bundle: .module)
+                                : Text("Updating Locally", bundle: .module),
+                        systemImage: publication.searchIndexObservation == .known(.unavailable)
                             ? "wrench.and.screwdriver.fill"
-                            : "arrow.triangle.2.circlepath",
-                        tint: publication.searchIndexStatus == .unavailable
+                            : publication.hasUnavailableSources
+                                ? "questionmark.circle.fill"
+                                : "arrow.triangle.2.circlepath",
+                        tint: isRepairOrUnavailable
                             ? VaultTokens.Colors.weak
                             : VaultTokens.Colors.fair
                     )
                 }
 
-                if report.delivery.isConfirmed && report.pull.isComplete {
+                if viewModel.isProjectionHealthStale || viewModel.isSearchIndexStatusStale {
+                    Text("Last known · may be out of date", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if report.delivery.isConfirmed && report.pull.isComplete && report.rescanObservation.isVerified {
                     Text(
                         "Server changes are confirmed, but derived data on this device is still catching up.",
                         bundle: .module
@@ -562,21 +628,53 @@ public struct SyncStatusScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if publication.autoFillSnapshotPending {
+                if publication.autoFillSnapshotObservation.isUnavailable {
+                    Text("Unable to verify AutoFill data status on this device.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(VaultTokens.Colors.weak)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if publication.autoFillSnapshotPending {
                     Text("AutoFill data on this device is waiting to refresh.", bundle: .module)
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(VaultTokens.Colors.fair)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if publication.systemSuggestionsPending {
+                if publication.systemSuggestionsObservation.isUnavailable {
+                    Text("Unable to verify system suggestions status.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(VaultTokens.Colors.weak)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if publication.systemSuggestionsPending {
                     Text("System suggestions are not up to date. Sync again to retry.", bundle: .module)
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(VaultTokens.Colors.fair)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let searchStatus = publication.searchIndexStatus, searchStatus != .ready {
+                if publication.searchIndexObservation.isUnavailable {
+                    VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
+                        Text("Unable to read local search index status.", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            Task {
+                                await viewModel.retryStatusRead(for: .searchIndex, accountID: accountID)
+                            }
+                        } label: {
+                            HStack(spacing: VaultTokens.Spacing.xs) {
+                                Image(systemName: "arrow.clockwise")
+                                Text("Retry Status Check", bundle: .module)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isRetryingStatusReads)
+                    }
+                } else if case .known(let searchStatus) = publication.searchIndexObservation,
+                          searchStatus != .ready {
                     VStack(alignment: .leading, spacing: VaultTokens.Spacing.xs) {
                         switch searchStatus {
                         case .rebuilding(let completed, let total):
@@ -764,13 +862,27 @@ public struct SyncStatusScreen: View {
                 HStack {
                     Image(systemName: "icloud.and.arrow.up")
                         .foregroundStyle(
-                            viewModel.hasFileUploadIssues ? VaultTokens.Colors.weak : VaultTokens.Colors.fair
+                            viewModel.hasFileUploadIssues || viewModel.fileUploadsObservation.isUnavailable
+                                ? VaultTokens.Colors.weak
+                                : VaultTokens.Colors.fair
                         )
                         .accessibilityHidden(true)
                     Text("Pending File Uploads (\(viewModel.pendingFileUploads.count))", bundle: .module)
                         .font(VaultTokens.Typography.headline)
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
+                }
+
+                if viewModel.isPendingFileUploadsStale {
+                    Text("Last known · may be out of date", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if viewModel.fileUploadsObservation.isUnavailable && viewModel.pendingFileUploads.isEmpty {
+                    Text("Unable to verify pending file uploads.", bundle: .module)
+                        .font(VaultTokens.Typography.footnote)
+                        .foregroundStyle(VaultTokens.Colors.weak)
                 }
 
                 ForEach(Array(viewModel.pendingFileUploads.enumerated()), id: \.element.id) { index, upload in
@@ -1011,10 +1123,33 @@ public struct SyncStatusScreen: View {
                     Spacer()
                 }
 
-                if queuedOutboxRows.isEmpty {
-                    Text("No local changes waiting to upload.", bundle: .module)
-                        .font(VaultTokens.Typography.footnote)
+                if viewModel.isPendingOutboxStale {
+                    Text("Last known · may be out of date", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if queuedOutboxRows.isEmpty {
+                    switch viewModel.pendingCommandsObservation {
+                    case .known:
+                        Text("No local changes waiting to upload.", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    case .loading:
+                        Text("Checking pending local changes…", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    case .notRequested:
+                        Text("Pending local changes have not been checked yet.", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(.secondary)
+                    case .unavailable:
+                        Text("Unable to verify pending local changes.", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    case .unsupported:
+                        EmptyView()
+                    }
                 } else {
                     Text(
                         "Saved on this device. Waiting for server confirmation.",
@@ -1125,13 +1260,33 @@ public struct SyncStatusScreen: View {
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(.secondary)
 
+                if viewModel.isAutoFillStatusStale {
+                    Text("Last known · may be out of date", bundle: .module)
+                        .font(VaultTokens.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 if viewModel.isAutoFillStatusIndeterminate {
                     Text(
-                        "Unable to read staged AutoFill saves. Verify storage availability and try importing again.",
+                        "Unable to read staged AutoFill saves. Verify storage availability and retry the status check.",
                         bundle: .module
                     )
                     .font(VaultTokens.Typography.footnote)
                     .foregroundStyle(VaultTokens.Colors.weak)
+
+                    Button {
+                        Task {
+                            await viewModel.retryStatusRead(for: .autoFillInbox, accountID: accountID)
+                        }
+                    } label: {
+                        HStack(spacing: VaultTokens.Spacing.xs) {
+                            Image(systemName: "arrow.clockwise")
+                            Text("Retry Status Check", bundle: .module)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isRetryingStatusReads)
                 } else if viewModel.pendingAutoFillStatus.hasPendingEvents {
                     Text(
                         "Saved by AutoFill on this device (\(viewModel.pendingAutoFillStatus.pendingEventCount) pending). Import now to save into your vault and queue sync.",

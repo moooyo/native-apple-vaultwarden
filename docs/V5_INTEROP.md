@@ -15,6 +15,8 @@
 
 The first 1.34.3 run completed 6/8 in 10.950 s. A subsequent version-discovery run identified 1.37.5 but failed during a concurrent export API change before tests started. The explicit 1.37.5 run completed 8/8 in 13.468 s. A repeat after introducing read-only handling for unknown item/login content passed 8/8 in 12.504 s. Keep both negative results; do not add an unverified fallback or mark all older releases compatible.
 
+The [consistency-hardening runs](V5_EVIDENCE.md#consistency-hardening--2026-12-15) repeat the 1.37.5 scenarios. They do not change the historical 1.34.3 results or establish independent-client compatibility.
+
 ## Reproduction
 
 Use an authorized disposable fixture only. The [runner](../Scripts/test-integration.sh) defaults to a fixed tag, prints the disposable server binary version, and cleans up the container and tunnel on exit. Run the two versions separately. An externally supplied URL bypasses the disposable fixture, so unset it explicitly.

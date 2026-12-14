@@ -225,11 +225,17 @@ extension VaultDatabase {
             if let issue = createRow.issue {
                 return (.publishFailed, issue)
             }
+            if let deleteRow = outboxRows.first(where: { $0.opType == .delete }) {
+                if let issue = deleteRow.issue {
+                    return (.revocationFailed, issue)
+                }
+                return (.revocationPending, nil)
+            }
             return (.draftPendingPublish, nil)
         }
 
         if let deleteRow = outboxRows.first(where: { $0.opType == .delete }) {
-            if let issue = deleteRow.issue {
+            if let issue = deleteRow.issue ?? outboxRows.compactMap(\.issue).first {
                 return (.revocationFailed, issue)
             }
             return (.revocationPending, nil)
@@ -409,90 +415,54 @@ extension VaultDatabase {
                 entityID: draft.entityID
             )
 
-            // Preserve `.unconfirmedCreate` without coalescing it away.
-            if let unconfirmedCreate = existingRows.first(where: {
-                $0.opType == .create && $0.issue == .unconfirmedCreate
-            }) {
-                let otherBlocking = existingRows.contains {
-                    $0.id != unconfirmedCreate.id && $0.issue != nil
-                }
-                guard !otherBlocking else {
-                    throw VaultStorageError.stepFailed("Resolve the pending outbox issue before modifying this Send")
-                }
+            // Do not overwrite or bypass an unresolved conflict/rejection on this Send.
+            // An `.unconfirmedCreate` head remains a frozen prefix so trailing intents can queue behind it.
+            let hasBlockingIssue = existingRows.contains {
+                $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
+            }
+            guard !hasBlockingIssue else {
+                throw VaultStorageError.stepFailed("Resolve the pending outbox issue before modifying this Send")
+            }
 
-                let insertedID = try insertOutboxInCurrentTransaction(draft, folderID: nil)
-                let trailingRows = try outboxRowsForEntity(
-                    accountID: accountID,
-                    entityType: .send,
-                    entityID: draft.entityID
-                ).filter { $0.id != unconfirmedCreate.id }
-
-                switch draft.opType {
-                case .delete:
-                    for trailing in trailingRows where trailing.id != insertedID {
-                        try deleteOutboxInCurrentTransaction(id: trailing.id, accountID: accountID)
-                    }
-                case .update:
-                    let trailingUpdates = trailingRows.filter { $0.opType == .update }
-                    if trailingUpdates.count > 1, let firstUpdate = trailingUpdates.first {
-                        let updateStmt = try prepareWrite("""
-                        UPDATE outbox
-                        SET payload_json = ?1
-                        WHERE id = ?2 AND account_id = ?3;
-                        """)
-                        try updateStmt.bind(draft.payloadJSON, at: 1)
-                        try updateStmt.bind(firstUpdate.id, at: 2)
-                        try updateStmt.bind(accountID, at: 3)
-                        try updateStmt.stepDone()
-                        for duplicate in trailingUpdates.dropFirst() {
-                            try deleteOutboxInCurrentTransaction(id: duplicate.id, accountID: accountID)
-                        }
-                    }
-                case .removePassword:
-                    let trailingRemovals = trailingRows.filter { $0.opType == .removePassword }
-                    for older in trailingRemovals where older.id != insertedID {
-                        try deleteOutboxInCurrentTransaction(id: older.id, accountID: accountID)
-                    }
-                default:
-                    break
+            if existingRows.contains(where: { $0.opType == .delete }) {
+                guard draft.opType == .delete else {
+                    throw VaultStorageError.stepFailed("Cannot modify a Send while revocation is pending")
                 }
-
+                // Idempotent delete while revocation is already queued: do not append a duplicate delete.
                 let generation: Int64
-                if let optimisticSend, draft.opType != .delete {
-                    let sanitized = Self.withEmptyAccessID(optimisticSend)
+                let currentSend: SendResponse?
+                if let optimisticSend {
+                    let hasCreate = existingRows.contains { $0.opType == .create }
+                    let toPersist = hasCreate ? Self.withEmptyAccessID(optimisticSend) : optimisticSend
                     guard let nextGen = try persistLocalSendsInCurrentTransaction(
-                        [sanitized],
+                        [toPersist],
                         accountID: accountID,
                         update: .mutation
                     ) else {
-                        throw VaultStorageError.stepFailed("Failed to cache optimistic Send update")
+                        throw VaultStorageError.stepFailed("Failed to retain cached Send for revocation")
                     }
                     generation = nextGen
+                    currentSend = toPersist
                 } else {
                     try advanceSendCacheInCurrentTransaction(accountID: accountID, complete: nil)
                     generation = try sendCacheGeneration(accountID: accountID)
+                    currentSend = try cachedSendInCurrentTransaction(id: draft.entityID, accountID: accountID)
                 }
-
-                let afterRows = try outboxRowsForEntity(
-                    accountID: accountID,
-                    entityType: .send,
-                    entityID: draft.entityID
-                )
+                let derived = currentSend.map { Self.deriveSendPublicationState(send: $0, outboxRows: existingRows) }
+                    ?? (state: .revocationPending, issue: nil)
                 return SendLocalCommitReceipt(
                     accountID: accountID,
                     sendID: draft.entityID,
                     cacheGeneration: generation,
-                    outboxRowID: afterRows.last?.id,
-                    publicationState: .publishUncertain,
-                    pendingIssue: .unconfirmedCreate
+                    outboxRowID: existingRows.last?.id,
+                    publicationState: derived.state,
+                    pendingIssue: derived.issue
                 )
             }
 
-            // Do not overwrite or bypass an unresolved conflict/rejection on this Send.
-            if existingRows.contains(where: { $0.issue != nil }) {
-                throw VaultStorageError.stepFailed("Resolve the pending outbox issue before modifying this Send")
-            }
-
+            // Use the single shared outbox normalizer so claimed/attempted heads and
+            // `.unconfirmedCreate` prefixes are frozen uniformly and non-commutative
+            // Send suffixes (`update` vs `removePassword`) are never reordered.
             _ = try insertOutboxInCurrentTransaction(draft, folderID: nil)
             try normalizeOutboxEntityInCurrentTransaction(
                 accountID: accountID,
@@ -508,7 +478,7 @@ extension VaultDatabase {
 
             if draft.opType == .delete {
                 if afterRows.isEmpty {
-                    // Unattempted `create + delete` cancelled cleanly.
+                    // Unattempted (or pre-connect retired) `create + delete` cancelled cleanly.
                     try advanceSendCacheInCurrentTransaction(accountID: accountID, complete: nil)
                     let generation = try sendCacheGeneration(accountID: accountID)
                     return SendLocalCommitReceipt(
@@ -521,30 +491,37 @@ extension VaultDatabase {
                     )
                 }
 
-                // Published Send queued for revocation: retain cached Send row so UI truthfully
-                // displays pending revocation until server confirmation.
+                // Retain cached Send row so UI truthfully displays pending revocation
+                // or uncertain publish until server confirmation.
                 let generation: Int64
+                let currentSend: SendResponse?
                 if let optimisticSend {
+                    let hasCreate = afterRows.contains { $0.opType == .create }
+                    let toPersist = hasCreate ? Self.withEmptyAccessID(optimisticSend) : optimisticSend
                     guard let nextGen = try persistLocalSendsInCurrentTransaction(
-                        [optimisticSend],
+                        [toPersist],
                         accountID: accountID,
                         update: .mutation
                     ) else {
                         throw VaultStorageError.stepFailed("Failed to retain cached Send for revocation")
                     }
                     generation = nextGen
+                    currentSend = toPersist
                 } else {
                     try advanceSendCacheInCurrentTransaction(accountID: accountID, complete: nil)
                     generation = try sendCacheGeneration(accountID: accountID)
+                    currentSend = try cachedSendInCurrentTransaction(id: draft.entityID, accountID: accountID)
                 }
 
+                let derived = currentSend.map { Self.deriveSendPublicationState(send: $0, outboxRows: afterRows) }
+                    ?? (state: .revocationPending, issue: nil)
                 return SendLocalCommitReceipt(
                     accountID: accountID,
                     sendID: draft.entityID,
                     cacheGeneration: generation,
-                    outboxRowID: afterRows.first?.id,
-                    publicationState: .revocationPending,
-                    pendingIssue: nil
+                    outboxRowID: afterRows.last?.id,
+                    publicationState: derived.state,
+                    pendingIssue: derived.issue
                 )
             }
 
@@ -592,8 +569,16 @@ extension VaultDatabase {
                 entityType: .send,
                 entityID: localID
             )
-            for row in existingRows where row.issue == nil && clearOpTypes.contains(row.opType) {
-                try deleteOutboxInCurrentTransaction(id: row.id, accountID: accountID)
+            if !clearOpTypes.isEmpty {
+                for row in existingRows {
+                    // Never cascade-delete a claimed/attempted command or leapfrog a protected prefix.
+                    if try row.issue != nil || hasAttempt(commandID: row.id) {
+                        break
+                    }
+                    if clearOpTypes.contains(row.opType) {
+                        try deleteOutboxInCurrentTransaction(id: row.id, accountID: accountID)
+                    }
+                }
             }
 
             let remainingRows = try outboxRowsForEntity(
@@ -678,13 +663,23 @@ extension VaultDatabase {
             guard let stored = rows.first(where: { $0.id == expected.id }) else {
                 return nil
             }
+            guard rows.first?.id == expected.id else {
+                throw VaultStorageError.constraintViolation("Send mutation command is not at chain head")
+            }
+
+            let superseded = stored.opType != expected.opType
+                || stored.payloadJSON != expected.payloadJSON
+                || stored.lastKnownRevisionDate != expected.lastKnownRevisionDate
+                || stored.basePayloadJSON != expected.basePayloadJSON
+            if superseded, try hasAttempt(commandID: expected.id) {
+                throw VaultStorageError.constraintViolation("Claimed Send command changed")
+            }
             guard stored.opType == expected.opType else {
                 return nil
             }
 
-            if expected.opType == .update && stored.payloadJSON != expected.payloadJSON {
-                // Concurrent local edit superseded this update in place while in flight:
-                // keep the newer optimistic cache and outbox payload queued for delivery.
+            if expected.opType == .update && superseded {
+                // Storage-only unclaimed CAS fallback: never runs for a claimed attempt.
                 let clearIssue = try prepareWrite("""
                 UPDATE outbox SET issue = NULL WHERE id = ?1 AND account_id = ?2;
                 """)
@@ -705,6 +700,14 @@ extension VaultDatabase {
 
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
             let remainingRows = rows.filter { $0.id != expected.id }
+            if !remainingRows.isEmpty {
+                try rebaseNextSendCommandInCurrentTransaction(
+                    accountID: accountID,
+                    localID: localID,
+                    after: expected.id,
+                    confirmedRevisionDate: localizedServerSend.revisionDate
+                )
+            }
             let rowToCache = try mergeServerSendWithRemainingOutboxInCurrentTransaction(
                 serverSend: localizedServerSend,
                 localID: localID,
@@ -746,7 +749,17 @@ extension VaultDatabase {
                 entityType: .send,
                 entityID: expected.entityID
             )
-            guard rows.contains(where: { $0.id == expected.id && $0.opType == .delete }) else {
+            guard let stored = rows.first(where: { $0.id == expected.id }) else {
+                return nil
+            }
+            guard rows.first?.id == expected.id else {
+                throw VaultStorageError.constraintViolation("Send delete command is not at chain head")
+            }
+            let superseded = stored.opType != .delete || stored.payloadJSON != expected.payloadJSON
+            if superseded, try hasAttempt(commandID: expected.id) {
+                throw VaultStorageError.constraintViolation("Claimed Send delete command changed")
+            }
+            guard stored.opType == .delete else {
                 return nil
             }
 
@@ -852,12 +865,12 @@ extension VaultDatabase {
                 continue
             }
             if let pendingRows = outboxBySendID[remote.id],
-               pendingRows.contains(where: { $0.opType == .update || $0.opType == .removePassword }),
+               pendingRows.contains(where: { $0.opType == .update || $0.opType == .removePassword || $0.opType == .delete }),
                let local = localByID[remote.id] {
                 mergedByID[remote.id] = Self.preserveOptimisticFields(
                     local: local,
                     server: remote,
-                    clearPassword: pendingRows.contains { $0.opType == .removePassword }
+                    clearPassword: Self.shouldClearPassword(after: pendingRows, initiallyCleared: false)
                 )
             } else {
                 mergedByID[remote.id] = remote
@@ -975,6 +988,10 @@ extension VaultDatabase {
         var receipts: [SendLocalCommitReceipt] = []
         receipts.reserveCapacity(matches.count)
         for match in matches {
+            // Never steal a live in-flight POST attempt; its owner will finalize when the reply returns.
+            if try hasActiveAttempt(commandID: match.expectedOutboxRow.id) {
+                continue
+            }
             if let receipt = try finalizeSendOutboxCreateInCurrentTransaction(
                 expected: match.expectedOutboxRow,
                 serverSend: match.serverSend
@@ -1007,6 +1024,14 @@ extension VaultDatabase {
         guard let storedCreate = existingRows.first(where: { $0.id == expected.id }) else {
             return nil
         }
+        guard existingRows.first?.id == expected.id else {
+            throw VaultStorageError.constraintViolation("Send create command is not at chain head")
+        }
+
+        let supersededInPlace = storedCreate.opType != .create || storedCreate.payloadJSON != expected.payloadJSON
+        if supersededInPlace, try hasAttempt(commandID: expected.id) {
+            throw VaultStorageError.constraintViolation("Claimed Send create command changed")
+        }
         guard storedCreate.opType == .create else {
             return nil
         }
@@ -1022,17 +1047,15 @@ extension VaultDatabase {
         )
 
         let localizedServerSend = Self.withID(localID, send: serverSend)
-        let supersededInPlace = storedCreate.payloadJSON != expected.payloadJSON
         let trailingRows = existingRows.filter { $0.id != expected.id }
-        let hasTrailingEdit = trailingRows.contains { $0.opType == .update || $0.opType == .removePassword }
 
         let rowToPersist: SendResponse
-        if (hasTrailingEdit || supersededInPlace),
+        if (!trailingRows.isEmpty || supersededInPlace),
            let local = try cachedSendInCurrentTransaction(id: localID, accountID: accountID) {
             rowToPersist = Self.preserveOptimisticFields(
                 local: local,
                 server: localizedServerSend,
-                clearPassword: trailingRows.contains { $0.opType == .removePassword }
+                clearPassword: Self.shouldClearPassword(after: trailingRows, initiallyCleared: false)
             )
         } else {
             rowToPersist = localizedServerSend
@@ -1059,6 +1082,15 @@ extension VaultDatabase {
             try deleteOutboxInCurrentTransaction(id: expected.id, accountID: accountID)
         }
 
+        if !trailingRows.isEmpty {
+            try rebaseNextSendCommandInCurrentTransaction(
+                accountID: accountID,
+                localID: localID,
+                after: expected.id,
+                confirmedRevisionDate: localizedServerSend.revisionDate
+            )
+        }
+
         let remainingRows = try outboxRowsForEntity(
             accountID: accountID,
             entityType: .send,
@@ -1075,6 +1107,29 @@ extension VaultDatabase {
         )
     }
 
+    private func rebaseNextSendCommandInCurrentTransaction(
+        accountID: String,
+        localID: String,
+        after commandID: Int64,
+        confirmedRevisionDate: Date
+    ) throws {
+        let stmt = try prepareWrite("""
+        UPDATE outbox
+        SET last_known_revision_date = ?1
+        WHERE account_id = ?2
+          AND entity_type = 'send'
+          AND entity_id = ?3
+          AND id = (SELECT min(id) FROM outbox WHERE account_id = ?2
+                    AND entity_type = 'send' AND entity_id = ?3 AND id > ?4)
+          AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id);
+        """)
+        try stmt.bind(BitwardenJSON.formatISO8601Date(confirmedRevisionDate), at: 1)
+        try stmt.bind(accountID, at: 2)
+        try stmt.bind(localID, at: 3)
+        try stmt.bind(commandID, at: 4)
+        try stmt.stepDone()
+    }
+
     private func mergeServerSendWithRemainingOutboxInCurrentTransaction(
         serverSend: SendResponse,
         localID: String,
@@ -1082,16 +1137,19 @@ extension VaultDatabase {
         remainingRows: [OutboxRow],
         clearedOpTypes: Set<OutboxOpType>
     ) throws -> SendResponse {
-        if remainingRows.contains(where: { $0.opType == .update }),
+        let clearPassword = Self.shouldClearPassword(
+            after: remainingRows,
+            initiallyCleared: clearedOpTypes.contains(.removePassword)
+        )
+        if remainingRows.contains(where: { $0.opType == .update || $0.opType == .delete }),
            let local = try cachedSendInCurrentTransaction(id: localID, accountID: accountID) {
             return Self.preserveOptimisticFields(
                 local: local,
                 server: serverSend,
-                clearPassword: clearedOpTypes.contains(.removePassword)
-                    || remainingRows.contains(where: { $0.opType == .removePassword })
+                clearPassword: clearPassword
             )
         }
-        if remainingRows.contains(where: { $0.opType == .removePassword }) {
+        if clearPassword {
             return SendResponse(
                 id: serverSend.id,
                 accessId: serverSend.accessId,
@@ -1114,6 +1172,31 @@ extension VaultDatabase {
             )
         }
         return serverSend
+    }
+
+    /// Evaluates the net password-removal effect of `rows` in FIFO order:
+    /// `.removePassword` clears the password, while a subsequent `.update` carrying
+    /// a non-nil `request.password` sets a new password and overrides earlier removals.
+    private static func shouldClearPassword(
+        after rows: [OutboxRow],
+        initiallyCleared: Bool
+    ) -> Bool {
+        var cleared = initiallyCleared
+        for row in rows {
+            switch row.opType {
+            case .removePassword:
+                cleared = true
+            case .update:
+                if let payload = try? OutboxSendPayload.decode(from: row.payloadJSON),
+                   let pw = payload.request.password,
+                   !pw.isEmpty {
+                    cleared = false
+                }
+            default:
+                break
+            }
+        }
+        return cleared
     }
 
     private func cachedSendInCurrentTransaction(id: String, accountID: String) throws -> SendResponse? {

@@ -238,8 +238,8 @@ struct Phase0StorageFixesTests {
         try await migratedDB.suspendAndClose()
     }
 
-    @Test("deleteFolder clears outbox.folder_id on parked conflict and accountKeyChanged rows too")
-    func deleteFolderClearsOutboxFolderIDOnParkedRows() async throws {
+    @Test("Remote folder omission detaches drafts but preserves conflict and accountKeyChanged inputs")
+    func deleteFolderFreezesOutboxFolderIDOnParkedRows() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let db = try VaultDatabase(
@@ -297,11 +297,13 @@ struct Phase0StorageFixesTests {
             folderID: "f-keep"
         )
 
-        try await db.deleteFolder(id: "f-del", accountID: "acct-1")
-
+        try await db.inTransaction { writer in
+            try writer.deleteFolderInCurrentTransaction(id: "f-del", accountID: "acct-1", requireExisting: false, remoteOmission: true)
+        }
+        #expect(try await db.folder(id: "f-del", accountID: "acct-1") == nil)
         #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == nil)
-        #expect(try await db.outboxFolderID(id: conflictID, accountID: "acct-1") == nil)
-        #expect(try await db.outboxFolderID(id: rotatedID, accountID: "acct-1") == nil)
+        #expect(try await db.outboxFolderID(id: conflictID, accountID: "acct-1") == "f-del")
+        #expect(try await db.outboxFolderID(id: rotatedID, accountID: "acct-1") == "f-del")
         #expect(try await db.outboxFolderID(id: keepID, accountID: "acct-1") == "f-keep")
         try await db.suspendAndClose()
     }

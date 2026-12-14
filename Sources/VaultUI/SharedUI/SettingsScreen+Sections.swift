@@ -54,62 +54,32 @@ extension SettingsScreen {
                 : AnyLayout(HStackLayout())
 
             let syncReport = syncModel.statusReport
-            let syncDotColor: Color = if syncModel.errorMessage != nil
-                || syncReport.pull == .failed
-                || syncReport.pull == .accountKeyChanged
-                || syncReport.delivery.interrupted
-                || syncReport.delivery.needsUserAttentionCount > 0 {
-                VaultTokens.Colors.weak
-            } else if syncReport.pull == .refreshRequired
-                || syncModel.hasPartialPull
-                || syncReport.hasPendingWork
-                || syncReport.hasAutoFillHandoffIssues {
-                VaultTokens.Colors.fair
-            } else {
-                VaultTokens.Colors.strong
-            }
+            let syncedTimestamp = syncModel.lastSuccessfulPullAt ?? account.lastSyncedAt
+            let rowPresentation = SyncStatusPresentation.settingsRow(
+                for: syncReport,
+                errorMessage: syncModel.errorMessage,
+                hasTimestamp: syncedTimestamp != nil
+            )
 
             syncLayout {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(syncDotColor)
+                        .fill(rowPresentation.tone.color)
                         .frame(width: 7, height: 7)
-                    if syncModel.errorMessage != nil || syncReport.pull == .failed {
-                        Text("Sync failed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                    } else if syncReport.pull == .accountKeyChanged {
-                        Text("Key changed · Review needed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                    } else if syncReport.delivery.interrupted {
-                        Text("Delivery interrupted", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                    } else if syncModel.hasPartialPull {
-                        Text("Partial sync · Retry needed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.fair)
-                    } else if syncReport.delivery.needsUserAttentionCount > 0 {
-                        Text("Attention Needed", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.weak)
-                    } else if syncReport.delivery.hasPendingWork {
-                        Text("Waiting to Sync", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.fair)
-                    } else if syncReport.publication.hasAnyLag {
-                        Text("Updating Device", bundle: .module)
-                            .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(VaultTokens.Colors.fair)
-                    } else if let syncedAt = syncModel.lastSyncedAt ?? account.lastSyncedAt {
+                    if rowPresentation.showsVerifiedRelativeTimestamp, let syncedAt = syncedTimestamp {
                         Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
-                    } else {
-                        Text("Synced", bundle: .module)
+                    } else if rowPresentation.showsHistoricalRelativeTimestamp, let syncedAt = syncedTimestamp {
+                        Text("Last synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
                             .foregroundStyle(.secondary)
+                    } else {
+                        Text(LocalizedStringKey(rowPresentation.labelKey), bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(
+                                rowPresentation.tone == .neutral ? Color.secondary : rowPresentation.tone.color
+                            )
                     }
                 }
                 if !isAccessibility {
@@ -964,35 +934,14 @@ extension SettingsScreen {
                         Image(systemName: "arrow.triangle.2.circlepath")
                     }
                     Spacer()
-                    if syncModel.hasOutboxIssues || syncModel.hasFileUploadIssues || syncModel.isDeliveryInterrupted {
-                        let issueCount = syncModel.conflictedOutbox.count + syncModel.fileUploadIssueCount
+                    if let toolsBadge = SyncStatusPresentation.settingsToolsBadge(for: syncModel.statusReport) {
                         StatusPillBadge(
-                            text: issueCount > 0 ? Text("\(issueCount)") : Text("!"),
-                            tint: VaultTokens.Colors.weak
+                            text: toolsBadge.numericBadge.map { Text("\($0)") }
+                                ?? Text(LocalizedStringKey(toolsBadge.labelKey ?? ""), bundle: .module),
+                            tint: toolsBadge.tone.color
                         )
                         .accessibilityLabel(
-                            issueCount > 0
-                                ? Text("Conflicts & Sync Issues (\(issueCount))", bundle: .module)
-                                : Text("Attention Needed", bundle: .module)
-                        )
-                    } else if syncModel.hasPartialPull {
-                        StatusPillBadge(
-                            text: Text("Partial Sync", bundle: .module),
-                            tint: VaultTokens.Colors.fair
-                        )
-                    } else if !syncModel.pendingOutbox.isEmpty || syncModel.hasPendingFileUploads {
-                        let pendingCount = syncModel.pendingOutbox.count + syncModel.pendingFileUploads.count
-                        StatusPillBadge(
-                            text: Text("\(pendingCount)"),
-                            tint: .secondary
-                        )
-                        .accessibilityLabel(
-                            Text("Pending Changes (\(pendingCount))", bundle: .module)
-                        )
-                    } else if syncModel.hasPublicationLag {
-                        StatusPillBadge(
-                            text: Text("Updating Device", bundle: .module),
-                            tint: VaultTokens.Colors.fair
+                            Text(LocalizedStringKey(toolsBadge.accessibilityLabelKey), bundle: .module)
                         )
                     }
                 }

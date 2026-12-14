@@ -142,9 +142,11 @@ struct V5ConvergenceAuthorityTests {
             let id = h.accountID
             let item = try await h.makeEncryptedLoginCipher(id: "incoming", name: "fixture")
             let profile = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
-            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [item]) }
+            let outgoing = try await h.makeEncryptedLoginCipher(id: "outgoing", name: "fixture")
+            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [item, outgoing]) }
             _ = try await h.database.enqueueOutbox(OutboxDraft(accountID: id, opType: .delete, entityType: .cipher,
-                                                               entityID: "outgoing", payloadJSON: "{}"))
+                                                               entityID: "outgoing", payloadJSON: "{}",
+                                                               lastKnownRevisionDate: BitwardenJSON.formatISO8601Date(outgoing.revisionDate)))
             await h.api.setDeleteCipherHandler { _, _, _ in throw NetworkingError.offline }
             let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease)
             #expect(!result.partialPull && result.deliveryInterrupted)

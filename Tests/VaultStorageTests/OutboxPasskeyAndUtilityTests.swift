@@ -111,7 +111,9 @@ struct OutboxPasskeyAndUtilityTests {
         let afterUpdateDelete = try await db.outbox(accountID: "acct-1")
         #expect(afterUpdateDelete.count == 1)
         #expect(afterUpdateDelete[0].opType == .delete)
-        #expect(afterUpdateDelete[0].lastKnownRevisionDate == nil)
+        // A local working timestamp (or missing timestamp) is not a verified
+        // base for a destructive write. Retain the prior confirmed ancestor.
+        #expect(afterUpdateDelete[0].lastKnownRevisionDate == "2026-03-03T00:00:00Z")
         #expect(try await db.cipher(id: "srv-1", accountID: "acct-1") == nil)
         #expect(try await db.pendingEntityIDs(accountID: "acct-1", entityType: .cipher) == ["srv-1"])
 

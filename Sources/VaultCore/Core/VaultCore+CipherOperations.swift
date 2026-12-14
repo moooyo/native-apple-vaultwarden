@@ -563,35 +563,38 @@ extension VaultContainer {
             )
         }
 
-        // Validate every target collection belongs to the cipher's owning organization.
-        let syncedCollections = try await database.collections(accountID: accountID)
-        if !syncedCollections.isEmpty {
-            let validForOrg = Set(syncedCollections.filter { $0.organizationID == orgID }.map(\.id))
-            guard normalizedIDs.allSatisfy({ validForOrg.contains($0) }) else {
-                throw VaultCoreError.invalidInput("One or more selected collections do not belong to this organization.")
+        // Sharing changes use the same durable claim and uncertainty rules as
+        // other mutations. Never expose requested access before confirmation.
+        let draft = OutboxDraft(accountID: accountID, opType: .updateCollections, entityType: .cipher,
+                                entityID: existing.id, payloadJSON: try OutboxCollectionsPayload(collectionIDs: normalizedIDs).encodedJSON(),
+                                lastKnownRevisionDate: existing.revisionDate)
+        let commandID = try await mutationCoordinator(for: accountID).run { [database] in
+            try await database.withSyncPermit(permit) { db in
+                let collections = try db.collections(accountID: accountID)
+                let valid = Set(collections.filter { $0.organizationID == orgID }.map(\.id))
+                guard normalizedIDs.allSatisfy(valid.contains),
+                      try db.cipher(id: existing.id, accountID: accountID) == existing,
+                      try !db.hasPendingOutbox(accountID: accountID, entityType: .cipher, entityID: existing.id) else {
+                    throw VaultCoreError.conflict("Sync this item and its collections before changing access.")
+                }
+                return try db.enqueueOutbox(draft)
             }
         }
-
-        let client = try await apiClient(for: accountID)
-
-        try await database.requireSyncPermit(permit)
-        // Access changes are not effective until acknowledged by the server.
-        try await client.updateCipherCollections(
-            id: try await database.resolveCipherID(existing.id, accountID: accountID),
-            collectionIDs: normalizedIDs, accountID: accountID, lease: lease
-        )
-        let updatedRow = try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.withSyncPermit(permit) { db in
-                guard try db.cipher(id: existing.id, accountID: accountID) == existing else {
-                    throw VaultCoreError.conflict("Collections changed on the server. Sync before editing again.")
-                }
-                var payload = try existing.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
-                payload.collectionIds = normalizedIDs
-                let row = try Self.copyingCipherRow(existing, encBlob: Self.encodeCipherPayload(payload),
-                                                    revisionDate: existing.revisionDate)
-                try db.upsertCiphers([row])
-                return row
+        do {
+            _ = try await sync(lease: lease, forceFullSync: true)
+        } catch {
+            await scheduleDelivery(lease: lease)
+            throw error
+        }
+        let updatedRow = try await database.withSyncPermit(permit) { db in
+            guard try !db.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: existing.id)
+                .contains(where: { $0.id == commandID }),
+                  let current = try db.cipher(id: existing.id, accountID: accountID),
+                  let blob = current.encBlob,
+                  try CipherPayload.decode(from: blob).collectionIds?.sorted() == normalizedIDs else {
+                throw VaultCoreError.conflict("Collection change not confirmed. Review pending changes before retrying.")
             }
+            return current
         }
 
         return try await finishCipherMutation(
@@ -629,6 +632,14 @@ extension VaultContainer {
             guard existing.reprompt == 0 else {
                 throw VaultCoreError.invalidInput("Master password verification is required for this item.")
             }
+        }
+        // A repeated decision is not a transition. Otherwise an unsent pair
+        // could cancel back to a state different from the confirmed base.
+        switch operation {
+        case .trash where existing.deletedDate != nil, .restore where existing.deletedDate == nil,
+             .archive where existing.archivedDate != nil, .unarchive where existing.archivedDate == nil:
+            return
+        default: break
         }
         let updated: CipherRow
         let timestamp = BitwardenJSON.formatISO8601Date(now())

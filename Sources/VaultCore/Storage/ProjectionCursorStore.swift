@@ -81,15 +81,17 @@ extension VaultDatabase {
 
     /// Advances the durable source and search revision for `accountID` inside the current
     /// transaction without dirtying external AutoFill, SSH, or OS credential projections.
+    /// Passing an empty `changedIDs` records a structural rebuild marker for search.
     @discardableResult
     func bumpSourceRevisionInCurrentTransaction(
         accountID: String,
+        changedIDs: [String] = [],
         at date: Date = Date()
     ) throws -> UInt64 {
         try bumpVaultRevisionInCurrentTransaction(
             accountID: accountID,
             dirtyTargets: [],
-            changedIDs: [],
+            changedIDs: changedIDs,
             affectsSearch: true,
             at: date
         )
@@ -100,10 +102,15 @@ extension VaultDatabase {
     @discardableResult
     public func bumpSourceRevision(
         accountID: String,
+        changedIDs: [String] = [],
         at date: Date = Date()
     ) throws -> UInt64 {
         try transaction {
-            try bumpSourceRevisionInCurrentTransaction(accountID: accountID, at: date)
+            try bumpSourceRevisionInCurrentTransaction(
+                accountID: accountID,
+                changedIDs: changedIDs,
+                at: date
+            )
         }
     }
 
@@ -219,6 +226,12 @@ extension VaultDatabase {
             try searchStamp.stepDone()
             try searchStamp.reset()
             transactionSearchRevisions[accountID] = nextRev
+            try recordChanges(
+                accountID: accountID,
+                targetRawValue: Self.searchChangeJournalTarget,
+                revision: nextRev,
+                ids: changedIDs
+            )
         } else {
             // Pin the search watermark at the prior revision when an update only touches
             // non-search targets (such as recent-use ordering or equivalent domains).
@@ -336,6 +349,10 @@ extension VaultDatabase {
     /// The empty ID is a structural rebuild marker. A newer change to the same item
     /// supersedes the older row; pruning an in-flight prefix cannot erase that change.
     private func recordChanges(accountID: String, target: ProjectionTarget, revision: UInt64, ids: [String]) throws {
+        try recordChanges(accountID: accountID, targetRawValue: target.rawValue, revision: revision, ids: ids)
+    }
+
+    private func recordChanges(accountID: String, targetRawValue: String, revision: UInt64, ids: [String]) throws {
         var uniqueIDs: [String] = []
         var seen = Set<String>()
         var containsRebuildMarker = false
@@ -353,30 +370,62 @@ extension VaultDatabase {
             INSERT INTO projection_change(account_id, target, revision, cipher_id) VALUES (?, ?, ?, ?)
             ON CONFLICT(account_id, target, cipher_id) DO UPDATE SET revision = excluded.revision;
             """)
-        // Once an account has accumulated a full batch, retain just one rebuild
-        // obligation. Move that marker forward on every change, including when a
-        // rebuild is already in flight. Disabled sinks cannot grow the journal.
+        // Once an account exceeds 64 distinct IDs (or receives a structural marker), retain just
+        // one rebuild obligation and move it forward on every subsequent change. Repeated edits to
+        // already-journaled IDs keep the exact distinct count at or below 64 without compacting.
         let size = try prepare("""
             SELECT count(*), min(cipher_id) FROM projection_change WHERE account_id = ? AND target = ?;
             """)
         try size.bind(accountID, at: 1)
-        try size.bind(target.rawValue, at: 2)
+        try size.bind(targetRawValue, at: 2)
         guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
-        let existingCount = size.int(at: 0) ?? 0
         let existingHasRebuild = size.text(at: 1) == ""
-        let rebuild = containsRebuildMarker || uniqueIDs.isEmpty || existingHasRebuild || existingCount + uniqueIDs.count > 64
         try size.reset()
-        if rebuild {
+
+        let immediateRebuild = containsRebuildMarker
+            || uniqueIDs.isEmpty
+            || existingHasRebuild
+            || uniqueIDs.count > Self.boundedJournalMaxDistinctIDs
+        if immediateRebuild {
             let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
             try discard.bind(accountID, at: 1)
-            try discard.bind(target.rawValue, at: 2)
+            try discard.bind(targetRawValue, at: 2)
             try discard.stepDone()
-        }
-        for id in rebuild ? [""] : uniqueIDs {
+            try discard.reset()
             try stmt.bind(accountID, at: 1)
-            try stmt.bind(target.rawValue, at: 2)
+            try stmt.bind(targetRawValue, at: 2)
+            try stmt.bind(Int64(bitPattern: revision), at: 3)
+            try stmt.bind("", at: 4)
+            try stmt.stepDone()
+            try stmt.reset()
+            return
+        }
+
+        for id in uniqueIDs {
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(targetRawValue, at: 2)
             try stmt.bind(Int64(bitPattern: revision), at: 3)
             try stmt.bind(id, at: 4)
+            try stmt.stepDone()
+            try stmt.reset()
+        }
+
+        try size.bind(accountID, at: 1)
+        try size.bind(targetRawValue, at: 2)
+        guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
+        let updatedCount = size.int(at: 0) ?? 0
+        try size.reset()
+
+        if updatedCount > Self.boundedJournalMaxDistinctIDs {
+            let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
+            try discard.bind(accountID, at: 1)
+            try discard.bind(targetRawValue, at: 2)
+            try discard.stepDone()
+            try discard.reset()
+            try stmt.bind(accountID, at: 1)
+            try stmt.bind(targetRawValue, at: 2)
+            try stmt.bind(Int64(bitPattern: revision), at: 3)
+            try stmt.bind("", at: 4)
             try stmt.stepDone()
             try stmt.reset()
         }

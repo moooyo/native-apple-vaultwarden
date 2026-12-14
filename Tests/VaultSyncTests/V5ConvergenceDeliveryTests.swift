@@ -64,14 +64,15 @@ struct V5ConvergenceDeliveryTests {
                 clock: clock
             )
             let profile = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
-            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile) }
-
-            _ = try await h.database.enqueueOutbox(
-                OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: "c-deferred", payloadJSON: "{}")
-            )
-            _ = try await h.database.enqueueOutbox(
-                OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: "c-due", payloadJSON: "{}")
-            )
+            let deferred = try await h.makeEncryptedLoginCipher(id: "c-deferred", name: "deferred", revisionDate: t0)
+            let due = try await h.makeEncryptedLoginCipher(id: "c-due", name: "due", revisionDate: t0)
+            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [deferred, due]) }
+            for target in [deferred, due] {
+                _ = try await h.database.enqueueOutbox(
+                    OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: target.id,
+                                payloadJSON: "{}", lastKnownRevisionDate: BitwardenJSON.formatISO8601Date(t0))
+                )
+            }
 
             let initialRows = try await h.database.outbox(accountID: id)
             let deferredRow = try #require(initialRows.first { $0.entityID == "c-deferred" })

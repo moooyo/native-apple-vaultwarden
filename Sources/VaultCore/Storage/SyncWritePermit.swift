@@ -10,7 +10,7 @@ package struct SyncRoute: Equatable, Sendable {
     let version: UUID?
 }
 
-enum SyncWritePermit: Sendable {
+enum SyncWritePermit: Sendable, Equatable {
     case host(AccountSessionLease, SyncRoute)
     case session(AccountSessionLease)
     case isolatedStore(String)

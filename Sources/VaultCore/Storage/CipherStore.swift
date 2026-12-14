@@ -501,8 +501,31 @@ extension VaultDatabase {
     func deleteFolderInCurrentTransaction(
         id: String,
         accountID: String,
-        requireExisting: Bool
+        requireExisting: Bool,
+        remoteOmission: Bool = false
     ) throws {
+        // A local delete must wait. An authoritative omission, however, must
+        // not wedge every future pull. Keep the exact reference for review.
+        let frozen = """
+            (issue IS NOT NULL OR EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id)
+             OR EXISTS (SELECT 1 FROM passkey_import_receipt WHERE outbox_id = outbox.id))
+            """
+        let protected = try prepare("SELECT 1 FROM outbox WHERE account_id = ?1 AND folder_id = ?2 AND \(frozen) LIMIT 1;")
+        try protected.bind(accountID, at: 1)
+        try protected.bind(id, at: 2)
+        if try protected.step() == .row {
+            try protected.reset()
+            guard remoteOmission else {
+                throw VaultCoreError.conflict("Sync or resolve pending items before removing this folder.")
+            }
+            let park = try prepareWrite("""
+                UPDATE outbox SET issue = 'updateConflict'
+                WHERE account_id = ?1 AND folder_id = ?2 AND issue IS NULL AND \(frozen);
+                """)
+            try park.bind(accountID, at: 1)
+            try park.bind(id, at: 2)
+            try park.stepDone()
+        }
         let remove = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
         try remove.bind(id, at: 1)
         try remove.bind(accountID, at: 2)
@@ -526,7 +549,7 @@ extension VaultDatabase {
         UPDATE outbox
         SET folder_id = NULL
         WHERE account_id = ?2
-          AND folder_id = ?1;
+          AND folder_id = ?1 AND NOT \(frozen);
         """)
         try detachOutbox.bind(id, at: 1)
         try detachOutbox.bind(accountID, at: 2)
@@ -702,7 +725,7 @@ extension VaultDatabase {
             url = excluded.url;
         """
         let stmt = try prepareWrite(sql)
-        var accounts = Set<String>()
+        var cipherIDsByAccount: [String: [String]] = [:]
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -713,10 +736,10 @@ extension VaultDatabase {
             try stmt.bind(row.url, at: 7)
             try stmt.stepDone()
             try stmt.reset()
-            accounts.insert(row.accountID)
+            cipherIDsByAccount[row.accountID, default: []].append(row.cipherID)
         }
-        for accountID in accounts {
-            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+        for (accountID, cipherIDs) in cipherIDsByAccount {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID, changedIDs: cipherIDs)
         }
     }
 
@@ -738,7 +761,7 @@ extension VaultDatabase {
             if !rows.isEmpty {
                 try upsertAttachmentsInCurrentTransaction(rows)
             } else if removedCount > 0 {
-                try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+                try bumpSourceRevisionInCurrentTransaction(accountID: accountID, changedIDs: [cipherID])
             }
         }
     }
@@ -754,7 +777,7 @@ extension VaultDatabase {
             try stmt.bind(id, at: 3)
             try stmt.stepDone()
             if try changes() > 0 {
-                try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+                try bumpSourceRevisionInCurrentTransaction(accountID: accountID, changedIDs: [cipherID])
             }
         }
     }

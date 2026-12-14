@@ -5,7 +5,7 @@ import VaultAutoFillEngine
 extension SyncEngine {
     /// Capture the remote watermark before fetching. Neither delivery nor
     /// projection results can retroactively advance the committed pull prefix.
-    func pull(accountID: String, lease: AccountSessionLease, forceFullSync: Bool) async throws -> SyncOutcome {
+    func pull(accountID: String, lease: AccountSessionLease, forceFullSync: Bool) async throws -> (SyncOutcome, DeliveryEvidence) {
         try validateLease(lease, for: accountID)
         try Task.checkCancellation()
 
@@ -26,10 +26,10 @@ extension SyncEngine {
             if Self.revisionDatesMatch(serverRevision, cachedRevision),
                try await database.outbox(accountID: accountID).isEmpty {
                 try await database.requireSyncPermit(permit)
-                return SyncOutcome(
+                return (SyncOutcome(
                     skippedUnchanged: true,
                     revisionDate: serverRevision ?? cachedRevision
-                )
+                ), .direct)
             }
         }
 
@@ -46,10 +46,12 @@ extension SyncEngine {
         // Leave a durable rescan obligation if the body is rejected or the
         // process dies during preparation. No network operation holds the writer.
         let sendGeneration = try await database.withSyncPermit(permit) { db in
-            if let state = try db.syncState(accountID: accountID), state.lastRevisionDate != nil {
+            let state = try db.syncState(accountID: accountID)
+            // An empty bootstrap store has no account FK or local work yet.
+            if try (state == nil && db.account(id: accountID) != nil) || state?.lastRevisionDate != nil {
                 try db.setSyncStateInCurrentTransaction(SyncStateRow(
                     accountID: accountID, lastRevisionDate: nil,
-                    lastSecurityStamp: state.lastSecurityStamp, lastFullSyncAt: state.lastFullSyncAt
+                    lastSecurityStamp: state?.lastSecurityStamp, lastFullSyncAt: state?.lastFullSyncAt
                 ))
             }
             return try db.sendCacheGeneration(accountID: accountID)
@@ -80,16 +82,22 @@ extension SyncEngine {
                     try db.parkOutboxForChangedAccountKey(accountID: accountID)
                 }
             }
-            return SyncOutcome(
+            return (SyncOutcome(
                 skippedUnchanged: false,
                 droppedMessages: Self.collectRawDecodeDrops(from: syncResponse),
                 accountKeyChanged: true,
                 revisionDate: knownRevisionString
-            )
+            ), .direct)
         }
 
         // Collect soft-failed items and filter non-Type-2 ciphertexts.
         var droppedMessages = Self.collectRawDecodeDrops(from: syncResponse)
+        if existingAccount?.encUserKey != nil, syncResponse.profile.key == nil {
+            // Leave the rescan marker in place. Missing key evidence must not
+            // replace local data, resolve creates or authorize a mutation.
+            droppedMessages.append("Missing account key evidence")
+            return (SyncOutcome(skippedUnchanged: false, droppedMessages: droppedMessages), .unverified)
+        }
 
         try syncResponse.validateInventoryIdentities()
         let allowedOrganizations = Set(syncResponse.profile.organizations.compactMap {
@@ -304,7 +312,7 @@ extension SyncEngine {
             accountID: accountID,
             lastRevisionDate: droppedMessages.isEmpty ? knownRevisionString : nil,
             lastSecurityStamp: syncResponse.profile.securityStamp,
-            lastFullSyncAt: BitwardenJSON.formatISO8601Date(nowProvider())
+            lastFullSyncAt: droppedMessages.isEmpty ? BitwardenJSON.formatISO8601Date(nowProvider()) : existingSyncState?.lastFullSyncAt
         )
 
         let sendsToCache: [SendResponse]? = cleanSendListing ? syncResponse.sends : nil
@@ -318,6 +326,13 @@ extension SyncEngine {
             let remotePayload: CipherPayload
             let remoteRow: CipherRow
         }
+
+        // Scope evidence for dispatch is independent of replacement authority.
+        // Never project an unverified membership or unknown permission onto a personal item.
+        let partial = !droppedMessages.isEmpty
+        let allowItemEvidence = syncResponse.hasCompleteCiphers && !syncResponse.droppedPolicies
+            && !hadCipherEncodeFailure
+        let grantsForSends = cleanSendListing ? Dictionary(uniqueKeysWithValues: syncResponse.sends.map { ($0.id, $0) }) : nil
 
         // Short Read-Execute-CAS commit via VaultMutationCoordinator into ONE atomic transaction.
         let commitMetrics = try await mutationCoordinator.run { [
@@ -342,7 +357,8 @@ extension SyncEngine {
             deletedCiphers: Int,
             syncedFolders: Int,
             reconciledCreates: Int,
-            mergeCandidates: [MergeCandidate]
+            mergeCandidates: [MergeCandidate],
+            evidence: DeliveryEvidence
         ) in
             try await database.withSyncPermit(permit) { db in
                 // Re-verify account key inside CAS section in case of concurrent rotation.
@@ -352,7 +368,7 @@ extension SyncEngine {
                     remoteKey: remoteKey
                 ) {
                     try db.parkOutboxForChangedAccountKey(accountID: accountID)
-                    return (true, 0, 0, 0, 0, [])
+                    return (true, 0, 0, 0, 0, [], .direct)
                 }
 
                 let liveOutbox = try db.outbox(accountID: accountID)
@@ -481,6 +497,10 @@ extension SyncEngine {
                 }
                 try db.applySyncBatch(batch, permit: permit, coverage: coverage)
 
+                if !partial, let grantsForSends, !liveOutbox.isEmpty {
+                    try db.checkMetadataHeads(liveOutbox, folders: folderRowsByID, sends: grantsForSends)
+                }
+
                 // Detect concurrent remote edits, revoked edit permissions, lifecycle transitions
                 // (trash/restore or archive/unarchive), or remote deletion BEFORE flushing queued
                 // updates or deletes. Vaultwarden does not always enforce `lastKnownRevisionDate`
@@ -490,11 +510,11 @@ extension SyncEngine {
                 // When the vault is unlocked and a common-ancestor `basePayloadJSON` was captured,
                 // defer pure revision-advance conflicts to field-level 3-way merge outside the DB lock.
                 var mergeCandidates: [MergeCandidate] = []
-                let waitingForCreate = Set(liveOutbox.compactMap { row in
-                    row.entityType == .cipher && row.opType == .create ? row.entityID : nil
-                })
-                for row in liveOutbox where row.entityType == .cipher && row.opType == .update && row.issue == nil {
-                    guard !waitingForCreate.contains(row.entityID) else { continue }
+                // Only the head has a remote ancestor. Successors must wait for
+                // their predecessor's receipt before comparing versions.
+                var seen = Set<String>()
+                let heads = liveOutbox.filter { $0.entityType == .cipher && seen.insert($0.entityID).inserted }
+                for row in heads where row.opType == .update && row.issue == nil {
                     let authoritativeFolderID = try db.outboxFolderID(
                         id: row.id,
                         accountID: accountID
@@ -517,7 +537,7 @@ extension SyncEngine {
                                 issue: .updateConflict
                             )
                         } else if remoteAdvanced {
-                            if isUnlocked, row.basePayloadJSON != nil {
+                            if isUnlocked, row.basePayloadJSON != nil, try !db.hasAttempt(commandID: row.id) {
                                 mergeCandidates.append(
                                     MergeCandidate(
                                         row: row,
@@ -546,48 +566,84 @@ extension SyncEngine {
                     }
                 }
 
+                // An absent or read-only target cannot authorize a lifecycle
+                // change, even on an otherwise complete response.
+                for row in heads where row.issue == nil && ![.create, .update].contains(row.opType) {
+                    guard let target = preparedCiphersByID[row.entityID] else {
+                        if !suppressOmissionDeletes {
+                            _ = try db.setOutboxIssue(expected: row, issue: row.opType == .delete ? .deleteConflict : .updateConflict)
+                        }
+                        continue
+                    }
+                    if target.response.edit == false {
+                        _ = try db.setOutboxIssue(expected: row, issue: .validationRejected)
+                    } else if row.opType == .updateCollections, !partial,
+                              try !db.validateCollectionChange(row, target: target.response, memberships: organizationRows,
+                                                               collections: syncResponse.collections) {
+                        _ = try db.setOutboxIssue(expected: row, issue: .updateConflict)
+                    }
+                }
+
                 // Guard queued `.delete` operations: if another device edited the cipher while we
                 // deleted it offline (`remoteAdvanced == true`), park `.updateConflict` instead of
                 // silently destroying the remote edits.
-                for row in liveOutbox where row.entityType == .cipher && row.opType == .delete && row.issue == nil {
+                for row in heads where row.opType == .delete && row.issue == nil {
                     if let remote = preparedCiphersByID[row.entityID] {
                         let referenceRevision = row.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
-                        if let referenceRevision,
-                           Self.isRemoteAdvanced(
-                               lastKnownRevisionDate: referenceRevision,
-                               remoteRevisionDate: remote.response.revisionDate
-                           ) {
+                        if Self.isRemoteAdvanced(
+                            lastKnownRevisionDate: referenceRevision,
+                            remoteRevisionDate: remote.response.revisionDate
+                        ) {
                             _ = try db.setOutboxIssue(expected: row, issue: .updateConflict)
                         }
                     }
                 }
 
+                var parents = [Int64: String]()
+                var targets = [String: CipherRow]()
+                if partial, allowItemEvidence {
+                    for head in heads {
+                        if head.opType == .create || head.opType == .update {
+                            parents[head.id] = try db.outboxFolderID(id: head.id, accountID: accountID)
+                        }
+                        if let target = preparedCiphersByID[head.entityID], target.response.edit == true,
+                           target.response.organizationId == nil, target.response.collectionIds?.isEmpty != false {
+                            targets[head.entityID] = target.row
+                        }
+                    }
+                }
                 return (
                     false,
                     upsertCiphers.count + reconciliations.count,
                     deleteCipherIDs.count,
                     upsertFolders.count,
                     reconciliations.count,
-                    mergeCandidates
+                    mergeCandidates,
+                    partial ? .partial(PartialInventory(
+                        permit: permit, commands: Dictionary(uniqueKeysWithValues: liveOutbox.map { ($0.id, $0) }),
+                        parents: parents, items: allowItemEvidence ? targets : nil, folders: cleanFolderListing ? folderRowsByID : nil,
+                        sends: cacheUnchanged ? grantsForSends : nil,
+                        protectedKey: !syncResponse.hasContinuation && !syncResponse.droppedPolicies ? remoteKey : nil
+                    )) : .complete(permit, key: remoteKey, commands: Dictionary(uniqueKeysWithValues: liveOutbox.map { ($0.id, $0) }))
                 )
             }
         }
 
         if commitMetrics.accountKeyChanged {
-            return SyncOutcome(
+            return (SyncOutcome(
                 skippedUnchanged: false,
                 droppedMessages: droppedMessages,
                 accountKeyChanged: true,
                 revisionDate: revisionDateString
-            )
+            ), .direct)
         }
 
         // Resolve eligible offline cipher update conflicts via field-level 3-way merge outside
         // `mutationCoordinator` so crypto runs lock-free, committing each merged update via CAS.
-        var mergedConflicts = 0
+        var merged = [Int64: OutboxRow]()
         for candidate in commitMetrics.mergeCandidates {
             try Task.checkCancellation()
-            let didMerge = try await attemptThreeWayMerge(
+            let applied = try await attemptThreeWayMerge(
                 permit: permit, accountID: accountID,
                 row: candidate.row,
                 authoritativeFolderID: candidate.authoritativeFolderID,
@@ -597,12 +653,14 @@ extension SyncEngine {
                 remotePayload: candidate.remotePayload,
                 remoteRow: candidate.remoteRow
             )
-            if didMerge {
-                mergedConflicts += 1
-            }
+            if let applied { merged[applied.id] = applied }
+        }
+        var evidence = commitMetrics.evidence
+        if !merged.isEmpty, case .complete(let origin, let key, let commands) = evidence {
+            evidence = .complete(origin, key: key, commands: commands.merging(merged) { _, latest in latest })
         }
 
-        return SyncOutcome(
+        return (SyncOutcome(
             skippedUnchanged: false,
             syncedCiphers: commitMetrics.syncedCiphers,
             deletedCiphers: commitMetrics.deletedCiphers,
@@ -610,10 +668,10 @@ extension SyncEngine {
             syncedOrganizations: cleanMemberships ? organizationRows.count : 0,
             syncedCollections: collectionRows?.count ?? 0,
             reconciledCreates: commitMetrics.reconciledCreates,
-            mergedConflicts: mergedConflicts,
+            mergedConflicts: merged.count,
             droppedMessages: droppedMessages,
             accountKeyChanged: false,
             revisionDate: syncStateRow.lastRevisionDate
-        )
+        ), evidence)
     }
 }

@@ -181,6 +181,16 @@ private actor Phase7SyncMockCore: VaultCoreServicing {
 @MainActor
 @Suite("Phase 7 — SyncStatusViewModel AutoFill Handoff & Queued Sync")
 struct Phase7HandoffSyncStatusViewModelTests {
+    private static let phase7UnsupportedSources: Set<SyncStatusSource> =
+        SyncStatusSource.projectionHealth.union([.fileUploads, .searchIndex])
+
+    private static func makeViewModel(core: Phase7SyncMockCore) -> SyncStatusViewModel {
+        SyncStatusViewModel(
+            core: core,
+            unsupportedSources: phase7UnsupportedSources
+        )
+    }
+
     @Test("Locked account pending-save prompt surfaces non-sensitive counts and treats unreadable inbox as indeterminate")
     func lockedPendingPromptAndIndeterminateInbox() async {
         let mock = Phase7SyncMockCore()
@@ -188,7 +198,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             .success(PendingAutoFillHandoffStatus(pendingEventCount: 3, quarantinedEventCount: 0))
         )
 
-        let vm = SyncStatusViewModel(core: mock)
+        let vm = Self.makeViewModel(core: mock)
         let status = await vm.refreshPendingAutoFillHandoffs(accountID: "acct-1", isAccountLocked: true)
         #expect(status == PendingAutoFillHandoffStatus(pendingEventCount: 3, quarantinedEventCount: 0))
         #expect(vm.hasPendingAutoFillHandoffs == true)
@@ -226,7 +236,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             throw VaultCoreError.offline
         }
 
-        let vm = SyncStatusViewModel(core: mock)
+        let vm = Self.makeViewModel(core: mock)
         let imported = try await vm.drainPasskeyHandoffs(accountID: "acct-1", queueSyncAfterImport: true)
 
         #expect(imported == 1)
@@ -288,7 +298,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             return 1
         }
 
-        let vm = SyncStatusViewModel(core: mock)
+        let vm = Self.makeViewModel(core: mock)
         let firstSyncTask = Task { @MainActor in
             try await vm.sync(accountID: "acct-1", forceFullSync: false)
         }
@@ -330,7 +340,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             SyncOutcome(skippedUnchanged: false, syncedCiphers: 1, syncedFolders: 0, flushedOutboxOperations: 1)
         }
 
-        let vm = SyncStatusViewModel(core: mock)
+        let vm = Self.makeViewModel(core: mock)
         let count = try await vm.drainPasskeyHandoffs(accountID: "acct-1", queueSyncAfterImport: true)
         #expect(count == 1)
         #expect(vm.lastHandoffOutcome == .stagedRemaining(importedCount: 1, pendingCount: 2, quarantinedCount: 1))
@@ -343,7 +353,7 @@ struct Phase7HandoffSyncStatusViewModelTests {
             .success(PendingAutoFillHandoffStatus(pendingEventCount: 2, quarantinedEventCount: 1))
         )
 
-        let vm = SyncStatusViewModel(core: mock)
+        let vm = Self.makeViewModel(core: mock)
         _ = await vm.refreshPendingAutoFillHandoffs(accountID: "acct-1", isAccountLocked: true)
         #expect(vm.hasPendingAutoFillHandoffs == true)
 

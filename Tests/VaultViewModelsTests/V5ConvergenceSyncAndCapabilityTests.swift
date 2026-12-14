@@ -11,6 +11,7 @@ private actor NarrowSyncStatusDouble:
     VaultSyncServicing,
     VaultEventServicing,
     ProjectionHealthServicing,
+    FileUploadRecoveryServicing,
     SearchRecoveryServicing
 {
     private var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
@@ -104,6 +105,20 @@ private actor NarrowSyncStatusDouble:
     func projectionHealth(accountID: String) async throws -> ProjectionHealth {
         projectionHealthByAccount[accountID]
             ?? ProjectionHealth(snapshotPending: false, suggestionsPending: false, requiresFullRefresh: false)
+    }
+
+    // FileUploadRecoveryServicing
+    func pendingFileUploads(accountID: String) async throws -> [PendingFileUpload] {
+        _ = accountID
+        return []
+    }
+
+    func resumeFileUpload(accountID: String, jobID: UUID, repromptPassword: String?) async throws {
+        _ = (accountID, jobID, repromptPassword)
+    }
+
+    func discardFileUpload(accountID: String, jobID: UUID) async throws {
+        _ = (accountID, jobID)
     }
 
     // SearchRecoveryServicing

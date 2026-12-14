@@ -560,19 +560,187 @@ public actor VaultSearchIndexDatabase {
         return 0
     }
 
-    /// Partial batches advance pagination but are never a completed materialization.
-    func finishBackfill(sourceRevision: UInt64, expectedRows: Int) throws {
-        try inTransaction { db in
-            let check = try db.prepare("SELECT (SELECT count(*) FROM cipher_summary), (SELECT count(*) FROM cipher_fts);")
-            guard try check.step() == .row, check.int(at: 0) == expectedRows, check.int(at: 1) == expectedRows else {
-                throw VaultStorageError.constraintViolation("Incomplete search materialization")
+    /// Allocates a fresh non-zero 31-bit materialization identity stored in `PRAGMA application_id`.
+    static func nextMaterializationID(excluding prior: UInt32) -> UInt32 {
+        var candidate = UInt32.random(in: 1...UInt32(Int32.max))
+        if candidate == prior {
+            candidate = candidate == UInt32(Int32.max) ? 1 : candidate + 1
+        }
+        return candidate
+    }
+
+    /// Reads the current derived `(materializationID, indexRevision, sourceRevision)` stamp.
+    public func currentStamp() throws -> SearchIndexStamp {
+        _ = try requireOpenHandle()
+        return try currentStampInCurrentTransaction()
+    }
+
+    private func currentStampInCurrentTransaction() throws -> SearchIndexStamp {
+        let appStmt = try prepare("PRAGMA application_id;")
+        let rawAppID: Int32
+        if try appStmt.step() == .row {
+            rawAppID = Int32(truncatingIfNeeded: appStmt.int64(at: 0) ?? 0)
+        } else {
+            rawAppID = 0
+        }
+        try appStmt.reset()
+        let materializationID: UInt32 = rawAppID > 0 ? UInt32(rawAppID) : 0
+
+        let metaStmt = try prepare("""
+        SELECT index_revision, source_revision
+        FROM search_index_meta
+        WHERE id = 1
+        LIMIT 1;
+        """)
+        let indexRev: Int64
+        let sourceRev: UInt64?
+        if try metaStmt.step() == .row {
+            indexRev = metaStmt.int64(at: 0) ?? 0
+            if metaStmt.isNull(at: 1) {
+                sourceRev = nil
+            } else {
+                sourceRev = UInt64(max(0, metaStmt.int64(at: 1) ?? 0))
             }
+        } else {
+            indexRev = 0
+            sourceRev = nil
+        }
+        try metaStmt.reset()
+        return SearchIndexStamp(
+            materializationID: materializationID,
+            indexRevision: indexRev,
+            sourceRevision: sourceRev
+        )
+    }
+
+    /// Partial batches advance pagination but are never a completed materialization.
+    /// Certifies a full rebuild only after verifying exact `cipher_id` membership parity
+    /// (not merely equal row counts) across `cipher_summary` and `cipher_fts`.
+    @discardableResult
+    func finishBackfill(
+        sourceRevision: UInt64,
+        materializationID: UInt32,
+        expectedCount: Int,
+        expectedMembershipDigest: Data
+    ) throws -> SearchIndexStamp {
+        guard materializationID > 0, materializationID <= UInt32(Int32.max) else {
+            throw VaultStorageError.constraintViolation("Invalid search materialization identity")
+        }
+        return try inTransaction { db in
+            let scanIDs = try db.prepare("""
+            SELECT cipher_id
+            FROM cipher_summary
+            ORDER BY cipher_id ASC;
+            """)
+            var membership = SearchMembershipDigest()
+            while try scanIDs.step() == .row {
+                guard let cipherID = scanIDs.text(at: 0) else {
+                    try scanIDs.reset()
+                    throw VaultStorageError.constraintViolation("Missing cipher_id during search certification")
+                }
+                membership.append(cipherID: cipherID)
+            }
+            try scanIDs.reset()
+            guard membership.count == expectedCount,
+                  membership.finalize() == expectedMembershipDigest else {
+                throw VaultStorageError.constraintViolation("Search membership mismatch during backfill certification")
+            }
+
+            let parity = try db.prepare("""
+            SELECT (SELECT count(*) FROM cipher_fts),
+                   (SELECT count(*) FROM cipher_summary AS s
+                    JOIN cipher_fts AS f ON f.rowid = s.rowid AND f.cipher_id = s.cipher_id);
+            """)
+            guard try parity.step() == .row,
+                  parity.int(at: 0) == expectedCount,
+                  parity.int(at: 1) == expectedCount else {
+                try parity.reset()
+                throw VaultStorageError.constraintViolation("Incomplete search FTS membership")
+            }
+            try parity.reset()
+
+            let handle = try db.requireOpenHandle()
+            try VaultDatabase.exec(handle, "PRAGMA application_id = \(Int32(materializationID));")
+
             let stamp = try db.prepare("""
-                UPDATE search_index_meta SET source_revision = ?, posting_count = (SELECT count(*) FROM cipher_cjk_bigram)
-                WHERE id = 1;
-                """)
+            UPDATE search_index_meta
+            SET index_revision = index_revision + 1,
+                source_revision = ?1,
+                posting_count = (SELECT count(*) FROM cipher_cjk_bigram)
+            WHERE id = 1
+            RETURNING index_revision;
+            """)
             try stamp.bind(Int64(bitPattern: sourceRevision), at: 1)
-            try stamp.stepDone()
+            guard try stamp.step() == .row, let newIndexRevision = stamp.int64(at: 0) else {
+                try? stamp.reset()
+                throw VaultStorageError.stepFailed("Failed to certify search index revision")
+            }
+            while try stamp.step() == .row {}
+            try stamp.reset()
+            return SearchIndexStamp(
+                materializationID: materializationID,
+                indexRevision: newIndexRevision,
+                sourceRevision: sourceRevision
+            )
+        }
+    }
+
+    /// Atomically verifies `expectedStamp`, applies a bounded certified delta across
+    /// `cipher_summary`, `cipher_fts`, and `cipher_cjk_bigram`, and persists `targetSourceRevision`
+    /// together with the updated `index_revision` and `posting_count` in one transaction.
+    @discardableResult
+    func applyCertifiedDelta(
+        entries: [CipherSearchIndexEntry],
+        removingCipherIDs: [String],
+        expectedStamp: SearchIndexStamp,
+        targetSourceRevision: UInt64
+    ) throws -> SearchIndexStamp {
+        _ = try requireOpenHandle()
+        guard expectedStamp.materializationID > 0,
+              expectedStamp.materializationID <= UInt32(Int32.max),
+              expectedStamp.sourceRevision != nil else {
+            throw VaultStorageError.constraintViolation("Uncertified base search stamp for delta")
+        }
+        return try inTransaction { isolatedDB in
+            let actualStamp = try isolatedDB.currentStampInCurrentTransaction()
+            guard actualStamp == expectedStamp else {
+                throw VaultStorageError.constraintViolation("Search index stamp mismatch during delta commit")
+            }
+
+            if !entries.isEmpty || !removingCipherIDs.isEmpty {
+                try isolatedDB.applyEntriesInCurrentTransaction(entries, removingCipherIDs: removingCipherIDs)
+            }
+
+            let parity = try isolatedDB.prepare("""
+            SELECT (SELECT count(*) FROM cipher_summary), (SELECT count(*) FROM cipher_fts);
+            """)
+            guard try parity.step() == .row, parity.int(at: 0) == parity.int(at: 1) else {
+                try parity.reset()
+                throw VaultStorageError.constraintViolation("Search FTS count mismatch after delta")
+            }
+            try parity.reset()
+
+            let stamp = try isolatedDB.prepare("""
+            UPDATE search_index_meta
+            SET index_revision = index_revision + 1,
+                source_revision = ?1,
+                posting_count = (SELECT count(*) FROM cipher_cjk_bigram)
+            WHERE id = 1
+            RETURNING index_revision;
+            """)
+            try stamp.bind(Int64(bitPattern: targetSourceRevision), at: 1)
+            guard try stamp.step() == .row, let newIndexRevision = stamp.int64(at: 0) else {
+                try? stamp.reset()
+                throw VaultStorageError.stepFailed("Failed to certify search delta revision")
+            }
+            while try stamp.step() == .row {}
+            try stamp.reset()
+
+            return SearchIndexStamp(
+                materializationID: expectedStamp.materializationID,
+                indexRevision: newIndexRevision,
+                sourceRevision: targetSourceRevision
+            )
         }
     }
 
@@ -596,29 +764,136 @@ public actor VaultSearchIndexDatabase {
         guard !entries.isEmpty || !removingCipherIDs.isEmpty else { return }
 
         try inTransaction { isolatedDB in
-            let lookupRowIDAndFolded = try isolatedDB.prepare("""
-            SELECT rowid,
-                   name_folded, subtitle_folded, domains_folded,
-                   uris_folded, folder_folded, fields_folded, notes_folded
-            FROM cipher_summary
-            WHERE cipher_id = ?1
-            LIMIT 1;
+            try isolatedDB.applyEntriesInCurrentTransaction(entries, removingCipherIDs: removingCipherIDs)
+            try isolatedDB.bumpIndexRevision()
+        }
+    }
+
+    private func applyEntriesInCurrentTransaction(
+        _ entries: [CipherSearchIndexEntry],
+        removingCipherIDs: [String]
+    ) throws {
+        let lookupRowIDAndFolded = try prepare("""
+        SELECT rowid,
+               name_folded, subtitle_folded, domains_folded,
+               uris_folded, folder_folded, fields_folded, notes_folded
+        FROM cipher_summary
+        WHERE cipher_id = ?1
+        LIMIT 1;
+        """)
+        let deleteFTSByRowID = try prepare("""
+        DELETE FROM cipher_fts WHERE rowid = ?1;
+        """)
+        let deleteSummaryByRowID = try prepare("""
+        DELETE FROM cipher_summary WHERE rowid = ?1;
+        """)
+        let deleteBigram = try prepare("""
+        DELETE FROM cipher_cjk_bigram WHERE bigram = ?1 AND doc_rowid = ?2;
+        """)
+        let insertBigram = try prepare("""
+        INSERT OR IGNORE INTO cipher_cjk_bigram (bigram, doc_rowid) VALUES (?1, ?2);
+        """)
+
+        for cipherID in removingCipherIDs {
+            try lookupRowIDAndFolded.bind(cipherID, at: 1)
+            let existingRowID: Int64?
+            let oldBigrams: Set<Int64>
+            if try lookupRowIDAndFolded.step() == .row {
+                existingRowID = lookupRowIDAndFolded.int64(at: 0)
+                oldBigrams = SearchCJKBigram.extractBigrams(
+                    nameFolded: lookupRowIDAndFolded.text(at: 1) ?? "",
+                    subtitleFolded: lookupRowIDAndFolded.text(at: 2) ?? "",
+                    domainsFolded: lookupRowIDAndFolded.text(at: 3) ?? "",
+                    urisFolded: lookupRowIDAndFolded.text(at: 4) ?? "",
+                    folderFolded: lookupRowIDAndFolded.text(at: 5) ?? "",
+                    fieldsFolded: lookupRowIDAndFolded.text(at: 6) ?? "",
+                    notesFolded: lookupRowIDAndFolded.text(at: 7) ?? ""
+                )
+            } else {
+                existingRowID = nil
+                oldBigrams = []
+            }
+            try lookupRowIDAndFolded.reset()
+
+            if let existingRowID {
+                for bigram in oldBigrams {
+                    try deleteBigram.bind(bigram, at: 1)
+                    try deleteBigram.bind(existingRowID, at: 2)
+                    try deleteBigram.stepDone()
+                    try deleteBigram.reset()
+                }
+
+                try deleteFTSByRowID.bind(existingRowID, at: 1)
+                try deleteFTSByRowID.stepDone()
+                try deleteFTSByRowID.reset()
+
+                try deleteSummaryByRowID.bind(existingRowID, at: 1)
+                try deleteSummaryByRowID.stepDone()
+                try deleteSummaryByRowID.reset()
+            }
+        }
+
+        if !entries.isEmpty {
+            let upsertSummary = try prepare("""
+            INSERT INTO cipher_summary (
+                cipher_id, content_hash, scope_code, cipher_type,
+                name, name_folded, subtitle, subtitle_folded,
+                folder_id, organization_id, collection_ids_json,
+                favorite, reprompt, has_totp, has_passkey, has_attachments,
+                domains_json, domains_folded, icon_domain,
+                revision_date, creation_date, deleted_date, archived_date,
+                has_pending_changes, pending_issue,
+                uris_folded, folder_folded, fields_folded, notes_folded
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22, ?23,
+                ?24, ?25,
+                ?26, ?27, ?28, ?29
+            )
+            ON CONFLICT(cipher_id) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                scope_code = excluded.scope_code,
+                cipher_type = excluded.cipher_type,
+                name = excluded.name,
+                name_folded = excluded.name_folded,
+                subtitle = excluded.subtitle,
+                subtitle_folded = excluded.subtitle_folded,
+                folder_id = excluded.folder_id,
+                organization_id = excluded.organization_id,
+                collection_ids_json = excluded.collection_ids_json,
+                favorite = excluded.favorite,
+                reprompt = excluded.reprompt,
+                has_totp = excluded.has_totp,
+                has_passkey = excluded.has_passkey,
+                has_attachments = excluded.has_attachments,
+                domains_json = excluded.domains_json,
+                domains_folded = excluded.domains_folded,
+                icon_domain = excluded.icon_domain,
+                revision_date = excluded.revision_date,
+                creation_date = excluded.creation_date,
+                deleted_date = excluded.deleted_date,
+                archived_date = excluded.archived_date,
+                has_pending_changes = excluded.has_pending_changes,
+                pending_issue = excluded.pending_issue,
+                uris_folded = excluded.uris_folded,
+                folder_folded = excluded.folder_folded,
+                fields_folded = excluded.fields_folded,
+                notes_folded = excluded.notes_folded
+            RETURNING rowid;
             """)
-            let deleteFTSByRowID = try isolatedDB.prepare("""
-            DELETE FROM cipher_fts WHERE rowid = ?1;
-            """)
-            let deleteSummaryByRowID = try isolatedDB.prepare("""
-            DELETE FROM cipher_summary WHERE rowid = ?1;
-            """)
-            let deleteBigram = try isolatedDB.prepare("""
-            DELETE FROM cipher_cjk_bigram WHERE bigram = ?1 AND doc_rowid = ?2;
-            """)
-            let insertBigram = try isolatedDB.prepare("""
-            INSERT OR IGNORE INTO cipher_cjk_bigram (bigram, doc_rowid) VALUES (?1, ?2);
+            let insertFTS = try prepare("""
+            INSERT INTO cipher_fts (
+                rowid, cipher_id, name, subtitle, uris, folder, fields, notes
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
             """)
 
-            for cipherID in removingCipherIDs {
-                try lookupRowIDAndFolded.bind(cipherID, at: 1)
+            let encoder = JSONEncoder()
+            for entry in entries {
+                try lookupRowIDAndFolded.bind(entry.cipherID, at: 1)
                 let existingRowID: Int64?
                 let oldBigrams: Set<Int64>
                 if try lookupRowIDAndFolded.step() == .row {
@@ -639,214 +914,113 @@ public actor VaultSearchIndexDatabase {
                 try lookupRowIDAndFolded.reset()
 
                 if let existingRowID {
-                    for bigram in oldBigrams {
-                        try deleteBigram.bind(bigram, at: 1)
-                        try deleteBigram.bind(existingRowID, at: 2)
-                        try deleteBigram.stepDone()
-                        try deleteBigram.reset()
-                    }
-
                     try deleteFTSByRowID.bind(existingRowID, at: 1)
                     try deleteFTSByRowID.stepDone()
                     try deleteFTSByRowID.reset()
-
-                    try deleteSummaryByRowID.bind(existingRowID, at: 1)
-                    try deleteSummaryByRowID.stepDone()
-                    try deleteSummaryByRowID.reset()
                 }
-            }
 
-            if !entries.isEmpty {
-                let upsertSummary = try isolatedDB.prepare("""
-                INSERT INTO cipher_summary (
-                    cipher_id, content_hash, scope_code, cipher_type,
-                    name, name_folded, subtitle, subtitle_folded,
-                    folder_id, organization_id, collection_ids_json,
-                    favorite, reprompt, has_totp, has_passkey, has_attachments,
-                    domains_json, domains_folded, icon_domain,
-                    revision_date, creation_date, deleted_date, archived_date,
-                    has_pending_changes, pending_issue,
-                    uris_folded, folder_folded, fields_folded, notes_folded
-                ) VALUES (
-                    ?1, ?2, ?3, ?4,
-                    ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19,
-                    ?20, ?21, ?22, ?23,
-                    ?24, ?25,
-                    ?26, ?27, ?28, ?29
+                let collectionJSON = Self.encodeStringArrayJSON(entry.collectionIDs, encoder: encoder)
+                let domainsJSON = Self.encodeStringArrayJSON(entry.domains, encoder: encoder)
+
+                try upsertSummary.bind(entry.cipherID, at: 1)
+                try upsertSummary.bind(entry.contentHash, at: 2)
+                try upsertSummary.bind(Self.scopeCode(for: entry.scope), at: 3)
+                try upsertSummary.bind(entry.cipherType.rawValue, at: 4)
+                try upsertSummary.bind(entry.name, at: 5)
+                try upsertSummary.bind(entry.nameFolded, at: 6)
+                try upsertSummary.bind(entry.displaySubtitle, at: 7)
+                try upsertSummary.bind(entry.subtitleFolded, at: 8)
+                try upsertSummary.bind(entry.folderID, at: 9)
+                try upsertSummary.bind(entry.organizationID, at: 10)
+                try upsertSummary.bind(collectionJSON, at: 11)
+                try upsertSummary.bind(entry.favorite, at: 12)
+                try upsertSummary.bind(entry.reprompt, at: 13)
+                try upsertSummary.bind(entry.hasTOTP, at: 14)
+                try upsertSummary.bind(entry.hasPasskey, at: 15)
+                try upsertSummary.bind(entry.hasAttachments, at: 16)
+                try upsertSummary.bind(domainsJSON, at: 17)
+                try upsertSummary.bind(entry.domainsFolded, at: 18)
+                try upsertSummary.bind(entry.iconDomain, at: 19)
+                try upsertSummary.bind(entry.revisionDate.timeIntervalSince1970, at: 20)
+                try upsertSummary.bind(entry.creationDate?.timeIntervalSince1970, at: 21)
+                try upsertSummary.bind(entry.deletedDate?.timeIntervalSince1970, at: 22)
+                try upsertSummary.bind(entry.archivedDate?.timeIntervalSince1970, at: 23)
+                try upsertSummary.bind(entry.hasPendingChanges, at: 24)
+                try upsertSummary.bind(entry.pendingIssue?.rawValue, at: 25)
+                try upsertSummary.bind(entry.urisFolded, at: 26)
+                try upsertSummary.bind(entry.folderFolded, at: 27)
+                try upsertSummary.bind(entry.fieldsFolded, at: 28)
+                try upsertSummary.bind(entry.notesFolded, at: 29)
+
+                guard try upsertSummary.step() == .row, let metaRowID = upsertSummary.int64(at: 0) else {
+                    try? upsertSummary.reset()
+                    throw VaultStorageError.stepFailed("Failed to obtain rowid for cipher_summary")
+                }
+                // Drain `RETURNING` cursor to SQLITE_DONE before resetting per SQLite DML contract.
+                while try upsertSummary.step() == .row {}
+                try upsertSummary.reset()
+
+                if existingRowID == nil {
+                    try deleteFTSByRowID.bind(metaRowID, at: 1)
+                    try deleteFTSByRowID.stepDone()
+                    try deleteFTSByRowID.reset()
+                }
+
+                let newBigrams = SearchCJKBigram.extractBigrams(
+                    nameFolded: entry.nameFolded,
+                    subtitleFolded: entry.subtitleFolded,
+                    domainsFolded: entry.domainsFolded,
+                    urisFolded: entry.urisFolded,
+                    folderFolded: entry.folderFolded,
+                    fieldsFolded: entry.fieldsFolded,
+                    notesFolded: entry.notesFolded
                 )
-                ON CONFLICT(cipher_id) DO UPDATE SET
-                    content_hash = excluded.content_hash,
-                    scope_code = excluded.scope_code,
-                    cipher_type = excluded.cipher_type,
-                    name = excluded.name,
-                    name_folded = excluded.name_folded,
-                    subtitle = excluded.subtitle,
-                    subtitle_folded = excluded.subtitle_folded,
-                    folder_id = excluded.folder_id,
-                    organization_id = excluded.organization_id,
-                    collection_ids_json = excluded.collection_ids_json,
-                    favorite = excluded.favorite,
-                    reprompt = excluded.reprompt,
-                    has_totp = excluded.has_totp,
-                    has_passkey = excluded.has_passkey,
-                    has_attachments = excluded.has_attachments,
-                    domains_json = excluded.domains_json,
-                    domains_folded = excluded.domains_folded,
-                    icon_domain = excluded.icon_domain,
-                    revision_date = excluded.revision_date,
-                    creation_date = excluded.creation_date,
-                    deleted_date = excluded.deleted_date,
-                    archived_date = excluded.archived_date,
-                    has_pending_changes = excluded.has_pending_changes,
-                    pending_issue = excluded.pending_issue,
-                    uris_folded = excluded.uris_folded,
-                    folder_folded = excluded.folder_folded,
-                    fields_folded = excluded.fields_folded,
-                    notes_folded = excluded.notes_folded
-                RETURNING rowid;
-                """)
-                let insertFTS = try isolatedDB.prepare("""
-                INSERT INTO cipher_fts (
-                    rowid, cipher_id, name, subtitle, uris, folder, fields, notes
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);
-                """)
 
-                let encoder = JSONEncoder()
-                for entry in entries {
-                    try lookupRowIDAndFolded.bind(entry.cipherID, at: 1)
-                    let existingRowID: Int64?
-                    let oldBigrams: Set<Int64>
-                    if try lookupRowIDAndFolded.step() == .row {
-                        existingRowID = lookupRowIDAndFolded.int64(at: 0)
-                        oldBigrams = SearchCJKBigram.extractBigrams(
-                            nameFolded: lookupRowIDAndFolded.text(at: 1) ?? "",
-                            subtitleFolded: lookupRowIDAndFolded.text(at: 2) ?? "",
-                            domainsFolded: lookupRowIDAndFolded.text(at: 3) ?? "",
-                            urisFolded: lookupRowIDAndFolded.text(at: 4) ?? "",
-                            folderFolded: lookupRowIDAndFolded.text(at: 5) ?? "",
-                            fieldsFolded: lookupRowIDAndFolded.text(at: 6) ?? "",
-                            notesFolded: lookupRowIDAndFolded.text(at: 7) ?? ""
-                        )
-                    } else {
-                        existingRowID = nil
-                        oldBigrams = []
+                if existingRowID == metaRowID {
+                    for obsolete in oldBigrams where !newBigrams.contains(obsolete) {
+                        try deleteBigram.bind(obsolete, at: 1)
+                        try deleteBigram.bind(metaRowID, at: 2)
+                        try deleteBigram.stepDone()
+                        try deleteBigram.reset()
                     }
-                    try lookupRowIDAndFolded.reset()
-
+                    for added in newBigrams where !oldBigrams.contains(added) {
+                        try insertBigram.bind(added, at: 1)
+                        try insertBigram.bind(metaRowID, at: 2)
+                        try insertBigram.stepDone()
+                        try insertBigram.reset()
+                    }
+                } else {
                     if let existingRowID {
-                        try deleteFTSByRowID.bind(existingRowID, at: 1)
-                        try deleteFTSByRowID.stepDone()
-                        try deleteFTSByRowID.reset()
-                    }
-
-                    let collectionJSON = Self.encodeStringArrayJSON(entry.collectionIDs, encoder: encoder)
-                    let domainsJSON = Self.encodeStringArrayJSON(entry.domains, encoder: encoder)
-
-                    try upsertSummary.bind(entry.cipherID, at: 1)
-                    try upsertSummary.bind(entry.contentHash, at: 2)
-                    try upsertSummary.bind(Self.scopeCode(for: entry.scope), at: 3)
-                    try upsertSummary.bind(entry.cipherType.rawValue, at: 4)
-                    try upsertSummary.bind(entry.name, at: 5)
-                    try upsertSummary.bind(entry.nameFolded, at: 6)
-                    try upsertSummary.bind(entry.displaySubtitle, at: 7)
-                    try upsertSummary.bind(entry.subtitleFolded, at: 8)
-                    try upsertSummary.bind(entry.folderID, at: 9)
-                    try upsertSummary.bind(entry.organizationID, at: 10)
-                    try upsertSummary.bind(collectionJSON, at: 11)
-                    try upsertSummary.bind(entry.favorite, at: 12)
-                    try upsertSummary.bind(entry.reprompt, at: 13)
-                    try upsertSummary.bind(entry.hasTOTP, at: 14)
-                    try upsertSummary.bind(entry.hasPasskey, at: 15)
-                    try upsertSummary.bind(entry.hasAttachments, at: 16)
-                    try upsertSummary.bind(domainsJSON, at: 17)
-                    try upsertSummary.bind(entry.domainsFolded, at: 18)
-                    try upsertSummary.bind(entry.iconDomain, at: 19)
-                    try upsertSummary.bind(entry.revisionDate.timeIntervalSince1970, at: 20)
-                    try upsertSummary.bind(entry.creationDate?.timeIntervalSince1970, at: 21)
-                    try upsertSummary.bind(entry.deletedDate?.timeIntervalSince1970, at: 22)
-                    try upsertSummary.bind(entry.archivedDate?.timeIntervalSince1970, at: 23)
-                    try upsertSummary.bind(entry.hasPendingChanges, at: 24)
-                    try upsertSummary.bind(entry.pendingIssue?.rawValue, at: 25)
-                    try upsertSummary.bind(entry.urisFolded, at: 26)
-                    try upsertSummary.bind(entry.folderFolded, at: 27)
-                    try upsertSummary.bind(entry.fieldsFolded, at: 28)
-                    try upsertSummary.bind(entry.notesFolded, at: 29)
-
-                    guard try upsertSummary.step() == .row, let metaRowID = upsertSummary.int64(at: 0) else {
-                        try? upsertSummary.reset()
-                        throw VaultStorageError.stepFailed("Failed to obtain rowid for cipher_summary")
-                    }
-                    // Drain `RETURNING` cursor to SQLITE_DONE before resetting per SQLite DML contract.
-                    while try upsertSummary.step() == .row {}
-                    try upsertSummary.reset()
-
-                    if existingRowID == nil {
-                        try deleteFTSByRowID.bind(metaRowID, at: 1)
-                        try deleteFTSByRowID.stepDone()
-                        try deleteFTSByRowID.reset()
-                    }
-
-                    let newBigrams = SearchCJKBigram.extractBigrams(
-                        nameFolded: entry.nameFolded,
-                        subtitleFolded: entry.subtitleFolded,
-                        domainsFolded: entry.domainsFolded,
-                        urisFolded: entry.urisFolded,
-                        folderFolded: entry.folderFolded,
-                        fieldsFolded: entry.fieldsFolded,
-                        notesFolded: entry.notesFolded
-                    )
-
-                    if existingRowID == metaRowID {
-                        for obsolete in oldBigrams where !newBigrams.contains(obsolete) {
+                        for obsolete in oldBigrams {
                             try deleteBigram.bind(obsolete, at: 1)
-                            try deleteBigram.bind(metaRowID, at: 2)
+                            try deleteBigram.bind(existingRowID, at: 2)
                             try deleteBigram.stepDone()
                             try deleteBigram.reset()
                         }
-                        for added in newBigrams where !oldBigrams.contains(added) {
-                            try insertBigram.bind(added, at: 1)
-                            try insertBigram.bind(metaRowID, at: 2)
-                            try insertBigram.stepDone()
-                            try insertBigram.reset()
-                        }
-                    } else {
-                        if let existingRowID {
-                            for obsolete in oldBigrams {
-                                try deleteBigram.bind(obsolete, at: 1)
-                                try deleteBigram.bind(existingRowID, at: 2)
-                                try deleteBigram.stepDone()
-                                try deleteBigram.reset()
-                            }
-                        }
-                        for added in newBigrams {
-                            try insertBigram.bind(added, at: 1)
-                            try insertBigram.bind(metaRowID, at: 2)
-                            try insertBigram.stepDone()
-                            try insertBigram.reset()
-                        }
                     }
-
-                    let ftsURIs = Self.ftsURIsFolded(
-                        urisFolded: entry.urisFolded,
-                        domainsFolded: entry.domainsFolded
-                    )
-                    try insertFTS.bind(metaRowID, at: 1)
-                    try insertFTS.bind(entry.cipherID, at: 2)
-                    try insertFTS.bind(entry.nameFolded, at: 3)
-                    try insertFTS.bind(entry.subtitleFolded, at: 4)
-                    try insertFTS.bind(ftsURIs, at: 5)
-                    try insertFTS.bind(entry.folderFolded, at: 6)
-                    try insertFTS.bind(entry.fieldsFolded, at: 7)
-                    try insertFTS.bind(entry.notesFolded, at: 8)
-                    try insertFTS.stepDone()
-                    try insertFTS.reset()
+                    for added in newBigrams {
+                        try insertBigram.bind(added, at: 1)
+                        try insertBigram.bind(metaRowID, at: 2)
+                        try insertBigram.stepDone()
+                        try insertBigram.reset()
+                    }
                 }
-            }
 
-            try isolatedDB.bumpIndexRevision()
+                let ftsURIs = Self.ftsURIsFolded(
+                    urisFolded: entry.urisFolded,
+                    domainsFolded: entry.domainsFolded
+                )
+                try insertFTS.bind(metaRowID, at: 1)
+                try insertFTS.bind(entry.cipherID, at: 2)
+                try insertFTS.bind(entry.nameFolded, at: 3)
+                try insertFTS.bind(entry.subtitleFolded, at: 4)
+                try insertFTS.bind(ftsURIs, at: 5)
+                try insertFTS.bind(entry.folderFolded, at: 6)
+                try insertFTS.bind(entry.fieldsFolded, at: 7)
+                try insertFTS.bind(entry.notesFolded, at: 8)
+                try insertFTS.stepDone()
+                try insertFTS.reset()
+            }
         }
     }
 
@@ -973,6 +1147,8 @@ public actor VaultSearchIndexDatabase {
             try deleteFTS.stepDone()
             let deleteSummary = try isolatedDB.prepare("DELETE FROM cipher_summary;")
             try deleteSummary.stepDone()
+            let handle = try isolatedDB.requireOpenHandle()
+            try VaultDatabase.exec(handle, "PRAGMA application_id = 0;")
             try isolatedDB.bumpIndexRevision()
         }
     }

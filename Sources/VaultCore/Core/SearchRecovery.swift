@@ -24,18 +24,20 @@ extension AccountEngine {
 
     func checkSearchCoverage(_ revision: UInt64, lease: AccountSessionLease) throws {
         let status = try indexStatus(for: lease)
-        guard coveredVaultRevision != revision else { return }
-        if status == .ready {
-            invalidateSearchIndex()
-        } else if searchPass == nil, metadataCache != nil {
-            // Keep `.unavailable` status intact, but drop cached folder/organization/collection
-            // metadata when an unobserved source mutation advances the search watermark.
-            invalidateMetadata()
+        guard coveredVaultRevision == revision, coveredMaterializationID != nil else {
+            if status == .ready {
+                invalidateSearchIndex()
+            } else if searchPass == nil, metadataCache != nil {
+                // Keep `.unavailable` status intact, but drop cached folder/organization/collection
+                // metadata when an unobserved source mutation advances the search watermark.
+                invalidateMetadata()
+            }
+            return
         }
     }
 
     func freshMetadataCache(for searchRevision: UInt64) -> VaultContainer.SnapshotMetadataCache? {
-        guard coveredVaultRevision == searchRevision else { return nil }
+        guard coveredVaultRevision == searchRevision, coveredMaterializationID != nil else { return nil }
         return metadataCache
     }
 
@@ -59,7 +61,7 @@ extension AccountEngine {
         let task = Task<Void, Error>(priority: .utility) { [self] in
             do {
                 try await indexWriteGate.run {
-                    try await core.backfillSearchIndex(engine: self, lease: lease, pass: token, reset: reset)
+                    try await core.reconcileSearchIndex(engine: self, lease: lease, pass: token, reset: reset)
                 }
                 guard searchPass?.id == token else { throw CancellationError() }
                 searchPass = nil

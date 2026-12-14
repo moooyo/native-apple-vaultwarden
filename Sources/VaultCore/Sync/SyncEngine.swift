@@ -356,14 +356,15 @@ public actor SyncEngine {
     /// All effectful command paths, including fast local delivery and manual
     /// retries, reserve the same lane before acquiring an attempt.
     func deliverOutboxInternal(
-        accountID: String, lease: AccountSessionLease, publishIdentities: Bool, captured: [OutboxRow]? = nil
+        accountID: String, lease: AccountSessionLease, publishIdentities: Bool, captured: [OutboxRow]? = nil,
+        evidence: DeliveryEvidence = .direct
     ) async throws -> OutboxDeliveryReport {
         try validateLease(lease, for: accountID)
         let permit = writerPermit(lease)
         return try await capacity.run(account: accountID, lane: .commands) { [self] in
             try await database.requireSyncPermit(permit)
             return try await dispatchOutboxRound(accountID: accountID, lease: lease,
-                                                 publishIdentities: publishIdentities, captured: captured)
+                                                 publishIdentities: publishIdentities, captured: captured, evidence: evidence)
         }
     }
 
@@ -372,16 +373,17 @@ public actor SyncEngine {
         lease: AccountSessionLease,
         forceFullSync: Bool
     ) async throws -> SyncOutcome {
-        var report = try await pull(accountID: accountID, lease: lease, forceFullSync: forceFullSync)
+        let (outcome, evidence) = try await pull(accountID: accountID, lease: lease, forceFullSync: forceFullSync)
+        var report = outcome
         guard !report.skippedUnchanged, !report.accountKeyChanged else { return report }
         let permit = writerPermit(lease)
         try await database.requireSyncPermit(permit)
-        if !report.partialPull {
-            let delivery = try await deliverOutboxInternal(accountID: accountID, lease: lease, publishIdentities: false)
-            if let error = delivery.firstError, PushAuthCircuitBreaker.isPermanentAuthError(error) { throw error }
-            report.flushedOutboxOperations = delivery.flushedCount
-            report.deliveryInterrupted = delivery.interrupted
-        }
+        let delivery = try await deliverOutboxInternal(accountID: accountID, lease: lease,
+                                                       publishIdentities: false, evidence: evidence)
+        if let error = delivery.firstError, PushAuthCircuitBreaker.isPermanentAuthError(error) { throw error }
+        report.flushedOutboxOperations = delivery.flushedCount
+        report.deliveryInterrupted = delivery.interrupted
+        report.deferredForCoverage = delivery.deferredForCoverage
         try await database.requireSyncPermit(permit)
         if !managedProjections { await publishAllIdentities(accountID: accountID) }
         return report
@@ -502,7 +504,7 @@ public actor SyncEngine {
                 // Preserve pending local mutations while applying the same fail-closed conflict /
                 // 3-way merge detection used during full sync.
                 let localRow = try db.cipher(id: cipher.id, accountID: accountID)
-                for outboxRow in pendingForCipher where outboxRow.issue == nil {
+                for outboxRow in pendingForCipher.prefix(1) where outboxRow.issue == nil {
                     if outboxRow.opType == .update {
                         let authoritativeFolderID = try db.outboxFolderID(
                             id: outboxRow.id,
@@ -522,7 +524,7 @@ public actor SyncEngine {
                             lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
                             remoteRevisionDate: cipher.revisionDate
                         ) {
-                            if isUnlocked, outboxRow.basePayloadJSON != nil {
+                            if isUnlocked, outboxRow.basePayloadJSON != nil, try !db.hasAttempt(commandID: outboxRow.id) {
                                 return SingleMergeCandidate(
                                     row: outboxRow,
                                     authoritativeFolderID: authoritativeFolderID,
