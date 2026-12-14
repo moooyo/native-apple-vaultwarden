@@ -307,24 +307,13 @@ struct Phase2IncrementalSyncAndOutboxTests {
         try await harness.database.deleteFolder(id: "f-work", accountID: harness.accountID)
         #expect(try await harness.database.outboxFolderID(id: remaining.id, accountID: harness.accountID) == nil)
 
-        // CAS with stale expectedFolderID ("f-work") MUST fail for both setOutboxIssue and applyMergedCipherOutbox!
+        // CAS with stale expectedFolderID ("f-work") MUST fail for setOutboxIssue!
         let staleIssueApplied = try await harness.database.setOutboxIssue(
             expected: remaining,
             expectedFolderID: "f-work",
             issue: .updateConflict
         )
         #expect(staleIssueApplied == false)
-
-        let staleMergeApplied = try await harness.database.applyMergedCipherOutbox(
-            expected: remaining,
-            expectedFolderID: "f-work",
-            mergedPayloadJSON: v2PayloadJSON,
-            mergedFolderID: "f-work",
-            newLastKnownRevisionDate: "2026-01-01T00:02:00Z",
-            newBasePayloadJSON: persistedBaseJSON,
-            mergedCipherRow: v2Row
-        )
-        #expect(staleMergeApplied == false)
 
         // CAS with current expectedFolderID (nil) succeeds!
         let freshIssueApplied = try await harness.database.setOutboxIssue(
@@ -335,67 +324,7 @@ struct Phase2IncrementalSyncAndOutboxTests {
         #expect(freshIssueApplied == true)
     }
 
-    // MARK: - 4. Fail-Closed 3-Way Merge (`remote.edit == false` & Reverse Lifecycle Transitions)
-
-    @Test("CipherThreeWayMerger fails closed on remote.edit == false and reverse trash/archive lifecycle transitions")
-    func threeWayMergerFailsClosedOnRevokedEditAndReverseLifecycle() {
-        let t0 = Date(timeIntervalSince1970: 1_767_225_600)
-
-        // 1. Revoked edit permission (`remote.edit == false`) with disjoint field changes -> .conflict(["edit"])
-        let base = PlaintextCipher(
-            id: "c-perm",
-            type: .login,
-            name: "Shared Login",
-            notes: "base",
-            edit: true,
-            login: PlaintextLogin(username: "team", password: "pw0")
-        )
-        var local = base
-        local.notes = "local note edit"
-        var remoteRevoked = base
-        remoteRevoked.edit = false
-        remoteRevoked.login?.password = "pw1"
-
-        #expect(CipherThreeWayMerger.merge(base: base, local: local, remote: remoteRevoked) == .conflict(fields: ["edit"]))
-
-        // 2. Reverse trash transition: item was trashed (`base`/`local` deletedDate != nil) and restored remotely (`remote.deletedDate == nil`)
-        let trashedBase = PlaintextCipher(
-            id: "c-restore",
-            type: .login,
-            name: "Trashed Item",
-            notes: "base",
-            deletedDate: t0
-        )
-        var trashedLocal = trashedBase
-        trashedLocal.notes = "edited while trashed"
-        var restoredRemote = trashedBase
-        restoredRemote.deletedDate = nil
-
-        #expect(
-            CipherThreeWayMerger.merge(base: trashedBase, local: trashedLocal, remote: restoredRemote)
-                == .conflict(fields: ["deletedDate"])
-        )
-
-        // 3. Reverse archive transition: item was archived (`base`/`local` archivedDate != nil) and unarchived remotely (`remote.archivedDate == nil`)
-        let archivedBase = PlaintextCipher(
-            id: "c-unarchive",
-            type: .login,
-            name: "Archived Item",
-            notes: "base",
-            archivedDate: t0
-        )
-        var archivedLocal = archivedBase
-        archivedLocal.notes = "edited while archived"
-        var unarchivedRemote = archivedBase
-        unarchivedRemote.archivedDate = nil
-
-        #expect(
-            CipherThreeWayMerger.merge(base: archivedBase, local: archivedLocal, remote: unarchivedRemote)
-                == .conflict(fields: ["archivedDate"])
-        )
-    }
-
-    // MARK: - 5. Queued `.delete` Parks `.updateConflict` on Concurrent Remote Edit
+    // MARK: - 3. Queued `.delete` Parks `.updateConflict` on Concurrent Remote Edit
 
     @Test("Queued offline cipher delete parks updateConflict when another device edited the cipher remotely")
     func queuedDeleteParksUpdateConflictOnRemoteEdit() async throws {

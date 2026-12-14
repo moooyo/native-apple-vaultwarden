@@ -21,26 +21,6 @@ extension VaultDatabase {
             }, publishedAt: date
         )
     }
-
-    func snapshotDelta(accountID: String, changedIDs: [String], date: Date) throws -> AutoFillSnapshotDeltaInput {
-        var upserts: [AutoFillSnapshotCipher] = []
-        var tombstones: [String] = []
-        var entries: [String: [AutoFillSnapshotBlindEntry]] = [:]
-        for id in changedIDs {
-            guard let item = try cipher(id: id, accountID: accountID)?.snapshotItem else {
-                tombstones.append(id)
-                continue
-            }
-            upserts.append(item)
-            entries[id] = try blindIndexes(accountID: accountID, cipherID: id).map {
-                AutoFillSnapshotBlindEntry(cipherID: $0.cipherID, scope: $0.scope, tokenHash: $0.tokenHash)
-            }
-        }
-        return AutoFillSnapshotDeltaInput(
-            accountID: accountID, upserts: upserts, tombstones: tombstones,
-            blindEntriesByCipherID: entries, publishedAt: date
-        )
-    }
 }
 
 private extension CipherRow {

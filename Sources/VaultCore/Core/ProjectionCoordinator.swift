@@ -19,21 +19,18 @@ public actor ProjectionCoordinator {
         public let publishAutoFillSnapshot: @Sendable (String) async -> Bool
         public let publishAutoFillRecents: @Sendable (String) async -> Bool
         public let publishSSHIdentities: @Sendable (String) async -> Bool
-        let publishDelta: (@Sendable (String, ProjectionTarget, [String]) async -> Bool)?
         public let publishOSCredentialStore: @Sendable (String) async -> Bool
 
         public init(
             publishAutoFillSnapshot: @escaping @Sendable (String) async -> Bool,
             publishAutoFillRecents: @escaping @Sendable (String) async -> Bool,
             publishSSHIdentities: @escaping @Sendable (String) async -> Bool,
-            publishOSCredentialStore: @escaping @Sendable (String) async -> Bool,
-            publishDelta: (@Sendable (String, ProjectionTarget, [String]) async -> Bool)? = nil
+            publishOSCredentialStore: @escaping @Sendable (String) async -> Bool
         ) {
             self.publishAutoFillSnapshot = publishAutoFillSnapshot
             self.publishAutoFillRecents = publishAutoFillRecents
             self.publishSSHIdentities = publishSSHIdentities
             self.publishOSCredentialStore = publishOSCredentialStore
-            self.publishDelta = publishDelta
         }
 
         func run(target: ProjectionTarget, accountID: String) async -> Bool {
@@ -208,16 +205,9 @@ public actor ProjectionCoordinator {
                 continue
             }
 
-            var usedDelta = false
-            // Never trust an incremental delta before a target has a certified base revision.
-            if !isForced, applied > 0, let publish = handlers.publishDelta,
-               target == .autofillSnapshot || target == .osCredentialStore,
-               let ids = try? await database.projectionDelta(accountID: accountID, target: target, through: required) {
-                usedDelta = await publish(accountID, target, ids)
-            }
-            let succeeded = usedDelta ? true : await handlers.run(target: target, accountID: accountID)
+            let succeeded = await handlers.run(target: target, accountID: accountID)
             if succeeded {
-                if target == .autofillSnapshot, !usedDelta {
+                if target == .autofillSnapshot {
                     snapshotPublishedInThisPass = true
                 }
                 if required > applied {

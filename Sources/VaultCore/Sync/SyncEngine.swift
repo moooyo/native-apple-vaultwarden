@@ -268,14 +268,6 @@ public actor SyncEngine {
     var accountIdentityEpochs: [String: UInt64] = [:]
     /// Per-(account, cipher) generation bumped on targeted incremental updates.
     var cipherIdentityGenerations: [String: [String: UInt64]] = [:]
-    /// Internal test-only hook invoked immediately before `applyMergedCipherOutbox` CAS commit.
-    var onBeforeApplyThreeWayMergeForTesting: (@Sendable (OutboxRow) async -> Void)?
-
-    func setBeforeApplyThreeWayMergeHookForTesting(
-        _ hook: (@Sendable (OutboxRow) async -> Void)?
-    ) {
-        onBeforeApplyThreeWayMergeForTesting = hook
-    }
 
     package init(
         api: any VaultSyncAPI,
@@ -469,21 +461,13 @@ public actor SyncEngine {
             blindIndexes = nil
         }
 
-        struct SingleMergeCandidate: Sendable {
-            let row: OutboxRow
-            let authoritativeFolderID: String?
-            let localDeletedDate: Date?
-            let localArchivedDate: Date?
-        }
-
-        let mergeCandidate: SingleMergeCandidate? = try await mutationCoordinator.run { [
+        try await mutationCoordinator.run { [
             database,
             row,
             attachments,
             blindIndexes,
-            isUnlocked,
             existingSyncState
-        ] () async throws -> SingleMergeCandidate? in
+        ] () async throws in
             try await database.withSyncPermit(permit) { db in
                 let liveOutbox = try db.outbox(accountID: accountID)
                 let pendingForCipher = liveOutbox.filter {
@@ -498,11 +482,11 @@ public actor SyncEngine {
                         blindIndexesByCipherID: blindIndexes.map { [cipher.id: $0] } ?? [:]
                     )
                     try db.applySyncBatch(batch, permit: permit, coverage: nil)
-                    return nil
+                    return
                 }
 
-                // Preserve pending local mutations while applying the same fail-closed conflict /
-                // 3-way merge detection used during full sync.
+                // Preserve pending local mutations while applying fail-closed conflict detection
+                // so newer remote revisions are never overwritten silently.
                 let localRow = try db.cipher(id: cipher.id, accountID: accountID)
                 for outboxRow in pendingForCipher.prefix(1) where outboxRow.issue == nil {
                     if outboxRow.opType == .update {
@@ -515,30 +499,16 @@ public actor SyncEngine {
                             expectedBasePayloadJSON: outboxRow.basePayloadJSON,
                             remoteResponse: cipher
                         )
-                        if mustFailClosed {
+                        let remoteAdvanced = Self.isRemoteAdvanced(
+                            lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
+                            remoteRevision: cipher.revision
+                        )
+                        if mustFailClosed || remoteAdvanced {
                             _ = try db.setOutboxIssue(
                                 expected: outboxRow,
                                 expectedFolderID: authoritativeFolderID,
                                 issue: .updateConflict
                             )
-                        } else if Self.isRemoteAdvanced(
-                            lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
-                            remoteRevision: cipher.revision
-                        ) {
-                            if isUnlocked, outboxRow.basePayloadJSON != nil, try !db.hasAttempt(commandID: outboxRow.id) {
-                                return SingleMergeCandidate(
-                                    row: outboxRow,
-                                    authoritativeFolderID: authoritativeFolderID,
-                                    localDeletedDate: localRow?.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
-                                    localArchivedDate: localRow?.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
-                                )
-                            } else {
-                                _ = try db.setOutboxIssue(
-                                    expected: outboxRow,
-                                    expectedFolderID: authoritativeFolderID,
-                                    issue: .updateConflict
-                                )
-                            }
                         }
                     } else if outboxRow.opType == .delete {
                         let referenceRevision = outboxRow.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
@@ -551,21 +521,7 @@ public actor SyncEngine {
                         }
                     }
                 }
-                return nil
             }
-        }
-
-        if let candidate = mergeCandidate {
-            _ = try await attemptThreeWayMerge(
-                permit: permit, accountID: accountID,
-                row: candidate.row,
-                authoritativeFolderID: candidate.authoritativeFolderID,
-                localDeletedDate: candidate.localDeletedDate,
-                localArchivedDate: candidate.localArchivedDate,
-                remoteResponse: cipher,
-                remotePayload: payload,
-                remoteRow: row
-            )
         }
 
         if !managedProjections {

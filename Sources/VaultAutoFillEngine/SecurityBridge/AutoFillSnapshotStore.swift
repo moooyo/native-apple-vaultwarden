@@ -111,74 +111,6 @@ public struct AutoFillSnapshotBuildInput: Sendable {
     }
 }
 
-/// Incremental mutation input appended as an encrypted `.ovdel` delta segment on top of the
-/// current `.ovsnap v3` base snapshot without rewriting unchanged vault pages.
-public struct AutoFillSnapshotDeltaInput: Sendable {
-    public let accountID: String
-    public let upserts: [AutoFillSnapshotCipher]
-    public let tombstones: [String]
-    public let blindEntriesByCipherID: [String: [AutoFillSnapshotBlindEntry]]
-    public let idAliasesUpdate: [String: String]
-    public let organizationsOverride: [AutoFillSnapshotOrganization]?
-    public let equivalentDomainsOverride: [[String]]?
-    public let publishedAt: Date
-
-    public init(
-        accountID: String,
-        upserts: [AutoFillSnapshotCipher] = [],
-        tombstones: [String] = [],
-        blindEntriesByCipherID: [String: [AutoFillSnapshotBlindEntry]] = [:],
-        idAliasesUpdate: [String: String] = [:],
-        organizationsOverride: [AutoFillSnapshotOrganization]? = nil,
-        equivalentDomainsOverride: [[String]]? = nil,
-        publishedAt: Date = Date()
-    ) {
-        self.accountID = accountID
-        self.upserts = upserts
-        self.tombstones = tombstones
-        self.blindEntriesByCipherID = blindEntriesByCipherID
-        self.idAliasesUpdate = idAliasesUpdate
-        self.organizationsOverride = organizationsOverride
-        self.equivalentDomainsOverride = equivalentDomainsOverride
-        self.publishedAt = publishedAt
-    }
-}
-
-/// Compaction thresholds governing when `AutoFillSnapshotStore.publishDelta` requests a full
-/// compacted `.ovsnap v3` base rewrite instead of appending another `.ovdel` segment.
-public struct AutoFillSnapshotCompactionPolicy: Sendable, Equatable {
-    public let maxDeltaCount: Int
-    public let maxDeltaTotalBytes: Int
-    public let maxDeltaBaseRatio: Double
-    public let minimumBaseBytesForRatio: Int
-    public let maxTotalChangedEntries: Int
-
-    public init(
-        maxDeltaCount: Int = 16,
-        maxDeltaTotalBytes: Int = 512 * 1_024,
-        maxDeltaBaseRatio: Double = 0.15,
-        minimumBaseBytesForRatio: Int = 64 * 1_024,
-        maxTotalChangedEntries: Int = 256
-    ) {
-        self.maxDeltaCount = max(1, maxDeltaCount)
-        self.maxDeltaTotalBytes = max(1_024, maxDeltaTotalBytes)
-        self.maxDeltaBaseRatio = max(0.01, maxDeltaBaseRatio)
-        self.minimumBaseBytesForRatio = max(1, minimumBaseBytesForRatio)
-        self.maxTotalChangedEntries = max(1, maxTotalChangedEntries)
-    }
-
-    public static let `default` = AutoFillSnapshotCompactionPolicy()
-}
-
-/// Result of attempting an incremental delta publish via `AutoFillSnapshotStore.publishDelta`.
-public enum AutoFillDeltaPublishResult: Sendable, Equatable {
-    /// Delta segment was durably written, manifest swapped, and anti-rollback watermark advanced.
-    case appended(generation: UInt64, deltaCount: Int)
-    /// Either no base snapshot exists yet or appending this delta would exceed compaction thresholds;
-    /// caller should build and publish a fresh compacted full base via `publish(_:snapshotKey:)`.
-    case compactionRequired
-}
-
 /// Decrypted snapshot metadata section (`sectionID = 1`).
 public struct AutoFillSnapshotMetadata: Codable, Sendable, Equatable {
     public let accountID: String
@@ -211,61 +143,17 @@ public struct AutoFillSnapshotMetadata: Codable, Sendable, Equatable {
     }
 }
 
-/// Internal Codable blind-index entry serialized inside encrypted `.ovdel` delta segments.
-struct AutoFillDeltaBlindEntryWire: Codable, Sendable, Equatable {
-    let cipherID: String
-    let scopeCode: UInt8
-    let tokenHash: Data
-}
-
-/// Encrypted payload inside each `.ovdel` delta segment.
-struct AutoFillDeltaPayload: Codable, Sendable, Equatable {
-    let accountID: String
-    let baseGeneration: UInt64
-    let generation: UInt64
-    let upserts: [AutoFillSnapshotCipher]
-    let tombstones: [String]
-    let blindEntries: [AutoFillDeltaBlindEntryWire]
-    let idAliasesUpdate: [String: String]
-    let organizationsOverride: [AutoFillSnapshotOrganization]?
-    let equivalentDomainsOverride: [[String]]?
-    let publishedAtEpochSeconds: Int64
-}
-
-/// Finalized in-memory overlay constructed from all `.ovdel` segments on top of a base `.ovsnap`.
-package struct AutoFillSnapshotDeltaOverlay: Sendable {
-    let effectiveGeneration: UInt64
-    let deltaCount: Int
-    let upsertedByCipherID: [String: AutoFillSnapshotCipher]
-    let tombstonedCipherIDs: Set<String>
-    let overriddenCipherIDs: Set<String>
-    /// `scopeCode -> tokenHash(16B) -> Set<cipherID>` for live upserted ciphers only.
-    let blindLookup: [UInt8: [Data: Set<String>]]
-    let mergedIDAliases: [String: String]
-    let organizationsOverride: [AutoFillSnapshotOrganization]?
-    let equivalentDomainsOverride: [[String]]?
-    let latestPublishedAtEpochSeconds: Int64?
-
-    var isEmpty: Bool {
-        deltaCount == 0
-    }
-}
-
-// MARK: - `.ovsnap v3` & `.ovdel v3` Binary Format Constants & Helpers
+// MARK: - `.ovsnap v3` Binary Format Constants & Helpers
 
 private enum OVSnapFormat {
     static let magic: UInt32 = 0x4E53_564F // "OVSN" little-endian
     static let magicBytes: [UInt8] = [0x4F, 0x56, 0x53, 0x4E]
-    static let deltaMagic: UInt32 = 0x4C44_564F // "OVDL" little-endian
-    static let deltaMagicBytes: [UInt8] = [0x4F, 0x56, 0x44, 0x4C] // "OVDL"
     static let recentsMagic: UInt32 = 0x4352_564F // "OVRC" little-endian
     static let recentsMagicBytes: [UInt8] = [0x4F, 0x56, 0x52, 0x43] // "OVRC"
     static let version: UInt16 = 3
-    static let deltaVersion: UInt16 = 3
     static let recentsVersion: UInt16 = 2
     static let saltBytes = 32
     static let headerBytes = 96 // 64B fixed fields + 32B per-snapshot CSPRNG salt
-    static let deltaHeaderBytes = 72 // 4B magic + 2B ver + 2B rsv + 8B baseGen + 8B gen + 16B tag + 32B salt
     static let recentsHeaderBytes = 56 // 4B magic + 2B version + 2B reserved + 8B baseGen + 8B seq + 32B salt
     static let gcmOverheadBytes = 28 // 12B nonce + 16B tag
     static let blindEntryBytes = 21 // 1B scope + 16B tokenHash + 4B slot
@@ -275,11 +163,9 @@ private enum OVSnapFormat {
     static let targetPageBytes = 64 * 1_024
     static let maxHeaderSectionBytes = 32 * 1_024 * 1_024
     static let maxPageBytes = 4 * 1_024 * 1_024
-    static let maxDeltaBytes = 2 * 1_024 * 1_024
     static let maxRecentsBytes = 64 * 1_024
 
     static let fileKeyHKDFInfo = Data("OpenVault.OVSnap.FileKey.v3".utf8)
-    static let deltaKeyHKDFInfo = Data("OpenVault.OVDel.FileKey.v3".utf8)
     static let recentsKeyHKDFInfo = Data("OpenVault.OVRec.FileKey.v2".utf8)
 
     static let sectionMetadata: UInt8 = 1
@@ -551,19 +437,13 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         var idHashTableBytes: Data
         var cachedPageOrder: [UInt32] = []
         var cachedPages: [UInt32: ErasableBuffer] = [:]
-        var deltaOverlay: AutoFillSnapshotDeltaOverlay?
     }
 
     public let metadata: AutoFillSnapshotMetadata
-    /// Effective snapshot generation (`baseGeneration` when no deltas are applied, or the
-    /// latest `.ovdel` segment generation when delta segments are overlaid).
+    /// Snapshot generation.
     public let generation: UInt64
-    /// Underlying immutable base `.ovsnap` generation.
-    public let baseGeneration: UInt64
-    /// Number of encrypted `.ovdel` delta segments overlaid on top of the base snapshot.
-    public let deltaCount: Int
-    /// Exact live active cipher count after applying all delta upserts and tombstones.
-    public private(set) var cipherCount: Int
+    /// Live active cipher count in this snapshot.
+    public let cipherCount: Int
     public let pageCount: Int
 
     private let accountTag: Data
@@ -574,7 +454,6 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
     private let state: OSAllocatedUnfairLock<MutableState>
 
     private static let maximumCachedPages = 2
-    private static let deltaStreamChunkSize = 64
 
     public convenience init(
         fileURL: URL,
@@ -585,8 +464,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             fileURL: fileURL,
             expectedAccountID: expectedAccountID,
             snapshotKey: snapshotKey,
-            recentCipherIDsOverride: nil,
-            deltaOverlay: nil
+            recentCipherIDsOverride: nil
         )
     }
 
@@ -594,8 +472,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         fileURL: URL,
         expectedAccountID: String,
         snapshotKey: ErasableBuffer,
-        recentCipherIDsOverride: [String]?,
-        deltaOverlay: AutoFillSnapshotDeltaOverlay? = nil
+        recentCipherIDsOverride: [String]?
     ) throws {
         guard !expectedAccountID.isEmpty else {
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -682,27 +559,17 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 throw SecurityBridgeError.invalidHandoffEnvelope
             }
 
-            let effectiveGeneration = deltaOverlay?.effectiveGeneration ?? generation
-            let effectiveOrganizations = deltaOverlay?.organizationsOverride ?? decodedMeta.organizations
-            let effectiveEquivalentDomains = deltaOverlay?.equivalentDomainsOverride ?? decodedMeta.equivalentDomains
             let effectiveRecents = recentCipherIDsOverride.map { Array($0.prefix(100)) } ?? decodedMeta.recentCipherIDs
-            var mergedAliases = decodedMeta.idAliases
-            if let overlayAliases = deltaOverlay?.mergedIDAliases {
-                for (k, v) in overlayAliases {
-                    mergedAliases[k] = v
-                }
-            }
-            let effectivePublishedAt = deltaOverlay?.latestPublishedAtEpochSeconds ?? decodedMeta.publishedAtEpochSeconds
 
             let effectiveMeta = AutoFillSnapshotMetadata(
                 accountID: decodedMeta.accountID,
-                generation: effectiveGeneration,
+                generation: generation,
                 encPrivateKey: decodedMeta.encPrivateKey,
-                organizations: effectiveOrganizations,
-                equivalentDomains: effectiveEquivalentDomains,
+                organizations: decodedMeta.organizations,
+                equivalentDomains: decodedMeta.equivalentDomains,
                 recentCipherIDs: effectiveRecents,
-                idAliases: mergedAliases,
-                publishedAtEpochSeconds: effectivePublishedAt
+                idAliases: decodedMeta.idAliases,
+                publishedAtEpochSeconds: decodedMeta.publishedAtEpochSeconds
             )
 
             // Section 2: Sorted Blind-Index Array
@@ -826,17 +693,13 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
                 throw SecurityBridgeError.invalidHandoffEnvelope
             }
 
-            // Compute exact live cipherCount accounting for delta tombstones and new upserts.
             let initialState = MutableState(
                 fd: fd,
                 blindIndexBytes: indexPlain,
-                idHashTableBytes: idHashTable,
-                deltaOverlay: deltaOverlay
+                idHashTableBytes: idHashTable
             )
             self.metadata = effectiveMeta
-            self.generation = effectiveGeneration
-            self.baseGeneration = generation
-            self.deltaCount = deltaOverlay?.deltaCount ?? 0
+            self.generation = generation
             self.cipherCount = slotCount
             self.pageCount = pageCount
             self.accountTag = expectedTag
@@ -847,23 +710,6 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             self.state = OSAllocatedUnfairLock(initialState: initialState)
             indexCommitted = true
             idHashCommitted = true
-
-            if let deltaOverlay, !deltaOverlay.overriddenCipherIDs.isEmpty {
-                var removedFromBaseCount = 0
-                var replacedInBaseCount = 0
-                for tombID in deltaOverlay.tombstonedCipherIDs {
-                    if try baseContainsCipher(id: tombID) {
-                        removedFromBaseCount += 1
-                    }
-                }
-                for upsertID in deltaOverlay.upsertedByCipherID.keys {
-                    if try baseContainsCipher(id: upsertID) {
-                        replacedInBaseCount += 1
-                    }
-                }
-                let addedNotInBase = deltaOverlay.upsertedByCipherID.count - replacedInBaseCount
-                self.cipherCount = max(0, slotCount - removedFromBaseCount + addedNotInBase)
-            }
         } catch {
             _ = Darwin.close(fd)
             derivedFileKey?.erase()
@@ -895,24 +741,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             }
             s.cachedPages.removeAll(keepingCapacity: false)
             s.cachedPageOrder.removeAll(keepingCapacity: false)
-            s.deltaOverlay = nil
         }
-    }
-
-    private func currentOverlay() -> AutoFillSnapshotDeltaOverlay? {
-        state.withLock { $0.deltaOverlay }
-    }
-
-    private func baseContainsCipher(id: String) throws -> Bool {
-        let targetHash = OVSnapFormat.cipherIDHash16(id)
-        let candidateSlots = findSlots(forCipherIDHash16: targetHash)
-        for slotIndex in candidateSlots {
-            let cipher = try readCipher(atSlot: slotIndex)
-            if cipher.id == id {
-                return true
-            }
-        }
-        return false
     }
 
     // MARK: - Queries
@@ -932,17 +761,8 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         return current
     }
 
-    /// O(log N) direct lookup by `cipherID` (checks delta overlay first, then decrypts ONLY the
-    /// single 64 KiB base page containing the item).
+    /// O(log N) direct lookup by `cipherID` (decrypts only the single 64 KiB page containing the item).
     public func cipher(id: String) throws -> AutoFillSnapshotCipher? {
-        if let overlay = currentOverlay() {
-            if overlay.tombstonedCipherIDs.contains(id) {
-                return nil
-            }
-            if let updated = overlay.upsertedByCipherID[id] {
-                return updated
-            }
-        }
         let targetHash = OVSnapFormat.cipherIDHash16(id)
         let candidateSlots = findSlots(forCipherIDHash16: targetHash)
         for slotIndex in candidateSlots {
@@ -954,61 +774,38 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         return nil
     }
 
-    /// O(log N) blind-index lookup over the sorted 21-byte base array merged with the encrypted
-    /// delta overlay, strictly suppressing overridden/tombstoned base entries so stale domains
-    /// never produce ghost matches.
+    /// O(log N) blind-index lookup over the sorted 21-byte array.
     public func ciphersMatchingBlindTokens(
         scope: BlindIndexScope,
         tokenHashes: [Data]
     ) throws -> [AutoFillSnapshotCipher] {
-        guard !tokenHashes.isEmpty else { return [] }
+        guard !tokenHashes.isEmpty, !slots.isEmpty else { return [] }
         let code = OVSnapFormat.scopeCode(scope)
-        let overlay = currentOverlay()
+
+        var matchedSlots = Set<UInt32>()
+        for token in tokenHashes where token.count == 16 {
+            let hits = findSlots(scopeCode: code, tokenHash: token)
+            matchedSlots.formUnion(hits)
+        }
+        guard !matchedSlots.isEmpty else { return [] }
+
+        // Group by pageIndex so each touched 64 KiB page is decrypted at most once.
+        let orderedSlots = matchedSlots.sorted { lhs, rhs in
+            let lSlot = slots[Int(lhs)]
+            let rSlot = slots[Int(rhs)]
+            if lSlot.pageIndex != rSlot.pageIndex {
+                return lSlot.pageIndex < rSlot.pageIndex
+            }
+            return lhs < rhs
+        }
 
         var results: [AutoFillSnapshotCipher] = []
         var seenIDs = Set<String>()
-
-        if !slots.isEmpty {
-            var matchedSlots = Set<UInt32>()
-            for token in tokenHashes where token.count == 16 {
-                let hits = findSlots(scopeCode: code, tokenHash: token)
-                matchedSlots.formUnion(hits)
-            }
-
-            if !matchedSlots.isEmpty {
-                // Group by pageIndex so each touched 64 KiB page is decrypted at most once.
-                let orderedSlots = matchedSlots.sorted { lhs, rhs in
-                    let lSlot = slots[Int(lhs)]
-                    let rSlot = slots[Int(rhs)]
-                    if lSlot.pageIndex != rSlot.pageIndex {
-                        return lSlot.pageIndex < rSlot.pageIndex
-                    }
-                    return lhs < rhs
-                }
-
-                results.reserveCapacity(orderedSlots.count)
-                for slotIndex in orderedSlots {
-                    let item = try readCipher(atSlot: Int(slotIndex))
-                    // Suppress any base entry overridden or tombstoned by a later delta segment.
-                    if let overlay, overlay.overriddenCipherIDs.contains(item.id) {
-                        continue
-                    }
-                    if seenIDs.insert(item.id).inserted {
-                        results.append(item)
-                    }
-                }
-            }
-        }
-
-        if let overlay, let scopeMap = overlay.blindLookup[code] {
-            for token in tokenHashes where token.count == 16 {
-                guard let cipherIDs = scopeMap[token] else { continue }
-                for id in cipherIDs {
-                    if seenIDs.insert(id).inserted,
-                       let updated = overlay.upsertedByCipherID[id] {
-                        results.append(updated)
-                    }
-                }
+        results.reserveCapacity(orderedSlots.count)
+        for slotIndex in orderedSlots {
+            let item = try readCipher(atSlot: Int(slotIndex))
+            if seenIDs.insert(item.id).inserted {
+                results.append(item)
             }
         }
 
@@ -1079,79 +876,40 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
         return results
     }
 
-    /// Streams decoded 64 KiB base pages (filtering out delta-overridden/tombstoned rows)
-    /// followed by chunked delta upserts without retaining earlier pages in memory.
+    /// Streams decoded 64 KiB snapshot pages without retaining earlier pages in memory.
     /// Return `false` from `body` to stop early.
     public func forEachCipherPage(
         _ body: ([AutoFillSnapshotCipher]) throws -> Bool
     ) throws {
-        let overlay = currentOverlay()
+        guard !slots.isEmpty else { return }
         let decoder = JSONDecoder()
 
-        if !slots.isEmpty {
-            for pageIndex in 0..<UInt32(pageCount) {
-                var items = try decodePage(at: pageIndex, decoder: decoder)
-                if let overlay, !overlay.overriddenCipherIDs.isEmpty {
-                    items.removeAll { overlay.overriddenCipherIDs.contains($0.id) }
-                }
-                if items.isEmpty { continue }
-                let keepGoing = try body(items)
-                if !keepGoing {
-                    return
-                }
-            }
-        }
-
-        if let overlay, !overlay.upsertedByCipherID.isEmpty {
-            let sortedUpserts = overlay.upsertedByCipherID.values.sorted { $0.id < $1.id }
-            var offset = 0
-            while offset < sortedUpserts.count {
-                let end = min(offset + Self.deltaStreamChunkSize, sortedUpserts.count)
-                let keepGoing = try body(Array(sortedUpserts[offset..<end]))
-                if !keepGoing {
-                    return
-                }
-                offset = end
+        for pageIndex in 0..<UInt32(pageCount) {
+            let items = try decodePage(at: pageIndex, decoder: decoder)
+            if items.isEmpty { continue }
+            let keepGoing = try body(items)
+            if !keepGoing {
+                return
             }
         }
     }
 
-    /// Asynchronously streams decoded 64 KiB base pages (filtering out delta-overridden/tombstoned
-    /// rows) followed by chunked delta upserts without retaining earlier pages in memory,
+    /// Asynchronously streams decoded 64 KiB snapshot pages without retaining earlier pages in memory,
     /// inheriting the caller's actor isolation. Return `false` from `body` to stop early.
     public func forEachCipherPage(
         isolation: isolated (any Actor)? = #isolation,
         _ body: ([AutoFillSnapshotCipher]) async throws -> Bool
     ) async throws {
-        let overlay = currentOverlay()
+        guard !slots.isEmpty else { return }
         let decoder = JSONDecoder()
 
-        if !slots.isEmpty {
-            for pageIndex in 0..<UInt32(pageCount) {
-                try Task.checkCancellation()
-                var items = try decodePage(at: pageIndex, decoder: decoder)
-                if let overlay, !overlay.overriddenCipherIDs.isEmpty {
-                    items.removeAll { overlay.overriddenCipherIDs.contains($0.id) }
-                }
-                if items.isEmpty { continue }
-                let keepGoing = try await body(items)
-                if !keepGoing {
-                    return
-                }
-            }
-        }
-
-        if let overlay, !overlay.upsertedByCipherID.isEmpty {
-            let sortedUpserts = overlay.upsertedByCipherID.values.sorted { $0.id < $1.id }
-            var offset = 0
-            while offset < sortedUpserts.count {
-                try Task.checkCancellation()
-                let end = min(offset + Self.deltaStreamChunkSize, sortedUpserts.count)
-                let keepGoing = try await body(Array(sortedUpserts[offset..<end]))
-                if !keepGoing {
-                    return
-                }
-                offset = end
+        for pageIndex in 0..<UInt32(pageCount) {
+            try Task.checkCancellation()
+            let items = try decodePage(at: pageIndex, decoder: decoder)
+            if items.isEmpty { continue }
+            let keepGoing = try await body(items)
+            if !keepGoing {
+                return
             }
         }
     }
@@ -1362,7 +1120,7 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
             key: fileKey,
             aad: OVSnapFormat.makeDataPageAAD(
                 accountTag: accountTag,
-                generation: baseGeneration,
+                generation: generation,
                 fileSalt: fileSalt,
                 pageIndex: pageIndex
             )
@@ -1432,28 +1190,17 @@ public final class AutoFillSnapshotReader: @unchecked Sendable {
 
 // MARK: - Atomic Publisher & Store
 
-/// Manages atomic zero-lock publishing and reading of `.ovsnap v3` immutable base snapshots,
-/// append-only encrypted `.ovdel v3` delta segments, and hot `recents.ovrec` sidecar files
-/// inside `<directoryURL>/<accountTag>/`, with optional Keychain-backed monotonic anti-rollback
-/// generation enforcement and two-generation lock-free garbage collection.
+/// Manages atomic zero-lock publishing and reading of `.ovsnap v3` immutable snapshots
+/// and hot `recents.ovrec` sidecar files inside `<directoryURL>/<accountTag>/`, with optional
+/// Keychain-backed monotonic anti-rollback generation enforcement and two-generation GC.
 public actor AutoFillSnapshotStore {
-    private struct DeltaSegmentEntry: Codable, Sendable, Equatable {
-        let generation: UInt64
-        let filename: String
-        let byteLength: Int
-        let changeCount: Int
-    }
-
     private struct SnapshotManifest: Codable, Sendable, Equatable {
         static let currentVersion = 3
         let version: Int
-        let baseGeneration: UInt64
         let generation: UInt64
         let baseFilename: String
         let baseByteLength: Int
-        let deltas: [DeltaSegmentEntry]
         let retainedBaseFilename: String?
-        let retainedDeltaFilenames: [String]
     }
 
     private struct RecentsRecord: Codable, Sendable {
@@ -1465,28 +1212,23 @@ public actor AutoFillSnapshotStore {
     }
 
     public static let fileExtension = "ovsnap"
-    public static let deltaFileExtension = "ovdel"
     public static let manifestFileName = "manifest.json"
     public static let recentsFileName = "recents.ovrec"
 
     public let directoryURL: URL
-    public let compactionPolicy: AutoFillSnapshotCompactionPolicy
     private let watermarkStore: SnapshotGenerationWatermarkStore?
 
     public init(
         directoryURL: URL,
-        watermarkStore: SnapshotGenerationWatermarkStore? = nil,
-        compactionPolicy: AutoFillSnapshotCompactionPolicy = .default
+        watermarkStore: SnapshotGenerationWatermarkStore? = nil
     ) {
         self.directoryURL = directoryURL
         self.watermarkStore = watermarkStore
-        self.compactionPolicy = compactionPolicy
     }
 
     /// Atomically builds, encrypts, streams to disk, `fsync`s, and swaps `manifest.json` to
-    /// a fresh compacted `base-<gen>.ovsnap` file for `input.accountID`, retaining the current + 1
-    /// previous generation (base + its deltas) so in-flight readers complete cleanly with zero
-    /// POSIX file locks.
+    /// a fresh `base-<gen>.ovsnap` file for `input.accountID`, retaining the current + 1
+    /// previous generation so in-flight readers complete cleanly with zero POSIX file locks.
     @discardableResult
     public func publish(
         _ input: AutoFillSnapshotBuildInput,
@@ -1789,16 +1531,12 @@ public actor AutoFillSnapshotStore {
         }
 
         let retainedBase = existingManifest?.baseFilename
-        let retainedDeltas = existingManifest?.deltas.map(\.filename) ?? []
         let manifest = SnapshotManifest(
             version: SnapshotManifest.currentVersion,
-            baseGeneration: nextGeneration,
             generation: nextGeneration,
             baseFilename: filename,
             baseByteLength: writtenByteLength,
-            deltas: [],
-            retainedBaseFilename: retainedBase,
-            retainedDeltaFilenames: retainedDeltas
+            retainedBaseFilename: retainedBase
         )
         let manifestBytes = try encoder.encode(manifest)
         let manifestURL = accountDir.appendingPathComponent(Self.manifestFileName, isDirectory: false)
@@ -1809,178 +1547,18 @@ public actor AutoFillSnapshotStore {
             try await watermarkStore.advanceMinimumGeneration(nextGeneration, for: input.accountID)
         }
 
-        // Remove any prior hot recents sidecar superseded by this authoritative compacted base.
+        // Remove any prior hot recents sidecar superseded by this authoritative snapshot.
         let recentsURL = accountDir.appendingPathComponent(Self.recentsFileName, isDirectory: false)
         _ = Darwin.unlink(recentsURL.path)
 
-        // Retain current base + 1 previous generation (prior base + its deltas) for lock-free readers.
+        // Retain current snapshot + 1 previous generation for lock-free readers.
         var keepNames = Set<String>([filename])
         if let retainedBase {
             keepNames.insert(retainedBase)
         }
-        keepNames.formUnion(retainedDeltas)
         cleanupOldSnapshots(in: accountDir, keeping: keepNames)
 
         return nextGeneration
-    }
-
-    /// Appends an encrypted `.ovdel v3` delta segment on top of the current base snapshot without
-    /// rewriting unchanged base pages, returning `.compactionRequired` whenever no base exists
-    /// or appending the delta would exceed `compactionPolicy`.
-    public func publishDelta(
-        _ input: AutoFillSnapshotDeltaInput,
-        snapshotKey: ErasableBuffer
-    ) async throws -> AutoFillDeltaPublishResult {
-        guard !input.accountID.isEmpty else {
-            throw SecurityBridgeError.invalidHandoffEnvelope
-        }
-
-        let tagHex = OVSnapFormat.accountTagHex(for: input.accountID)
-        let tagBytes = OVSnapFormat.accountTagBytes(for: input.accountID)
-        let accountDir = try prepareAccountDirectory(accountTagHex: tagHex)
-
-        guard let existingManifest = readManifest(in: accountDir),
-              existingManifest.baseGeneration > 0,
-              existingManifest.generation >= existingManifest.baseGeneration else {
-            return .compactionRequired
-        }
-
-        let baseURL = accountDir.appendingPathComponent(existingManifest.baseFilename, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: baseURL.path) else {
-            return .compactionRequired
-        }
-
-        let watermarkMinGeneration: UInt64 = if let watermarkStore {
-            try await watermarkStore.minimumGeneration(for: input.accountID)
-        } else {
-            0
-        }
-        let priorGeneration = max(existingManifest.generation, watermarkMinGeneration)
-        guard priorGeneration < UInt64.max else {
-            throw SecurityBridgeError.storageUnavailable
-        }
-        let nextGeneration = priorGeneration + 1
-
-        // Filter out SSH keys strictly from upserts; SSH IDs remain tombstoned if listed.
-        let eligibleUpserts = input.upserts
-            .filter { $0.type != CipherType.sshKey.rawValue }
-            .sorted { $0.id < $1.id }
-        let upsertedIDs = Set(eligibleUpserts.map(\.id))
-        let uniqueTombstones = Array(Set(input.tombstones).subtracting(upsertedIDs)).sorted()
-
-        var wireBlinds: [AutoFillDeltaBlindEntryWire] = []
-        var seenWire = Set<AutoFillSnapshotBlindEntry>()
-        for cipher in eligibleUpserts {
-            let entries = input.blindEntriesByCipherID[cipher.id] ?? []
-            for entry in entries where entry.cipherID == cipher.id && entry.tokenHash.count == 16 {
-                if seenWire.insert(entry).inserted {
-                    wireBlinds.append(AutoFillDeltaBlindEntryWire(
-                        cipherID: entry.cipherID,
-                        scopeCode: OVSnapFormat.scopeCode(entry.scope),
-                        tokenHash: entry.tokenHash
-                    ))
-                }
-            }
-        }
-
-        let thisChangeCount = eligibleUpserts.count + uniqueTombstones.count
-        let projectedDeltaCount = existingManifest.deltas.count + 1
-        let projectedChangedEntries = existingManifest.deltas.reduce(0) { $0 + $1.changeCount } + thisChangeCount
-
-        if projectedDeltaCount > compactionPolicy.maxDeltaCount
-            || projectedChangedEntries > compactionPolicy.maxTotalChangedEntries {
-            return .compactionRequired
-        }
-
-        let deltaSalt: Data
-        do {
-            deltaSalt = try SecureRandom.bytes(OVSnapFormat.saltBytes)
-        } catch {
-            throw SecurityBridgeError.storageUnavailable
-        }
-        let deltaKey = try OVSnapFormat.deriveFileSubkey(
-            from: snapshotKey,
-            salt: deltaSalt,
-            info: OVSnapFormat.deltaKeyHKDFInfo
-        )
-        defer { deltaKey.erase() }
-
-        // Build full 72-byte authenticated header.
-        var headerData = Data()
-        headerData.reserveCapacity(OVSnapFormat.deltaHeaderBytes)
-        headerData.append(contentsOf: OVSnapFormat.deltaMagicBytes)
-        OVSnapFormat.appendLE(OVSnapFormat.deltaVersion, to: &headerData)
-        OVSnapFormat.appendLE(UInt16(0), to: &headerData)
-        OVSnapFormat.appendLE(existingManifest.baseGeneration, to: &headerData)
-        OVSnapFormat.appendLE(nextGeneration, to: &headerData)
-        headerData.append(tagBytes)
-        headerData.append(deltaSalt)
-        precondition(headerData.count == OVSnapFormat.deltaHeaderBytes)
-
-        let payload = AutoFillDeltaPayload(
-            accountID: input.accountID,
-            baseGeneration: existingManifest.baseGeneration,
-            generation: nextGeneration,
-            upserts: eligibleUpserts,
-            tombstones: uniqueTombstones,
-            blindEntries: wireBlinds,
-            idAliasesUpdate: input.idAliasesUpdate,
-            organizationsOverride: input.organizationsOverride,
-            equivalentDomainsOverride: input.equivalentDomainsOverride,
-            publishedAtEpochSeconds: Int64(input.publishedAt.timeIntervalSince1970)
-        )
-        let encoder = JSONEncoder()
-        var plaintext = try encoder.encode(payload)
-        defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        let sealed = try OVSnapFormat.seal(plaintext, key: deltaKey, aad: headerData)
-        let deltaByteLength = headerData.count + sealed.count
-        guard deltaByteLength <= OVSnapFormat.maxDeltaBytes else {
-            return .compactionRequired
-        }
-
-        let projectedDeltaBytes = existingManifest.deltas.reduce(0) { $0 + $1.byteLength } + deltaByteLength
-        if projectedDeltaBytes > compactionPolicy.maxDeltaTotalBytes {
-            return .compactionRequired
-        }
-        if existingManifest.baseByteLength >= compactionPolicy.minimumBaseBytesForRatio,
-           Double(projectedDeltaBytes) > Double(existingManifest.baseByteLength) * compactionPolicy.maxDeltaBaseRatio {
-            return .compactionRequired
-        }
-
-        let deltaFilename = "delta-\(existingManifest.baseGeneration)-\(nextGeneration).\(Self.deltaFileExtension)"
-        let deltaURL = accountDir.appendingPathComponent(deltaFilename, isDirectory: false)
-        try writeAtomicallyStreaming(to: deltaURL, in: accountDir) { writeChunk in
-            try writeChunk(headerData)
-            try writeChunk(sealed)
-        }
-
-        var nextDeltas = existingManifest.deltas
-        nextDeltas.append(DeltaSegmentEntry(
-            generation: nextGeneration,
-            filename: deltaFilename,
-            byteLength: deltaByteLength,
-            changeCount: thisChangeCount
-        ))
-        let updatedManifest = SnapshotManifest(
-            version: SnapshotManifest.currentVersion,
-            baseGeneration: existingManifest.baseGeneration,
-            generation: nextGeneration,
-            baseFilename: existingManifest.baseFilename,
-            baseByteLength: existingManifest.baseByteLength,
-            deltas: nextDeltas,
-            retainedBaseFilename: existingManifest.retainedBaseFilename,
-            retainedDeltaFilenames: existingManifest.retainedDeltaFilenames
-        )
-        let manifestBytes = try encoder.encode(updatedManifest)
-        let manifestURL = accountDir.appendingPathComponent(Self.manifestFileName, isDirectory: false)
-        try writeAtomically(manifestBytes, to: manifestURL, in: accountDir)
-
-        if let watermarkStore {
-            try await watermarkStore.advanceMinimumGeneration(nextGeneration, for: input.accountID)
-        }
-
-        return .appended(generation: nextGeneration, deltaCount: nextDeltas.count)
     }
 
     /// Atomically writes up to 100 `recentCipherIDs` into an AES-256-GCM-sealed
@@ -2004,7 +1582,7 @@ public actor AutoFillSnapshotStore {
         let tagHex = OVSnapFormat.accountTagHex(for: accountID)
         let tagBytes = OVSnapFormat.accountTagBytes(for: accountID)
         let accountDir = try prepareAccountDirectory(accountTagHex: tagHex)
-        guard let currentBaseGen = readManifest(in: accountDir)?.baseGeneration, currentBaseGen > 0 else {
+        guard let currentBaseGen = readManifest(in: accountDir)?.generation, currentBaseGen > 0 else {
             throw SecurityBridgeError.notFound
         }
 
@@ -2136,43 +1714,19 @@ public actor AutoFillSnapshotStore {
         } else {
             0
         }
-        guard manifest.baseGeneration > 0,
-              manifest.generation >= manifest.baseGeneration,
+        guard manifest.generation > 0,
               manifest.generation >= minGeneration else {
             throw SecurityBridgeError.invalidHandoffEnvelope
         }
-        if manifest.deltas.isEmpty {
-            guard manifest.generation == manifest.baseGeneration else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-        } else {
-            guard manifest.deltas.last?.generation == manifest.generation else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-        }
 
-        // Load, authenticate, and fold all `.ovdel v3` delta segments in strictly increasing order.
-        let deltaOverlay: AutoFillSnapshotDeltaOverlay?
-        if manifest.deltas.isEmpty {
-            deltaOverlay = nil
-        } else {
-            deltaOverlay = try loadDeltaOverlay(
-                manifest: manifest,
-                accountID: accountID,
-                accountTag: tagBytes,
-                accountDir: accountDir,
-                snapshotKey: snapshotKey
-            )
-        }
-
-        // Overlay valid hot `recents.ovrec` strictly when bound to this exact base generation.
+        // Overlay valid hot `recents.ovrec` strictly when bound to this exact snapshot generation.
         let recentsOverride: [String]? = (try? snapshotKey.withLiveBytes { raw -> [String]? in
             var copy = Data(raw)
             defer { copy.withUnsafeMutableBytes(SecureBytes.erase) }
             guard let record = try readRecentsRecord(in: accountDir, accountTag: tagBytes, rawKey: copy) else {
                 return nil
             }
-            guard record.baseGeneration == manifest.baseGeneration else {
+            guard record.baseGeneration == manifest.generation else {
                 return nil
             }
             return record.recentCipherIDs
@@ -2183,12 +1737,10 @@ public actor AutoFillSnapshotStore {
             fileURL: fileURL,
             expectedAccountID: accountID,
             snapshotKey: snapshotKey,
-            recentCipherIDsOverride: recentsOverride,
-            deltaOverlay: deltaOverlay
+            recentCipherIDsOverride: recentsOverride
         )
 
-        guard reader.baseGeneration == manifest.baseGeneration,
-              reader.generation == manifest.generation,
+        guard reader.generation == manifest.generation,
               reader.generation >= minGeneration else {
             reader.close()
             throw SecurityBridgeError.invalidHandoffEnvelope
@@ -2286,139 +1838,6 @@ public actor AutoFillSnapshotStore {
             baseGeneration: decoded.baseGeneration,
             sequence: decoded.sequence,
             recentCipherIDs: Array(decoded.recentCipherIDs.prefix(100))
-        )
-    }
-
-    private func loadDeltaOverlay(
-        manifest: SnapshotManifest,
-        accountID: String,
-        accountTag: Data,
-        accountDir: URL,
-        snapshotKey: ErasableBuffer
-    ) throws -> AutoFillSnapshotDeltaOverlay {
-        var upsertedByCipherID: [String: AutoFillSnapshotCipher] = [:]
-        var tombstonedCipherIDs = Set<String>()
-        var blindsByCipherID: [String: [AutoFillDeltaBlindEntryWire]] = [:]
-        var mergedAliases: [String: String] = [:]
-        var orgsOverride: [AutoFillSnapshotOrganization]?
-        var equivOverride: [[String]]?
-        var latestPublishedAt: Int64?
-
-        let decoder = JSONDecoder()
-        var previousGen = manifest.baseGeneration
-
-        for entry in manifest.deltas {
-            guard entry.generation > previousGen,
-                  entry.generation <= manifest.generation,
-                  !entry.filename.isEmpty,
-                  !entry.filename.contains("/"),
-                  !entry.filename.contains("..") else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-
-            let deltaURL = accountDir.appendingPathComponent(entry.filename, isDirectory: false)
-            guard !OVSnapFormat.isSymlink(deltaURL),
-                  let rawBytes = try Self.readRegularFileNoFollow(
-                    at: deltaURL,
-                    maxBytes: OVSnapFormat.maxDeltaBytes,
-                    allowMissing: true
-                  ) else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-
-            guard rawBytes.count >= OVSnapFormat.deltaHeaderBytes + OVSnapFormat.gcmOverheadBytes else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-            let header = rawBytes.subdata(in: 0..<OVSnapFormat.deltaHeaderBytes)
-            guard OVSnapFormat.readUInt32(header, at: 0) == OVSnapFormat.deltaMagic,
-                  OVSnapFormat.readUInt16(header, at: 4) == OVSnapFormat.deltaVersion,
-                  OVSnapFormat.readUInt16(header, at: 6) == 0 else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-            let headerBaseGen = OVSnapFormat.readUInt64(header, at: 8)
-            let headerGen = OVSnapFormat.readUInt64(header, at: 16)
-            let headerTag = header.subdata(in: 24..<40)
-            let deltaSalt = header.subdata(in: 40..<OVSnapFormat.deltaHeaderBytes)
-
-            guard headerBaseGen == manifest.baseGeneration,
-                  headerGen == entry.generation,
-                  headerTag == accountTag else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-
-            let deltaKey = try OVSnapFormat.deriveFileSubkey(
-                from: snapshotKey,
-                salt: deltaSalt,
-                info: OVSnapFormat.deltaKeyHKDFInfo
-            )
-            defer { deltaKey.erase() }
-
-            let sealed = rawBytes.subdata(in: OVSnapFormat.deltaHeaderBytes..<rawBytes.count)
-            var plaintext = try OVSnapFormat.open(sealed, key: deltaKey, aad: header)
-            defer { plaintext.withUnsafeMutableBytes(SecureBytes.erase) }
-
-            let payload = try decoder.decode(AutoFillDeltaPayload.self, from: plaintext)
-            guard payload.accountID == accountID,
-                  payload.baseGeneration == manifest.baseGeneration,
-                  payload.generation == entry.generation else {
-                throw SecurityBridgeError.invalidHandoffEnvelope
-            }
-
-            for tombID in payload.tombstones {
-                upsertedByCipherID.removeValue(forKey: tombID)
-                blindsByCipherID.removeValue(forKey: tombID)
-                tombstonedCipherIDs.insert(tombID)
-            }
-
-            var groupedBlinds: [String: [AutoFillDeltaBlindEntryWire]] = [:]
-            for wire in payload.blindEntries where wire.tokenHash.count == 16 {
-                groupedBlinds[wire.cipherID, default: []].append(wire)
-            }
-
-            for cipher in payload.upserts where cipher.type != CipherType.sshKey.rawValue {
-                tombstonedCipherIDs.remove(cipher.id)
-                upsertedByCipherID[cipher.id] = cipher
-                blindsByCipherID[cipher.id] = groupedBlinds[cipher.id] ?? []
-            }
-
-            for (k, v) in payload.idAliasesUpdate {
-                mergedAliases[k] = v
-            }
-            if let orgs = payload.organizationsOverride {
-                orgsOverride = orgs
-            }
-            if let equiv = payload.equivalentDomainsOverride {
-                equivOverride = equiv
-            }
-            latestPublishedAt = payload.publishedAtEpochSeconds
-            previousGen = entry.generation
-        }
-
-        guard previousGen == manifest.generation else {
-            throw SecurityBridgeError.invalidHandoffEnvelope
-        }
-
-        var blindLookup: [UInt8: [Data: Set<String>]] = [:]
-        for (cipherID, entries) in blindsByCipherID where upsertedByCipherID[cipherID] != nil {
-            for wire in entries {
-                var scopeMap = blindLookup[wire.scopeCode] ?? [:]
-                scopeMap[wire.tokenHash, default: []].insert(cipherID)
-                blindLookup[wire.scopeCode] = scopeMap
-            }
-        }
-
-        let overridden = Set(upsertedByCipherID.keys).union(tombstonedCipherIDs)
-        return AutoFillSnapshotDeltaOverlay(
-            effectiveGeneration: manifest.generation,
-            deltaCount: manifest.deltas.count,
-            upsertedByCipherID: upsertedByCipherID,
-            tombstonedCipherIDs: tombstonedCipherIDs,
-            overriddenCipherIDs: overridden,
-            blindLookup: blindLookup,
-            mergedIDAliases: mergedAliases,
-            organizationsOverride: orgsOverride,
-            equivalentDomainsOverride: equivOverride,
-            latestPublishedAtEpochSeconds: latestPublishedAt
         )
     }
 
@@ -2597,7 +2016,7 @@ public actor AutoFillSnapshotStore {
                 || keeping.contains(name) {
                 continue
             }
-            if item.pathExtension == Self.fileExtension || item.pathExtension == Self.deltaFileExtension {
+            if item.pathExtension == Self.fileExtension {
                 _ = Darwin.unlink(item.path)
             }
         }

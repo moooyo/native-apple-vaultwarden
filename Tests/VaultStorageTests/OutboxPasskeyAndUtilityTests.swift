@@ -77,33 +77,6 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(afterUpdateUpdate[0].basePayloadJSON == "{\"base\":0}")
         #expect(try await db.outboxFolderID(id: afterUpdateUpdate[0].id, accountID: "acct-1") == "f-b")
 
-        // 3b. applyMergedCipherOutbox CAS updates payload, basePayloadJSON, revision, and cipher atomically
-        let mergedApplied = try await db.applyMergedCipherOutbox(
-            expected: afterUpdateUpdate[0],
-            mergedPayloadJSON: "{\"u\":3}",
-            mergedFolderID: "f-merged",
-            newLastKnownRevisionDate: "2026-03-03T00:00:00Z",
-            newBasePayloadJSON: "{\"base\":remote}",
-            mergedCipherRow: TestDBFactory.makeCipher(id: "srv-1", folderID: "f-merged")
-        )
-        #expect(mergedApplied == true)
-        // Stale snapshot CAS must fail cleanly.
-        let staleMerge = try await db.applyMergedCipherOutbox(
-            expected: afterUpdateUpdate[0],
-            mergedPayloadJSON: "{\"u\":4}",
-            mergedFolderID: nil,
-            newLastKnownRevisionDate: "2026-04-04T00:00:00Z",
-            newBasePayloadJSON: "{\"base\":stale}",
-            mergedCipherRow: TestDBFactory.makeCipher(id: "srv-1")
-        )
-        #expect(staleMerge == false)
-        let afterMerge = try await db.outbox(accountID: "acct-1")
-        #expect(afterMerge[0].payloadJSON == "{\"u\":3}")
-        #expect(afterMerge[0].lastKnownRevisionDate == "2026-03-03T00:00:00Z")
-        #expect(afterMerge[0].basePayloadJSON == "{\"base\":remote}")
-        #expect(try await db.outboxFolderID(id: afterMerge[0].id, accountID: "acct-1") == "f-merged")
-        #expect(try await db.cipher(id: "srv-1", accountID: "acct-1")?.folderID == "f-merged")
-
         // 4. update + delete -> collapses to single delete and deletes local cipher
         try await db.enqueueAndCoalesceOutbox(
             OutboxDraft(accountID: "acct-1", opType: .delete, entityType: .cipher, entityID: "srv-1", payloadJSON: "{}")
@@ -113,7 +86,7 @@ struct OutboxPasskeyAndUtilityTests {
         #expect(afterUpdateDelete[0].opType == .delete)
         // A local working timestamp (or missing timestamp) is not a verified
         // base for a destructive write. Retain the prior confirmed ancestor.
-        #expect(afterUpdateDelete[0].lastKnownRevisionDate == "2026-03-03T00:00:00Z")
+        #expect(afterUpdateDelete[0].lastKnownRevisionDate == "2026-01-01T00:00:00Z")
         #expect(try await db.cipher(id: "srv-1", accountID: "acct-1") == nil)
         #expect(try await db.pendingEntityIDs(accountID: "acct-1", entityType: .cipher) == ["srv-1"])
 

@@ -78,7 +78,6 @@ public struct VaultRevisionState: Sendable, Equatable {
 
 extension VaultDatabase {
     static let searchSourceRevisionCursorKey = "search_source_required"
-    static let boundedJournalMaxDistinctIDs = 64
 
     /// Advances the durable source and search revision for `accountID` inside the current
     /// transaction without dirtying external AutoFill, SSH, or OS credential projections.
@@ -242,10 +241,6 @@ extension VaultDatabase {
             try pinSearch.reset()
         }
 
-        for (mask, target) in [(ProjectionTargetSet.autofillSnapshot, ProjectionTarget.autofillSnapshot),
-                               (.osCredentialStore, .osCredentialStore)] where dirtyTargets.contains(mask) {
-            try recordChanges(accountID: accountID, target: target, revision: nextRev, ids: changedIDs)
-        }
         return nextRev
     }
 
@@ -333,125 +328,7 @@ extension VaultDatabase {
             try stmt.bind(Int64(bitPattern: boundedApplied), at: 3)
             try stmt.bind(date.timeIntervalSince1970, at: 4)
             try stmt.stepDone()
-            let prune = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ? AND revision <= ?;")
-            try prune.bind(accountID, at: 1)
-            try prune.bind(target.rawValue, at: 2)
-            try prune.bind(Int64(bitPattern: boundedApplied), at: 3)
-            try prune.stepDone()
         }
-    }
-
-    /// The empty ID is a structural rebuild marker. A newer change to the same item
-    /// supersedes the older row; pruning an in-flight prefix cannot erase that change.
-    private func recordChanges(accountID: String, target: ProjectionTarget, revision: UInt64, ids: [String]) throws {
-        try recordChanges(accountID: accountID, targetRawValue: target.rawValue, revision: revision, ids: ids)
-    }
-
-    private func recordChanges(accountID: String, targetRawValue: String, revision: UInt64, ids: [String]) throws {
-        var uniqueIDs: [String] = []
-        var seen = Set<String>()
-        var containsRebuildMarker = false
-        for id in ids {
-            if id.isEmpty {
-                containsRebuildMarker = true
-                break
-            }
-            if seen.insert(id).inserted {
-                uniqueIDs.append(id)
-            }
-        }
-
-        let stmt = try prepareWrite("""
-            INSERT INTO projection_change(account_id, target, revision, cipher_id) VALUES (?, ?, ?, ?)
-            ON CONFLICT(account_id, target, cipher_id) DO UPDATE SET revision = excluded.revision;
-            """)
-        // Once an account exceeds 64 distinct IDs (or receives a structural marker), retain just
-        // one rebuild obligation and move it forward on every subsequent change. Repeated edits to
-        // already-journaled IDs keep the exact distinct count at or below 64 without compacting.
-        let size = try prepare("""
-            SELECT count(*), min(cipher_id) FROM projection_change WHERE account_id = ? AND target = ?;
-            """)
-        try size.bind(accountID, at: 1)
-        try size.bind(targetRawValue, at: 2)
-        guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
-        let existingHasRebuild = size.text(at: 1) == ""
-        try size.reset()
-
-        let immediateRebuild = containsRebuildMarker
-            || uniqueIDs.isEmpty
-            || existingHasRebuild
-            || uniqueIDs.count > Self.boundedJournalMaxDistinctIDs
-        if immediateRebuild {
-            let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
-            try discard.bind(accountID, at: 1)
-            try discard.bind(targetRawValue, at: 2)
-            try discard.stepDone()
-            try discard.reset()
-            try stmt.bind(accountID, at: 1)
-            try stmt.bind(targetRawValue, at: 2)
-            try stmt.bind(Int64(bitPattern: revision), at: 3)
-            try stmt.bind("", at: 4)
-            try stmt.stepDone()
-            try stmt.reset()
-            return
-        }
-
-        for id in uniqueIDs {
-            try stmt.bind(accountID, at: 1)
-            try stmt.bind(targetRawValue, at: 2)
-            try stmt.bind(Int64(bitPattern: revision), at: 3)
-            try stmt.bind(id, at: 4)
-            try stmt.stepDone()
-            try stmt.reset()
-        }
-
-        try size.bind(accountID, at: 1)
-        try size.bind(targetRawValue, at: 2)
-        guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
-        let updatedCount = size.int(at: 0) ?? 0
-        try size.reset()
-
-        if updatedCount > Self.boundedJournalMaxDistinctIDs {
-            let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
-            try discard.bind(accountID, at: 1)
-            try discard.bind(targetRawValue, at: 2)
-            try discard.stepDone()
-            try discard.reset()
-            try stmt.bind(accountID, at: 1)
-            try stmt.bind(targetRawValue, at: 2)
-            try stmt.bind(Int64(bitPattern: revision), at: 3)
-            try stmt.bind("", at: 4)
-            try stmt.stepDone()
-            try stmt.reset()
-        }
-    }
-
-    /// Returns `true` when `projection_change` currently holds a structural rebuild marker
-    /// for `(accountID, target)`.
-    func projectionHasRebuildMarker(accountID: String, target: ProjectionTarget) throws -> Bool {
-        let stmt = try prepare("""
-            SELECT 1 FROM projection_change WHERE account_id = ?1 AND target = ?2 AND cipher_id = '' LIMIT 1;
-            """)
-        try stmt.bind(accountID, at: 1)
-        try stmt.bind(target.rawValue, at: 2)
-        return try stmt.step() == .row
-    }
-
-    /// A nil result requires a full reconcile. If a newer transaction already
-    /// superseded a captured change, do not use a partial delta for the old prefix.
-    func projectionDelta(accountID: String, target: ProjectionTarget, through high: UInt64) throws -> [String]? {
-        guard try vaultRevisionState(accountID: accountID).requiredRevision(for: target) == high else { return nil }
-        let query = try prepare("""
-            SELECT cipher_id FROM projection_change WHERE account_id = ? AND target = ? LIMIT 65;
-            """)
-        try query.bind(accountID, at: 1)
-        try query.bind(target.rawValue, at: 2)
-        var ids: [String] = []
-        while try query.step() == .row {
-            guard ids.count < 64, let id = query.text(at: 0), !id.isEmpty else { return nil }
-            ids.append(id)
-        }
-        return ids.isEmpty ? nil : ids
     }
 
     /// Returns all projection targets for `accountID` whose required revision exceeds their

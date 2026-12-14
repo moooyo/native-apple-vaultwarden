@@ -109,14 +109,12 @@ struct V5ConvergenceDerivedStorageTests {
         #expect(try await db.searchRequiredRevision(accountID: id) == 10)
         #expect(try await db.pendingProjectionTargets(accountID: id).isEmpty)
 
-        // 7. Equivalent domains advance ONLY .autofillSnapshot with a structural rebuild marker, not search.
+        // 7. Equivalent domains advance ONLY .autofillSnapshot, not search.
         try await db.setEquivalentDomains(accountID: id, equivalentDomains: [["a.example", "b.example"]])
         #expect(try await db.vaultRevisionState(accountID: id).revision == 11)
         #expect(try await db.searchRequiredRevision(accountID: id) == 10)
         #expect(try await db.committedSearchRevision(accountID: id) == 10)
         #expect(Set(try await db.pendingProjectionTargets(accountID: id).keys) == [.autofillSnapshot])
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-        #expect(try await db.projectionDelta(accountID: id, target: .autofillSnapshot, through: 11) == nil)
         try await db.advanceProjectionCursor(accountID: id, target: .autofillSnapshot, appliedRevision: 11)
 
         // 8. Recent use only advances ONLY .autofillRecents, not search or credentials.
@@ -173,14 +171,12 @@ struct V5ConvergenceDerivedStorageTests {
             try await db.advanceProjectionCursor(accountID: id, target: t, appliedRevision: 19)
         }
 
-        // 11. Organization upsert and delete record structural rebuild obligations across all cipher projections.
+        // 11. Organization upsert and delete dirty all cipher projections.
         try await db.upsertOrganizations([
             OrganizationRow(id: "org-1", accountID: id, name: "Org", encOrgKey: "2.k|k|k", status: 2, enabled: true),
         ])
         let afterOrg = try await db.pendingProjectionTargets(accountID: id)
         #expect(Set(afterOrg.keys) == [.autofillSnapshot, .sshIdentities, .osCredentialStore])
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .osCredentialStore))
         #expect(try await db.searchRequiredRevision(accountID: id) == 20)
         for t in ProjectionTarget.allCases {
             try await db.advanceProjectionCursor(accountID: id, target: t, appliedRevision: 20)
@@ -188,8 +184,6 @@ struct V5ConvergenceDerivedStorageTests {
 
         try await db.deleteOrganization(id: "org-1", accountID: id)
         #expect(Set(try await db.pendingProjectionTargets(accountID: id).keys) == [.autofillSnapshot, .sshIdentities, .osCredentialStore])
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .osCredentialStore))
         #expect(try await db.searchRequiredRevision(accountID: id) == 21)
 
         // 12. One outer SQL transaction combining multiple mutations advances revision exactly once.
@@ -295,16 +289,6 @@ struct V5ConvergenceDerivedStorageTests {
             #expect(try await db.pendingProjectionTargets(accountID: "acct-1").isEmpty)
             #expect(try await db.folder(id: "f-outer", accountID: "acct-1") != nil)
             #expect(try await db.cipher(id: "c-inner", accountID: "acct-1") == nil)
-            #expect(try await db.projectionDelta(accountID: "acct-1", target: .autofillSnapshot, through: 2) == nil)
-            let externalJournalCount = try await db.inTransaction { store in
-                let stmt = try store.prepare("""
-                SELECT count(*) FROM projection_change
-                WHERE account_id = 'acct-1' AND target != 'search_index';
-                """)
-                guard try stmt.step() == .row else { throw VaultStorageError.notFound }
-                return stmt.int(at: 0) ?? -1
-            }
-            #expect(externalJournalCount == 0)
             #expect(try await db.searchRequiredRevision(accountID: "acct-1") > 0)
         }
 
@@ -315,39 +299,29 @@ struct V5ConvergenceDerivedStorageTests {
         try await db.suspendAndClose()
     }
 
-    @Test("Rebuild markers survive subsequent edits, old prefix pruning, and reopen; cursors never exceed required")
-    func rebuildMarkerPreservationCompactionAndCursorBoundsAcrossReopen() async throws {
+    @Test("Projection cursors persist across reopen and never exceed required revision")
+    func cursorBoundsAcrossReopen() async throws {
         let (dir, key, db) = try await makeFixture()
         defer { TestDBFactory.removeTempDirectory(dir) }
         let id = "acct-1"
 
-        // Trigger a structural rebuild via organization change at rev 1.
         try await db.upsertOrganizations([
             OrganizationRow(id: "org-1", accountID: id, name: "Org", encOrgKey: "2.k|k|k", status: 2, enabled: true),
         ])
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .osCredentialStore))
-
-        // A subsequent single-item edit at rev 2 must preserve and advance the rebuild marker,
-        // never downgrading to a 1-item partial delta.
         try await db.upsertCiphers([TestDBFactory.makeCipher(id: "c-after-org", accountID: id)])
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-        #expect(try await db.projectionDelta(accountID: id, target: .autofillSnapshot, through: 2) == nil)
+        #expect(try await db.pendingProjectionTargets(accountID: id)[.autofillSnapshot] == 2)
 
-        // Advancing cursor to old prefix rev 1 must NOT erase the rev 2 rebuild marker.
         try await db.advanceProjectionCursor(accountID: id, target: .autofillSnapshot, appliedRevision: 1)
         try await db.suspendAndClose()
         try await db.reopen(passphrase: key)
 
         #expect(try await db.projectionCursors(accountID: id)[.autofillSnapshot] == 1)
-        #expect(try await db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
         #expect(try await db.pendingProjectionTargets(accountID: id)[.autofillSnapshot] == 2)
 
         // Passing an out-of-range appliedRevision is clamped to required (2), never exceeding it.
         try await db.advanceProjectionCursor(accountID: id, target: .autofillSnapshot, appliedRevision: 999)
         #expect(try await db.projectionCursors(accountID: id)[.autofillSnapshot] == 2)
         #expect(try await db.pendingProjectionTargets(accountID: id)[.autofillSnapshot] == nil)
-        #expect(try await !db.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
         try await db.suspendAndClose()
     }
 }
