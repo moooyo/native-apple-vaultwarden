@@ -5,7 +5,7 @@ import SQLCipher
 
 /// Test-only admission protocol. Sources and scratch files are always under a
 /// newly allocated test root. The marker tables are not the schema 12 manifest.
-struct Schema12AdmissionFixture: Sendable {
+struct Schema12AdmissionFixture: Codable, Sendable {
     enum Refusal: Error, Equatable {
         case busy, missing, unsafeFamily, changed, wrongFormat, wrongIdentity, maintenance, stale, unreadable
     }
@@ -41,6 +41,21 @@ struct Schema12AdmissionFixture: Sendable {
     var source: URL { root.appendingPathComponent("source.sqlite") }
     var lock: URL { root.appendingPathComponent("selection.lock") }
     func member(_ suffix: String) -> URL { URL(fileURLWithPath: source.path + suffix) }
+
+    static func allocate() throws -> Self {
+        // Resolve the trusted system temp parent once, never the selected file.
+        let directory = try TestDBFactory.makeTempDirectory()
+        do {
+            guard let path = realpath(directory.path, nil) else { throw Refusal.unreadable }
+            defer { free(path) }
+            let fixture = Self(root: URL(fileURLWithPath: String(cString: path), isDirectory: true))
+            try Data().write(to: fixture.lock, options: .withoutOverwriting)
+            return fixture
+        } catch {
+            TestDBFactory.removeTempDirectory(directory)
+            throw error
+        }
+    }
 
     // This lock is provisioned separately from the database. All writers and
     // maintenance owners in the experiment participate; it is not a SQLite lock.
@@ -146,8 +161,9 @@ struct Schema12AdmissionFixture: Sendable {
 
     // Only the private copy can build SHM during inspection. Copy exactly the
     // encrypted main file and any WAL, never the transient WAL index.
-    private func inspectLocked(_ selection: Selection, key: Data,
-                               afterMain: () throws -> Void, afterCheck: () throws -> Void) throws -> Observation {
+    func inspectCopyLocked<T>(_ selection: Selection, key: Data = key,
+                              afterMain: () throws -> Void = {}, afterCheck: () throws -> Void = {},
+                              readCopy: (OpaquePointer, Observation) throws -> T) throws -> T {
         let initial = try stamps()
         let fm = FileManager.default
         let scratch = root.appendingPathComponent("probe-" + UUID().uuidString, isDirectory: true)
@@ -160,9 +176,11 @@ struct Schema12AdmissionFixture: Sendable {
             try fm.copyItem(at: member("-wal"), to: URL(fileURLWithPath: copy.path + "-wal"))
         }
         guard try stamps() == initial else { throw Refusal.changed }
-        let result: Observation
+        let result: T
         do {
-            result = try Self.connection(copy, flags: SQLITE_OPEN_READONLY, key: key) { try Self.check($0, selection) }
+            result = try Self.connection(copy, flags: SQLITE_OPEN_READONLY, key: key) { db in
+                try readCopy(db, Self.check(db, selection))
+            }
         } catch let refusal as Refusal { throw refusal }
         catch { throw Refusal.unreadable }
         try afterCheck()
@@ -172,7 +190,7 @@ struct Schema12AdmissionFixture: Sendable {
 
     func inspect(_ selection: Selection = .init(minimumCommit: 1), key: Data = key,
                  afterMain: () throws -> Void = {}, afterCheck: () throws -> Void = {}) throws -> Observation {
-        try exclusive { try inspectLocked(selection, key: key, afterMain: afterMain, afterCheck: afterCheck) }
+        try exclusive { try inspectCopyLocked(selection, key: key, afterMain: afterMain, afterCheck: afterCheck) { _, state in state } }
     }
 
     /// Exercise only a previously selected, quiescent test file. Opening the real
@@ -182,7 +200,7 @@ struct Schema12AdmissionFixture: Sendable {
                          afterCheckpoint: () -> Void = {}) throws -> Observation {
         try exclusive {
             let initial = try stamps()
-            let expected = try inspectLocked(selection, key: Self.key, afterMain: {}, afterCheck: {})
+            let expected = try inspectCopyLocked(selection) { _, state in state }
             try beforeOpen()
             guard try stamps() == initial else { throw Refusal.changed }
             return try Self.connection(source, flags: SQLITE_OPEN_READWRITE) { db in

@@ -12,21 +12,6 @@ struct Schema12AdmissionTests {
     private static let original = Fixture.Observation(version: 12, commit: 1, pending: 1)
     private static let latest = Fixture.Observation(version: 12, commit: 2, pending: 2)
 
-    private func allocate() throws -> Fixture {
-        // Resolve the trusted system temp parent once, never the selected file.
-        let directory = try TestDBFactory.makeTempDirectory()
-        do {
-            guard let path = realpath(directory.path, nil) else { throw Refusal.unreadable }
-            defer { free(path) }
-            let fixture = Fixture(root: URL(fileURLWithPath: String(cString: path), isDirectory: true))
-            try Data().write(to: fixture.lock, options: .withoutOverwriting)
-            return fixture
-        } catch {
-            TestDBFactory.removeTempDirectory(directory)
-            throw error
-        }
-    }
-
     // Compare bytes, identity, size and modification time without logging contents.
     private func unchanged(_ fixture: Fixture, _ test: () throws -> Void) throws {
         let initial = try fixture.stamps()
@@ -42,7 +27,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func cleanInspectionAndReadOnlyControl() throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try #require(try f.stamps().count == 1)
@@ -64,7 +49,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test(arguments: [0, 5, 11, 13]) func wrongVersion(_ version: Int) throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed(version: version)
         try unchanged(f) {
@@ -73,7 +58,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func actualHost11RemainsWithItsMatchingWriter() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         let source = try VaultDatabase(databaseURL: f.source, passphrase: Fixture.key)
         try await source.upsertAccount(TestDBFactory.makeAccount())
@@ -100,7 +85,7 @@ struct Schema12AdmissionTests {
             ("DROP TABLE pending;", .wrongFormat)
         ]
         for (extra, reason) in cases {
-            let f = try allocate()
+            let f = try Fixture.allocate()
             defer { TestDBFactory.removeTempDirectory(f.root) }
             try f.seed(extra: extra)
             try unchanged(f) {
@@ -110,7 +95,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func rejectMissingUnownedAndContendedFamilies() throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         let fm = FileManager.default
         #expect(throws: Refusal.missing) { _ = try f.recoverSelected(.init(minimumCommit: 1)) }
@@ -138,7 +123,7 @@ struct Schema12AdmissionTests {
 
     @Test(arguments: ["copy", "checked", "opening", "opened"])
     func replacementIsNotTheSelectedHandle(_ stage: String) throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         let duplicate = f.root.appendingPathComponent("same-descriptor.sqlite")
@@ -180,7 +165,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test(arguments: [false, true]) func committedFramesOnly(_ commit: Bool) async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f, commit: commit)
@@ -201,7 +186,7 @@ struct Schema12AdmissionTests {
 
     @Test func WALOverridesMainFileVersionInBothDirections() async throws {
         for (old, new) in [(11, 12), (12, 13)] {
-            let f = try allocate()
+            let f = try Fixture.allocate()
             defer { TestDBFactory.removeTempDirectory(f.root) }
             try f.seed(version: old)
             try await crash(f, version: new)
@@ -219,7 +204,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func anotherProcessCannotInspectWhileWriterOwnsSelection() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         let owner = Darwin.open(f.lock.path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)
@@ -236,7 +221,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test(arguments: [false, true]) func interruptionAcrossCheckpoint(_ completed: Bool) async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)
@@ -256,7 +241,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func interruptedInspectionNeverSelectsAnIncompleteCopy() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)
@@ -283,7 +268,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func replacedWALAbortsBeforeCheckpoint() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)
@@ -303,7 +288,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func interruptedNextCommitKeepsThePreviouslyCommittedWALPrefix() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)
@@ -334,7 +319,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func invalidFinalFrameDoesNotCertifyFreshness() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)
@@ -354,7 +339,7 @@ struct Schema12AdmissionTests {
     // protocol, a second store of commands or an instruction to log every write.
     @Test(arguments: ["before", "prepared", "committed", "recorded"])
     func witnessOrdering(_ stage: String) async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         let witness = f.root.appendingPathComponent("witness")
@@ -401,7 +386,7 @@ struct Schema12AdmissionTests {
     }
 
     @Test func missingCommittedWALNeedsIndependentEvidence() async throws {
-        let f = try allocate()
+        let f = try Fixture.allocate()
         defer { TestDBFactory.removeTempDirectory(f.root) }
         try f.seed()
         try await crash(f)

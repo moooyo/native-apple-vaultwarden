@@ -550,3 +550,73 @@ swift test --disable-automatic-resolution --filter 'DatabaseKeyProviderTests|Vau
 swift test --disable-automatic-resolution
 ./Scripts/verify-security-boundaries.sh
 ```
+
+## Continuity and commit witnesses — 2026-12-15
+
+**Baseline `a9202f0`.** Follow-up to the [admission experiments](#admission-and-wal-recovery), not a schema switch. Test-only synthetic files on an Apple M5 Pro, macOS 27.3, Swift 6.4.2, SQLCipher 4.17.0. No installed store, real credentials, server, platform Keychain or app lifecycle. These are process-exit and file-loss experiments, not device power-loss tests.
+
+### What can be established
+
+A valid database identity, readable pages and a matching schema do not establish freshness. A witness can **detect a contradiction**, not recover missing rows. The [test protocol](../Tests/VaultStorageTests/Schema12ContinuityFixture.swift) assumes an exclusive owner and an independently surviving, current witness. The marker describes a store incarnation, not an account or a projection. Inside the outer SQL transaction update one tip with the data: monotonically increasing sequence, non-reused commit UUID and previous UUID. Compare the expected predecessor under the writer. Never charge a nested savepoint or each row separately. The external 512-byte record binds format, policy, store UUID, generation, phase and tip. A test-only MAC detects damage and mismatched records; it cannot prevent replay. An atomically updated SQL tip does not by itself protect against loss of the whole transaction.
+
+| Policy | Boundary | What an interrupted run establishes |
+| --- | --- | --- |
+| Baseline | No external witness | No independent continuity evidence. Performance control only. |
+| Lifecycle | Publish dirty before a writing session and clean at a quiescent close | Clean matching close is checkable. Dirty means review even if the WAL is intact: it cannot prove the last accepted tip. Accepting all dirty restarts would silently accept lost work. |
+| Post | Commit SQL, publish and sync the exact tip, **then** expose success or any dependent effect | A matching published tip covers acknowledged work under the stated assumption. A DB exactly one step ahead with the expected parent is a candidate to finish publication, not repeat the mutation. SQL commit followed by loss before publication can be invisible. |
+| Paired | Publish prepared target, commit SQL, publish clean target, then expose success or dependent effects | Prepared + exact target can finish publication. Prepared + its predecessor requires review: pre-commit exit and post-commit WAL loss have the same observation. A live writer that actually observed rollback may clear its own preparation after checking the prior state; restart cannot infer that fact. |
+
+**Failure matrix.** The [continuity tests](../Tests/VaultStorageTests/Schema12ContinuityTests.swift) force sub-process exits at the intent boundary, after spilling uncommitted frames, after SQL commit, after the policy's publication step and after an external test observer records success. For lifecycle the publication step is deliberately a no-op until close. The observer is never an input to admission. The quiescent inspection copy reads the sequence, pending inputs and tip from the same view. For each committed case, the test also shortens the last WAL frame by one byte and separately removes the WAL. Only synthetic files are damaged.
+
+- With intact frames, the visible input count and tip changed together. With the last committed frames lost, post and paired detected rollback after publication, including after reported success. An interrupted post-only commit before publication fell back to an apparently matching older state. A paired preparation flagged that ambiguity but also flagged an ordinary pre-commit exit. Completing a matching outstanding publication never replayed the SQL input.
+- A missing, short, oversized, torn, wrong-policy, wrong-generation, wrong-store or damaged witness cannot authorize work. A stale open file descriptor must not certify another file at the selected path. A failed witness write after SQL success blocked the next transaction; it did not undo the committed database mutation. Same sequence but different tip, wrong parent or an unexplained gap is not a normal restart.
+- Restoring only an earlier database was detectable with the current witness. Restoring **both** the old database and the old valid witness produced a matching pair for both per-commit policies. Neither a local MAC nor a counter under the same restore boundary proves that this is the latest history. Detecting a coordinated restore requires a further independently trusted non-rollback authority. Do not claim this property for a second local file, an ordinary Keychain value or the server revision.
+
+**Effect barrier.** The [dispatch experiment](../Tests/VaultStorageTests/Schema12ContinuityEffectTests.swift) uses a real synthetic host 11 writer, nested attempt and unconfirmed-create marker in one outer transaction, and a file standing in for the remote effect. With the marker transaction present, recovery could see the marked creation. Losing that WAL restored a queued, unmarked create. Publishing the post witness before the effect made the mismatch detectable. The deliberate effect-before-witness control left an external effect and an apparently consistent, unmarked queue. The test never dispatched a real request. This rules out gating only the UI receipt; it does not prove end-to-end transport recovery.
+
+**Additional controls.** A lifecycle dirty record required review while the writer was live; publishing the checked, quiescent tip after checkpoint and close detected a later database-only restore. When a second transaction committed but its publication was interrupted, loss of the entire WAL also lost a previously successful save. Both per-commit policies detected that older checkpoint, not just a missing final frame. The child matrix covers 15 policy/stage combinations, two consecutive-write interruptions and four dispatch barriers (21 process exits). The first compile needed Codable capture types for Swift Testing exit tests. No production logic changed.
+
+### Witness write costs
+
+[Release workload](../Tests/VaultStorageTests/Schema12ContinuityCostTests.swift): fresh encrypted files, one writer, 20k mixed items and the same test-only consolidated expression index in every arm. Reuse the [ordering benchmark](#host-ordering-index-trade-offs--2026-12-15) save and import primitives. Run 500 separate edits with outbox and two blind entries and four append transactions of 250 new rows with receipts. Verify 1,500 pending rows, 1,000 import receipts and the expected final tip on reopen. The baseline does not write a tip. All other arms update it inside each outer SQL transaction. The lifecycle arm syncs its external dirty/clean records only at the edges; those timings are separate from the edits. Edge cost is marker I/O, not the cost of closing or checkpointing a database.
+
+Each witness publication encodes a fixed-size authenticated record, writes the existing private file, calls `fsync` and verifies file identity. Provisioning and initial seeding are outside timing. The exclusive benchmark writer caches its current tip, not a witness reload on every save. Compare opening the file on each publication with holding a descriptor for the session; the latter still verifies the path. No skipped sync or delayed publication. This is a lower-level cost trial, not a proof that the current app fences all readers or that `fsync` guarantees physical persistence on all Apple devices.
+
+Three invocations per descriptor strategy, four rotated policy orders per invocation, 12 files per policy per strategy. In total 96 fresh files, 48,000 timed saves and 96,000 appended rows. Each value is the median of the 12 run-level measures. Save times are nearest-rank percentiles within each 500-edit run; changes are relative to each strategy's **own** median baseline P95. The threshold count compares each candidate with the matching run's baseline. No outliers removed.
+
+**Open for each publication**
+
+| Policy | External syncs | Save P50 / P95 / P99 (ms) | P95 change | Paired runs above +20% | 500 saves (ms) | Append 1k (ms) | Lifecycle edges (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 0.3167 / 0.4916 / 2.0640 | — | — | 204.17 | 74.24 | — |
+| lifecycle | 2 | 0.3352 / 0.4913 / 2.0989 | -0.1% | 3/12 | 196.99 | 71.34 | 0.376 |
+| post | 504 | 0.3756 / 0.5242 / 2.1265 | +6.6% | 5/12 | 241.31 | 71.58 | — |
+| paired | 1008 | 0.4512 / 0.7142 / 2.2459 | +45.3% | 8/12 | 266.96 | 72.56 | — |
+
+**Reuse a descriptor**
+
+| Policy | External syncs | Save P50 / P95 / P99 (ms) | P95 change | Paired runs above +20% | 500 saves (ms) | Append 1k (ms) | Lifecycle edges (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline | 0 | 0.3623 / 0.6699 / 2.3499 | — | — | 250.82 | 75.61 | — |
+| lifecycle | 2 | 0.3761 / 0.7043 / 2.3043 | +5.1% | 3/12 | 221.55 | 74.76 | 0.327 |
+| post | 504 | 0.4068 / 0.7818 / 2.3671 | +16.7% | 5/12 | 260.81 | 76.68 | — |
+| paired | 1008 | 0.4690 / 0.8363 / 2.4404 | +24.8% | 6/12 | 283.37 | 77.83 | — |
+
+**Interpretation.** Per-run baseline P95 ranged from 0.4031 to 10.1508 ms with repeated open and 0.4586 to 8.8210 ms in the cached series. Run order and machine noise matter. An initial 12-round series before adding the path identity check measured post +40.5% and paired +43.6% versus its own baseline. Keep that observation separate, not pooled. The final post runs exceeded the +20% investigation threshold in 5/12 rounds in each strategy, versus 8/12 and 6/12 for paired. The two-phase median P95 exceeded +20% in both strategies. Do not claim descriptor reuse is faster or that post passed the performance gate. Batch totals are similar because there are four outer commits, not 1,000. No inference about flash wear, physical-device latency, real imports, UI delay or long-term contention.
+
+**Outcome.** Prefer post for the next isolated integration experiment, conditional on an explicit publication fence, independent surviving witness and a recovery path for post-commit failures. Lifecycle alone trades normal crash availability for review. Paired detects an unresolved preparation but cannot tell whether it actually committed when the WAL is missing. Do not disable ordinary WAL recovery, treat missing evidence as proof of a clean start or silently repair a suspect selection. A marker is not a backup. See the [implementation gate](V5_SCHEMA_12.md#commit-continuity-gate).
+
+### Continuity reproduction
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+unset OPENVAULT_SCALE OPENVAULT_INTEGRATION_URL OPENVAULT_TEST_RELOCATION
+swift test --disable-automatic-resolution --test-product VaultStorageTests --filter Schema12Continuity
+swift test --disable-automatic-resolution -c release --test-product VaultStorageTests --no-parallel --filter 'Schema12|RevisionOrderingTests|Phase2SQLCipherFTS5Tests'
+OPENVAULT_SCALE=1 swift test --disable-automatic-resolution -c release --test-product VaultStorageTests --no-parallel --filter continuityBarrierCost
+OPENVAULT_SCALE=1 swift test --disable-automatic-resolution -c release --test-product VaultStorageTests --no-parallel --filter continuityCachedCost
+```
+
+Repeat the two cost commands serially three times each; the measured order was cached/open, open/cached, cached/open. Never run workloads concurrently. The clean-close and consecutive-write functional controls were added after the cost runs without modifying the benchmark or its fixture.
+
+**Verification at `acfa26e`.** The Release selection above reported 46 tests, 44 executed and two opt-in costs skipped (run separately). The joint Debug filter from [the previous gates](#reproducing-the-two-gates) reported 197, 193 executed and four opt-in skips. The first standard run passed; the second recorded two issues in one unchanged [attachment test](../Tests/VaultCoreTests/AttachmentEndToEndTests.swift): the pending state was not `verifying` at line 278 and the following path threw `FileUploadPendingError`. All six attachment tests passed in isolation. Three further standard runs on the same build passed consecutively, each with 867 reported across 17 products and 146 suites, 848 executed and the same 19 opt-in skips. Static repository boundaries passed. The original timing and cause are not established. No production or attachment code changed.
