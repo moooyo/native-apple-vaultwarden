@@ -110,7 +110,7 @@ extension VaultDatabase {
             CROSS JOIN cipher AS c ON c.account_id = b.account_id AND c.id = b.cipher_id
             WHERE b.account_id = ?1 AND b.scope = ?2 AND b.token_hash IN (\(placeholders))
               AND \(visibilityPredicate)
-            ORDER BY c.revision_date DESC, c.id ASC;
+            ORDER BY revision_order(c.revision_date) DESC, c.id ASC;
             """
             let stmt = try prepare(sql)
             try stmt.bind(accountID, at: 1)
@@ -139,9 +139,9 @@ extension VaultDatabase {
             offset = end
         }
         return rowsByID.values.sorted { lhs, rhs in
-            if lhs.revisionDate != rhs.revisionDate {
-                return lhs.revisionDate > rhs.revisionDate
-            }
+            let left = RevisionTimestamp.orderingKey(lhs.revisionDate)
+            let right = RevisionTimestamp.orderingKey(rhs.revisionDate)
+            if left != right { return left > right }
             return lhs.id < rhs.id
         }
     }

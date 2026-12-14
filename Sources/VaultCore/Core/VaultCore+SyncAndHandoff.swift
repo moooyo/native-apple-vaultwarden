@@ -1236,7 +1236,8 @@ extension VaultContainer {
                 continue
             }
 
-            guard let detail = try? await decryptSingleRow(accountID: accountID, row: row) else {
+            guard let revision = RevisionTimestamp(rawValue: row.revisionDate),
+                  let detail = try? await decryptSingleRow(accountID: accountID, row: row) else {
                 skippedCount += 1
                 continue
             }
@@ -1271,7 +1272,7 @@ extension VaultContainer {
                 reprompt: detail.reprompt,
                 key: encrypted.encCipherKey,
                 payload: encrypted.payload,
-                lastKnownRevisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate),
+                lastKnownRevision: revision,
                 encryptedFor: try await database.remoteUserID(for: accountID)
             )
 
@@ -1426,7 +1427,7 @@ extension VaultContainer {
             reprompt: response.reprompt,
             edit: response.edit ?? true,
             viewPassword: response.viewPassword ?? true,
-            revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate),
+            revisionDate: response.revision.rawValue,
             creationDate: BitwardenJSON.formatISO8601Date(response.creationDate ?? response.revisionDate),
             deletedDate: response.deletedDate.map(BitwardenJSON.formatISO8601Date),
             archivedDate: response.archivedDate.map(BitwardenJSON.formatISO8601Date),

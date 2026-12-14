@@ -39,7 +39,7 @@ extension SyncEngine {
                 }
                 guard Self.isRemoteAdvanced(
                     lastKnownRevisionDate: liveRow.lastKnownRevisionDate,
-                    remoteRevisionDate: remoteResponse.revisionDate
+                    remoteRevision: remoteResponse.revision
                 ) else {
                     return nil
                 }

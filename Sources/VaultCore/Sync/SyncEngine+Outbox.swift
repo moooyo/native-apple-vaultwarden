@@ -439,7 +439,6 @@ extension SyncEngine {
         effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
 
         let request = effectivePayload.toCipherRequest(
-            lastKnownRevisionDate: nil,
             encryptedFor: try await protocolSubject(for: accountID)
         )
         let collectionIDs = effectivePayload.payload.collectionIds ?? []
@@ -550,8 +549,11 @@ extension SyncEngine {
     ) async throws -> ClaimOutcome {
         let authoritativeFolderID = attempt.folderID
 
+        let revision = row.lastKnownRevisionDate.flatMap(RevisionTimestamp.init(rawValue:))
         let decodedPayload: OutboxCipherPayload
         do {
+            // A malformed precondition must never become an unconditional update.
+            if row.lastKnownRevisionDate != nil && revision == nil { throw VaultCoreError.invalidInput("Invalid revision.") }
             decodedPayload = try OutboxCipherPayload.decode(from: row.payloadJSON)
         } catch {
             _ = try await commitDelivery(attempt) { db in
@@ -567,9 +569,8 @@ extension SyncEngine {
         var effectivePayload = decodedPayload
         effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
 
-        let lastKnownRevisionDate = row.lastKnownRevisionDate.flatMap(BitwardenJSON.parseISO8601Date)
         let request = effectivePayload.toCipherRequest(
-            lastKnownRevisionDate: lastKnownRevisionDate,
+            lastKnownRevision: revision,
             encryptedFor: try await protocolSubject(for: accountID)
         )
         let resolvedID = try await database.dispatchID(for: ItemKind.self, row: row, attempt: attempt)
@@ -725,7 +726,7 @@ extension SyncEngine {
             id: response.id,
             accountID: accountID,
             encName: response.name.stringValue,
-            revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
+            revisionDate: response.revision.rawValue
         )
 
         try await commitReceipt(attempt) { db in
@@ -790,7 +791,7 @@ extension SyncEngine {
             id: response.id,
             accountID: accountID,
             encName: response.name.stringValue,
-            revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate)
+            revisionDate: response.revision.rawValue
         )
 
         try await commitReceipt(attempt) { db in
@@ -882,7 +883,7 @@ extension SyncEngine {
             guard reply == nil || reply?.id == targetID else {
                 throw VaultStorageError.constraintViolation("Unexpected lifecycle response identity")
             }
-            let revision = reply.map { BitwardenJSON.formatISO8601Date($0.revisionDate) }
+            let revision = reply.map { $0.revision.rawValue }
             try await commitReceipt(attempt) { db in
                 try db.settleCipherTransition(row, revision: revision)
             }

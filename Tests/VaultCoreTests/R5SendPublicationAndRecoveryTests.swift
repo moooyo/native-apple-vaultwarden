@@ -368,6 +368,8 @@ struct R5SendPublicationAndRecoveryTests {
     func publishedSendOfflineModificationAndRevocationAreTruthful() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
+        // The wire millisecond .005 used to drift to .004 and then .003 on cache rewrites.
+        harness.server.setTextSendCreationRevision(try #require(BitwardenJSON.parseISO8601Date("2026-12-15T01:01:01.005500Z")))
 
         let account = try await signInAccount(
             in: harness,

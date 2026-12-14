@@ -179,7 +179,9 @@ extension SyncEngine {
             incoming.folders[folder.id] = command.entityID
         }
         validFolders = try validFolders.map {
-            FolderResponse(id: try incoming.folder($0.id), name: $0.name, revisionDate: $0.revisionDate)
+            var folder = $0
+            folder.id = try incoming.folder(folder.id)
+            return folder
         }
         validCiphers = try validCiphers.map(incoming.cipher)
         guard Set(validFolders.map(\.id)).count == validFolders.count,
@@ -302,7 +304,7 @@ extension SyncEngine {
                         id: folder.id,
                         accountID: accountID,
                         encName: folder.name.stringValue,
-                        revisionDate: BitwardenJSON.formatISO8601Date(folder.revisionDate)
+                        revisionDate: folder.revision.rawValue
                     )
                 )
             }
@@ -522,7 +524,7 @@ extension SyncEngine {
                     if let remote = preparedCiphersByID[row.entityID] {
                         let remoteAdvanced = Self.isRemoteAdvanced(
                             lastKnownRevisionDate: row.lastKnownRevisionDate,
-                            remoteRevisionDate: remote.response.revisionDate
+                            remoteRevision: remote.response.revision
                         )
                         let localRow = try db.cipher(id: row.entityID, accountID: accountID)
                         let mustFailClosed = Self.mustFailClosedOnRemoteState(
@@ -592,7 +594,7 @@ extension SyncEngine {
                         let referenceRevision = row.lastKnownRevisionDate ?? existingSyncState?.lastRevisionDate
                         if Self.isRemoteAdvanced(
                             lastKnownRevisionDate: referenceRevision,
-                            remoteRevisionDate: remote.response.revisionDate
+                            remoteRevision: remote.response.revision
                         ) {
                             _ = try db.setOutboxIssue(expected: row, issue: .updateConflict)
                         }

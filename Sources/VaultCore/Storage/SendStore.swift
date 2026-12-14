@@ -705,7 +705,7 @@ extension VaultDatabase {
                     accountID: accountID,
                     localID: localID,
                     after: expected.id,
-                    confirmedRevisionDate: localizedServerSend.revisionDate
+                    confirmedRevisionDate: localizedServerSend.revision.rawValue
                 )
             }
             let rowToCache = try mergeServerSendWithRemainingOutboxInCurrentTransaction(
@@ -1087,7 +1087,7 @@ extension VaultDatabase {
                 accountID: accountID,
                 localID: localID,
                 after: expected.id,
-                confirmedRevisionDate: localizedServerSend.revisionDate
+                confirmedRevisionDate: localizedServerSend.revision.rawValue
             )
         }
 
@@ -1111,7 +1111,7 @@ extension VaultDatabase {
         accountID: String,
         localID: String,
         after commandID: Int64,
-        confirmedRevisionDate: Date
+        confirmedRevisionDate: String
     ) throws {
         let stmt = try prepareWrite("""
         UPDATE outbox
@@ -1123,7 +1123,7 @@ extension VaultDatabase {
                     AND entity_type = 'send' AND entity_id = ?3 AND id > ?4)
           AND NOT EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id);
         """)
-        try stmt.bind(BitwardenJSON.formatISO8601Date(confirmedRevisionDate), at: 1)
+        try stmt.bind(confirmedRevisionDate, at: 1)
         try stmt.bind(accountID, at: 2)
         try stmt.bind(localID, at: 3)
         try stmt.bind(commandID, at: 4)
@@ -1166,7 +1166,7 @@ extension VaultDatabase {
                 accessCount: serverSend.accessCount,
                 disabled: serverSend.disabled,
                 hideEmail: serverSend.hideEmail,
-                revisionDate: serverSend.revisionDate,
+                revision: serverSend.revision,
                 expirationDate: serverSend.expirationDate,
                 deletionDate: serverSend.deletionDate
             )
@@ -1300,7 +1300,7 @@ extension VaultDatabase {
             accessCount: send.accessCount,
             disabled: send.disabled,
             hideEmail: send.hideEmail,
-            revisionDate: send.revisionDate,
+            revision: send.revision,
             expirationDate: send.expirationDate,
             deletionDate: send.deletionDate
         )
@@ -1324,7 +1324,7 @@ extension VaultDatabase {
             accessCount: send.accessCount,
             disabled: send.disabled,
             hideEmail: send.hideEmail,
-            revisionDate: send.revisionDate,
+            revision: send.revision,
             expirationDate: send.expirationDate,
             deletionDate: send.deletionDate
         )
@@ -1351,7 +1351,7 @@ extension VaultDatabase {
             accessCount: server.accessCount,
             disabled: local.disabled,
             hideEmail: local.hideEmail,
-            revisionDate: server.revisionDate,
+            revision: server.revision,
             expirationDate: local.expirationDate,
             deletionDate: local.deletionDate
         )

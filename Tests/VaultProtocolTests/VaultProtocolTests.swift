@@ -352,7 +352,7 @@ struct CipherPayloadTests {
         #expect(decoded == outbox)
 
         let revision = Date(timeIntervalSince1970: 1_773_584_551.25)
-        let request = outbox.toCipherRequest(lastKnownRevisionDate: revision)
+        let request = outbox.toCipherRequest(lastKnownRevision: RevisionTimestamp(date: revision))
         let requestData = try BitwardenJSON.encoder().encode(request)
         let requestJSON = String(decoding: requestData, as: UTF8.self)
         #expect(requestJSON.contains("\"lastKnownRevisionDate\""))

@@ -522,7 +522,7 @@ public actor SyncEngine {
                             )
                         } else if Self.isRemoteAdvanced(
                             lastKnownRevisionDate: outboxRow.lastKnownRevisionDate,
-                            remoteRevisionDate: cipher.revisionDate
+                            remoteRevision: cipher.revision
                         ) {
                             if isUnlocked, outboxRow.basePayloadJSON != nil, try !db.hasAttempt(commandID: outboxRow.id) {
                                 return SingleMergeCandidate(
@@ -544,7 +544,7 @@ public actor SyncEngine {
                         if let referenceRevision,
                            Self.isRemoteAdvanced(
                                lastKnownRevisionDate: referenceRevision,
-                               remoteRevisionDate: cipher.revisionDate
+                               remoteRevision: cipher.revision
                            ) {
                             _ = try db.setOutboxIssue(expected: outboxRow, issue: .updateConflict)
                         }
@@ -617,13 +617,13 @@ public actor SyncEngine {
     /// so stale updates can never silently overwrite newer remote edits.
     static func isRemoteAdvanced(
         lastKnownRevisionDate: String?,
-        remoteRevisionDate: Date
+        remoteRevision: RevisionTimestamp
     ) -> Bool {
         guard let knownRaw = lastKnownRevisionDate,
-              let knownDate = BitwardenJSON.parseISO8601Date(knownRaw) else {
+              let known = RevisionTimestamp(rawValue: knownRaw) else {
             return true
         }
-        return remoteRevisionDate.timeIntervalSince(knownDate) > 0.001
+        return remoteRevision.compare(to: known) == .orderedDescending
     }
 
     // MARK: - SignalR Push Integration

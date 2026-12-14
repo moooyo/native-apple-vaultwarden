@@ -278,7 +278,7 @@ extension VaultContainer {
 
         let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
         let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
-            ? BitwardenJSON.formatISO8601Date(existing.revisionDate)
+            ? existing.revision.rawValue
             : nil
         let makeOptimisticSend: () -> SendResponse = {
             SendResponse(
@@ -295,7 +295,7 @@ extension VaultContainer {
                 accessCount: existing.accessCount,
                 disabled: encrypted.request.disabled,
                 hideEmail: encrypted.request.hideEmail,
-                revisionDate: existing.revisionDate,
+                revision: existing.revision,
                 expirationDate: encrypted.request.expirationDate,
                 deletionDate: encrypted.request.deletionDate
             )
@@ -339,7 +339,7 @@ extension VaultContainer {
             throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
         }
         let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
-            ? BitwardenJSON.formatISO8601Date(existing.revisionDate)
+            ? existing.revision.rawValue
             : nil
         let removePasswordDraft = OutboxDraft(
             accountID: accountID,
@@ -365,7 +365,7 @@ extension VaultContainer {
                 accessCount: existing.accessCount,
                 disabled: existing.disabled,
                 hideEmail: existing.hideEmail,
-                revisionDate: existing.revisionDate,
+                revision: existing.revision,
                 expirationDate: existing.expirationDate,
                 deletionDate: existing.deletionDate
             )
@@ -436,7 +436,7 @@ extension VaultContainer {
                 if !pending.contains(where: { $0.opType == .create }),
                    let cached = try db.cachedSend(id: sendID, accountID: accountID),
                    !cached.accessId.isEmpty {
-                    confirmedRevisionDate = BitwardenJSON.formatISO8601Date(cached.revisionDate)
+                    confirmedRevisionDate = cached.revision.rawValue
                 } else {
                     confirmedRevisionDate = nil
                 }

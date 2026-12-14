@@ -102,6 +102,7 @@ extension SyncEngine {
     }
 
     static func canonicalRevisionString(from response: RevisionDateResponse) -> String? {
+        if let timestamp = response.wireTimestamp { return timestamp.rawValue }
         if let date = response.revisionDate {
             return BitwardenJSON.formatISO8601Date(date)
         }
@@ -114,12 +115,9 @@ extension SyncEngine {
     static func revisionDatesMatch(_ lhs: String?, _ rhs: String?) -> Bool {
         guard let lhs, let rhs, !lhs.isEmpty, !rhs.isEmpty else { return false }
         if lhs == rhs { return true }
-        if let d1 = BitwardenJSON.parseISO8601Date(lhs),
-           let d2 = BitwardenJSON.parseISO8601Date(rhs) {
-            return Int64((d1.timeIntervalSince1970 * 1000.0).rounded())
-                == Int64((d2.timeIntervalSince1970 * 1000.0).rounded())
-        }
-        return false
+        guard let first = RevisionTimestamp(rawValue: lhs),
+              let second = RevisionTimestamp(rawValue: rhs) else { return false }
+        return first.compare(to: second) == .orderedSame
     }
 
     static func didAccountKeyChange(storedKey: String?, remoteKey: String?) -> Bool {
@@ -223,18 +221,14 @@ extension SyncEngine {
         ciphers: [CipherResponse],
         folders: [FolderResponse]
     ) -> String? {
-        var latest: Date?
-        for cipher in ciphers {
-            if latest == nil || cipher.revisionDate > latest! {
-                latest = cipher.revisionDate
-            }
+        var latest: RevisionTimestamp?
+        for cipher in ciphers where latest?.compare(to: cipher.revision) != .orderedDescending {
+            latest = cipher.revision
         }
-        for folder in folders {
-            if latest == nil || folder.revisionDate > latest! {
-                latest = folder.revisionDate
-            }
+        for folder in folders where latest?.compare(to: folder.revision) != .orderedDescending {
+            latest = folder.revision
         }
-        return latest.map(BitwardenJSON.formatISO8601Date)
+        return latest?.rawValue
     }
 
     static func firstNonType2EncryptionType(in cipher: CipherResponse) -> EncryptionType? {
@@ -410,7 +404,7 @@ extension SyncEngine {
             reprompt: response.reprompt,
             edit: response.edit ?? true,
             viewPassword: response.viewPassword ?? true,
-            revisionDate: BitwardenJSON.formatISO8601Date(response.revisionDate),
+            revisionDate: response.revision.rawValue,
             creationDate: BitwardenJSON.formatISO8601Date(response.creationDate ?? response.revisionDate),
             deletedDate: response.deletedDate.map(BitwardenJSON.formatISO8601Date),
             archivedDate: response.archivedDate.map(BitwardenJSON.formatISO8601Date),

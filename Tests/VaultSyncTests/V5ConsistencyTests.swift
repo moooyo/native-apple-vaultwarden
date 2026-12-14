@@ -27,6 +27,42 @@ struct V5ConsistencyTests {
         try await h.database.enqueueAndCoalesceOutbox(command, localCipher: row)
     }
 
+    @Test func revisionFidelityAcrossCipherReceiptAndReopen() async throws {
+        try await fixture { h, engine in
+            let id = h.accountID, db = h.database
+            let source = try await h.makeEncryptedLoginCipher(id: "item", name: "first")
+            let edit = try await h.makeEncryptedLoginCipher(id: "item", name: "second")
+            let first = "2026-12-15T01:01:01.0050001Z"
+            let next = "2026-12-15T01:01:01.0050002Z"
+            let encoded = try BitwardenJSON.encoder().encode(source)
+            var object = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            func response(_ token: String) throws -> CipherResponse {
+                object["revisionDate"] = token
+                return try BitwardenJSON.decoder().decode(CipherResponse.self, from: JSONSerialization.data(withJSONObject: object))
+            }
+            let original = try response(first), confirmed = try response(next)
+            #expect(SyncEngine.isRemoteAdvanced(lastKnownRevisionDate: first, remoteRevision: confirmed.revision))
+            #expect(!SyncEngine.isRemoteAdvanced(lastKnownRevisionDate: next, remoteRevision: original.revision))
+            try await accept(original, .update, in: h)
+            await h.api.setUpdateCipherHandler { _, request, _, _ in
+                #expect(request.lastKnownRevision?.rawValue == first)
+                try await accept(edit, .update, in: h)
+                return confirmed
+            }
+            #expect(try await engine.flushOutbox(accountID: id, lease: h.lease) == 1)
+            try await db.reopen(passphrase: Data(repeating: 0x5a, count: 32))
+            try await db.activateWriter(h.lease)
+            #expect(try await db.outbox(accountID: id).first?.lastKnownRevisionDate == next)
+            await h.api.setUpdateCipherHandler { _, request, _, _ in
+                let bytes = try BitwardenJSON.encoder().encode(request)
+                let body = try #require(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                #expect(body["lastKnownRevisionDate"] as? String == next)
+                return confirmed
+            }
+            #expect(try await engine.flushOutbox(accountID: id, lease: h.lease) == 1)
+        }
+    }
+
     @Test func r11EditDuringPUT() async throws {
         try await fixture { h, engine in
             let id = h.accountID, db = h.database

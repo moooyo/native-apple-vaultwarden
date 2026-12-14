@@ -112,14 +112,14 @@ extension VaultDatabase {
             guard owner == id else { throw VaultCoreError.invalidInput("Account changed during pagination.") }
             if key == fingerprint, UInt64(bitPattern: version) == revision,
                case let .direct(date, lastID) = position {
-                let boundary = bind(date)
-                after = " AND (revision_date < \(boundary) OR (revision_date = \(boundary) AND id > \(bind(lastID))))"
+                let boundary = bind(RevisionTimestamp.orderingKey(date))
+                after = " AND (revision_order(revision_date) < \(boundary) OR (revision_order(revision_date) = \(boundary) AND id > \(bind(lastID))))"
             }
         }
         let limit = min(max(request.limit, 1), SummaryQueryRequest.maximumPageSize)
         let stmt = try prepare("""
             \(Self.cipherSelectColumns) WHERE \(filter)\(after)
-            ORDER BY revision_date DESC, id ASC LIMIT ?\(values.count + 1);
+            ORDER BY revision_order(revision_date) DESC, id ASC LIMIT ?\(values.count + 1);
             """)
         for (i, value) in values.enumerated() { try stmt.bind(value, at: Int32(i + 1)) }
         try stmt.bind(limit + 1, at: Int32(values.count + 1))

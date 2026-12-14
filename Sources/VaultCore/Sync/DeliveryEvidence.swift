@@ -36,7 +36,7 @@ extension VaultDatabase {
               memberships.contains(where: { $0.id == owner && $0.enabled && $0.status == 2 && $0.encOrgKey != nil }),
               let local = try cipher(id: command.entityID, accountID: command.accountID),
               local.edit, local.organizationID == owner,
-              SyncEngine.revisionDatesMatch(command.lastKnownRevisionDate, BitwardenJSON.formatISO8601Date(target.revisionDate)),
+              SyncEngine.revisionDatesMatch(command.lastKnownRevisionDate, target.revision.rawValue),
               let requested = try? OutboxCollectionsPayload.decode(from: command.payloadJSON),
               !requested.collectionIDs.isEmpty, let current = target.collectionIds else { return false }
         let writable = Set(collections.filter { $0.organizationId == owner && $0.readOnly == false }.map(\.id))
@@ -52,8 +52,8 @@ extension VaultDatabase {
               target.accessId == local.accessId, !target.accessId.isEmpty else { return false }
         switch row.opType {
         case .delete, .removePassword, .update:
-            let base = row.lastKnownRevisionDate ?? BitwardenJSON.formatISO8601Date(local.revisionDate)
-            return SyncEngine.revisionDatesMatch(base, BitwardenJSON.formatISO8601Date(target.revisionDate))
+            let base = row.lastKnownRevisionDate ?? local.revision.rawValue
+            return SyncEngine.revisionDatesMatch(base, target.revision.rawValue)
         default: return false
         }
     }

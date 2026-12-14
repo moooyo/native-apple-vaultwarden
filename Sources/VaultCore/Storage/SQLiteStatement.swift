@@ -1,8 +1,26 @@
 import Foundation
 import SQLCipher
+import VaultPrimitives
 
 /// SQLite destructor sentinel telling SQLite to copy bound memory immediately.
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+extension VaultDatabase {
+    /// Raw ISO timestamps with mixed offsets and fractional widths cannot be
+    /// ordered lexically. The same key must drive the cursor and the ORDER BY.
+    static func registerRevisionOrder(_ db: OpaquePointer) throws {
+        let rc = sqlite3_create_function_v2(db, "revision_order", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil,
+            { context, _, values in
+                guard let value = values?[0], let text = sqlite3_value_text(value) else {
+                    sqlite3_result_null(context)
+                    return
+                }
+                let key = RevisionTimestamp.orderingKey(String(cString: text))
+                sqlite3_result_text(context, key, -1, sqliteTransient)
+            }, nil, nil, nil)
+        guard rc == SQLITE_OK else { throw SQLiteError.classify(rc: rc, db: db) }
+    }
+}
 
 /// Shared SQLite error classification helpers.
 enum SQLiteError {

@@ -591,7 +591,7 @@ extension VaultDatabase {
                 continue
             }
             matches.append((command, FolderRow(id: match.id, accountID: accountID, encName: name,
-                                              revisionDate: BitwardenJSON.formatISO8601Date(match.revisionDate))))
+                                              revisionDate: match.revision.rawValue)))
         }
         return (matches, deferred)
     }
