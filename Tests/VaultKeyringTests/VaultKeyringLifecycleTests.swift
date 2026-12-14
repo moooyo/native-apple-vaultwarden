@@ -599,4 +599,28 @@ struct VaultKeyringLifecycleTests {
             )
         }
     }
+
+    @Test("Extension-capped VaultKeyring enforces KDF.extensionSafeMaximumMemoryKiB against high-memory Argon2id accounts")
+    func extensionCappedKeyringRejectsHighMemoryArgon2id() async throws {
+        let extKeyring = VaultKeyring(maximumArgon2MemoryKiB: KDF.extensionSafeMaximumMemoryKiB)
+        #expect(extKeyring.maximumArgon2MemoryKiB == 64 * 1024)
+
+        let dummyProtected = EncString(
+            type: .aesCbc256_HmacSha256_B64,
+            iv: Data(repeating: 0x01, count: 16),
+            ciphertext: Data(repeating: 0x02, count: 80),
+            mac: Data(repeating: 0x03, count: 32)
+        )
+
+        // 128 MiB exceeds the 64 MiB extension ceiling -> fails immediately before allocating memory.
+        await #expect(throws: VaultKeyringError.unlockFailed) {
+            _ = try await extKeyring.unlock(
+                accountID: "acct-heavy-argon",
+                password: "StrongPassword!123",
+                email: "heavy@example.com",
+                parameters: .argon2id(iterations: 2, memoryMiB: 128, parallelism: 2),
+                protectedUserKey: dummyProtected
+            )
+        }
+    }
 }

@@ -63,6 +63,7 @@ actor AutoFillExtensionEnvironment {
 
         let created = VaultReader(
             snapshotStore: snapshotStore,
+            keyring: VaultKeyring(maximumArgon2MemoryKiB: KDF.extensionSafeMaximumMemoryKiB),
             keychain: keychain,
             lease: lease,
             eventInbox: inbox

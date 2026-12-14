@@ -72,10 +72,17 @@ public actor VaultKeyring {
     }
 
     private var contexts: [String: AccountKeyContext] = [:]
+    /// Upper bound on Argon2id memory in KiB enforced by password-based `unlock(...)`.
+    /// Defaults to `KDF.defaultMaximumMemoryKiB` (1 GiB); AutoFill extensions pass
+    /// `KDF.extensionSafeMaximumMemoryKiB` (64 MiB) to prevent Jetsam OOM.
+    public nonisolated let maximumArgon2MemoryKiB: Int
+
     private var generationCounter: UInt64 = 0
     private var eventContinuations: [UUID: AsyncStream<VaultLockEvent>.Continuation] = [:]
 
-    public init() {}
+    public init(maximumArgon2MemoryKiB: Int = KDF.defaultMaximumMemoryKiB) {
+        self.maximumArgon2MemoryKiB = maximumArgon2MemoryKiB
+    }
 
     deinit {
         for context in contexts.values {
@@ -130,11 +137,13 @@ public actor VaultKeyring {
 
     /// Unlocks `accountID` using a master password and KDF parameters (PBKDF2-SHA256 or Argon2id).
     ///
+    /// Executes CPU/memory-intensive KDF derivation off the `VaultKeyring` actor executor so
+    /// unlocking one account never stalls concurrent keyring operations for other accounts.
     /// Derives the master key, stretches it via HKDF-Expand (`"enc"` / `"mac"`), unwraps the
     /// 64-byte user symmetric key (or legacy 32-byte key when `allowLegacyUserKey` is `true`),
     /// and optionally decrypts the RSA private key and organization keys.
     @discardableResult
-    public func unlock(
+    nonisolated public func unlock(
         accountID: String,
         password: String,
         email: String,
@@ -142,14 +151,20 @@ public actor VaultKeyring {
         protectedUserKey: EncString,
         protectedPrivateKey: EncString? = nil,
         protectedOrgKeys: [String: EncString] = [:],
-        allowLegacyUserKey: Bool = false
-    ) throws -> UInt64 {
+        allowLegacyUserKey: Bool = false,
+        maximumArgon2MemoryKiB overrideMemoryCapKiB: Int? = nil
+    ) async throws -> UInt64 {
+        let effectiveCapKiB = min(
+            maximumArgon2MemoryKiB,
+            overrideMemoryCapKiB ?? maximumArgon2MemoryKiB
+        )
         let masterKey: SecretBox
         do {
             masterKey = try KDF.deriveMasterKey(
                 password: password,
                 email: email,
-                parameters: parameters
+                parameters: parameters,
+                maximumMemoryKiB: effectiveCapKiB
             )
         } catch {
             throw VaultKeyringError.unlockFailed
@@ -203,7 +218,7 @@ public actor VaultKeyring {
             throw VaultKeyringError.invalidUserKey
         }
 
-        return try installContext(
+        return try await installContext(
             accountID: accountID,
             ownedUserKey: userKey,
             isLegacyUserKey: isLegacyUserKey,

@@ -13,7 +13,7 @@ extern "C" {
 #define OV_ARGON2_MEMORY_ALLOC_ERROR (-2)
 
 /*
- * Computes an RFC 9106 Argon2id (version 0x13) raw tag.
+ * Computes an RFC 9106 Argon2id (version 0x13) raw tag via audited upstream phc-winner-argon2.
  *
  * Returns OV_ARGON2_OK (0) on success, or a negative error code on failure.
  */
