@@ -74,7 +74,7 @@ Never widen scope by combining unrelated successes. A receipt may contribute to 
 
 ### Mandatory storage gate
 
-**Decision recorded:** the [storage decision](V5_STORAGE_DECISION.md) selects host 12 for implementation and retains search 5. The [isolated candidate results](V5_EVIDENCE.md#storage-decision--2026-12-15) answer the representation question below. The [follow-up review](V5_STORAGE_DECISION.md#review-of-the-decision-at-888a0ee) retains the version decision but rejects direct adoption of the candidate DDL. The running formats remain 11/5. Production writer integration, activation and the per-producer acceptance tests remain required.
+**Decision recorded:** the [storage decision](V5_STORAGE_DECISION.md) selects host 12 for implementation and retains search 5. The [isolated candidate results](V5_EVIDENCE.md#storage-decision--2026-12-15) answer the representation question below. The [follow-up review](V5_STORAGE_DECISION.md#review-of-the-decision-at-888a0ee) retains the version decision but rejects direct adoption of the candidate DDL. The [host schema 12 plan](V5_SCHEMA_12.md#1-delivery-sequence) maps the producer contracts to H0–H7. The running formats remain 11/5. Production writer integration, activation and the per-producer acceptance tests remain required.
 
 [Host schema 11](../Sources/VaultCore/Storage/SchemaMigrations.swift) and search schema 5 are the starting point, not constraints on correctness. R must produce a checked representation decision for each row below before its producer can ship. Keeping the same SQL columns while changing the meaning of durable payloads still requires a format and activation decision.
 

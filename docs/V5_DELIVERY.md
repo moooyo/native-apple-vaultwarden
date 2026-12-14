@@ -56,6 +56,8 @@ Every phase is a reviewable set of commits with stable default behavior, not an 
 
 ## 3. Cutover, interruption, and rollback
 
+For host schema 12, apply the [admission matrix](V5_SCHEMA_12.md#2-admission-before-mutation) and [staged cutover rules](V5_SCHEMA_12.md#8-lifecycle-cutover-and-rollback) in addition to these minimum requirements. No installed conversion is authorized by either document.
+
 This is a pre-release design. It does not require a long-lived v4 compatibility layer, dual writes, or speculative legacy readers. A pre-release label is not permission to erase installed development data.
 
 1. **Inventory before changing formats.** Establish whether installed stores contain data that must be retained. Include local-only edits, unresolved conflicts, staged extension saves, config references, and file jobs. An unreadable source is not empty. A normal server export alone is not proof that device-only work is safe.
