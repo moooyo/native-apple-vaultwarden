@@ -9,6 +9,7 @@ public struct SyncStatusScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -19,6 +20,8 @@ public struct SyncStatusScreen: View {
 
     @State private var syncHapticTrigger = 0
     @State private var pendingDiscard: PendingChangeSummary?
+    @State private var pendingFileUploadDiscard: PendingFileUpload?
+    @State private var pendingResumeRepromptUpload: PendingFileUpload?
 
     public init(
         viewModel: SyncStatusViewModel,
@@ -51,7 +54,13 @@ public struct SyncStatusScreen: View {
                     conflictsCard
                 }
 
-                pendingOutboxCard
+                if !viewModel.pendingFileUploads.isEmpty {
+                    pendingFileUploadsCard
+                }
+
+                if !queuedOutboxRows.isEmpty || (!viewModel.hasPendingFileUploads && !viewModel.hasOutboxIssues) {
+                    pendingOutboxCard
+                }
                 passkeyHandoffCard
             }
             .frame(maxWidth: 600, alignment: .leading)
@@ -77,10 +86,52 @@ public struct SyncStatusScreen: View {
         } message: { _ in
             Text("This discards the local change. An earlier request may already have reached the server.", bundle: .module)
         }
+        .alert(Text("Discard Local File Upload?", bundle: .module), isPresented: Binding(
+            get: { pendingFileUploadDiscard != nil },
+            set: { if !$0 { pendingFileUploadDiscard = nil } }
+        ), presenting: pendingFileUploadDiscard) { upload in
+            Button(role: .destructive) {
+                pendingFileUploadDiscard = nil
+                discardUpload(upload)
+            } label: {
+                Text("Discard Local Copy", bundle: .module)
+            }
+            Button(role: .cancel) {
+                pendingFileUploadDiscard = nil
+            } label: {
+                Text("Cancel", bundle: .module)
+            }
+        } message: { _ in
+            Text(
+                "This removes only the saved upload on this device. It does not delete any file or Send that may already exist on the server.",
+                bundle: .module
+            )
+        }
+        .sheet(item: $pendingResumeRepromptUpload) { upload in
+            RepromptPasswordSheet(
+                onVerify: { password in
+                    try await performRepromptResume(upload: upload, password: password)
+                },
+                onCancel: {
+                    pendingResumeRepromptUpload = nil
+                }
+            )
+        }
         .task(id: accountID) {
             pendingDiscard = nil
-            await viewModel.loadOutbox(accountID: accountID)
-            await viewModel.refreshPendingAutoFillHandoffs(accountID: accountID)
+            pendingFileUploadDiscard = nil
+            pendingResumeRepromptUpload = nil
+            await viewModel.observeSyncStatus(accountID: accountID)
+        }
+        .onDisappear {
+            pendingDiscard = nil
+            pendingFileUploadDiscard = nil
+            pendingResumeRepromptUpload = nil
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                pendingResumeRepromptUpload = nil
+            }
         }
     }
 
@@ -122,6 +173,7 @@ public struct SyncStatusScreen: View {
                     }
 
                     if viewModel.hasOutboxIssues
+                        || viewModel.hasFileUploadIssues
                         || viewModel.isAutoFillStatusIndeterminate
                         || viewModel.pendingAutoFillStatus.hasQuarantinedEvents {
                         StatusPillBadge(
@@ -129,7 +181,9 @@ public struct SyncStatusScreen: View {
                             systemImage: "exclamationmark.triangle.fill",
                             tint: VaultTokens.Colors.weak
                         )
-                    } else if viewModel.hasPendingServerDelivery || viewModel.pendingAutoFillStatus.hasPendingEvents {
+                    } else if viewModel.hasPendingServerDelivery
+                        || viewModel.hasPendingFileUploads
+                        || viewModel.pendingAutoFillStatus.hasPendingEvents {
                         StatusPillBadge(
                             text: Text("Waiting to Sync", bundle: .module),
                             systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
@@ -209,6 +263,10 @@ public struct SyncStatusScreen: View {
                 )
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(VaultTokens.Colors.fair)
+            } else if viewModel.hasPendingFileUploads {
+                Text("Pending File Uploads (\(viewModel.pendingFileUploads.count))", bundle: .module)
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.fair)
             } else if outcome.skippedUnchanged {
                 Text("Vault is already up to date.", bundle: .module)
                     .font(VaultTokens.Typography.footnote)
@@ -342,6 +400,249 @@ public struct SyncStatusScreen: View {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: - Pending File Uploads Card
+
+    private var pendingFileUploadsCard: some View {
+        ConcentricRectangleCard {
+            VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
+                HStack {
+                    Image(systemName: "icloud.and.arrow.up")
+                        .foregroundStyle(
+                            viewModel.hasFileUploadIssues ? VaultTokens.Colors.weak : VaultTokens.Colors.fair
+                        )
+                        .accessibilityHidden(true)
+                    Text("Pending File Uploads (\(viewModel.pendingFileUploads.count))", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                }
+
+                ForEach(Array(viewModel.pendingFileUploads.enumerated()), id: \.element.id) { index, upload in
+                    if index > 0 {
+                        Divider()
+                    }
+                    pendingFileUploadRow(upload)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pendingFileUploadRow(_ upload: PendingFileUpload) -> some View {
+        let isAccessibility = dynamicTypeSize.isAccessibilitySize
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(upload.byteCount), countStyle: .file)
+        let actionsLayout = isAccessibility
+            ? AnyLayout(VStackLayout(spacing: VaultTokens.Spacing.sm))
+            : AnyLayout(HStackLayout(spacing: VaultTokens.Spacing.sm))
+        let isActionInFlight = viewModel.activeFileUploadID == upload.id
+        let canResume = viewModel.canResumeFileUpload(upload)
+        let canDiscard = viewModel.canDiscardFileUpload(upload)
+
+        VStack(alignment: .leading, spacing: VaultTokens.Spacing.sm) {
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                upload.kind.labelText
+                    .font(VaultTokens.Typography.subheadline.weight(.semibold))
+                Text("·")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(sizeText)
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Text(upload.createdAt, style: .relative)
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+
+            HStack(spacing: VaultTokens.Spacing.xs) {
+                if upload.isActive || isActionInFlight {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                fileUploadStatePill(for: upload)
+                if upload.requiresReprompt {
+                    StatusPillBadge(
+                        text: Text("Reprompt", bundle: .module),
+                        systemImage: "lock.fill",
+                        tint: .orange
+                    )
+                }
+                Spacer(minLength: 0)
+            }
+
+            fileUploadDescriptionText(for: upload)
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(fileUploadDescriptionColor(for: upload))
+                .fixedSize(horizontal: false, vertical: true)
+
+            actionsLayout {
+                Button(role: .destructive) {
+                    syncHapticTrigger &+= 1
+                    pendingFileUploadDiscard = upload
+                } label: {
+                    Text("Discard Local Upload", bundle: .module)
+                        .frame(maxWidth: .infinity)
+                        #if !os(macOS)
+                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                        #endif
+                }
+                .buttonStyle(.bordered)
+                #if !os(macOS)
+                .controlSize(.large)
+                #endif
+                .disabled(!canDiscard)
+
+                if upload.state != .unavailable {
+                    let primaryTitle: LocalizedStringKey = switch upload.state {
+                    case .ready, .reserved:
+                        "Continue Upload"
+                    case .verifying, .needsReview:
+                        "Check Server"
+                    case .unavailable:
+                        "Check Server"
+                    }
+
+                    #if os(macOS)
+                    let useDarkHighContrast = controlActiveState == .key
+                        && colorScheme == .dark
+                        && contrast == .increased
+                        && canResume
+                    Button {
+                        syncHapticTrigger &+= 1
+                        beginResumeUpload(upload)
+                    } label: {
+                        Group {
+                            if useDarkHighContrast {
+                                Text(primaryTitle, bundle: .module)
+                                    .foregroundStyle(Color.black)
+                            } else {
+                                Text(primaryTitle, bundle: .module)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canResume)
+                    #else
+                    Button {
+                        syncHapticTrigger &+= 1
+                        beginResumeUpload(upload)
+                    } label: {
+                        Text(primaryTitle, bundle: .module)
+                            .foregroundStyle(
+                                !canResume
+                                    ? Color.secondary
+                                    : VaultTokens.Colors.onAccentForeground(
+                                        colorScheme: colorScheme,
+                                        contrast: contrast
+                                    )
+                            )
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(!canResume)
+                    #endif
+                }
+            }
+        }
+    }
+
+    private func fileUploadStatePill(for upload: PendingFileUpload) -> some View {
+        if upload.isActive {
+            return StatusPillBadge(
+                text: Text("In Progress", bundle: .module),
+                systemImage: "arrow.triangle.2.circlepath",
+                tint: .blue
+            )
+        }
+        switch upload.state {
+        case .ready:
+            return StatusPillBadge(
+                text: Text("Ready to Upload", bundle: .module),
+                systemImage: "icloud.and.arrow.up",
+                tint: .blue
+            )
+        case .reserved:
+            return StatusPillBadge(
+                text: Text("Upload Reserved", bundle: .module),
+                systemImage: "icloud.and.arrow.up",
+                tint: .blue
+            )
+        case .verifying:
+            return StatusPillBadge(
+                text: Text("Verifying on Server", bundle: .module),
+                systemImage: "checkmark.icloud",
+                tint: VaultTokens.Colors.fair
+            )
+        case .needsReview:
+            return StatusPillBadge(
+                text: Text("Needs Review", bundle: .module),
+                systemImage: "exclamationmark.triangle.fill",
+                tint: VaultTokens.Colors.weak
+            )
+        case .unavailable:
+            return StatusPillBadge(
+                text: Text("Source Unavailable", bundle: .module),
+                systemImage: "exclamationmark.octagon.fill",
+                tint: VaultTokens.Colors.weak
+            )
+        }
+    }
+
+    private func fileUploadDescriptionText(for upload: PendingFileUpload) -> Text {
+        if upload.isActive {
+            return Text(
+                "This upload is currently in progress. Wait for it to finish before taking action.",
+                bundle: .module
+            )
+        }
+        switch upload.state {
+        case .ready:
+            return Text(
+                "Encrypted file is saved on this device and ready to upload.",
+                bundle: .module
+            )
+        case .reserved:
+            return Text(
+                "Upload slot is reserved on the server and ready to continue.",
+                bundle: .module
+            )
+        case .verifying:
+            return Text(
+                "Waiting to verify whether the uploaded file reached the server.",
+                bundle: .module
+            )
+        case .needsReview:
+            return Text(
+                "Cannot automatically verify whether this file reached the server. OpenVault will not resend it automatically. Check the server or discard the local upload.",
+                bundle: .module
+            )
+        case .unavailable:
+            return Text(
+                "The encrypted local file is no longer accessible on this device. Discard this local upload to remove it from the list.",
+                bundle: .module
+            )
+        }
+    }
+
+    private func fileUploadDescriptionColor(for upload: PendingFileUpload) -> Color {
+        if upload.isActive {
+            return .secondary
+        }
+        switch upload.state {
+        case .ready, .reserved:
+            return .secondary
+        case .verifying:
+            return VaultTokens.Colors.fair
+        case .needsReview, .unavailable:
+            return VaultTokens.Colors.weak
         }
     }
 
@@ -595,6 +896,47 @@ public struct SyncStatusScreen: View {
                 accountID: accountID,
                 outboxID: row.id,
                 action: action
+            )
+        }
+    }
+
+    private func beginResumeUpload(_ upload: PendingFileUpload) {
+        guard viewModel.canResumeFileUpload(upload) else { return }
+        if upload.requiresReprompt {
+            pendingResumeRepromptUpload = upload
+            return
+        }
+        Task {
+            _ = try? await viewModel.resumeFileUpload(
+                accountID: accountID,
+                jobID: upload.id,
+                repromptPassword: nil
+            )
+        }
+    }
+
+    private func performRepromptResume(upload: PendingFileUpload, password: String) async throws {
+        do {
+            try await viewModel.resumeFileUpload(
+                accountID: accountID,
+                jobID: upload.id,
+                repromptPassword: password
+            )
+            pendingResumeRepromptUpload = nil
+        } catch VaultCoreError.invalidCredentials {
+            viewModel.errorMessage = nil
+            throw VaultCoreError.invalidCredentials
+        } catch {
+            pendingResumeRepromptUpload = nil
+        }
+    }
+
+    private func discardUpload(_ upload: PendingFileUpload) {
+        guard viewModel.canDiscardFileUpload(upload) else { return }
+        Task {
+            _ = try? await viewModel.discardFileUpload(
+                accountID: accountID,
+                jobID: upload.id
             )
         }
     }

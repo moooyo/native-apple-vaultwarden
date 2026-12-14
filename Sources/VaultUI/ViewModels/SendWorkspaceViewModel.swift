@@ -92,6 +92,7 @@ public final class SendWorkspaceViewModel {
         let currentRequestID = requestID
         isSubmitting = true
         errorMessage = nil
+        statusMessage = nil
         defer {
             if currentRequestID == requestID {
                 isSubmitting = false
@@ -108,6 +109,12 @@ public final class SendWorkspaceViewModel {
             upsertSend(created)
             statusMessage = Self.statusNotice(for: created)
             return created
+        } catch let pending as FileUploadPendingError {
+            if currentRequestID == requestID {
+                errorMessage = nil
+                statusMessage = pending.localizedDescription
+            }
+            throw pending
         } catch {
             if currentRequestID == requestID {
                 errorMessage = error.localizedDescription

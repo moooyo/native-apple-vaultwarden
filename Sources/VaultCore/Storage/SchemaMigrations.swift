@@ -5,7 +5,7 @@ import VaultPrimitives
 /// Deterministic `PRAGMA user_version`-driven schema migration engine for `VaultDatabase`.
 public enum SchemaMigrations {
     /// Current schema version expected by `VaultStorage`.
-    public static let currentVersion: Int = 9
+    public static let currentVersion: Int = 10
 
     /// Reads the database's `PRAGMA user_version`.
     static func userVersion(of db: OpaquePointer) throws -> Int {
@@ -62,6 +62,8 @@ public enum SchemaMigrations {
                 try applyV8Schema(db)
             case 9:
                 try applyV9Schema(db)
+            case 10:
+                try applyV10Schema(db)
             default:
                 throw VaultStorageError.migrationFailed(version, "Unknown migration version \(version)")
             }
@@ -562,6 +564,32 @@ public enum SchemaMigrations {
         ) WITHOUT ROWID;
         CREATE INDEX projection_change_range ON projection_change(account_id, target, revision);
         DELETE FROM projection_cursor WHERE target IN ('autofill_snapshot', 'os_credential_store');
+        """)
+    }
+
+    private static func applyV10Schema(_ db: OpaquePointer) throws {
+        try VaultDatabase.exec(db, """
+        CREATE TABLE file_upload (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            id TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            byte_count INTEGER NOT NULL CHECK(byte_count > 0),
+            document BLOB NOT NULL,
+            PRIMARY KEY(account_id, id)
+        ) WITHOUT ROWID;
+        CREATE TABLE upload_chunk (
+            account_id TEXT NOT NULL, job_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+            bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 524288),
+            PRIMARY KEY(account_id, job_id, ordinal),
+            FOREIGN KEY(account_id, job_id) REFERENCES file_upload(account_id, id) ON DELETE CASCADE
+        ) WITHOUT ROWID;
+        CREATE TABLE unverified_send_file (
+            account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            encrypted_key TEXT NOT NULL,
+            PRIMARY KEY(account_id, encrypted_key)
+        ) WITHOUT ROWID;
         """)
     }
 }

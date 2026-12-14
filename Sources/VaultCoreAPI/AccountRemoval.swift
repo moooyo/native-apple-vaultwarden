@@ -7,14 +7,16 @@ public struct RemovalAssessment: Sendable, Equatable, Identifiable {
     public let queued: Int
     public let staged: Int
     public let unfinishedImports: Int
-    public var hasPendingWork: Bool { queued > 0 || staged > 0 || unfinishedImports > 0 }
+    public let pendingUploads: Int
+    public var hasPendingWork: Bool { pendingUploads > 0 || queued > 0 || staged > 0 || unfinishedImports > 0 }
 
-    public init(accountID: String, queued: Int, staged: Int, unfinishedImports: Int) {
+    public init(accountID: String, queued: Int, staged: Int, unfinishedImports: Int, pendingUploads: Int = 0) {
         id = UUID()
         self.accountID = accountID
         self.queued = queued
         self.staged = staged
         self.unfinishedImports = unfinishedImports
+        self.pendingUploads = pendingUploads
     }
 }
 

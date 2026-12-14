@@ -184,6 +184,9 @@ struct Phase0StorageFixesTests {
             try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
             let legacySQL = """
             PRAGMA foreign_keys = ON;
+            DROP TABLE upload_chunk;
+            DROP TABLE file_upload;
+            DROP TABLE unverified_send_file;
             DROP TRIGGER forget_binding;
             DROP TABLE projection_change;
             DROP TABLE send_alias;

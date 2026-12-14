@@ -16,6 +16,7 @@ public final class ItemDetailViewModel {
     public private(set) var cipher: CipherDetailView?
     public private(set) var isLoading: Bool = false
     public var errorMessage: String?
+    public var statusMessage: String?
     public private(set) var revealedFields: Set<SecretFieldKind> = []
     public private(set) var revealedValues: [SecretFieldKind: String] = [:]
     public private(set) var currentTOTP: TOTPCodeSnapshot?
@@ -64,6 +65,7 @@ public final class ItemDetailViewModel {
         }
         self.isLoading = true
         self.errorMessage = nil
+        self.statusMessage = nil
         self.isUploadingAttachment = false
         self.activeAttachmentID = nil
         self.breachCheckResult = nil
@@ -306,24 +308,38 @@ public final class ItemDetailViewModel {
         let currentRequestID = loadRequestID
         isUploadingAttachment = true
         errorMessage = nil
+        statusMessage = nil
         defer {
             if currentRequestID == loadRequestID {
                 isUploadingAttachment = false
             }
         }
 
-        let updated = try await core.uploadAttachment(
-            accountID: accountID,
-            cipherID: cipherID,
-            fileURL: fileURL,
-            fileName: fileName,
-            repromptPassword: repromptPassword
-        )
-        guard currentRequestID == loadRequestID else {
-            throw VaultCoreError.locked
+        do {
+            let updated = try await core.uploadAttachment(
+                accountID: accountID,
+                cipherID: cipherID,
+                fileURL: fileURL,
+                fileName: fileName,
+                repromptPassword: repromptPassword
+            )
+            guard currentRequestID == loadRequestID else {
+                throw VaultCoreError.locked
+            }
+            self.cipher = updated
+            return updated
+        } catch let pending as FileUploadPendingError {
+            if currentRequestID == loadRequestID {
+                errorMessage = nil
+                statusMessage = pending.localizedDescription
+            }
+            throw pending
+        } catch {
+            if currentRequestID == loadRequestID {
+                errorMessage = error.localizedDescription
+            }
+            throw error
         }
-        self.cipher = updated
-        return updated
     }
 
     /// Downloads and decrypts an attachment belonging to the currently loaded cipher.
@@ -494,5 +510,6 @@ public final class ItemDetailViewModel {
         isDeletingPasskey = false
         isCloning = false
         errorMessage = nil
+        statusMessage = nil
     }
 }

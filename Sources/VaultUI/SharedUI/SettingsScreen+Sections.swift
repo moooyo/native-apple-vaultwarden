@@ -55,7 +55,7 @@ extension SettingsScreen {
 
             let syncDotColor: Color = if syncModel.errorMessage != nil {
                 VaultTokens.Colors.weak
-            } else if syncModel.hasOutboxIssues {
+            } else if syncModel.hasOutboxIssues || syncModel.hasFileUploadIssues {
                 VaultTokens.Colors.fair
             } else {
                 VaultTokens.Colors.strong
@@ -913,21 +913,23 @@ extension SettingsScreen {
                         Image(systemName: "arrow.triangle.2.circlepath")
                     }
                     Spacer()
-                    if syncModel.hasOutboxIssues {
+                    if syncModel.hasOutboxIssues || syncModel.hasFileUploadIssues {
+                        let issueCount = syncModel.conflictedOutbox.count + syncModel.fileUploadIssueCount
                         StatusPillBadge(
-                            text: Text("\(syncModel.conflictedOutbox.count)"),
+                            text: Text("\(issueCount)"),
                             tint: VaultTokens.Colors.weak
                         )
                         .accessibilityLabel(
-                            Text("Conflicts & Sync Issues (\(syncModel.conflictedOutbox.count))", bundle: .module)
+                            Text("Conflicts & Sync Issues (\(issueCount))", bundle: .module)
                         )
-                    } else if !syncModel.pendingOutbox.isEmpty {
+                    } else if !syncModel.pendingOutbox.isEmpty || syncModel.hasPendingFileUploads {
+                        let pendingCount = syncModel.pendingOutbox.count + syncModel.pendingFileUploads.count
                         StatusPillBadge(
-                            text: Text("\(syncModel.pendingOutbox.count)"),
+                            text: Text("\(pendingCount)"),
                             tint: .secondary
                         )
                         .accessibilityLabel(
-                            Text("Pending Changes (\(syncModel.pendingOutbox.count))", bundle: .module)
+                            Text("Pending Changes (\(pendingCount))", bundle: .module)
                         )
                     }
                 }
@@ -997,7 +999,7 @@ extension SettingsScreen {
                     if assessment.hasPendingWork {
                         return Alert(
                             title: Text("Finish Pending Work First", bundle: .module),
-                            message: Text("Queued changes: \(assessment.queued). AutoFill events: \(assessment.staged). Unfinished imports: \(assessment.unfinishedImports).", bundle: .module),
+                            message: Text("Queued changes: \(assessment.queued). File uploads: \(assessment.pendingUploads). AutoFill events: \(assessment.staged). Unfinished imports: \(assessment.unfinishedImports).", bundle: .module),
                             dismissButton: .cancel(Text("Cancel", bundle: .module))
                         )
                     }

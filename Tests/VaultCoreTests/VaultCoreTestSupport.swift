@@ -206,6 +206,9 @@ final class MockBitwardenServer: Sendable {
         var uploadedSendFiles: [String: Data] = [:]
         var uploadedAttachments: [String: Data] = [:]
         var failNextAttachmentUpload: Bool = false
+        var uploadFault: FileFault?
+        var reservationPosts = 0
+        var binaryPosts = 0
         var deletedAttachmentIDs: [String] = []
         var authRequestsByID: [String: StoredAuthRequest] = [:]
         var enabledTwoFactorByEmail: [String: Set<TwoFactorProvider>] = [:]
@@ -257,6 +260,32 @@ final class MockBitwardenServer: Sendable {
 
     func setUploadedAttachmentBytes(_ bytes: Data, cipherID: String, attachmentID: String) {
         state.withLock { $0.uploadedAttachments["\(cipherID)/\(attachmentID)"] = bytes }
+    }
+
+    enum FileFault: Sendable { case loseReservationReply, beforeBinary, loseBinaryReply }
+
+    func injectFileFault(_ fault: FileFault) { state.withLock { $0.uploadFault = fault } }
+    var reservationPosts: Int { state.withLock { $0.reservationPosts } }
+    var binaryPosts: Int { state.withLock { $0.binaryPosts } }
+
+    private func fileReservation(_ result: Result<(Int, Data), Error>) -> Result<(Int, Data), Error> {
+        state.withLock { s in
+            s.reservationPosts += 1
+            guard s.uploadFault == .loseReservationReply else { return result }
+            s.uploadFault = nil
+            return .failure(URLError(.timedOut))
+        }
+    }
+
+    private func fileBinary(_ perform: () -> Result<(Int, Data), Error>) -> Result<(Int, Data), Error> {
+        let fault = state.withLock { s in
+            defer { s.uploadFault = nil }
+            if s.uploadFault != .beforeBinary { s.binaryPosts += 1 }
+            return s.uploadFault
+        }
+        if fault == .beforeBinary { return .failure(URLError(.notConnectedToInternet)) }
+        let result = perform()
+        return fault == .loseBinaryReply ? .failure(URLError(.timedOut)) : result
     }
 
     func setFailNextAttachmentUpload(_ fail: Bool) {
@@ -602,16 +631,13 @@ final class MockBitwardenServer: Sendable {
                 let suffix = String(path.dropFirst("/api/ciphers/".count))
                 let parts = suffix.split(separator: "/").map(String.init)
                 if parts.count == 3, parts[1] == "attachment", parts[2] == "v2" {
-                    return try handleCreateAttachment(email: email, cipherID: parts[0], body: body)
+                    return try fileReservation(handleCreateAttachment(email: email, cipherID: parts[0], body: body))
                 }
                 if parts.count == 3, parts[1] == "attachment" {
-                    return handleUploadAttachment(
-                        email: email,
-                        cipherID: parts[0],
-                        attachmentID: parts[2],
-                        request: request,
-                        body: body
-                    )
+                    return fileBinary {
+                        handleUploadAttachment(email: email, cipherID: parts[0], attachmentID: parts[2],
+                                               request: request, body: body)
+                    }
                 }
             }
             if path.hasPrefix("/api/ciphers/"), method == "PUT" {
@@ -682,14 +708,16 @@ final class MockBitwardenServer: Sendable {
                 return try handleCreateTextSend(email: email, body: body)
             }
             if path == "/api/sends/file/v2", method == "POST" {
-                return try handleCreateFileSend(email: email, body: body)
+                return try fileReservation(handleCreateFileSend(email: email, body: body))
             }
             if path.hasPrefix("/api/sends/"), path.contains("/file/"), method == "POST" {
                 let parts = path.split(separator: "/").map(String.init)
                 if parts.count >= 5 {
                     let sendID = parts[2]
-                    state.withLock { $0.uploadedSendFiles[sendID] = body ?? Data() }
-                    return .success((200, Data()))
+                    return fileBinary {
+                        state.withLock { $0.uploadedSendFiles[sendID] = body ?? Data() }
+                        return .success((200, Data()))
+                    }
                 }
             }
             if path.hasPrefix("/api/sends/"), method == "PUT" {
