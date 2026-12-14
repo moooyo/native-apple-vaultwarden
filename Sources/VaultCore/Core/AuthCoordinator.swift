@@ -110,8 +110,6 @@ extension VaultContainer {
             serverURL: serverURL,
             identityURL: identityURL,
             apiURL: apiURL,
-            notificationsURL: homelab?.notificationsURL ?? nil,
-            iconsURL: homelab?.iconsURL ?? nil,
             pinnedSPKISHA256Strings: homelab?.pinnedSPKISHA256 ?? [],
             customRootCADER: homelab?.customRootCADER ?? [],
             customHeaders: homelab?.customHeaders ?? [:],
@@ -587,7 +585,6 @@ extension VaultContainer {
                 throw VaultCoreError.locked
             }
 
-            await startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
             await scheduleDelivery(lease: finalLease)
             emit(.signedIn(info))
             emit(.unlocked(accountID: accountID))
@@ -1432,7 +1429,6 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        await startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
         await scheduleDelivery(lease: lease)
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)

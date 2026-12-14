@@ -20,7 +20,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
     public let hasPasskey: Bool
     public let hasAttachments: Bool
     public let domains: [String]
-    public let iconDomain: String?
     public let revisionDate: Date
     public let creationDate: Date?
     public let deletedDate: Date?
@@ -47,7 +46,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         hasPasskey: Bool = false,
         hasAttachments: Bool = false,
         domains: [String] = [],
-        iconDomain: String? = nil,
         revisionDate: Date,
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
@@ -69,7 +67,6 @@ public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.hasPasskey = hasPasskey
         self.hasAttachments = hasAttachments
         self.domains = domains
-        self.iconDomain = iconDomain
         self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate

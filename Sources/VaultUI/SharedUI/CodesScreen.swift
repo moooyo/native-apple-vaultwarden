@@ -166,7 +166,6 @@ public struct CodesScreen: View {
                                         ItemTileBadge(
                                             symbolName: entry.summary.type.symbolName,
                                             monogram: entry.summary.name,
-                                            iconDomain: entry.summary.domains.first,
                                             accentColor: entry.summary.type.accentColor,
                                             size: 32
                                         )
@@ -190,7 +189,6 @@ public struct CodesScreen: View {
                                     ItemTileBadge(
                                         symbolName: entry.summary.type.symbolName,
                                         monogram: entry.summary.name,
-                                        iconDomain: entry.summary.domains.first,
                                         accentColor: entry.summary.type.accentColor,
                                         size: 36
                                     )

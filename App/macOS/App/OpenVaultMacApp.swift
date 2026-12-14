@@ -83,7 +83,6 @@ struct OpenVaultMacApp: App {
                 if let appState = bootstrap.appState {
                     MacRootSceneView(appState: appState)
                         .environment(\.platformBridge, appState.platformBridge)
-                        .environment(\.websiteIconCache, appState.websiteIconCache)
                         .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
                 } else if let error = bootstrap.bootstrapError {
                     MacBootstrapErrorView(message: error) {
@@ -115,7 +114,6 @@ struct OpenVaultMacApp: App {
             if let appState = bootstrap.appState {
                 MacSettingsHostView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
-                    .environment(\.websiteIconCache, appState.websiteIconCache)
                     .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
             }
         }
@@ -128,7 +126,6 @@ struct OpenVaultMacApp: App {
             if let appState = bootstrap.appState {
                 MacMenuBarPopoverView(appState: appState)
                     .environment(\.platformBridge, appState.platformBridge)
-                    .environment(\.websiteIconCache, appState.websiteIconCache)
                     .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
             } else {
                 VStack(spacing: VaultTokens.Spacing.sm) {
@@ -217,12 +214,6 @@ private struct OpenVaultCommands: Commands {
                 appState.focusSearch()
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(!appState.sessionModel.phase.isUnlocked)
-
-            Button("Vault Audit") {
-                revealMainWindow()
-                appState.sidebarSelection = .audit
-            }
             .disabled(!appState.sessionModel.phase.isUnlocked)
 
             Button("Sync Status") {
@@ -723,7 +714,6 @@ private struct MacSettingsHostView: View {
                 SettingsScreen(
                     settingsModel: appState.settingsModel,
                     syncModel: appState.syncModel,
-                    auditModel: appState.auditModel,
                     transferModel: appState.transferModel,
                     sessionModel: appState.sessionModel,
                     account: account,
@@ -741,11 +731,6 @@ private struct MacSettingsHostView: View {
                     },
                     onDeleteFolder: { id in
                         await appState.deleteFolder(accountID: account.id, folderID: id)
-                    },
-                    onSelectAuditCipher: { cipherID in
-                        appState.navigateToCipher(id: cipherID)
-                        NSApp.activate(ignoringOtherApps: true)
-                        openWindow(id: "main")
                     },
                     onAddAccount: {
                         addAccountLoginModel = LoginViewModel(core: appState.core)

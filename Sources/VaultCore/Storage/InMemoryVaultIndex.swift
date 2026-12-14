@@ -45,7 +45,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
     public let hasAttachments: Bool
     public let collectionIDs: [String]
     public let domains: [String]
-    public let iconDomain: String?
     public let revisionDate: Date
     public let creationDate: Date?
     public let deletedDate: Date?
@@ -82,7 +81,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         hasAttachments: Bool = false,
         collectionIDs: [String] = [],
         domains: [String] = [],
-        iconDomain: String? = nil,
         revisionDate: Date = Date(timeIntervalSince1970: 0),
         creationDate: Date? = nil,
         deletedDate: Date? = nil,
@@ -114,7 +112,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
         self.hasAttachments = hasAttachments
         self.collectionIDs = collectionIDs
         self.domains = domains
-        self.iconDomain = iconDomain
         self.revisionDate = revisionDate
         self.creationDate = creationDate
         self.deletedDate = deletedDate
@@ -153,7 +150,6 @@ public struct CipherSearchIndexEntry: Sendable, Equatable {
             hasPasskey: hasPasskey,
             hasAttachments: hasAttachments,
             domains: domains,
-            iconDomain: iconDomain,
             revisionDate: revisionDate,
             creationDate: creationDate,
             deletedDate: deletedDate,

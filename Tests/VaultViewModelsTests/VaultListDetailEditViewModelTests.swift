@@ -550,7 +550,7 @@ struct ItemEditViewModelTests {
         #expect(listVM.collectionFilter == nil)
     }
 
-    @Test("VaultListViewModel bulk multi-select actions, AuditViewModel HIBP check, ItemDetailViewModel breach/passkey/clone, and SettingsViewModel credential changes")
+    @Test("VaultListViewModel bulk multi-select actions, ItemDetailViewModel passkey/clone, and SettingsViewModel credential changes")
     func personalPowerFeaturesViewModels() async throws {
         let mock = MockVaultCoreService()
         let s1 = CipherSummary(
@@ -603,15 +603,7 @@ struct ItemEditViewModelTests {
         let cloned = try await listVM.cloneCipher(accountID: "acct-1", cipherID: "b-1")
         #expect(cloned.id == "b-1-clone")
 
-        // AuditViewModel opt-in HIBP breach check
-        let auditVM = AuditViewModel(core: mock)
-        let breach = await auditVM.runBreachCheck(accountID: "acct-1")
-        #expect(breach?.findings.count == 1)
-        #expect(!auditVM.isCheckingBreaches)
-        auditVM.clear()
-        #expect(auditVM.breachReport == nil)
-
-        // ItemDetailViewModel single-item breach check, passkey delete, and clone
+        // ItemDetailViewModel passkey delete
         let detailVM = ItemDetailViewModel(core: mock)
         await mock.setCipher(PlaintextCipher(
             id: "b-1",
@@ -624,11 +616,6 @@ struct ItemEditViewModelTests {
             )
         ))
         _ = await detailVM.load(accountID: "acct-1", cipherID: "b-1")
-        let singleBreach = try await detailVM.checkPasswordBreach()
-        #expect(singleBreach.isBreached)
-        #expect(detailVM.breachCheckResult?.exposureCount == 512)
-        detailVM.hideAllSecrets()
-        #expect(detailVM.breachCheckResult == nil)
 
         let afterPKDelete = try await detailVM.deletePasskey(credentialID: "pk-99")
         #expect(afterPKDelete.login?.passkeys.isEmpty == true)

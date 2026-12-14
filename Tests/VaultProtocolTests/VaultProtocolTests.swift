@@ -751,7 +751,6 @@ struct AppConstantsAndSecurityTests {
             hasPasskey: true,
             hasAttachments: false,
             domains: ["github.com"],
-            iconDomain: "github.com",
             revisionDate: Date(timeIntervalSince1970: 1_773_584_551),
             hasPendingChanges: true,
             pendingIssue: .updateConflict

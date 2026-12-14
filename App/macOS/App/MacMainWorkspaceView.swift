@@ -481,9 +481,6 @@ private struct MacSidebarColumnView: View {
                     Label("Generator", systemImage: "wand.and.stars")
                         .tag(MacSidebarDestination.generator)
 
-                    Label("Password Health", systemImage: "shield.lefthalf.filled")
-                        .tag(MacSidebarDestination.audit)
-
                     let pendingOutboxCount = appState.syncModel.pendingOutbox.count
                     Label {
                         Text("Sync Status")

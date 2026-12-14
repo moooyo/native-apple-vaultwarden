@@ -253,41 +253,6 @@ public struct VaultCodesServiceAdapter: CodesServicing {
     }
 }
 
-/// Narrow security-audit capability required by `AuditViewModel`.
-public protocol VaultAuditServicing: Sendable {
-    func healthReport(accountID: String) async throws -> VaultHealthReport
-    func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
-    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport
-}
-
-public extension VaultAuditServicing {
-    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
-        _ = accountID
-        throw VaultCoreError.invalidInput("Breach check is unavailable.")
-    }
-}
-
-/// Adapts `VaultToolsServicing` to `VaultAuditServicing`.
-public struct VaultToolsAuditServiceAdapter: VaultAuditServicing {
-    private let tools: any VaultToolsServicing
-
-    public init(tools: any VaultToolsServicing) {
-        self.tools = tools
-    }
-
-    public func healthReport(accountID: String) async throws -> VaultHealthReport {
-        try await tools.healthReport(accountID: accountID)
-    }
-
-    public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        try await tools.upgradeLegacyCipherKeys(accountID: accountID)
-    }
-
-    public func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
-        try await tools.checkVaultBreaches(accountID: accountID)
-    }
-}
-
 /// Narrow encrypted generator-history capability required by `GeneratorViewModel`.
 public protocol GeneratorHistoryServicing: Sendable {
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]
@@ -336,35 +301,5 @@ public struct VaultSessionUnlockServiceAdapter: VaultUnlockServicing {
 
     public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         try await session.unlockWithBiometrics(accountID: accountID, reason: reason)
-    }
-}
-
-/// Narrow single-item password breach-check capability used optionally by `ItemDetailViewModel`.
-public protocol PasswordBreachCheckingServicing: Sendable {
-    func checkCipherPasswordBreach(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> PasswordBreachCheckResult
-}
-
-/// Adapts `VaultToolsServicing` to `PasswordBreachCheckingServicing`.
-public struct VaultPasswordBreachCheckAdapter: PasswordBreachCheckingServicing {
-    private let tools: any VaultToolsServicing
-
-    public init(tools: any VaultToolsServicing) {
-        self.tools = tools
-    }
-
-    public func checkCipherPasswordBreach(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> PasswordBreachCheckResult {
-        try await tools.checkCipherPasswordBreach(
-            accountID: accountID,
-            cipherID: cipherID,
-            repromptPassword: repromptPassword
-        )
     }
 }

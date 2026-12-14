@@ -101,7 +101,6 @@ final class IOSFixtureRoot {
     let sendModel: SendWorkspaceViewModel
     let generatorModel: GeneratorViewModel
     let transferModel: TransferViewModel
-    let auditModel: AuditViewModel
     let syncModel: SyncStatusViewModel
 
     private var hasStarted = false
@@ -140,7 +139,6 @@ final class IOSFixtureRoot {
         self.sendModel = SendWorkspaceViewModel(core: fixtureCore)
         self.generatorModel = GeneratorViewModel(core: fixtureCore)
         self.transferModel = TransferViewModel(core: fixtureCore)
-        self.auditModel = AuditViewModel(core: fixtureCore)
         self.syncModel = SyncStatusViewModel(core: fixtureCore)
     }
 
@@ -158,7 +156,6 @@ final class IOSFixtureRoot {
         sendModel.clear()
         generatorModel.clear()
         transferModel.clear()
-        auditModel.clear()
         syncModel.clear()
     }
 }
@@ -522,7 +519,6 @@ private struct IOSFixtureUnlockedWorkspace: View {
                 SettingsScreen(
                     settingsModel: root.settingsModel,
                     syncModel: root.syncModel,
-                    auditModel: root.auditModel,
                     transferModel: root.transferModel,
                     sessionModel: root.sessionModel,
                     account: account,

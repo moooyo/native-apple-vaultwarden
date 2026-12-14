@@ -118,10 +118,6 @@ let package = Package(
             dependencies: ["VaultCore", "VaultPrimitives"]
         ),
         .testTarget(
-            name: "VaultAuditTests",
-            dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
-        ),
-        .testTarget(
             name: "SSHAgentCoreTests",
             dependencies: ["VaultCore", "VaultAutoFillEngine", "VaultPrimitives"]
         ),

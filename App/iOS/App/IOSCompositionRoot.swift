@@ -31,7 +31,6 @@ final class IOSCompositionRoot {
     private(set) var settingsModel: SettingsViewModel?
     private(set) var generatorModel: GeneratorViewModel?
     private(set) var transferModel: TransferViewModel?
-    private(set) var auditModel: AuditViewModel?
     private(set) var syncModel: SyncStatusViewModel?
 
     private(set) var bootstrapError: String?
@@ -783,7 +782,6 @@ final class IOSCompositionRoot {
         lastAutoSyncedGeneration = nil
         generatorModel?.clear()
         transferModel?.clear()
-        auditModel?.clear()
         syncModel?.clear()
         settingsModel?.clearTransientSessionState()
         pendingAutoFillStatus = PendingAutoFillHandoffStatus()
@@ -1113,7 +1111,6 @@ final class IOSCompositionRoot {
             self.settingsModel = settings
             self.generatorModel = GeneratorViewModel(core: builtContainer)
             self.transferModel = TransferViewModel(core: builtContainer)
-            self.auditModel = AuditViewModel(core: builtContainer)
             self.syncModel = SyncStatusViewModel(core: builtContainer)
 
             await session.start()

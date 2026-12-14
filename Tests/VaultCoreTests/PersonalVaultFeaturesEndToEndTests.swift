@@ -4,54 +4,15 @@ import Testing
 import VaultCoreAPI
 import VaultPrimitives
 
-private actor MockHIBPTransport: HIBPHTTPTransport {
-    private var requestedPrefixes: [String] = []
-    private let responsesByPrefix: [String: String]
-
-    init(responsesByPrefix: [String: String]) {
-        self.responsesByPrefix = responsesByPrefix
-    }
-
-    var prefixesRequested: [String] {
-        requestedPrefixes
-    }
-
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        let url = request.url ?? URL(string: "https://api.pwnedpasswords.com/range/00000")!
-        let prefix = url.lastPathComponent.uppercased()
-        requestedPrefixes.append(prefix)
-
-        let body = responsesByPrefix[prefix] ?? ""
-        let response = HTTPURLResponse(
-            url: url,
-            statusCode: 200,
-            httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "text/plain"]
-        )!
-        return (Data(body.utf8), response)
-    }
-}
-
-@Suite("Personal Vault Power Features End-to-End (HIBP, Clone, Passkey Delete)")
+@Suite("Personal Vault Power Features End-to-End (KDF, Clone, Passkey Delete)")
 struct PersonalVaultFeaturesEndToEndTests {
-    @Test("HIBP vault & single-item breach check deduplicates SHA-1 prefixes and enforces reprompt")
-    func hibpBreachCheckFlow() async throws {
-        let compromisedPassword = "ExposedPassword!2026"
-        let safePassword = "UniqueSafePassword#991827"
-        let compromisedParts = HIBPBreachChecker.sha1PrefixAndSuffix(for: Data(compromisedPassword.utf8))
-        let safeParts = HIBPBreachChecker.sha1PrefixAndSuffix(for: Data(safePassword.utf8))
-
-        let mockTransport = MockHIBPTransport(responsesByPrefix: [
-            compromisedParts.prefix: "\(compromisedParts.suffix):4217\r\n00000000000000000000000000000000000:0\r\n",
-            safeParts.prefix: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:12\r\n",
-        ])
-        let hibpChecker = HIBPBreachChecker(transport: mockTransport)
-
-        let harness = try VaultCoreTestHarness(hibpChecker: hibpChecker)
+    @Test("Argon2id combined work factor guard and Argon2id -> PBKDF2 credential switch")
+    func kdfValidationAndCredentialSwitch() async throws {
+        let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
         let fixture = try harness.server.addAccount(
-            email: "hibp@example.com",
+            email: "kdf@example.com",
             password: "MasterPassword!2026",
             kdfParameters: .pbkdf2(iterations: 5_000)
         )
@@ -63,69 +24,6 @@ struct PersonalVaultFeaturesEndToEndTests {
             Issue.record("Sign-in failed")
             return
         }
-
-        // Create two logins reusing the same compromised password (one with reprompt=1) + one safe login.
-        let exposed1 = try await harness.container.createCipher(
-            accountID: account.id,
-            draft: CipherCreateInput(
-                type: .login,
-                name: "Exposed Site A",
-                login: PlaintextLogin(username: "alice", password: compromisedPassword)
-            )
-        )
-        let exposed2 = try await harness.container.createCipher(
-            accountID: account.id,
-            draft: CipherCreateInput(
-                type: .login,
-                name: "Exposed Site B",
-                reprompt: 1,
-                login: PlaintextLogin(username: "alice-b", password: compromisedPassword)
-            )
-        )
-        let safeItem = try await harness.container.createCipher(
-            accountID: account.id,
-            draft: CipherCreateInput(
-                type: .login,
-                name: "Safe Site",
-                login: PlaintextLogin(username: "alice-safe", password: safePassword)
-            )
-        )
-
-        // Vault-wide check must scan only non-reprompt logins (2 logins, 2 unique prefixes),
-        // skip the reprompt == 1 item (`skippedCount == 1`), and find exposed1.
-        let report = try await harness.container.checkVaultBreaches(accountID: account.id)
-        #expect(report.scannedLoginCount == 2)
-        #expect(report.skippedCount == 1)
-        #expect(report.checkedUniquePasswords == 2)
-        #expect(report.findings.count == 1)
-        #expect(report.findings.map(\.cipherID) == [exposed1.id])
-        #expect(report.findings[0].exposureCount == 4217)
-        #expect(await mockTransport.prefixesRequested.count == 2)
-
-        // Single-item check on safe login returns not breached.
-        let safeResult = try await harness.container.checkCipherPasswordBreach(
-            accountID: account.id,
-            cipherID: safeItem.id,
-            repromptPassword: nil
-        )
-        #expect(!safeResult.isBreached)
-        #expect(safeResult.exposureCount == 0)
-
-        // Single-item check on reprompt-protected login rejects missing reprompt password.
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.checkCipherPasswordBreach(
-                accountID: account.id,
-                cipherID: exposed2.id,
-                repromptPassword: nil
-            )
-        }
-        let verifiedResult = try await harness.container.checkCipherPasswordBreach(
-            accountID: account.id,
-            cipherID: exposed2.id,
-            repromptPassword: fixture.password
-        )
-        #expect(verifiedResult.isBreached)
-        #expect(verifiedResult.exposureCount == 4217)
 
         // Regression test: Argon2id combined work factor (iterations * memoryMiB > 4096) fails fast with invalidInput.
         await #expect(throws: VaultCoreError.self) {

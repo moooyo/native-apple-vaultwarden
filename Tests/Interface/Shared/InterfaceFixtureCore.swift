@@ -1043,26 +1043,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         )
     }
 
-    public func healthReport(accountID: String) async throws -> VaultHealthReport {
-        VaultHealthReport(
-            accountID: accountID,
-            scannedLoginCount: 2,
-            weakFindings: [
-                WeakPasswordFinding(
-                    cipherID: "cipher-cloud",
-                    cipherName: "Cloud Console",
-                    username: "admin@cloud.example.test",
-                    score: 1,
-                    reasons: [.commonPattern, .lowEntropy]
-                )
-            ],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 1,
-            generatedAt: Self.fixedReferenceDate
-        )
-    }
-
     public func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
         CipherKeyUpgradeSummary(upgradedCount: 1, skippedCount: 0, stoppedEarly: false)
     }
@@ -1166,7 +1146,6 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
             hasPasskey: !(cipher.login?.passkeys ?? []).isEmpty,
             hasAttachments: !cipher.attachments.isEmpty,
             domains: domains,
-            iconDomain: domains.first,
             revisionDate: cipher.revisionDate ?? Self.fixedReferenceDate,
             creationDate: cipher.creationDate,
             deletedDate: cipher.deletedDate,

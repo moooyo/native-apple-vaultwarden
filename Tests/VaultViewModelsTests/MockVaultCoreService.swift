@@ -76,7 +76,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
     var sends: [PlaintextSend] = []
     var outboxRows: [OutboxRow] = []
     var generatorHistoryItems: [GeneratorHistoryItem] = []
-    var healthReportToReturn: VaultHealthReport?
     var upgradeSummaryToReturn = CipherKeyUpgradeSummary(upgradedCount: 2, skippedCount: 0, stoppedEarly: false)
     var syncOutcomeToReturn = SyncOutcome(syncedCiphers: 3, syncedFolders: 1)
     var drainedPasskeyCount = 0
@@ -93,8 +92,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
     var autoFillIndependentBiometricCalls: [(enabled: Bool, accountID: String?)] = []
     var autoFillIndependentBiometricError: Error?
     var storedCorePolicy = CorePolicySnapshot()
-    var websiteIconsByDomain: [String: Data] = [:]
-    var websiteIconFetchCalls: [(accountID: String, domain: String)] = []
     var revealSecretDelay: Duration = .zero
 
     func setRevealSecretDelay(_ delay: Duration) {
@@ -103,10 +100,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
 
     func setExpectedRepromptPassword(_ password: String?) {
         expectedRepromptPassword = password
-    }
-
-    func setWebsiteIcon(_ data: Data?, for domain: String) {
-        websiteIconsByDomain[domain.lowercased()] = data
     }
 
     func setPendingDeviceLogin(_ pending: PendingDeviceLoginRequest?, pollOutcomes: [DeviceLoginPollOutcome]) {
@@ -233,10 +226,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
 
     func setOutbox(_ rows: [OutboxRow]) {
         self.outboxRows = rows
-    }
-
-    func setHealthReport(_ report: VaultHealthReport) {
-        self.healthReportToReturn = report
     }
 
     func setDrainedPasskeyCount(_ count: Int) {
@@ -553,20 +542,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
         }
     }
 
-    var storedVaultBreachReport = VaultBreachReport(
-        scannedLoginCount: 2,
-        checkedUniquePasswords: 2,
-        findings: [
-            BreachFinding(cipherID: "c1", cipherName: "GitHub", username: "alice", exposureCount: 512),
-        ],
-        skippedCount: 0,
-        generatedAt: Date()
-    )
-    var storedSingleBreachResult = PasswordBreachCheckResult(
-        isBreached: true,
-        exposureCount: 512,
-        checkedAt: Date()
-    )
     var clonedCipherIDs: [String] = []
     var deletedPasskeys: [(cipherID: String, credentialID: String)] = []
     var changedMasterPasswords: [(accountID: String, hint: String?)] = []
@@ -576,20 +551,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
         if let id = cipher.id {
             ciphersByID[id] = cipher
         }
-    }
-
-    func checkVaultBreaches(accountID: String) async throws -> VaultBreachReport {
-        _ = accountID
-        return storedVaultBreachReport
-    }
-
-    func checkCipherPasswordBreach(
-        accountID: String,
-        cipherID: String,
-        repromptPassword: String?
-    ) async throws -> PasswordBreachCheckResult {
-        _ = (accountID, cipherID, repromptPassword)
-        return storedSingleBreachResult
     }
 
     func cloneCipher(
@@ -1355,12 +1316,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
         sends.removeAll { $0.id == sendID }
     }
 
-    // MARK: - VaultCoreServicing: Transfer, Audit & Security Tools
-
-    func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data? {
-        websiteIconFetchCalls.append((accountID: accountID, domain: domain))
-        return websiteIconsByDomain[domain.lowercased()]
-    }
+    // MARK: - VaultCoreServicing: Transfer & Security Tools
 
     func importVault(
         accountID: String,
@@ -1395,40 +1351,8 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
         )
     }
 
-    func healthReport(accountID: String) async throws -> VaultHealthReport {
-        if let healthReportToReturn {
-            return healthReportToReturn
-        }
-        return VaultHealthReport(
-            accountID: accountID,
-            scannedLoginCount: 10,
-            weakFindings: [],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 2,
-            generatedAt: Date()
-        )
-    }
-
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary {
-        let base = healthReportToReturn ?? VaultHealthReport(
-            accountID: accountID,
-            scannedLoginCount: 10,
-            weakFindings: [],
-            reusedGroups: [],
-            insecureURLFindings: [],
-            legacyUserKeyedCount: 2,
-            generatedAt: Date()
-        )
-        healthReportToReturn = VaultHealthReport(
-            accountID: base.accountID,
-            scannedLoginCount: base.scannedLoginCount,
-            weakFindings: base.weakFindings,
-            reusedGroups: base.reusedGroups,
-            insecureURLFindings: base.insecureURLFindings,
-            legacyUserKeyedCount: 0,
-            generatedAt: Date()
-        )
+        _ = accountID
         return upgradeSummaryToReturn
     }
 

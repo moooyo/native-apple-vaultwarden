@@ -277,12 +277,8 @@ final class MacInteractionChecks {
         )
         try require(!syncModel.hasOutboxIssues, "Expected resolving outbox issue to clear conflicts.")
 
-        // 8. AuditViewModel: health report and legacy key upgrade.
-        let auditModel = AuditViewModel(core: core)
-        let report = await auditModel.runAudit(accountID: accountID)
-        try require(report?.scannedLoginCount == 2, "Expected 2 scanned logins in fixture report.")
-        try require(report?.weakFindings.count == 1, "Expected 1 weak finding in fixture report.")
-        let upgradeSummary = try await auditModel.upgradeLegacyCipherKeys(accountID: accountID)
+        // 8. Legacy key upgrade.
+        let upgradeSummary = try await core.upgradeLegacyCipherKeys(accountID: accountID)
         try require(upgradeSummary.upgradedCount == 1, "Expected legacy key upgrade count == 1.")
 
         // 9. TransferViewModel: master-password-gated export.

@@ -4,7 +4,7 @@ import VaultCoreAPI
 import VaultPrimitives
 
 /// Shared sheet for inspecting and updating Homelab networking overrides
-/// (`identityURL` and `apiURL` before first login, plus `notificationsURL`, `iconsURL`,
+/// (`identityURL` and `apiURL` before first login, plus
 /// SPKI SHA-256 certificate pins, custom Root CA DER/PEM certificates, custom HTTP headers,
 /// and mTLS PKCS#12 client certificates).
 ///
@@ -25,8 +25,6 @@ struct HomelabNetworkSheet: View {
 
     @State private var identityURL: String = ""
     @State private var apiURL: String = ""
-    @State private var notificationsURL: String = ""
-    @State private var iconsURL: String = ""
     @State private var pinnedSPKIText: String = ""
     @State private var replacementHeadersText: String = ""
     @State private var shouldReplaceHeaders: Bool = false
@@ -118,8 +116,6 @@ struct HomelabNetworkSheet: View {
     private var hasAnyPreLoginDraftOverride: Bool {
         !identityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !iconsURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !pinnedSPKIText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || effectiveCACount > 0
             || (!currentConfig.customHeaderNames.isEmpty && !shouldClearHeaders)
@@ -136,7 +132,9 @@ struct HomelabNetworkSheet: View {
                     }
                 }
 
-                splitEndpointsSection
+                if isPreLoginMode {
+                    splitEndpointsSection
+                }
                 tlsTrustAndPinningSection
                 customHeadersSection
                 mutualTLSSection
@@ -242,48 +240,13 @@ struct HomelabNetworkSheet: View {
                 #endif
                 .accessibilityIdentifier("homelab-api-url-field")
             }
-
-            TextField(
-                text: $notificationsURL,
-                prompt: Text("https://notifications.example.com", bundle: .module)
-            ) {
-                Text("Notifications URL", bundle: .module)
-            }
-            .textContentType(.URL)
-            .autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            .keyboardType(.URL)
-            #endif
-            .accessibilityIdentifier("homelab-notifications-url-field")
-
-            TextField(
-                text: $iconsURL,
-                prompt: Text("https://icons.example.com", bundle: .module)
-            ) {
-                Text("Icons URL", bundle: .module)
-            }
-            .textContentType(.URL)
-            .autocorrectionDisabled()
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            .keyboardType(.URL)
-            #endif
-            .accessibilityIdentifier("homelab-icons-url-field")
         } header: {
             Text("Split Endpoints", bundle: .module)
         } footer: {
-            if isPreLoginMode {
-                Text(
-                    "Leave blank to derive identity, API, SignalR notifications, and website icon endpoints from the server URL.",
-                    bundle: .module
-                )
-            } else {
-                Text(
-                    "Leave blank to derive SignalR notifications and website icon endpoints from the server URL.",
-                    bundle: .module
-                )
-            }
+            Text(
+                "Leave blank to derive identity and API endpoints from the server URL.",
+                bundle: .module
+            )
         }
     }
 
@@ -463,14 +426,10 @@ struct HomelabNetworkSheet: View {
             let current = settingsModel.homelabConfig
             identityURL = ""
             apiURL = ""
-            notificationsURL = current.notificationsURL ?? ""
-            iconsURL = current.iconsURL ?? ""
             pinnedSPKIText = current.pinnedSPKISHA256.joined(separator: "\n")
         case .preLogin(let loginViewModel):
             identityURL = loginViewModel.identityURL
             apiURL = loginViewModel.apiURL
-            notificationsURL = loginViewModel.notificationsURL
-            iconsURL = loginViewModel.iconsURL
             pinnedSPKIText = loginViewModel.pinnedSPKISHA256Text
         }
     }
@@ -479,8 +438,6 @@ struct HomelabNetworkSheet: View {
         localError = nil
         identityURL = ""
         apiURL = ""
-        notificationsURL = ""
-        iconsURL = ""
         pinnedSPKIText = ""
         pendingRootCADER = []
         shouldClearHeaders = true
@@ -557,12 +514,8 @@ struct HomelabNetworkSheet: View {
         localError = nil
         let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let urlsToValidate = isPreLoginMode
-            ? [trimmedIdentity, trimmedAPI, trimmedNotif, trimmedIcons]
-            : [trimmedNotif, trimmedIcons]
+        let urlsToValidate = isPreLoginMode ? [trimmedIdentity, trimmedAPI] : []
         guard urlsToValidate.allSatisfy(HomelabNetworkValidation.isValidOptionalEndpointURL) else {
             localError = HomelabNetworkValidationError.invalidEndpointURL.localizedMessage(locale: locale)
             return
@@ -610,8 +563,6 @@ struct HomelabNetworkSheet: View {
         wipeTransientDraftSecrets()
 
         let patch = HomelabNetworkConfigPatch(
-            notificationsURL: .some(trimmedNotif.isEmpty ? nil : trimmedNotif),
-            iconsURL: .some(trimmedIcons.isEmpty ? nil : trimmedIcons),
             pinnedSPKISHA256: pins,
             customRootCADER: pendingRootCADER,
             customHeaders: headersPatch,

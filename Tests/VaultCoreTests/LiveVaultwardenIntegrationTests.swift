@@ -197,10 +197,7 @@ struct LiveVaultwardenIntegrationTests {
         #expect(try await harness.container.pendingChanges(accountID: account.id).isEmpty)
         #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
 
-        // 7. Health report & password-protected encrypted export.
-        let report = try await harness.container.healthReport(accountID: account.id)
-        #expect(report.scannedLoginCount == 1)
-
+        // 7. Password-protected encrypted export.
         let exportPayload = try await harness.container.exportVault(
             accountID: account.id,
             masterPassword: masterPassword,
@@ -301,92 +298,6 @@ struct LiveVaultwardenIntegrationTests {
         }
     }
 
-    @Test("SignalR MessagePack real-time push: remote cipher create auto-syncs another signed-in client")
-    func signalRRealtimePushAutoSyncsSecondClient() async throws {
-        let baseURL = try #require(LiveIntegrationEnv.serverURL)
-        let email = "ov-signalr-\(UUID().uuidString.prefix(8).lowercased())@example.test"
-        let masterPassword = "OpenVault-SignalR-\(UUID().uuidString.prefix(8))!"
-
-        try await registerDisposableAccount(
-            baseURL: baseURL,
-            email: email,
-            password: masterPassword,
-            kdf: .pbkdf2(iterations: 100_000)
-        )
-
-        let clientA = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: true)
-        defer { clientA.cleanup() }
-        let clientB = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
-        defer { clientB.cleanup() }
-
-        let outcomeA = try await clientA.container.signIn(LoginRequest(
-            serverURL: baseURL.absoluteString,
-            email: email,
-            password: masterPassword
-        ))
-        guard case .authenticated(let accountA) = outcomeA else {
-            Issue.record("Client A failed to authenticate")
-            return
-        }
-        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
-
-        let outcomeB = try await clientB.container.signIn(LoginRequest(
-            serverURL: baseURL.absoluteString,
-            email: email,
-            password: masterPassword
-        ))
-        guard case .authenticated(let accountB) = outcomeB else {
-            Issue.record("Client B failed to authenticate")
-            return
-        }
-
-        // Allow Client A's background SignalR WebSocket handshake to settle before Client B writes.
-        try await Task.sleep(for: .milliseconds(800))
-
-        let eventsA = await clientA.container.events()
-        let waitForPushSync = Task<Bool, Never> {
-            for await event in eventsA {
-                if case .syncCompleted(let accID, _) = event, accID == accountA.id {
-                    return true
-                }
-            }
-            return false
-        }
-
-        // Client B creates a new cipher on Vaultwarden; server pushes SyncCipherCreate via SignalR MessagePack.
-        let remoteCreated = try await clientB.container.createCipher(
-            accountID: accountB.id,
-            draft: CipherCreateInput(
-                type: .login,
-                name: "Pushed Over SignalR!",
-                login: PlaintextLogin(
-                    username: "signalr-user",
-                    password: "SignalR-Push-Password!"
-                )
-            )
-        )
-
-        _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
-        let wireID = try await clientB.database.resolveCipherID(remoteCreated.id, accountID: accountB.id)
-        // Wait up to 10 seconds for Client A to auto-sync via push without manual sync().
-        let deadline = ContinuousClock.now + .seconds(10)
-        var syncedViaPush = false
-        while ContinuousClock.now < deadline {
-            let snap = try await clientA.container.vaultSnapshot(accountID: accountA.id, scope: .active)
-            if snap.summaries.contains(where: { $0.id == wireID && $0.name == "Pushed Over SignalR!" }) {
-                syncedViaPush = true
-                break
-            }
-            try await Task.sleep(for: .milliseconds(150))
-        }
-
-        waitForPushSync.cancel()
-        await clientA.container.lockAll()
-        await clientB.container.lockAll()
-
-        #expect(syncedViaPush, "Client A did not receive real-time SignalR push and auto-sync remote cipher")
-    }
-
     @Test("Concurrent edit 409/400 conflict detection and resolution (.keepLocalCopy and .useServer)")
     func concurrentEditConflictAndResolutionFlow() async throws {
         let baseURL = try #require(LiveIntegrationEnv.serverURL)
@@ -400,9 +311,9 @@ struct LiveVaultwardenIntegrationTests {
             kdf: .pbkdf2(iterations: 100_000)
         )
 
-        let clientA = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let clientA = try makeLiveContainer(baseURL: baseURL)
         defer { clientA.cleanup() }
-        let clientB = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let clientB = try makeLiveContainer(baseURL: baseURL)
         defer { clientB.cleanup() }
 
         guard case .authenticated(let accountA) = try await clientA.container.signIn(LoginRequest(
@@ -575,7 +486,7 @@ struct LiveVaultwardenIntegrationTests {
             kdf: .pbkdf2(iterations: 100_000)
         )
 
-        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let harness = try makeLiveContainer(baseURL: baseURL)
         defer { harness.cleanup() }
 
         guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
@@ -776,8 +687,8 @@ struct LiveVaultwardenIntegrationTests {
             kdf: .pbkdf2(iterations: 100_000)
         )
 
-        let approver = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
-        let requester = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let approver = try makeLiveContainer(baseURL: baseURL)
+        let requester = try makeLiveContainer(baseURL: baseURL)
         defer {
             approver.cleanup()
             requester.cleanup()
@@ -932,7 +843,7 @@ struct LiveVaultwardenIntegrationTests {
             kdf: .pbkdf2(iterations: 100_000)
         )
 
-        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        let harness = try makeLiveContainer(baseURL: baseURL)
         defer { harness.cleanup() }
 
         guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
@@ -1027,7 +938,7 @@ struct LiveVaultwardenIntegrationTests {
             kdf: initialKdf
         )
 
-        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: true)
+        let harness = try makeLiveContainer(baseURL: baseURL)
         defer { harness.cleanup() }
 
         guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
@@ -1126,7 +1037,7 @@ struct LiveVaultwardenIntegrationTests {
         }
     }
 
-    private func makeLiveContainer(baseURL: URL, enableRealtimePush: Bool = false) throws -> LiveHarness {
+    private func makeLiveContainer(baseURL: URL) throws -> LiveHarness {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-live-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1146,8 +1057,7 @@ struct LiveVaultwardenIntegrationTests {
 
         let config = VaultContainerConfiguration(
             allowLoopbackHTTPPort: allowPort,
-            sshAgentSocketPath: tempDir.appendingPathComponent("ssh.sock").path,
-            enableRealtimePush: enableRealtimePush
+            sshAgentSocketPath: tempDir.appendingPathComponent("ssh.sock").path
         )
         let container = VaultContainer(
             database: database,

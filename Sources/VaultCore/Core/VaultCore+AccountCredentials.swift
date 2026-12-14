@@ -130,10 +130,6 @@ extension VaultContainer {
         client: BitwardenAPIClient,
         lease: AccountSessionLease
     ) async throws -> AccountCredentialChangeResult {
-        // Pause SignalR push before mutating credentials so the server's `PushType::LogOut`
-        // broadcast on security-stamp rotation cannot lock the vault mid-commit.
-        await stopRealtimePush(accountID: accountID)
-
         do {
             try await client.changeMasterPassword(
                 ChangeMasterPasswordRequest(
@@ -146,10 +142,6 @@ extension VaultContainer {
                 lease: lease
             )
         } catch {
-            if await keyring.isUnlocked(accountID: accountID),
-               await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true {
-                await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
-            }
             throw VaultCoreError.map(error)
         }
 
@@ -322,10 +314,6 @@ extension VaultContainer {
         client: BitwardenAPIClient,
         lease: AccountSessionLease
     ) async throws -> AccountCredentialChangeResult {
-        // Pause SignalR push before mutating KDF so the server's `PushType::LogOut`
-        // broadcast on security-stamp rotation cannot lock the vault mid-commit.
-        await stopRealtimePush(accountID: accountID)
-
         do {
             try await client.changeKDF(
                 ChangeKDFRequest(
@@ -345,10 +333,6 @@ extension VaultContainer {
                 lease: lease
             )
         } catch {
-            if await keyring.isUnlocked(accountID: accountID),
-               await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true {
-                await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
-            }
             throw VaultCoreError.map(error)
         }
 
@@ -477,12 +461,10 @@ extension VaultContainer {
                 lease: lease,
                 grant: grant
             )
-            await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
             return false
         } catch {
             await authMiddleware.revoke(accountID: accountID)
             try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
-            await stopRealtimePush(accountID: accountID)
             return true
         }
     }

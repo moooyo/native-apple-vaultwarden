@@ -217,11 +217,7 @@ struct VaultCoreTests {
         let activeCodes = try await harness.container.activeTOTPCodes(accountID: info.id, at: fixedDate)
         #expect(activeCodes == [totp])
 
-        // Health report & legacy per-item key upgrade.
-        let report = try await harness.container.healthReport(accountID: info.id)
-        #expect(report.scannedLoginCount == 2)
-        #expect(report.legacyUserKeyedCount == 1)
-
+        // Legacy per-item key upgrade.
         let upgrade = try await harness.container.upgradeLegacyCipherKeys(accountID: info.id)
         #expect(upgrade.upgradedCount == 1)
         #expect(upgrade.stoppedEarly == false)
@@ -873,21 +869,17 @@ struct VaultCoreTests {
         #expect(stoppedSSH.isEnabled == false)
         #expect(stoppedSSH.isRunning == false)
 
-        // Background suspend closes SQLCipher and stops push; resume reopens and restarts push for unlocked accounts.
-        #expect(await harness.container.hasActivePushTask(accountID: info.id) == true)
+        // Background suspend closes SQLCipher; resume reopens cleanly for unlocked and locked accounts.
         try await harness.container.suspendForBackground()
         #expect(await harness.database.isOpen == false)
-        #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
         try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
         #expect(await harness.database.isOpen == true)
-        #expect(await harness.container.hasActivePushTask(accountID: info.id) == true)
         #expect(try await harness.container.accounts().count == 1)
 
-        // Locking before suspend ensures resumeFromBackground does NOT restart push for locked accounts.
         _ = await harness.container.lock(accountID: info.id)
         try await harness.container.suspendForBackground()
         try await harness.container.resumeFromBackground(passphrase: harness.databasePassphrase)
-        #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
+        #expect(await harness.database.isOpen == true)
     }
 
     // MARK: - 7. Core Policy Persistence (`app_preference`)

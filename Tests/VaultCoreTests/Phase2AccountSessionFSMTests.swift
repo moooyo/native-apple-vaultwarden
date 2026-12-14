@@ -184,8 +184,7 @@ private struct Phase2MultiAccountHarness {
         let sshSocketDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ov-p2-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let config = VaultContainerConfiguration(
-            sshAgentSocketPath: sshSocketDir.appendingPathComponent("a.sock").path,
-            enableRealtimePush: false
+            sshAgentSocketPath: sshSocketDir.appendingPathComponent("a.sock").path
         )
 
         let container = VaultContainer(

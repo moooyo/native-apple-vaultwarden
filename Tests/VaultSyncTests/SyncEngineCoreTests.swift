@@ -374,62 +374,11 @@ struct SyncEngineCoreTests {
         #expect(storedCiphers.map(\.id) == ["cipher-1"])
     }
 
-    @Test("SignalR push notifications trigger sync or clear identities appropriately")
-    func signalRPushNotifications() async throws {
+    @Test("Mismatched lease throws leaseAccountMismatch")
+    func mismatchedLeaseThrows() async throws {
         let harness = try await SyncTestHarness()
         defer { Task { await harness.cleanup() } }
 
-        let rev = RevisionDateResponse(milliseconds: 1_767_225_600_000)
-        let cipher = try await harness.makeEncryptedLoginCipher(
-            id: "cipher-1",
-            name: "Initial",
-            uris: ["https://signalr.example.com"]
-        )
-        let profile = ProfileResponse(
-            id: harness.accountID,
-            email: "alice@example.com",
-            key: harness.protectedUserKey
-        )
-
-        await harness.api.setRevisionDateHandler { _, _ in rev }
-        await harness.api.setSyncHandler { _, _, _ in
-            SyncResponse(profile: profile, ciphers: [cipher])
-        }
-
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-        #expect(await harness.api.syncCallCount() == 1)
-        #expect(await harness.engine.publishedIdentities(for: harness.accountID).count == 1)
-
-        // `.authRequest` does not trigger a vault sync.
-        let authOutcome = try await harness.engine.handlePushNotification(
-            .authRequest(id: "req-1"),
-            accountID: harness.accountID,
-            lease: harness.lease
-        )
-        #expect(authOutcome == nil)
-        #expect(await harness.api.syncCallCount() == 1)
-
-        // `.syncCipherUpdate` forces a sync even though revision-date hasn't changed.
-        let pushOutcome = try await harness.engine.handlePushNotification(
-            .syncCipherUpdate(id: "cipher-1"),
-            accountID: harness.accountID,
-            lease: harness.lease
-        )
-        #expect(pushOutcome?.skippedUnchanged == false)
-        #expect(await harness.api.syncCallCount() == 2)
-
-        // `.logOut` clears AutoFill identities without calling sync.
-        let logoutOutcome = try await harness.engine.handlePushNotification(
-            .logOut,
-            accountID: harness.accountID,
-            lease: harness.lease
-        )
-        #expect(logoutOutcome == nil)
-        #expect(await harness.api.syncCallCount() == 2)
-        #expect(await harness.engine.publishedIdentities(for: harness.accountID).isEmpty)
-        #expect(await harness.publisher.currentStore.isEmpty)
-
-        // Mismatched lease throws `SyncError.leaseAccountMismatch`.
         let wrongLease = AccountSessionLease(accountID: "other-acct", sessionID: UUID(), generation: 1)
         await #expect(throws: SyncError.leaseAccountMismatch(expected: harness.accountID, actual: "other-acct")) {
             _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: wrongLease)

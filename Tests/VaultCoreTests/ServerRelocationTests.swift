@@ -70,7 +70,6 @@ struct ServerRelocationTests {
             #expect(try await h.database.relocationSource(lease: lease, destination: sourceRoute).profileID == oldProfile)
             let settings = try await h.container.homelabNetworkConfig(accountID: id)
             #expect(settings.customHeaderNames == ["X-Destination"])
-            #expect(settings.notificationsURL == nil && settings.iconsURL == nil)
             #expect(try await h.container.sessionTokenStore.homelabSecrets(accountID: id) == nil)
             let requests = target.requestCount
             #expect(try await h.container.retryPendingDelivery(lease: oldLease))

@@ -20,7 +20,7 @@ struct V5ConvergenceRouteTests {
         let permit = previous.writerPermit(lease)
         try await h.database.requireSyncPermit(permit)
         let (_, evidence) = try await previous.pull(accountID: id, lease: lease, forceFullSync: true)
-        _ = try await h.container.updateHomelabNetworkConfig(accountID: id, patch: HomelabNetworkConfigPatch(iconsURL: .some("https://icons.example.test")))
+        _ = try await h.container.updateHomelabNetworkConfig(accountID: id, patch: HomelabNetworkConfigPatch(customHeaders: ["X-Route-Test": "updated"]))
         #expect(try await h.database.accepts(lease))
         await #expect(throws: VaultCoreError.locked) {
             try await h.container.finishSync(SyncOutcome(accountKeyChanged: true), lease: lease, permit: permit)

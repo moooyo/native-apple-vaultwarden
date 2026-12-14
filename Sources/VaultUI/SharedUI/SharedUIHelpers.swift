@@ -291,64 +291,6 @@ extension TransferExportFormat {
     }
 }
 
-extension PasswordHealthSeverity {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .critical:
-            return "Critical"
-        case .warning:
-            return "Warning"
-        case .good:
-            return "Healthy"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .critical:
-            return VaultTokens.Colors.weak
-        case .warning:
-            return VaultTokens.Colors.fair
-        case .good:
-            return VaultTokens.Colors.strong
-        }
-    }
-
-    var symbolName: String {
-        switch self {
-        case .critical:
-            return "exclamationmark.shield.fill"
-        case .warning:
-            return "exclamationmark.triangle.fill"
-        case .good:
-            return "checkmark.shield.fill"
-        }
-    }
-
-    var labelText: Text {
-        Text(localizationKey, bundle: .module)
-    }
-}
-
-extension WeaknessReason {
-    var localizationKey: LocalizedStringKey {
-        switch self {
-        case .tooShort:
-            return "Too short"
-        case .lowEntropy:
-            return "Low entropy"
-        case .commonPattern:
-            return "Common pattern"
-        case .containsUsernameOrEmail:
-            return "Contains username or email"
-        }
-    }
-
-    var labelText: Text {
-        Text(localizationKey, bundle: .module)
-    }
-}
-
 extension OutboxOpType {
     var localizationKey: LocalizedStringKey {
         switch self {

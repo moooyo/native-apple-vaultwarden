@@ -378,7 +378,6 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(summaries[0].name == "GitHub")
         #expect(summaries[0].subtitle == "alice@example.com")
         #expect(summaries[0].domains == ["app.github.com", "gist.github.com"])
-        #expect(summaries[0].iconDomain == "app.github.com")
         #expect(summaries[0].hasTOTP == true)
         #expect(summaries[0].hasPasskey == true)
         #expect(summaries[0].hasAttachments == true)
@@ -535,7 +534,7 @@ struct VaultKeyringCipherAndBatchTests {
         #expect(summaries.count == 1_000)
         #expect(summaries[0].name == "Service #0")
         #expect(summaries[0].subtitle == "user0@example.com")
-        #expect(summaries[0].iconDomain == "app0.service.example.com")
+        #expect(summaries[0].domains == ["app0.service.example.com"])
         #expect(summaries[0].hasTOTP == true)
         #expect(summaries[999].name == "Service #999")
         #expect(summaries[999].subtitle == "user999@example.com")
@@ -1152,7 +1151,7 @@ struct VaultKeyringCipherAndBatchTests {
             } else {
                 #expect(summary.name == "Item-\(i)")
                 #expect(summary.subtitle == "u\(i)@example.com")
-                #expect(summary.iconDomain == "s\(i).example.org")
+                #expect(summary.domains == ["s\(i).example.org"])
                 #expect(summary.hasTOTP == (i % 5 == 0))
             }
         }

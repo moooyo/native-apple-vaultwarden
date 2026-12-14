@@ -49,7 +49,6 @@ public struct ItemDetailScreen: View {
         case uploadAttachment(URL)
         case downloadAttachment(PlaintextAttachment)
         case deleteAttachment(PlaintextAttachment)
-        case checkBreach
         case cloneCipher
         case deletePasskey(PasskeyPublicView)
 
@@ -67,8 +66,6 @@ public struct ItemDetailScreen: View {
                 return "download-attachment-\(attachment.id)"
             case .deleteAttachment(let attachment):
                 return "delete-attachment-\(attachment.id)"
-            case .checkBreach:
-                return "check-breach"
             case .cloneCipher:
                 return "clone-cipher"
             case .deletePasskey(let passkey):
@@ -368,20 +365,6 @@ public struct ItemDetailScreen: View {
                 }
 
                 if cipher.deletedDate == nil {
-                    if cipher.type == .login, cipher.viewPassword, cipher.login?.hasPassword == true {
-                        Button {
-                            beginCheckPasswordBreach()
-                        } label: {
-                            Label {
-                                Text("Check Password Breach", bundle: .module)
-                            } icon: {
-                                Image(systemName: "shield.lefthalf.filled")
-                            }
-                        }
-                        .disabled(viewModel.isCheckingBreach)
-                        .help(Text("Check Password Breach (HIBP)", bundle: .module))
-                    }
-
                     if cipher.viewPassword {
                         Button {
                             beginCloneCipher()
@@ -496,19 +479,6 @@ public struct ItemDetailScreen: View {
                             }
                         }
 
-                        if cipher.type == .login, cipher.viewPassword, cipher.login?.hasPassword == true {
-                            Button {
-                                beginCheckPasswordBreach()
-                            } label: {
-                                Label {
-                                    Text("Check Password Breach", bundle: .module)
-                                } icon: {
-                                    Image(systemName: "shield.lefthalf.filled")
-                                }
-                            }
-                            .disabled(viewModel.isCheckingBreach)
-                        }
-
                         if cipher.viewPassword {
                             Button {
                                 beginCloneCipher()
@@ -586,9 +556,6 @@ public struct ItemDetailScreen: View {
                     case .login:
                         if let login = cipher.login {
                             loginSections(login: login, canViewPassword: cipher.viewPassword)
-                            if let breach = viewModel.breachCheckResult {
-                                breachCheckBanner(breach)
-                            }
                         }
                     case .card:
                         if let card = cipher.card {
@@ -724,13 +691,11 @@ public struct ItemDetailScreen: View {
 
     @ViewBuilder
     private func headerView(for cipher: CipherDetailView) -> some View {
-        let primaryIconDomain = cipher.type == .login ? cipher.login?.uris.first?.uri : nil
         #if os(macOS)
         HStack(spacing: 16) {
             ItemTileBadge(
                 symbolName: cipher.type.symbolName,
                 monogram: cipher.name,
-                iconDomain: primaryIconDomain,
                 accentColor: cipher.type.accentColor,
                 size: 56
             )
@@ -767,7 +732,6 @@ public struct ItemDetailScreen: View {
                     ItemTileBadge(
                         symbolName: cipher.type.symbolName,
                         monogram: cipher.name,
-                        iconDomain: primaryIconDomain,
                         accentColor: cipher.type.accentColor,
                         size: 38
                     )
@@ -820,7 +784,6 @@ public struct ItemDetailScreen: View {
                 ItemTileBadge(
                     symbolName: cipher.type.symbolName,
                     monogram: cipher.name,
-                    iconDomain: primaryIconDomain,
                     accentColor: cipher.type.accentColor,
                     size: 48
                 )
@@ -1049,10 +1012,6 @@ public struct ItemDetailScreen: View {
             guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
-        case .checkBreach:
-            _ = try await viewModel.checkPasswordBreach(repromptPassword: password)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
-            pendingRepromptAction = nil
         case .cloneCipher:
             let cloned = try await viewModel.cloneCurrentCipher(repromptPassword: password)
             guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
@@ -1069,57 +1028,6 @@ public struct ItemDetailScreen: View {
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
             onPasskeyDeleted?()
-        }
-    }
-
-    @ViewBuilder
-    private func breachCheckBanner(_ result: PasswordBreachCheckResult) -> some View {
-        ConcentricRectangleCard {
-            HStack(spacing: VaultTokens.Spacing.sm) {
-                Image(systemName: result.isBreached ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
-                    .foregroundStyle(result.isBreached ? VaultTokens.Colors.weak : VaultTokens.Colors.strong)
-                    .accessibilityHidden(true)
-                if result.isBreached {
-                    Text(
-                        "Found in \(result.exposureCount.formatted()) known data breaches. Consider updating this password.",
-                        bundle: .module
-                    )
-                    .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(VaultTokens.Colors.weak)
-                } else {
-                    Text(
-                        "Not found in known data breaches (Have I Been Pwned).",
-                        bundle: .module
-                    )
-                    .font(VaultTokens.Typography.footnote)
-                    .foregroundStyle(VaultTokens.Colors.strong)
-                }
-                Spacer(minLength: 0)
-            }
-        }
-    }
-
-    func beginCheckPasswordBreach() {
-        guard !viewModel.isCheckingBreach else { return }
-        if viewModel.requiresReprompt {
-            pendingRepromptAction = .checkBreach
-            return
-        }
-        let targetAccountID = accountID
-        let targetCipherID = cipherID
-        Task {
-            do {
-                _ = try await viewModel.checkPasswordBreach()
-            } catch is CancellationError {
-                return
-            } catch VaultCoreError.locked {
-                // Suppress spurious "Vault is locked" toast when item switch or backgrounding
-                // invalidated the in-flight breach check.
-                return
-            } catch {
-                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
-                showToast(error.localizedDescription)
-            }
         }
     }
 

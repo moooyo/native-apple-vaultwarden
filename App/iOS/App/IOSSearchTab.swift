@@ -187,8 +187,7 @@ struct IOSSearchTab: View {
                         NavigationLink(value: summary.id) {
                             VaultItemRow(
                                 summary: summary,
-                                showUsername: settingsModel.showUsernamesInList,
-                                showWebsiteIcons: settingsModel.showWebsiteIcons
+                                showUsername: settingsModel.showUsernamesInList
                             )
                         }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {

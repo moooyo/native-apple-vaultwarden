@@ -624,28 +624,24 @@ public struct VerificationCodeField: View {
 
 // MARK: - ItemTileBadge
 
-/// Purely visual rounded-square icon, website favicon, or monogram tile.
+/// Purely visual rounded-square icon or monogram tile.
 public struct ItemTileBadge: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.websiteIconCache) private var websiteIconCache
 
     private let symbolName: String?
     private let monogram: String?
-    private let iconDomain: String?
     private let accentColor: Color
     private let size: CGFloat
 
     public init(
         symbolName: String? = nil,
         monogram: String? = nil,
-        iconDomain: String? = nil,
         accentColor: Color = .accentColor,
         size: CGFloat = 36
     ) {
         self.symbolName = symbolName
         self.monogram = monogram
-        self.iconDomain = iconDomain
         self.accentColor = accentColor
         self.size = size
     }
@@ -661,35 +657,24 @@ public struct ItemTileBadge: View {
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: VaultTokens.tileCornerRadius, style: .continuous)
         let isHighContrast = colorSchemeContrast == .increased
-        let loadedIcon = websiteIconCache?.cachedImage(for: iconDomain)
 
         ZStack {
-            if let loadedIcon {
-                shape.fill(VaultTokens.Colors.cardBackground)
-                loadedIcon
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .padding(max(4, size * 0.14))
-                    .clipShape(shape)
-            } else {
-                shape.fill(accentColor.opacity(isHighContrast ? 0.24 : 0.14))
+            shape.fill(accentColor.opacity(isHighContrast ? 0.24 : 0.14))
 
-                if let symbolName, !symbolName.isEmpty {
-                    Image(systemName: symbolName)
-                        .font(.system(size: size * 0.45, weight: .semibold))
-                        .foregroundStyle(accentColor)
-                } else if let text = Self.normalizedMonogram(monogram) {
-                    Text(text)
-                        .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
-                        .foregroundStyle(accentColor)
-                        .minimumScaleFactor(0.6)
-                        .lineLimit(1)
-                } else {
-                    Image(systemName: "key.fill")
-                        .font(.system(size: size * 0.45, weight: .semibold))
-                        .foregroundStyle(accentColor)
-                }
+            if let symbolName, !symbolName.isEmpty {
+                Image(systemName: symbolName)
+                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .foregroundStyle(accentColor)
+            } else if let text = Self.normalizedMonogram(monogram) {
+                Text(text)
+                    .font(.system(size: size * 0.42, weight: .bold, design: .rounded))
+                    .foregroundStyle(accentColor)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "key.fill")
+                    .font(.system(size: size * 0.45, weight: .semibold))
+                    .foregroundStyle(accentColor)
             }
         }
         .frame(width: size, height: size)
@@ -700,19 +685,7 @@ public struct ItemTileBadge: View {
                 shape.strokeBorder(accentColor.opacity(0.28), lineWidth: 0.5)
             }
         }
-        .task(id: iconTaskID) {
-            guard let iconDomain, !iconDomain.isEmpty,
-                  let cache = websiteIconCache, cache.isEnabled else {
-                return
-            }
-            await cache.loadIcon(for: iconDomain)
-        }
         .accessibilityHidden(true)
-    }
-
-    private var iconTaskID: String {
-        guard let iconDomain, !iconDomain.isEmpty, let cache = websiteIconCache else { return "" }
-        return "\(iconDomain)::\(cache.scopeToken)"
     }
 }
 

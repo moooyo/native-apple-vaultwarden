@@ -179,37 +179,6 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz SignalRMessagePack framing & decoder across 1,500 mutated binary payloads and nesting bombs")
-    func fuzzSignalRMessagePack() {
-        var mutator = FuzzMutator(seed: 0xF003_0003)
-        let validMsg = SignalRMessagePack.encode(.array([
-            .int(1),
-            .map([(.string("type"), .int(1))]),
-            .nil,
-            .string("ReceiveMessage"),
-            .array([.map([(.string("Type"), .int(0)), (.string("Payload"), .binary(Data([1, 2, 3])))])]),
-        ]))
-        let corpus: [Data] = [
-            validMsg,
-            SignalRMessagePack.frame(validMsg),
-            Data(),
-            Data(repeating: 0x91, count: 128), // Deeply nested fixarray bomb
-            Data(repeating: 0x81, count: 128), // Deeply nested fixmap bomb
-            Data([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]), // Oversized LEB128 varint
-            Data([0xDC, 0xFF, 0xFF]), // array16 claiming 65535 elements
-            Data([0xDD, 0xFF, 0xFF, 0xFF, 0xFF]), // array32 claiming 4B elements
-            Data([0xDB, 0xFF, 0xFF, 0xFF, 0xFF]), // str32 claiming 4B bytes
-            Data([0xC6, 0xFF, 0xFF, 0xFF, 0xFF]), // bin32 claiming 4B bytes
-        ]
-
-        for _ in 0..<1_500 {
-            let input = mutator.mutateBytes(corpus, maxLength: 512)
-            _ = SignalRMessagePack.decode(input)
-            var frameBuf = input
-            _ = try? SignalRMessagePack.drainFrames(from: &frameBuf)
-        }
-    }
-
     @Test("Fuzz SSHAgentProtocol wire frames, SSHUserAuthRequest, authorized public keys, and private key PEMs")
     func fuzzSSHAgentAndKeyParsers() {
         var mutator = FuzzMutator(seed: 0xF004_0004)
