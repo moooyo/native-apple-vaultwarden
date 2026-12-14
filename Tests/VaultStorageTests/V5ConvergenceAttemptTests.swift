@@ -121,45 +121,25 @@ struct V5ConvergenceAttemptTests {
         let secondID = try await db.enqueueOutbox(
             OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: "e-1", payloadJSON: "{}")
         )
-        // Pending folder create + dependent cipher create.
-        let folderCreateID = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .folder, entityID: "f-local", payloadJSON: "{}")
-        )
-        let depCipherID = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .cipher, entityID: "c-local", payloadJSON: "{}"),
-            folderID: "f-local"
-        )
 
         let rows = try await db.outbox(accountID: id)
         let secondRow = try #require(rows.first { $0.id == secondID })
-        let depCipherRow = try #require(rows.first { $0.id == depCipherID })
 
         if case .skipped(.predecessorPending) = try await db.claimAttempt(secondRow, permit: permit, now: t0) {
         } else {
             Issue.record("Expected .predecessorPending for trailing same-entity command")
         }
-        if case .skipped(.missingParentFolder("f-local")) = try await db.claimAttempt(depCipherRow, permit: permit, now: t0) {
-        } else {
-            Issue.record("Expected .missingParentFolder for cipher with pending folder.create")
-        }
 
-        // Neither skipped command created an attempt row.
+        // Skipped command did not create an attempt row.
         let summaries = try await db.pendingChangeSummaries(accountID: id)
         #expect(summaries.first { $0.id == secondID }?.attemptCount == 0)
-        #expect(summaries.first { $0.id == depCipherID }?.attemptCount == 0)
 
-        // Completing predecessors unblocks both claims.
+        // Completing predecessor unblocks successor claim.
         try await db.clearOutbox(id: firstID, accountID: id)
-        try await db.clearOutbox(id: folderCreateID, accountID: id)
         guard case .claimed = try await db.claimAttempt(secondRow, permit: permit, now: t0) else {
             Issue.record("Expected successor claim after predecessor cleared")
             return
         }
-        guard case .claimed(let cipherAttempt) = try await db.claimAttempt(depCipherRow, permit: permit, now: t0) else {
-            Issue.record("Expected dependent cipher claim after folder create cleared")
-            return
-        }
-        #expect(cipherAttempt.folderID == "f-local")
     }
 
     @Test("deliveryWakeupPlan returns idle for user-blocked chains and earliest deadline for actionable work")
@@ -184,34 +164,25 @@ struct V5ConvergenceAttemptTests {
         _ = try await db.enqueueOutbox(
             OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: "c-blocked", payloadJSON: "{}")
         )
-        // User-blocked folder create + unblocked dependent cipher create -> idle (no hot loop).
-        _ = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .folder, entityID: "f-blocked", payloadJSON: "{}", issue: .validationRejected)
-        )
-        _ = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .cipher, entityID: "c-dep-blocked", payloadJSON: "{}"),
-            folderID: "f-blocked"
-        )
         #expect(try await db.deliveryWakeupPlan(accountID: id, now: t0) == .idle)
 
-        // Deferred folder create + dependent cipher create -> waitUntil(folder deadline), NOT dueNow.
-        let folderDueID = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .folder, entityID: "f-deferred", payloadJSON: "{}")
+        // Deferred predecessor + trailing successor on same entity -> waitUntil(predecessor deadline), NOT dueNow.
+        let deferredHeadID = try await db.enqueueOutbox(
+            OutboxDraft(accountID: id, opType: .update, entityType: .cipher, entityID: "c-deferred", payloadJSON: "{}")
         )
         _ = try await db.enqueueOutbox(
-            OutboxDraft(accountID: id, opType: .create, entityType: .cipher, entityID: "c-dep-deferred", payloadJSON: "{}"),
-            folderID: "f-deferred"
+            OutboxDraft(accountID: id, opType: .delete, entityType: .cipher, entityID: "c-deferred", payloadJSON: "{}")
         )
-        let folderRow = try #require(try await db.outbox(accountID: id).first { $0.id == folderDueID })
-        guard case .claimed(let folderAttempt) = try await db.claimAttempt(folderRow, permit: permit, now: t0) else {
-            Issue.record("Expected folder claim")
+        let deferredHeadRow = try #require(try await db.outbox(accountID: id).first { $0.id == deferredHeadID })
+        guard case .claimed(let deferredAttempt) = try await db.claimAttempt(deferredHeadRow, permit: permit, now: t0) else {
+            Issue.record("Expected deferred head claim")
             return
         }
-        let folderDeadline = try #require(
-            try await db.deferAttempt(folderAttempt, now: t0, ambiguous: false, minimumDelay: 10, jitterFraction: 0)
+        let deferredDeadline = try #require(
+            try await db.deferAttempt(deferredAttempt, now: t0, ambiguous: false, minimumDelay: 10, jitterFraction: 0)
         )
-        #expect(try await db.deliveryWakeupPlan(accountID: id, now: t0) == .waitUntil(folderDeadline))
-        #expect(try await db.deliveryWakeupPlan(accountID: id, now: folderDeadline) == .dueNow)
+        #expect(try await db.deliveryWakeupPlan(accountID: id, now: t0) == .waitUntil(deferredDeadline))
+        #expect(try await db.deliveryWakeupPlan(accountID: id, now: deferredDeadline) == .dueNow)
 
         // Earlier independent deferred item wins earliest deadline.
         let indepID = try await db.enqueueOutbox(

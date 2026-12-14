@@ -8,8 +8,6 @@ struct RemoteEntityID: RawRepresentable, Sendable, Hashable { let rawValue: Stri
 /// account travels with the key so resolution cannot borrow a sibling's map.
 protocol EntityKind: Sendable { static var type: OutboxEntityType { get } }
 enum ItemKind: EntityKind { static let type = OutboxEntityType.cipher }
-enum FolderKind: EntityKind { static let type = OutboxEntityType.folder }
-enum SendKind: EntityKind { static let type = OutboxEntityType.send }
 
 struct EntityKey<Kind: EntityKind, Namespace: Sendable & Hashable>: Sendable, Hashable {
     let account: LocalAccountID
@@ -26,20 +24,10 @@ extension EntityKey where Namespace == LocalEntityID {
 }
 
 /// Remote-origin records use their original ID as an implicit identity mapping.
-/// Local creates get a single, immutable edge, never a chain of replacements.
+/// Local cipher creates get a single, immutable edge, never a chain of replacements.
 struct IncomingEntityMap: Sendable, Equatable {
     var ciphers: [String: String] = [:]
-    var folders: [String: String] = [:]
     var reservedCiphers: Set<String> = []
-    var reservedFolders: Set<String> = []
-
-    func folder(_ remote: String) throws -> String {
-        if let local = folders[remote] { return local }
-        guard !remote.isEmpty, !reservedFolders.contains(remote) else {
-            throw VaultStorageError.constraintViolation("Ambiguous remote folder identity")
-        }
-        return remote
-    }
 
     func cipher(_ response: CipherResponse) throws -> CipherResponse {
         var local = response
@@ -47,7 +35,6 @@ struct IncomingEntityMap: Sendable, Equatable {
         else if response.id.isEmpty || reservedCiphers.contains(response.id) {
             throw VaultStorageError.constraintViolation("Ambiguous remote cipher identity")
         }
-        local.folderId = try response.folderId.map(folder)
         return local
     }
 }
@@ -111,16 +98,12 @@ extension VaultDatabase {
         }
     }
 
-    func validateCommandIdentity(_ command: OutboxDraft, folderID: String?) throws {
+    func validateCommandIdentity(_ command: OutboxDraft) throws {
         if command.opType == .create {
             try requireNewLocalID(command.entityID, accountID: command.accountID, kind: command.entityType)
         } else if let pair = try binding(for: command.entityID, accountID: command.accountID, kind: command.entityType),
                   pair.local.rawValue != command.entityID {
             throw VaultStorageError.constraintViolation("Command target must be a local ID")
-        }
-        if let folderID, let pair = try binding(for: folderID, accountID: command.accountID, kind: .folder),
-           pair.local.rawValue != folderID {
-            throw VaultStorageError.constraintViolation("Command folder must be a local ID")
         }
     }
 
@@ -143,14 +126,6 @@ extension VaultDatabase {
         try wire(LocalItemKey(id, accountID: accountID)).id.rawValue
     }
 
-    package func resolveFolderID(_ id: String?, accountID: String) throws -> String? {
-        try id.map { try wire(EntityKey<FolderKind, LocalEntityID>($0, accountID: accountID)).id.rawValue }
-    }
-
-    package func resolveSendID(_ id: String, accountID: String) throws -> String {
-        try wire(EntityKey<SendKind, LocalEntityID>(id, accountID: accountID)).id.rawValue
-    }
-
     private func incomingID(_ remote: RemoteEntityID, accountID: String, kind: OutboxEntityType) throws -> LocalEntityID {
         guard let pair = try binding(for: remote.rawValue, accountID: accountID, kind: kind) else {
             return LocalEntityID(rawValue: remote.rawValue)
@@ -159,17 +134,9 @@ extension VaultDatabase {
         return pair.local
     }
 
-    func localSendID(_ id: String, accountID: String) throws -> String {
-        try incomingID(.init(rawValue: id), accountID: accountID, kind: .send).rawValue
-    }
-
     /// A file reservation is the first Send record (the pre-reservation UUID
-    /// identifies only the upload job). It cannot take a text draft's binding.
+    /// identifies only the upload job). It must not collide with a different Send.
     func validateFileSendIdentity(_ send: SendResponse, accountID: String) throws {
-        try requireNewLocalID(send.id, accountID: accountID, kind: .send)
-        guard try !hasPendingOutbox(accountID: accountID, entityType: .send, entityID: send.id) else {
-            throw VaultStorageError.constraintViolation("A pending command owns this Send")
-        }
         if let existing = try cachedSend(id: send.id, accountID: accountID),
            existing.type != .file || existing.key != send.key {
             throw VaultStorageError.constraintViolation("A different Send owns this reservation")
@@ -179,7 +146,7 @@ extension VaultDatabase {
     func hasUnconfirmedCreates(accountID: String) throws -> Bool {
         let stmt = try prepare("""
             SELECT 1 FROM outbox WHERE account_id = ? AND op_type = 'create'
-                AND entity_type IN ('cipher','folder') AND issue = 'unconfirmedCreate' LIMIT 1;
+                AND entity_type = 'cipher' AND issue = 'unconfirmedCreate' LIMIT 1;
             """)
         try stmt.bind(accountID, at: 1)
         return try stmt.step() == .row
@@ -193,32 +160,18 @@ extension VaultDatabase {
         return try stmt.step() == .row
     }
 
-    func incomingFolderID(_ remote: String?, accountID: String) throws -> String? {
-        guard let remote else { return nil }
-        let local = try incomingID(.init(rawValue: remote), accountID: accountID, kind: .folder).rawValue
-        if local == remote, try hasPendingCreate(accountID: accountID, kind: .folder, localID: local) {
-            throw VaultStorageError.constraintViolation("Pending local folder cannot be a remote reference")
-        }
-        return local
-    }
-
     func incomingEntities(accountID: String) throws -> IncomingEntityMap {
         var map = IncomingEntityMap()
         let rows = try prepare("""
-            SELECT entity_type, local_id, server_id FROM entity_binding WHERE account_id = ?1 AND entity_type IN ('cipher', 'folder')
-            UNION ALL SELECT entity_type, entity_id, NULL FROM outbox
-                WHERE account_id = ?1 AND op_type = 'create' AND entity_type IN ('cipher', 'folder');
+            SELECT local_id, server_id FROM entity_binding WHERE account_id = ?1 AND entity_type = 'cipher'
+            UNION ALL SELECT entity_id, NULL FROM outbox
+                WHERE account_id = ?1 AND op_type = 'create' AND entity_type = 'cipher';
             """)
         try rows.bind(accountID, at: 1)
         while try rows.step() == .row {
-            guard let local = rows.text(at: 1) else { throw VaultStorageError.notFound }
-            if rows.text(at: 0) == "cipher" {
-                map.reservedCiphers.insert(local)
-                if let remote = rows.text(at: 2) { map.ciphers[remote] = local }
-            } else {
-                map.reservedFolders.insert(local)
-                if let remote = rows.text(at: 2) { map.folders[remote] = local }
-            }
+            guard let local = rows.text(at: 0) else { throw VaultStorageError.notFound }
+            map.reservedCiphers.insert(local)
+            if let remote = rows.text(at: 1) { map.ciphers[remote] = local }
         }
         return map
     }
@@ -229,7 +182,6 @@ extension VaultDatabase {
         if local.id == response.id, try hasPendingCreate(accountID: accountID, kind: .cipher, localID: local.id) {
             throw VaultStorageError.constraintViolation("Pending local cipher cannot be a remote reference")
         }
-        local.folderId = try incomingFolderID(response.folderId, accountID: accountID)
         return local
     }
 

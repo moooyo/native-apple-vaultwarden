@@ -265,36 +265,6 @@ struct V5ConsistencyTests {
         }
     }
 
-    @Test func folderRenameDuringPUT() async throws {
-        try await fixture { h, engine in
-            let id = h.accountID, db = h.database
-            let a = try await h.makeEncryptedLoginCipher(id: "item", name: "a")
-            let b = try await h.makeEncryptedLoginCipher(id: "item", name: "b")
-            @Sendable func rename(_ item: CipherResponse) async throws {
-                let draft = OutboxDraft(accountID: id, opType: .update, entityType: .folder, entityID: "folder",
-                                        payloadJSON: try OutboxFolderPayload(name: item.name).encodedJSON())
-                try await db.inTransaction { writer in
-                    try writer.upsertFolders([FolderRow(id: "folder", accountID: id, encName: item.name.stringValue,
-                                                        revisionDate: BitwardenJSON.formatISO8601Date(item.revisionDate))])
-                    try writer.enqueueAndCoalesceOutbox(draft)
-                }
-            }
-            try await rename(a)
-            let confirmed = a.revisionDate.addingTimeInterval(30)
-            await h.api.setUpdateFolderHandler { target, request, _, _ in
-                if request.name == a.name { try await rename(b) } else { #expect(request.name == b.name) }
-                return FolderResponse(id: target, name: request.name, revisionDate: confirmed)
-            }
-            #expect(try await engine.flushOutbox(accountID: id, lease: h.lease) == 1)
-            #expect(try await db.folder(id: "folder", accountID: id)?.encName == b.name.stringValue)
-            let next = try #require(try await db.outbox(accountID: id).first)
-            #expect(next.lastKnownRevisionDate == BitwardenJSON.formatISO8601Date(confirmed))
-            #expect(try await !db.hasAttempt(commandID: next.id))
-            #expect(try await engine.flushOutbox(accountID: id, lease: h.lease) == 1)
-            #expect(try await db.outbox(accountID: id).isEmpty)
-        }
-    }
-
     @Test(arguments: ["sends", "ciphers", "folders", "organizations", "page", "badItem", "noItem", "unsupported", "missingParent", "missingKey"])
     func r15IndependentScope(_ mode: String) async throws {
         try await fixture { h, engine in

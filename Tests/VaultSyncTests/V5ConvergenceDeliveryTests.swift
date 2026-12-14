@@ -219,45 +219,15 @@ struct V5ConvergenceDeliveryTests {
                 clock: clock
             )
             let nowStr = BitwardenJSON.formatISO8601Date(t0)
-            let encFolder = try SymmetricCrypto.encrypt("Offline Folder", using: h.userKey)
-            let encCipher = try SymmetricCrypto.encrypt("Dependent Item", using: h.userKey)
             let encEdit = try SymmetricCrypto.encrypt("Edited Item", using: h.userKey)
 
-            let localFolderID = "local-folder-dep"
-            let serverFolderID = "srv-folder-dep"
-            try await h.database.upsertFolders([
-                FolderRow(id: localFolderID, accountID: id, encName: encFolder.stringValue, revisionDate: nowStr)
-            ])
             try await h.database.upsertCiphers([
-                CipherRow(
-                    id: "local-cipher-dep", accountID: id, type: CipherType.login.rawValue,
-                    folderID: localFolderID, revisionDate: nowStr, creationDate: nowStr,
-                    encName: encCipher.stringValue, encBlob: "{}"
-                ),
                 CipherRow(
                     id: "c-chain", accountID: id, type: CipherType.login.rawValue,
                     revisionDate: nowStr, creationDate: nowStr,
                     encName: encEdit.stringValue, encBlob: "{}"
                 ),
             ])
-
-            // Deferred folder create + due dependent cipher create.
-            let folderRowID = try await h.database.enqueueOutbox(
-                OutboxDraft(
-                    accountID: id, opType: .create, entityType: .folder, entityID: localFolderID,
-                    payloadJSON: try OutboxFolderPayload(name: encFolder).encodedJSON()
-                )
-            )
-            let depCipherPayload = OutboxCipherPayload(
-                type: .login, name: encCipher, folderId: localFolderID, payload: CipherPayload()
-            )
-            _ = try await h.database.enqueueOutbox(
-                OutboxDraft(
-                    accountID: id, opType: .create, entityType: .cipher, entityID: "local-cipher-dep",
-                    payloadJSON: try depCipherPayload.encodedJSON()
-                ),
-                folderID: localFolderID
-            )
 
             // Same-entity FIFO chain: deferred update followed by due delete on `c-chain`.
             let chainUpdatePayload = OutboxCipherPayload(
@@ -279,33 +249,15 @@ struct V5ConvergenceDeliveryTests {
             )
 
             let rows = try await h.database.outbox(accountID: id)
-            let folderRow = try #require(rows.first { $0.id == folderRowID })
             let chainUpdateRow = try #require(rows.first { $0.id == chainUpdateID })
 
-            let folderAttempt = try #require(
-                try await h.database.beginAttempt(folderRow, permit: .session(h.lease), now: t0)
-            )
-            let folderDeadline = try #require(try await h.database.deferAttempt(folderAttempt, now: t0, ambiguous: false))
             let chainAttempt = try #require(
                 try await h.database.beginAttempt(chainUpdateRow, permit: .session(h.lease), now: t0)
             )
             let chainDeadline = try #require(try await h.database.deferAttempt(chainAttempt, now: t0, ambiguous: false))
 
             let order = OSAllocatedUnfairLock<[String]>(initialState: [])
-            let receivedCipherFolder = OSAllocatedUnfairLock<String?>(initialState: nil)
 
-            await h.api.setCreateFolderHandler { req, _, _ in
-                order.withLock { $0.append("folder.create") }
-                return FolderResponse(id: serverFolderID, name: req.name, revisionDate: t0.addingTimeInterval(10))
-            }
-            await h.api.setCreateCipherHandler { req, _, _ in
-                order.withLock { $0.append("cipher.create") }
-                receivedCipherFolder.withLock { $0 = req.folderId }
-                return CipherResponse(
-                    id: "srv-cipher-dep", folderId: req.folderId, type: req.type, name: req.name,
-                    revisionDate: t0.addingTimeInterval(11), creationDate: t0.addingTimeInterval(11)
-                )
-            }
             await h.api.setUpdateCipherHandler { cipherID, req, _, _ in
                 order.withLock { $0.append("cipher.update:\(cipherID)") }
                 return CipherResponse(
@@ -317,36 +269,27 @@ struct V5ConvergenceDeliveryTests {
                 order.withLock { $0.append("cipher.delete:\(cipherID)") }
             }
 
-            // Before deadline: ONLY `c-indep` dispatches; skipped dependents have 0 attempts.
+            // Before deadline: ONLY `c-indep` dispatches; skipped successor has 0 attempts.
             let firstReport = try await engine.deliverOutbox(accountID: id, lease: h.lease, publishIdentities: false)
             #expect(firstReport.flushedCount == 1)
             #expect(!firstReport.interrupted)
             #expect(order.withLock { $0 } == ["cipher.delete:c-indep"])
 
             let summaries = try await h.database.pendingChangeSummaries(accountID: id)
-            let depCipherSummary = try #require(summaries.first { $0.entityID == "local-cipher-dep" })
-            #expect(depCipherSummary.attemptCount == 0)
-            #expect(depCipherSummary.status == .queued)
-            #expect(depCipherSummary.retryAt == nil)
-
             let chainDeleteSummary = try #require(summaries.first { $0.entityID == "c-chain" && $0.opType == .delete })
             #expect(chainDeleteSummary.attemptCount == 0)
             #expect(chainDeleteSummary.status == .queued)
             #expect(chainDeleteSummary.retryAt == nil)
 
-            // At deadline: prerequisites run before dependents with mapped server folder ID.
-            clock.set(max(folderDeadline, chainDeadline))
+            // At deadline: predecessor update runs strictly before trailing delete.
+            clock.set(chainDeadline)
             order.withLock { $0.removeAll() }
             let secondReport = try await engine.deliverOutbox(accountID: id, lease: h.lease, publishIdentities: false)
-            #expect(secondReport.flushedCount == 4)
+            #expect(secondReport.flushedCount == 2)
             #expect(!secondReport.interrupted)
-            #expect(receivedCipherFolder.withLock { $0 } == serverFolderID)
             let recorded = order.withLock { $0 }
-            let folderIndex = try #require(recorded.firstIndex(of: "folder.create"))
-            let cipherCreateIndex = try #require(recorded.firstIndex(of: "cipher.create"))
             let updateIndex = try #require(recorded.firstIndex(of: "cipher.update:c-chain"))
             let deleteIndex = try #require(recorded.firstIndex(of: "cipher.delete:c-chain"))
-            #expect(folderIndex < cipherCreateIndex)
             #expect(updateIndex < deleteIndex)
             #expect(try await h.database.outbox(accountID: id).isEmpty)
         } catch {

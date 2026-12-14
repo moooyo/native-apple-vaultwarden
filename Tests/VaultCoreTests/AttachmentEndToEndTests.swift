@@ -560,14 +560,7 @@ struct AttachmentEndToEndTests {
         let wireFolderID = folder.id
         #expect(wireCipherID != created.id)
 
-        // Stage an unrelated offline import folder so its local ID is reserved and must reject wire collisions.
         harness.server.setOffline(true)
-        let reservedFolder = try await harness.container.saveFolder(
-            accountID: account.id,
-            folderID: nil,
-            name: "Reserved Offline Folder",
-            receipt: "att-meta-reserved"
-        )
         let expectedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: account.id))
         let lease = try await harness.container.activeLease(for: account.id)
         let route = try await harness.database.syncRoute(accountID: account.id)
@@ -609,42 +602,7 @@ struct AttachmentEndToEndTests {
             )
         }
 
-        // 2. Server response whose folderId collides with an unrelated reserved local folder ID must be rejected.
-        let collidingFolderResponse = CipherResponse(
-            id: wireCipherID,
-            organizationId: expectedRow.organizationID,
-            folderId: reservedFolder.id,
-            type: .secureNote,
-            name: encName,
-            notes: nil,
-            favorite: false,
-            reprompt: 0,
-            edit: true,
-            viewPassword: true,
-            login: nil,
-            card: nil,
-            identity: nil,
-            secureNote: SecureNoteModel(type: .generic),
-            sshKey: nil,
-            fields: nil,
-            attachments: nil,
-            collectionIds: nil,
-            passwordHistory: nil,
-            key: encKey,
-            revisionDate: Date(),
-            creationDate: Date(),
-            deletedDate: nil,
-            archivedDate: nil
-        )
-        await #expect(throws: VaultCoreError.self) {
-            try await harness.container.persistAuthoritativeAttachmentCipher(
-                collidingFolderResponse,
-                expected: expectedRow,
-                lease: lease, route: route
-            )
-        }
-
-        // 3. Pending local edits preserve local ID, folderID, and edited fields while applying server attachments.
+        // 2. Pending local edits preserve local ID, folderID, and edited fields while applying server attachments.
         let editedSummary = try await harness.container.patchCipher(
             accountID: account.id,
             patch: CipherPatch(cipherID: created.id, name: "Locally Edited Name")

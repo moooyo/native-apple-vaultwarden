@@ -138,7 +138,7 @@ extension VaultContainer {
                 createFolder: { [self] folder, receipt in
                     try Task.checkCancellation()
                     try await self.requireUnlocked(accountID: accountID)
-                    let summary = try await self.saveFolder(accountID: accountID, folderID: nil, name: folder.name, receipt: receipt, expectedLease: lease)
+                    let summary = try await self.createImportedFolder(accountID: accountID, name: folder.name, receipt: receipt, expectedLease: lease)
                     return summary.id
                 },
                 commitCipherBatch: { [self] drafts, rowReceiptIDs in

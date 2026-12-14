@@ -16,7 +16,6 @@ struct PartialInventory: Sendable {
     let parents: [Int64: String]
     let items: [String: CipherRow]?
     let folders: [String: FolderRow]?
-    let sends: [String: SendResponse]?
     let protectedKey: String?
 }
 
@@ -35,41 +34,6 @@ extension VaultDatabase {
               !requested.collectionIDs.isEmpty, let current = target.collectionIds else { return false }
         let writable = Set(collections.filter { $0.organizationId == owner && $0.readOnly == false }.map(\.id))
         return writable.isSuperset(of: current) && writable.isSuperset(of: requested.collectionIDs)
-    }
-
-    func hasSendEvidence(_ row: OutboxRow, sends: [String: SendResponse]) throws -> Bool {
-        let id = row.accountID
-        guard let local = try cachedSend(id: row.entityID, accountID: id) else { return false }
-        if row.opType == .create { return local.type == .text && local.accessId.isEmpty }
-        let wire = try resolveSendID(row.entityID, accountID: id)
-        guard let target = sends[wire], target.type == local.type, target.key == local.key,
-              target.accessId == local.accessId, !target.accessId.isEmpty else { return false }
-        switch row.opType {
-        case .delete, .removePassword, .update:
-            let base = row.lastKnownRevisionDate ?? local.revision.rawValue
-            return SyncEngine.revisionDatesMatch(base, target.revision.rawValue)
-        default: return false
-        }
-    }
-
-    /// A whole-scope listing can turn a mismatch into actionable review. A
-    /// partial listing can only defer that scope. Never compare successors
-    /// against the pre-receipt state of their parent command.
-    func checkMetadataHeads(_ commands: [OutboxRow], folders: [String: FolderRow],
-                            sends: [String: SendResponse]) throws {
-        var seenFolders = Set<String>(), seenSends = Set<String>()
-        for row in commands {
-            switch row.entityType {
-            case .folder:
-                guard seenFolders.insert(row.entityID).inserted, row.issue == nil, row.opType != .create else { continue }
-                if let target = folders[row.entityID], SyncEngine.revisionDatesMatch(row.lastKnownRevisionDate, target.revisionDate) { continue }
-            case .send:
-                guard seenSends.insert(row.entityID).inserted, row.issue == nil, row.opType != .create else { continue }
-                if try hasSendEvidence(row, sends: sends) { continue }
-            case .cipher: continue
-            }
-            _ = try setOutboxIssue(expected: row, issue: row.opType == .delete ? .deleteConflict : .updateConflict)
-        }
     }
 
     /// Called in the same writer transaction as the FIFO, deadline and attempt
@@ -98,15 +62,8 @@ extension VaultDatabase {
             guard proof.permit == permit, proof.commands[row.id] == row,
                   let key = proof.protectedKey, !key.isEmpty, try account(id: id)?.encUserKey == key else { return false }
             switch row.entityType {
-            case .folder:
-                guard let folders = proof.folders else { return false }
-                if row.opType == .create { return try folder(id: row.entityID, accountID: id) != nil }
-                guard row.opType == .update || row.opType == .delete,
-                      let target = folders[row.entityID], let base = row.lastKnownRevisionDate else { return false }
-                return SyncEngine.revisionDatesMatch(base, target.revisionDate)
-            case .send:
-                guard let sends = proof.sends else { return false }
-                return try hasSendEvidence(row, sends: sends)
+            case .folder, .send:
+                return false
             case .cipher:
                 guard let items = proof.items else { return false }
                 // Never infer organization authority or an absent target from

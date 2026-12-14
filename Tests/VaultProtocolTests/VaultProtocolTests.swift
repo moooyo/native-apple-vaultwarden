@@ -869,17 +869,12 @@ struct AppConstantsAndSecurityTests {
         #expect(VaultScope.trashed.rawValue == "trashed")
 
         let enc = try sampleEnc("send")
-        let folderOutbox = OutboxFolderPayload(name: enc)
-        let folderJSON = try folderOutbox.encodedJSON()
-        #expect(try OutboxFolderPayload.decode(from: folderJSON) == folderOutbox)
-        #expect(folderOutbox.toFolderRequest().name == enc)
-
         let draft = OutboxDraft(
             accountID: "acct-1",
             opType: .create,
-            entityType: .folder,
+            entityType: .cipher,
             entityID: "tmp-1",
-            payloadJSON: folderJSON,
+            payloadJSON: "{}",
             issue: .unconfirmedCreate
         )
         let row = OutboxRow(

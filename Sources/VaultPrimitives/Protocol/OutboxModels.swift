@@ -10,7 +10,6 @@ public enum OutboxOpType: String, Codable, Sendable, Equatable, Hashable, CaseIt
     case archive
     case unarchive
     case updateCollections
-    case removePassword
 }
 
 /// Entity kind targeted by an outbox mutation.
@@ -239,33 +238,5 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
             key: key,
             payload: payload.normalizedForCreateConfirmation()
         )
-    }
-}
-
-/// Structured folder outbox payload.
-public struct OutboxFolderPayload: Codable, Sendable, Equatable {
-    public var name: EncString
-
-    public init(name: EncString) {
-        self.name = name
-    }
-
-    public func encodedJSON() throws -> String {
-        let data = try BitwardenJSON.encoder(sortedKeys: true).encode(self)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw EncodingError.invalidValue(
-                self,
-                EncodingError.Context(codingPath: [], debugDescription: "Encoded OutboxFolderPayload is not valid UTF-8")
-            )
-        }
-        return json
-    }
-
-    public static func decode(from json: String) throws -> OutboxFolderPayload {
-        try BitwardenJSON.decoder().decode(OutboxFolderPayload.self, from: Data(json.utf8))
-    }
-
-    public func toFolderRequest() -> FolderRequest {
-        FolderRequest(name: name)
     }
 }

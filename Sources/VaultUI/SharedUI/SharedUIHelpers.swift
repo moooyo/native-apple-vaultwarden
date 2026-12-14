@@ -368,8 +368,6 @@ extension OutboxOpType {
             return "Unarchive"
         case .updateCollections:
             return "Update Collections"
-        case .removePassword:
-            return "Remove Password"
         }
     }
 

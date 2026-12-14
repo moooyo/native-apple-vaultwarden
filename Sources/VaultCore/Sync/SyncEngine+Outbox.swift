@@ -99,9 +99,8 @@ extension SyncEngine {
         var firstError: (any Error)?
 
         // Topological ordering:
-        // 0: `.folder` `.create` (so cipher creates referencing imported offline folders have real server folder IDs)
-        // 1: `.cipher` `.create` (so trailing lifecycle/collection commands resolve real IDs)
-        // 2: all remaining mutations/commands in FIFO `row.id` order.
+        // 0: `.cipher` `.create` (so trailing lifecycle/collection commands resolve real IDs)
+        // 1: all remaining cipher mutations/commands in FIFO `row.id` order.
         let orderedRows = rows.sorted { lhs, rhs in
             let lhsPriority = Self.outboxFlushPriority(lhs)
             let rhsPriority = Self.outboxFlushPriority(rhs)
@@ -188,7 +187,7 @@ extension SyncEngine {
                     markEntityBlocked(row)
                 case .alreadyInFlight, .uncertain:
                     markEntityBlocked(row)
-                case .predecessorPending, .missingParentFolder, .notFoundOrChanged:
+                case .predecessorPending, .notFoundOrChanged:
                     break
                 }
                 continue
@@ -367,12 +366,6 @@ extension SyncEngine {
             return try await flushCipherLifecycleCommand(attempt: attempt, row: row, accountID: id, lease: lease)
         case (.cipher, .updateCollections):
             return try await flushCipherUpdateCollections(attempt: attempt, row: row, accountID: id, lease: lease)
-        case (.folder, .create):
-            return try await flushFolderCreate(attempt: attempt, row: row, accountID: id, lease: lease)
-        case (.folder, .update):
-            return try await flushFolderUpdate(attempt: attempt, row: row, accountID: id, lease: lease)
-        case (.folder, .delete):
-            return try await flushFolderDelete(attempt: attempt, row: row, accountID: id, lease: lease)
         default:
             _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: row, issue: .validationRejected) }
             return .retained
@@ -401,7 +394,7 @@ extension SyncEngine {
         }
 
         var effectivePayload = decodedPayload
-        effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
+        effectivePayload.folderId = authoritativeFolderID
 
         let request = effectivePayload.toCipherRequest(
             encryptedFor: try await protocolSubject(for: accountID)
@@ -483,9 +476,7 @@ extension SyncEngine {
         }
 
         let serverPayload = CipherPayload(from: response)
-        var translated = response
-        translated.folderId = try await database.incomingFolderID(response.folderId, accountID: accountID)
-        let serverRow = try Self.makeCipherRow(from: translated, payload: serverPayload, accountID: accountID)
+        let serverRow = try Self.makeCipherRow(from: response, payload: serverPayload, accountID: accountID)
         let blindIndexes = await computeBlindIndexesIfUnlocked(
             accountID: accountID,
             payload: serverPayload,
@@ -532,7 +523,7 @@ extension SyncEngine {
         }
 
         var effectivePayload = decodedPayload
-        effectivePayload.folderId = try await database.resolveFolderID(authoritativeFolderID, accountID: accountID)
+        effectivePayload.folderId = authoritativeFolderID
 
         let request = effectivePayload.toCipherRequest(
             lastKnownRevision: revision,
@@ -587,9 +578,7 @@ extension SyncEngine {
         }
 
         let serverPayload = CipherPayload(from: response)
-        var translated = response
-        translated.folderId = try await database.incomingFolderID(response.folderId, accountID: accountID)
-        let serverRow = try Self.makeCipherRow(from: translated, payload: serverPayload, accountID: accountID)
+        let serverRow = try Self.makeCipherRow(from: response, payload: serverPayload, accountID: accountID)
         let blindIndexes = await computeBlindIndexesIfUnlocked(
             accountID: accountID,
             payload: serverPayload,
@@ -653,158 +642,7 @@ extension SyncEngine {
         return .confirmed
     }
 
-    private func flushFolderCreate(
-        attempt: CommandAttempt, row: OutboxRow,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> ClaimOutcome {
-        let payload: OutboxFolderPayload
-        do {
-            payload = try OutboxFolderPayload.decode(from: row.payloadJSON)
-        } catch {
-            _ = try await commitDelivery(attempt) { db in
-                try db.setOutboxIssue(expected: row, issue: .validationRejected)
-            }
-            return .retained
-        }
-
-        guard try await commitDelivery(attempt, { try $0.setOutboxIssue(expected: row, issue: .unconfirmedCreate) }) else { return .retained }
-        let claimed = OutboxRow(
-            id: row.id, accountID: row.accountID, opType: row.opType, entityType: row.entityType,
-            entityID: row.entityID, payloadJSON: row.payloadJSON, lastKnownRevisionDate: row.lastKnownRevisionDate,
-            basePayloadJSON: row.basePayloadJSON, issue: .unconfirmedCreate, createdAt: row.createdAt
-        )
-        let response: FolderResponse
-        do {
-            response = try await api.createFolder(payload.toFolderRequest(), accountID: accountID, lease: lease)
-        } catch let error as NetworkingError {
-            if Self.isPreConnectError(error) || Self.isRateLimitError(error) {
-                _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: claimed, issue: nil) }
-            } else if case .httpStatus(let code, _, _) = error, [400, 403, 422].contains(code) {
-                _ = try await commitDelivery(attempt) { try $0.setOutboxIssue(expected: claimed, issue: .validationRejected) }
-                return .retained
-            }
-            throw error
-        }
-
-        let folderRow = FolderRow(
-            id: response.id,
-            accountID: accountID,
-            encName: response.name.stringValue,
-            revisionDate: response.revision.rawValue
-        )
-
-        try await commitReceipt(attempt) { db in
-            try db.finalizeFolderOutboxWrite(
-                expected: row,
-                serverFolder: folderRow
-            )
-        }
-        return .confirmed
-    }
-
-    private func flushFolderUpdate(
-        attempt: CommandAttempt, row: OutboxRow,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> ClaimOutcome {
-        let payload: OutboxFolderPayload
-        do {
-            payload = try OutboxFolderPayload.decode(from: row.payloadJSON)
-        } catch {
-            _ = try await commitDelivery(attempt) { db in
-                try db.setOutboxIssue(expected: row, issue: .validationRejected)
-            }
-            return .retained
-        }
-
-        let response: FolderResponse
-        do {
-            response = try await api.updateFolder(
-                id: try await database.dispatchID(for: FolderKind.self, row: row, attempt: attempt),
-                request: payload.toFolderRequest(),
-                accountID: accountID,
-                lease: lease
-            )
-        } catch let error as NetworkingError {
-            if case .httpStatus(let code, let message, _) = error {
-                switch code {
-                case 404, 409:
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: .updateConflict)
-                    }
-                    return .retained
-                case 400:
-                    let issue = Self.classifyUpdateHTTP400(message: message)
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: issue)
-                    }
-                    return .retained
-                case 403, 422:
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: .validationRejected)
-                    }
-                    return .retained
-                default:
-                    throw error
-                }
-            }
-            throw error
-        }
-
-        let folderRow = FolderRow(
-            id: response.id,
-            accountID: accountID,
-            encName: response.name.stringValue,
-            revisionDate: response.revision.rawValue
-        )
-
-        try await commitReceipt(attempt) { db in
-            try db.finalizeFolderOutboxWrite(
-                expected: row,
-                serverFolder: folderRow
-            )
-        }
-        return .confirmed
-    }
-
-    private func flushFolderDelete(
-        attempt: CommandAttempt, row: OutboxRow,
-        accountID: String,
-        lease: AccountSessionLease
-    ) async throws -> ClaimOutcome {
-        do {
-            try await api.deleteFolder(id: try await database.dispatchID(for: FolderKind.self, row: row, attempt: attempt), accountID: accountID, lease: lease)
-        } catch let error as NetworkingError {
-            if case .httpStatus(let code, _, _) = error {
-                switch code {
-                case 404:
-                    break
-                case 403, 409:
-                    _ = try await commitDelivery(attempt) { db in
-                        try db.setOutboxIssue(expected: row, issue: .deleteConflict)
-                    }
-                    return .retained
-                default:
-                    throw error
-                }
-            } else {
-                throw error
-            }
-        }
-
-        try await commitReceipt(attempt) { db in
-            do {
-                try db.deleteFolder(id: row.entityID, accountID: accountID)
-            } catch VaultStorageError.notFound {}
-            do {
-                try db.clearOutbox(id: row.id, accountID: accountID)
-            } catch VaultStorageError.notFound {}
-        }
-        return .confirmed
-    }
-
-    // MARK: - Unified Command Outbox Flush Handlers (Lifecycle, Collections & Sends)
+    // MARK: - Unified Command Outbox Flush Handlers (Lifecycle & Collections)
 
     private static func isRateLimitError(_ error: NetworkingError) -> Bool {
         if case .httpStatus(429, _, _) = error {
@@ -814,13 +652,7 @@ extension SyncEngine {
     }
 
     private static func outboxFlushPriority(_ row: OutboxRow) -> Int {
-        if row.entityType == .folder && row.opType == .create {
-            return 0
-        }
-        if (row.entityType == .cipher || row.entityType == .send) && row.opType == .create {
-            return 1
-        }
-        return 2
+        row.entityType == .cipher && row.opType == .create ? 0 : 1
     }
 
     private func flushCipherLifecycleCommand(
