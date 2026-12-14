@@ -2,7 +2,7 @@
 
 **Status:** Proposed implementation plan, 2026-12-14. Baseline `f008c62`, main schema 11, disposable search schema 5. This document neither fixes the findings nor qualifies a release.
 
-**Implementation follow-up (2026-12-15):** See [current architecture](ARCHITECTURE.md), [development results](V5_EVIDENCE.md) and [server matrix](V5_INTEROP.md). The baseline and proposed acceptance criteria below remain the decision record.
+**Implementation follow-up (2026-12-15):** See [current architecture](ARCHITECTURE.md), [development results](V5_EVIDENCE.md) and [server matrix](V5_INTEROP.md). The baseline and proposed acceptance criteria below remain the decision record. The [final consistency hardening plan](V5_CONSISTENCY.md) continues A–J with K–Q and proposed regressions R11–R15.
 
 **Decision:** Keep the native client and the local-first model. Make it impossible for an incomplete pull, an obsolete callback or an early retry to enter a normal commit path. Do not increase delivery concurrency until those rules hold at one writer boundary. Serial execution is an acceptable final configuration if parallel execution does not earn its cost.
 

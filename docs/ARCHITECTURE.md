@@ -4,7 +4,7 @@ OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden
 
 This is an implementation overview, not a release certificate. See the [v4 design record](ARCHITECTURE_V4_REDESIGN.md), [v5 contract](ARCHITECTURE_V5.md), [delivery gates](V5_DELIVERY.md) and [observed results and open work](V5_EVIDENCE.md).
 
-**Convergence.** See the [original findings](V5_EVIDENCE.md#convergence-review--2026-12-14), [convergence plan](V5_CONVERGENCE.md) and [version-specific interoperability matrix](V5_INTEROP.md). R8–R10 now have permanent regression tests. These checks do not qualify every server, operation or platform.
+**Convergence.** See the [original findings](V5_EVIDENCE.md#convergence-review--2026-12-14), [convergence plan](V5_CONVERGENCE.md) and [version-specific interoperability matrix](V5_INTEROP.md). R8–R10 now have permanent regression tests. The [post-convergence review](V5_EVIDENCE.md#post-convergence-review--2026-12-15) found exceptions involving in-flight successors, search coverage, status reads and scope isolation. The [K–Q hardening plan](V5_CONSISTENCY.md) describes proposed fixes, not current guarantees.
 
 ## Ownership and recovery
 
