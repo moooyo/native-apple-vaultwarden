@@ -70,12 +70,6 @@ final class IOSFixturePlatformBridge: PlatformBridge {
         copiedPlaintexts.append(value)
     }
 
-    func evaluateBiometricsForUnlock(reason: String) async throws -> Data? {
-        // Cancel automatic biometric unlock in UI tests so UnlockScreen stays
-        // visible for inspection and master-password unlock verification.
-        throw VaultCoreError.biometricCanceled
-    }
-
     func pickImportFile() async throws -> (data: Data, fileName: String)? {
         nil
     }
@@ -114,7 +108,7 @@ final class IOSFixtureRoot {
 
     init(config: IOSFixtureLaunchConfig = .parse()) {
         self.config = config
-        let fixtureCore = InterfaceFixtureCore(mode: config.mode)
+        let fixtureCore = InterfaceFixtureCore(mode: config.mode, cancelBiometricUnlock: true)
         self.core = fixtureCore
         self.platformBridge = IOSFixturePlatformBridge()
 

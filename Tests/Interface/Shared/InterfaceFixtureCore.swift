@@ -33,8 +33,10 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
     private var outbox: [OutboxRow]
     private var history: [GeneratorHistoryItem]
     private var sshStatus: SSHAgentStatus
+    private let cancelBiometricUnlock: Bool
 
-    public init(mode: InitialMode = .unlocked) {
+    public init(mode: InitialMode = .unlocked, cancelBiometricUnlock: Bool = false) {
+        self.cancelBiometricUnlock = cancelBiometricUnlock
         let baseDate = Self.fixedReferenceDate
         let primary = AccountInfo(
             id: Self.primaryAccountID,
@@ -448,7 +450,10 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
     }
 
     public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
-        try unlockAccount(accountID: accountID)
+        if cancelBiometricUnlock {
+            throw VaultCoreError.biometricCanceled
+        }
+        return try unlockAccount(accountID: accountID)
     }
 
     private func unlockAccount(accountID: String) throws -> AccountInfo {
