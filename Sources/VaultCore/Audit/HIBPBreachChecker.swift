@@ -85,14 +85,21 @@ public struct HIBPBreachChecker: Sendable {
     }
 
     /// Checks whether `password` appears in public breach corpuses using k-anonymity.
+    /// Erases temporary UTF-8 password bytes immediately after SHA-1 hashing, before any network I/O.
     public func check(password: String) async throws -> HIBPBreachResult {
-        var bytes = Data(password.utf8)
-        defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
-        return try await check(passwordBytes: bytes)
+        guard !password.isEmpty else {
+            return HIBPBreachResult(exposureCount: 0)
+        }
+        let (prefix, suffix): (String, String) = {
+            var bytes = Data(password.utf8)
+            defer { bytes.withUnsafeMutableBytes(SecureBytes.erase) }
+            return Self.sha1PrefixAndSuffix(for: bytes)
+        }()
+        return try await queryRange(prefix: prefix, suffix: suffix)
     }
 
     /// Checks UTF-8 password bytes against the HIBP k-anonymity range API.
-    /// Copies into a local wipeable buffer and erases it immediately after computing SHA-1.
+    /// Hashes synchronously before any network I/O; callers retain ownership of `passwordBytes`.
     public func check(passwordBytes: Data) async throws -> HIBPBreachResult {
         guard !passwordBytes.isEmpty else {
             return HIBPBreachResult(exposureCount: 0)

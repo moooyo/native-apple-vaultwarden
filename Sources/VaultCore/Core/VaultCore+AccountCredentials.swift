@@ -99,7 +99,37 @@ extension VaultContainer {
 
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
+        let engine = try await syncEngine(for: accountID)
 
+        // Run the server rotation, SQLCipher commit, and token refresh mutually exclusively with
+        // SyncEngine's per-account single-flight sync coordinator so an in-flight full sync can
+        // never compare a pre-rotation `profile.key` against the newly committed `encUserKey`.
+        return try await engine.runExclusiveWithSync(accountID: accountID) { [self] in
+            try await self.commitMasterPasswordRotation(
+                accountID: accountID,
+                accountRow: accountRow,
+                email: email,
+                currentHash: currentHash,
+                newHash: newHash,
+                normalizedHint: normalizedHint,
+                newProtectedUserKey: newProtectedUserKey,
+                client: client,
+                lease: lease
+            )
+        }
+    }
+
+    private func commitMasterPasswordRotation(
+        accountID: String,
+        accountRow: AccountRow,
+        email: String,
+        currentHash: String,
+        newHash: String,
+        normalizedHint: String?,
+        newProtectedUserKey: EncString,
+        client: BitwardenAPIClient,
+        lease: AccountSessionLease
+    ) async throws -> AccountCredentialChangeResult {
         // Pause SignalR push before mutating credentials so the server's `PushType::LogOut`
         // broadcast on security-stamp rotation cannot lock the vault mid-commit.
         stopRealtimePush(accountID: accountID)
@@ -247,6 +277,7 @@ extension VaultContainer {
 
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
+        let engine = try await syncEngine(for: accountID)
         let normalizedSalt = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let kdfSpec = KDFSpecPayload(
             kdfType: kdfTypeRaw,
@@ -255,6 +286,42 @@ extension VaultContainer {
             parallelism: kdfParallelism
         )
 
+        return try await engine.runExclusiveWithSync(accountID: accountID) { [self] in
+            try await self.commitKDFRotation(
+                accountID: accountID,
+                accountRowID: accountRow.id,
+                email: email,
+                normalizedSalt: normalizedSalt,
+                kdfSpec: kdfSpec,
+                kdfTypeRaw: kdfTypeRaw,
+                kdfIterations: kdfIterations,
+                kdfMemory: kdfMemory,
+                kdfParallelism: kdfParallelism,
+                currentHash: currentHash,
+                newHash: newHash,
+                newProtectedUserKey: newProtectedUserKey,
+                client: client,
+                lease: lease
+            )
+        }
+    }
+
+    private func commitKDFRotation(
+        accountID: String,
+        accountRowID: String,
+        email: String,
+        normalizedSalt: String,
+        kdfSpec: KDFSpecPayload,
+        kdfTypeRaw: Int,
+        kdfIterations: Int,
+        kdfMemory: Int?,
+        kdfParallelism: Int?,
+        currentHash: String,
+        newHash: String,
+        newProtectedUserKey: EncString,
+        client: BitwardenAPIClient,
+        lease: AccountSessionLease
+    ) async throws -> AccountCredentialChangeResult {
         // Pause SignalR push before mutating KDF so the server's `PushType::LogOut`
         // broadcast on security-stamp rotation cannot lock the vault mid-commit.
         stopRealtimePush(accountID: accountID)
@@ -289,7 +356,7 @@ extension VaultContainer {
         // (clearing nullable kdf_memory/kdf_parallelism on PBKDF2 switch) unless deleted by sign-out.
         let updatedRow: AccountRow? = try await mutationCoordinator.run { [database] in
             try await database.updateAccountCredentials(
-                id: accountRow.id,
+                id: accountRowID,
                 kdfType: kdfTypeRaw,
                 kdfIterations: kdfIterations,
                 kdfMemory: kdfMemory,

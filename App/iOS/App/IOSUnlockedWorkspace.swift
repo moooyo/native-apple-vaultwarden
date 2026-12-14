@@ -672,6 +672,7 @@ struct IOSUnlockedWorkspace: View {
             syncModel: syncModel,
             forcedVerbatimTitle: verbatimTitle,
             editCommandTrigger: selectedTab == destination ? editCommandTrigger : 0,
+            onSwitchToVaultTab: { selectedTab = .vault },
             onOpenSettings: { isShowingSettings = true },
             onActivity: { root.recordUserActivity() }
         )

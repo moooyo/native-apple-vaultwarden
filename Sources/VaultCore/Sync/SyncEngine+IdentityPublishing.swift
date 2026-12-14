@@ -59,14 +59,39 @@ extension SyncEngine {
     /// running on a cold-started Core process before the first full sync, so the subsequent
     /// `publishIncrementalDiff` computes exact `remove` entries (e.g. for a deleted passkey)
     /// without issuing a destructive `replaceAll`.
+    ///
+    /// Fenced by `accountIdentityEpochs[accountID]`, post-await unlock re-check, and serialized
+    /// through `identityPublishCoordinator` so concurrent lock/sign-out can never be resurrected.
     public func seedPublishedIdentitiesIfAbsent(accountID: String, preMutationRow row: CipherRow) async {
         guard await keyring.isUnlocked(accountID: accountID) else { return }
         guard publishedIdentitiesByCipher[accountID]?[row.id] == nil else { return }
+        let capturedEpoch = accountIdentityEpochs[accountID] ?? 0
         let existingIdentities = await extractCredentialIdentities(accountID: accountID, row: row)
         guard !existingIdentities.isEmpty else { return }
+
+        try? await identityPublishCoordinator.run { [self, capturedEpoch, existingIdentities] in
+            await self.commitSeededIdentitiesIfAbsent(
+                accountID: accountID,
+                cipherID: row.id,
+                capturedEpoch: capturedEpoch,
+                identities: existingIdentities
+            )
+        }
+    }
+
+    private func commitSeededIdentitiesIfAbsent(
+        accountID: String,
+        cipherID: String,
+        capturedEpoch: UInt64,
+        identities: Set<PublishedCredentialIdentity>
+    ) async {
+        guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch,
+              await keyring.isUnlocked(accountID: accountID) else {
+            return
+        }
         var map = publishedIdentitiesByCipher[accountID] ?? [:]
-        if map[row.id] == nil {
-            map[row.id] = existingIdentities
+        if map[cipherID] == nil {
+            map[cipherID] = identities
             publishedIdentitiesByCipher[accountID] = map
         }
     }

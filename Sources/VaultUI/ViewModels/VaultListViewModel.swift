@@ -1092,6 +1092,12 @@ public final class VaultListViewModel {
             let pruned = selectedCipherIDs.intersection(visibleIDs)
             if pruned != selectedCipherIDs {
                 selectedCipherIDs = pruned
+                // On macOS native multi-select (`isMultiSelectMode == false`), shrinking selection
+                // from >=2 items down to 1 must promote that item into `selectedCipherID` so the
+                // detail pane and single-item commands stay in sync with the highlighted row.
+                if !isMultiSelectMode && pruned.count == 1 && selectedCipherID == nil {
+                    selectedCipherID = pruned.first
+                }
             }
         }
     }
