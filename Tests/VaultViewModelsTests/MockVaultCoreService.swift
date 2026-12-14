@@ -149,7 +149,7 @@ actor MockVaultCoreService: VaultCoreServicing {
 
     var signInHandler: (@Sendable (LoginRequest) async throws -> LoginOutcome)?
     var unlockPasswordHandler: (@Sendable (String, String) async throws -> AccountInfo)?
-    var unlockBiometricsHandler: (@Sendable (String, String, Data?) async throws -> AccountInfo)?
+    var unlockBiometricsHandler: (@Sendable (String, String) async throws -> AccountInfo)?
     var searchHandler: (@Sendable (String, String, VaultScope, CipherType?, String?) async throws -> [CipherSummary])?
     var snapshotHandler: (@Sendable (String, VaultScope) async throws -> VaultSnapshot)?
     var detailHandler: (@Sendable (String, String) async throws -> CipherDetailView)?
@@ -243,7 +243,7 @@ actor MockVaultCoreService: VaultCoreServicing {
         unlockPasswordHandler = handler
     }
 
-    func setUnlockBiometricsHandler(_ handler: (@Sendable (String, String, Data?) async throws -> AccountInfo)?) {
+    func setUnlockBiometricsHandler(_ handler: (@Sendable (String, String) async throws -> AccountInfo)?) {
         unlockBiometricsHandler = handler
     }
 
@@ -600,10 +600,10 @@ actor MockVaultCoreService: VaultCoreServicing {
         return account
     }
 
-    func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo {
+    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         biometricUnlockCallCount += 1
         if let unlockBiometricsHandler {
-            return try await unlockBiometricsHandler(accountID, reason, externalizedContext)
+            return try await unlockBiometricsHandler(accountID, reason)
         }
         setAccountUnlocked(accountID, isUnlocked: true)
         guard let account = storedAccounts.first(where: { $0.id == accountID }) else {

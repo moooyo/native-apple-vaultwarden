@@ -179,12 +179,6 @@ public final class AppSessionViewModel {
             }
             updateUnlockedFlag(for: accountID, isUnlocked: false)
 
-        case .coreConnectionInterrupted:
-            rotateContentGeneration()
-            for account in accounts where account.isUnlocked {
-                updateUnlockedFlag(for: account.id, isUnlocked: false)
-            }
-
         case .signedOut(let accountID):
             rotateContentGeneration()
             accounts.removeAll { $0.id == accountID }

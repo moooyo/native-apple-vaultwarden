@@ -115,7 +115,7 @@ struct AppSessionViewModelTests {
         vm.stop()
     }
 
-    @Test("Background account lock preserves active account UI, while coreConnectionInterrupted locks active UI")
+    @Test("Background account lock preserves active account UI, while active account lock rotates generation")
     func backgroundAccountLockDoesNotClobberActiveSession() async throws {
         let mock = MockVaultCoreService()
         let acct1 = MockFixtures.account(id: "acct-1", email: "a@example.com", isActive: true, isUnlocked: true)
@@ -131,14 +131,14 @@ struct AppSessionViewModelTests {
         await mock.emit(.locked(accountID: "acct-2"))
         try await Task.sleep(for: .milliseconds(30))
 
-        // Locking non-active account must not wipe active account UI or respawn XPC via accounts().
+        // Locking non-active account must not wipe active account UI.
         #expect(vm.contentGeneration == genBefore)
         #expect(vm.phase.isUnlocked)
         #expect(vm.accounts.first(where: { $0.id == "acct-2" })?.isUnlocked == false)
         #expect(await mock.accountsCallCount == accountsCallsBefore)
 
-        // Explicit XPC interruption must rotate generation and transition to locked.
-        await mock.emit(.coreConnectionInterrupted)
+        // Locking active account must rotate generation and transition to locked.
+        await mock.emit(.locked(accountID: "acct-1"))
         try await Task.sleep(for: .milliseconds(30))
         #expect(vm.contentGeneration != genBefore)
         #expect(!vm.phase.isUnlocked)
@@ -679,7 +679,7 @@ struct UnlockViewModelTests {
     @Test("Biometric retry limit enforces maxBiometricRetries = 2 before falling back to password input")
     func biometricRetryLimit() async {
         let mock = MockVaultCoreService()
-        await mock.setUnlockBiometricsHandler { _, _, _ in
+        await mock.setUnlockBiometricsHandler { _, _ in
             throw VaultCoreError.biometricFailed
         }
 
@@ -724,7 +724,7 @@ struct UnlockViewModelTests {
     @Test("biometricFallbackToPassword switches silently without error or failure count, and resetBiometricRetries restores retry eligibility")
     func biometricFallbackAndForegroundReset() async {
         let mock = MockVaultCoreService()
-        await mock.setUnlockBiometricsHandler { _, _, _ in
+        await mock.setUnlockBiometricsHandler { _, _ in
             throw VaultCoreError.biometricFallbackToPassword
         }
 
@@ -739,7 +739,7 @@ struct UnlockViewModelTests {
 
         // Failed attempt increments retry count; foreground reset clears retry count cleanly.
         vm.switchToBiometricInput()
-        await mock.setUnlockBiometricsHandler { _, _, _ in
+        await mock.setUnlockBiometricsHandler { _, _ in
             throw VaultCoreError.biometricFailed
         }
         _ = await vm.unlockWithBiometrics(reason: "Unlock vault")

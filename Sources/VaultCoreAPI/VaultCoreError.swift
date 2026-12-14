@@ -1,7 +1,6 @@
 import Foundation
 
-/// Structured error surface for `VaultCore` suitable for both in-process callers and
-/// lossless JSON-over-XPC serialization between `OpenVault.app` and `OpenVaultCore.xpc`.
+/// Structured error surface for `VaultCore`.
 ///
 /// Preserves HTTP status codes, conflict boundaries, biometric outcomes, and authentication
 /// states rather than flattening errors into unstructured strings.

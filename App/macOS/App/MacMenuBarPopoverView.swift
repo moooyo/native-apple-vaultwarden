@@ -80,16 +80,11 @@ struct MacMenuBarPopoverView: View {
                             fullWidth: true
                         ) {
                             Task {
-                                // Under Option A, `OpenVaultCore.xpc` owns Touch ID presentation
-                                // directly, so pass `externalizedContext: nil` matching `UnlockScreen`.
                                 let reason = appState.localized("Unlock OpenVault for \(account.email)")
                                 if !unlockModel.biometricUnavailable {
                                     unlockModel.resetBiometricRetries()
                                 }
-                                let unlocked = await unlockModel.unlockWithBiometrics(
-                                    reason: reason,
-                                    externalizedContext: nil
-                                )
+                                let unlocked = await unlockModel.unlockWithBiometrics(reason: reason)
                                 if unlocked == nil, unlockModel.showPasswordInput {
                                     openMainWindow()
                                 }

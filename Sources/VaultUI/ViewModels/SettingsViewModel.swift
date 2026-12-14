@@ -384,6 +384,12 @@ public final class SettingsViewModel {
                 forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric
             )
             defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
+            if let rawAutoLock = policy.autoLockPolicyJSON,
+               let data = rawAutoLock.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(AutoLockPolicy.self, from: data) {
+                autoLockPolicy = decoded
+                defaults.set(data, forKey: OpenVaultConstants.Preference.autoLockPolicy)
+            }
         }
     }
 
@@ -906,6 +912,9 @@ public final class SettingsViewModel {
     private func persistAutoLockPolicy() {
         if let data = try? JSONEncoder().encode(autoLockPolicy) {
             defaults.set(data, forKey: OpenVaultConstants.Preference.autoLockPolicy)
+            if let json = String(data: data, encoding: .utf8) {
+                syncCorePolicyIfNeeded(CorePolicyPatch(autoLockPolicyJSON: json))
+            }
         }
     }
 }

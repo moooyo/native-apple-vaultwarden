@@ -1,5 +1,4 @@
 // swift-tools-version: 6.2
-import CompilerPluginSupport
 import PackageDescription
 
 let package = Package(
@@ -15,7 +14,6 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/sqlcipher/SQLCipher.swift.git", exact: "4.17.0"),
-        .package(url: "https://github.com/swiftlang/swift-syntax.git", from: "602.0.0"),
     ],
     targets: [
         // MARK: - 1. CArgon2 (Internal C Argon2id engine)
@@ -52,32 +50,11 @@ let package = Package(
             dependencies: ["VaultPrimitives"]
         ),
 
-        // MARK: - 3. VaultCoreAPIMacros & VaultCoreAPI (Redacted IPC & SSH Wire Contract)
-        // Build-time-only compiler plugin for `@CoreRPC` and `@RPCMethod` macro expansion.
-        // `swift-syntax` is strictly confined to build time with zero shipped runtime dependency.
-        .macro(
-            name: "VaultCoreAPIMacros",
-            dependencies: [
-                .product(name: "SwiftSyntax", package: "swift-syntax"),
-                .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
-                .product(name: "SwiftSyntaxMacros", package: "swift-syntax"),
-                .product(name: "SwiftCompilerPlugin", package: "swift-syntax"),
-            ]
-        ),
+        // MARK: - 3. VaultCoreAPI (Thin Redacted Domain Contract & Boundary Models)
         .target(
             name: "VaultCoreAPI",
             dependencies: [
                 "VaultPrimitives",
-                "VaultCoreAPIMacros",
-            ]
-        ),
-        .testTarget(
-            name: "VaultCoreAPIMacrosTests",
-            dependencies: [
-                "VaultCoreAPIMacros",
-                "VaultCoreAPI",
-                "VaultPrimitives",
-                .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
             ]
         ),
 

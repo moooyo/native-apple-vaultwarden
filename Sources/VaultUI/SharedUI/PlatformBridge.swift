@@ -14,10 +14,6 @@ public protocol PlatformBridge: AnyObject, Sendable {
     /// Copies a non-secret share link or identifier.
     func copyPlaintext(_ value: String)
 
-    /// Evaluates platform biometrics when the UI process participates in authentication, or
-    /// returns `nil` when Core owns biometric presentation directly (macOS Option A).
-    func evaluateBiometricsForUnlock(reason: String) async throws -> Data?
-
     /// Whether this platform shell supports the local macOS SSH agent UI.
     var supportsSSHAgent: Bool { get }
 
@@ -84,7 +80,6 @@ public final class PreviewPlatformBridge: PlatformBridge {
 
     public func copySecret(_ value: String, lifetime: TimeInterval?) {}
     public func copyPlaintext(_ value: String) {}
-    public func evaluateBiometricsForUnlock(reason: String) async throws -> Data? { nil }
     public func pickImportFile() async throws -> (data: Data, fileName: String)? { nil }
     public func saveExportFile(_ data: Data, suggestedName: String) async throws -> Bool { false }
     public func pickSendFileURL() async throws -> URL? { nil }

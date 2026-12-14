@@ -1,7 +1,45 @@
+import Darwin
 import Foundation
 import VaultPrimitives
 import VaultAutoFillEngine
 import VaultCoreAPI
+
+private struct AttachmentSendableFileHandle: @unchecked Sendable {
+    let handle: FileHandle
+}
+
+private enum AttachmentAnonymousFileHandle {
+    static func make(prefix: String) throws -> FileHandle {
+        let dir = FileManager.default.temporaryDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let candidate = dir.appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp")
+        let fd = Darwin.open(
+            candidate.path,
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o600)
+        )
+        guard fd >= 0 else {
+            throw VaultCoreError.storage("Unable to allocate anonymous temporary file.")
+        }
+        // Unlink immediately so crash/termination can never leave plaintext bytes on disk.
+        _ = Darwin.unlink(candidate.path)
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    static func readAll(from handle: FileHandle, maximumBytes: Int) throws -> Data {
+        var result = Data()
+        let chunkSize = 64 * 1_024
+        while true {
+            let chunk = try handle.read(upToCount: chunkSize) ?? Data()
+            if chunk.isEmpty { break }
+            guard result.count + chunk.count <= maximumBytes else {
+                throw VaultCoreError.invalidInput("Decrypted attachment exceeds maximum allowed size.")
+            }
+            result.append(chunk)
+        }
+        return result
+    }
+}
 
 extension VaultContainer {
     // MARK: - Cipher Attachments
@@ -267,9 +305,8 @@ extension VaultContainer {
         }
 
         // Stream decrypted plaintext strictly into an immediately-unlinked 0o600 anonymous file
-        // descriptor so SIGKILL / _exit(0) can never leave plaintext attachment bytes on disk.
-        let decryptedHandle = try CoreRPCAnonymousFileHandle.make(
-            containing: Data(),
+        // descriptor so crash/termination can never leave plaintext attachment bytes on disk.
+        let decryptedHandle = try AttachmentAnonymousFileHandle.make(
             prefix: "openvault-att-dl-plain"
         )
         defer {
@@ -293,7 +330,7 @@ extension VaultContainer {
         // Only legacy keyless attachments may use unauthenticated type-0 binary payloads; modern
         // per-attachment-key items MUST enforce type-2 HMAC-SHA256 authentication.
         let allowLegacyType0 = (encAttachmentKey == nil)
-        let sendableDecrypted = CoreRPCSendableFileHandle(decryptedHandle)
+        let sendableDecrypted = AttachmentSendableFileHandle(handle: decryptedHandle)
         do {
             _ = try await computePool.run {
                 let inputHandle = try FileHandle(forReadingFrom: encryptedTempURL)
@@ -313,7 +350,7 @@ extension VaultContainer {
         let plaintextData: Data
         do {
             try decryptedHandle.seek(toOffset: 0)
-            plaintextData = try CoreRPCAnonymousFileHandle.readAll(
+            plaintextData = try AttachmentAnonymousFileHandle.readAll(
                 from: decryptedHandle,
                 maximumBytes: maxPlaintextBytes
             )

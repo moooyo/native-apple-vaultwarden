@@ -43,7 +43,7 @@ public protocol VaultSessionServicing: Sendable {
         email: String
     ) async throws
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
-    func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo
+    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo
     func enableBiometricUnlock(accountID: String) async throws
     func disableBiometricUnlock(accountID: String) async throws
     @discardableResult
@@ -318,29 +318,21 @@ public extension VaultToolsServicing {
     }
 }
 
-/// Embedded & bridged OpenSSH agent control and JIT signing operations.
+/// In-process OpenSSH agent control operations.
 public protocol VaultSSHAgentServicing: Sendable {
     func sshAgentStatus() async -> SSHAgentStatus
     func setSSHAgentEnabled(_ enabled: Bool, useBitwardenCompatPath: Bool) async throws -> SSHAgentStatus
-    func signSSHBridgeRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse
-}
-
-extension VaultSSHAgentServicing {
-    public func signSSHBridgeRequest(_ request: SSHBridgeSignRequest) async throws -> SSHBridgeSignResponse {
-        _ = request
-        return .denied("SSH bridge signing is unavailable.")
-    }
 }
 
 /// Platform-local SQLCipher background suspension lifecycle (used exclusively by composition roots,
-/// never exposed to UI ViewModels or over XPC).
+/// never exposed to UI ViewModels).
 public protocol VaultBackgroundLifecycle: Sendable {
     func suspendForBackground() async throws
     func resumeFromBackground(passphrase: Data) async throws
 }
 
-/// Full-surface asynchronous vault domain service shared by in-process clients (iOS, unit tests)
-/// and remote XPC clients (`OpenVault.app` <-> `OpenVaultCore.xpc` on macOS).
+/// Full-surface asynchronous vault domain service consumed by `VaultUI` view models and
+/// platform composition roots on macOS, iOS, and iPadOS.
 public typealias VaultCoreServicing =
     VaultSessionServicing
     & VaultItemServicing
@@ -348,12 +340,6 @@ public typealias VaultCoreServicing =
     & VaultSendServicing
     & VaultToolsServicing
     & VaultSSHAgentServicing
-
-extension VaultSessionServicing {
-    public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
-        try await unlockWithBiometrics(accountID: accountID, reason: reason, externalizedContext: nil)
-    }
-}
 
 extension VaultItemServicing {
     /// Convenience full-scope snapshot assembled via bounded `vaultOverview` + `querySummaries` pages.

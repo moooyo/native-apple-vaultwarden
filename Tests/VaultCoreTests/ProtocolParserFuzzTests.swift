@@ -253,33 +253,6 @@ struct ProtocolParserFuzzTests {
         }
     }
 
-    @Test("Fuzz CoreRPCWireCodec OVRP binary header & bplist00 decoder across 1,500 mutated frames")
-    func fuzzCoreRPCWireCodec() throws {
-        var mutator = FuzzMutator(seed: 0xF005_0005)
-        let validPayload = try CoreRPCWireCodec.encodePayload("hello")
-        let validFrame = try CoreRPCWireCodec.encodeRequestFrame(
-            "hello",
-            opcode: 3,
-            schemaVersion: 1,
-            schemaDigest: 0x0102_0304_0506_0708
-        )
-        let corpus: [Data] = [
-            validFrame,
-            validPayload,
-            Data("OVRP".utf8),
-            Data("OVRP".utf8) + Data(repeating: 0xFF, count: 40),
-            Data("bplist00".utf8) + Data(repeating: 0xAA, count: 32),
-            Data(),
-        ]
-
-        for _ in 0..<1_500 {
-            let input = mutator.mutateBytes(corpus, maxLength: 512)
-            _ = try? CoreRPCWireCodec.inspectRawHeader(input)
-            _ = try? CoreRPCWireCodec.decodePayload(String.self, from: input)
-            _ = try? CoreRPCWireCodec.decodePayload([String: String].self, from: input)
-        }
-    }
-
     @Test("Fuzz FIDO2 CBOR, COSEKey, and AuthenticatorData parsers across 1,500 mutated binary inputs")
     func fuzzFido2CBORAndAuthenticatorData() {
         var mutator = FuzzMutator(seed: 0xF006_0006)

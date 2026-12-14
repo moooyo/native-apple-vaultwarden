@@ -49,14 +49,6 @@ final class MacPlatformBridge: PlatformBridge {
         clipboard.copyPlaintext(value)
     }
 
-    /// Under Option A, `OpenVaultCore.xpc` owns Touch ID presentation and Secure Enclave
-    /// unwrapping directly so `OpenVault.app` requires zero Keychain entitlements and never
-    /// touches unlock key material.
-    func evaluateBiometricsForUnlock(reason: String) async throws -> Data? {
-        _ = reason
-        return nil
-    }
-
     func pickImportFile() async throws -> (data: Data, fileName: String)? {
         let startGeneration = contentGenerationProvider?()
         let panel = NSOpenPanel()

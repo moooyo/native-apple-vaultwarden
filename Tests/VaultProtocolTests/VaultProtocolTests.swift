@@ -724,7 +724,7 @@ struct AppConstantsAndSecurityTests {
     @Test("Constants, AutoLockPolicy, AccountSessionLease, CipherSummary, and PlaintextCipher round-trip")
     func constantsAndDomainModels() throws {
         #expect(OpenVaultConstants.appGroupID == "group.dev.moooyo.openvault")
-        #expect(OpenVaultConstants.xpcServiceName == "dev.moooyo.openvault.core")
+        #expect(OpenVaultConstants.keychainService == "dev.moooyo.openvault")
 
         let lease1 = AccountSessionLease(accountID: "a1", generation: 1)
         let lease2 = AccountSessionLease(accountID: "a1", sessionID: lease1.sessionID, generation: 1)

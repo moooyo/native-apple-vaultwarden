@@ -1035,56 +1035,10 @@ public struct UnlockScreen: View {
                     isBiometricScanning = false
                 }
             }
-            do {
-                let externalizedContext = try await platformBridge.evaluateBiometricsForUnlock(reason: reason)
-                guard !Task.isCancelled else { return }
-                let unlocked = await viewModel.unlockWithBiometrics(
-                    reason: reason,
-                    externalizedContext: externalizedContext
-                )
-                if unlocked != nil {
-                    await finishUnlockTransition()
-                }
-            } catch let coreError as VaultCoreError {
-                guard !Task.isCancelled else { return }
-                switch coreError {
-                case .biometricCanceled:
-                    // Silent cancel: remain on lock screen without error (§3.4)
-                    localBiometricError = nil
-                case .biometricFallbackToPassword:
-                    // System "Use Master Password" button: switch silently to password input without error/shake.
-                    localBiometricError = nil
-                    viewModel.switchToPasswordInput()
-                case .biometricUnavailable:
-                    // Unavailable / lockout: hide Touch/Face ID retry and open master-password input directly (§3.4)
-                    viewModel.markBiometricsUnavailable()
-                case .biometricFailed:
-                    localBiometricFailCount &+= 1
-                    #if os(macOS)
-                    let message = VaultSharedStrings.localized(
-                        "Try Again",
-                        locale: locale
-                    )
-                    localBiometricError = message
-                    viewModel.recordLocalBiometricFailure(message: message)
-                    #else
-                    let message = VaultSharedStrings.localized(
-                        "Face ID Not Recognized",
-                        locale: locale
-                    )
-                    localBiometricError = message
-                    viewModel.recordLocalBiometricFailure(message: message)
-                    #endif
-                default:
-                    if !automatic {
-                        viewModel.switchToPasswordInput()
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                if !automatic {
-                    viewModel.switchToPasswordInput()
-                }
+            guard !Task.isCancelled else { return }
+            let unlocked = await viewModel.unlockWithBiometrics(reason: reason)
+            if unlocked != nil {
+                await finishUnlockTransition()
             }
         }
     }

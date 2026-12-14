@@ -139,7 +139,7 @@ private actor UIStubCoreService: VaultCoreServicing {
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
         throw VaultCoreError.invalidCredentials
     }
-    func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo {
+    func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         throw VaultCoreError.biometricUnavailable
     }
     func enableBiometricUnlock(accountID: String) async throws {}

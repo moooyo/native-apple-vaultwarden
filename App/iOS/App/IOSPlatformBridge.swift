@@ -58,14 +58,6 @@ final class IOSPlatformBridge: PlatformBridge {
 
     // MARK: - Biometrics
 
-    /// On iOS, `VaultContainer` runs in-process and `DataProtectionSecureEnclaveKeyStore`
-    /// evaluates biometrics directly in a single prompt; no externalized `LAContext` handoff
-    /// is required.
-    func evaluateBiometricsForUnlock(reason: String) async throws -> Data? {
-        _ = reason
-        return nil
-    }
-
     // MARK: - Document Import / Export / Send Picker
 
     func pickImportFile() async throws -> (data: Data, fileName: String)? {

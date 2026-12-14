@@ -1,12 +1,10 @@
 import CryptoKit
 import Foundation
 
-/// Cross-target constants shared by the main app, embedded XPC core service,
-/// and AutoFill credential provider extension.
+/// Cross-target constants shared by the main app and AutoFill credential provider extension.
 public enum OpenVaultConstants {
     /// Configured shared App Group container identifier read from Info.plist when valid,
-    /// or `nil` when the current process does not hold an App Group (e.g. `OpenVault.app`
-    /// on macOS or unsigned `local` builds without a `TeamIdentifierPrefix`).
+    /// or `nil` when running in unsigned local/unit-test environments without a `TeamIdentifierPrefix`.
     public static var configuredAppGroupID: String? {
         guard let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultAppGroupID") as? String,
               !configured.isEmpty,
@@ -52,7 +50,7 @@ public enum OpenVaultConstants {
         return Bundle.main.bundleIdentifier ?? "dev.moooyo.openvault.private"
     }
 
-    /// Shared Keychain service namespace across main app, XPC service, and AutoFill extension.
+    /// Shared Keychain service namespace across the main app and AutoFill extension.
     public static var keychainService: String {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultKeychainService") as? String,
            !configured.isEmpty,
@@ -62,20 +60,10 @@ public enum OpenVaultConstants {
         return "dev.moooyo.openvault"
     }
 
-    /// Mach/XPC bundle identifier for the embedded macOS `OpenVaultCore.xpc` service.
-    public static var xpcServiceName: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "OpenVaultXPCServiceName") as? String,
-           !configured.isEmpty,
-           !configured.contains("$(") {
-            return configured
-        }
-        return "dev.moooyo.openvault.core"
-    }
-
     /// Default server URL; empty requires the user to configure their self-hosted server.
     public static let defaultServerURL = ""
 
-    /// Canonical Keychain generic-password item names shared across app, XPC, and AutoFill.
+    /// Canonical Keychain generic-password item names shared across the main app and AutoFill extension.
     public enum KeychainAccount {
         public static let databasePassphrase = "openvault.db-passphrase"
         public static let activeAccountID = "openvault.active-account-id"

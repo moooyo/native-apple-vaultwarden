@@ -447,7 +447,7 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return try unlockAccount(accountID: accountID)
     }
 
-    public func unlockWithBiometrics(accountID: String, reason: String, externalizedContext: Data?) async throws -> AccountInfo {
+    public func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo {
         try unlockAccount(accountID: accountID)
     }
 

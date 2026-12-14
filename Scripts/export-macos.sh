@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# OpenVault signed-only macOS build & export script.
+# OpenVault signed-only macOS build & export script (Architecture v4 — Unified In-Process Core).
 #
 # Usage:
 #   ./Scripts/export-macos.sh [--developer-id] [--team TEAM_ID] [--bundle-id ID] [--sign-identity ID] [--notarize-profile PROFILE] [--install] [--output-dir DIR] [--skip-tests]
@@ -13,10 +13,8 @@ set -euo pipefail
 #   OPENVAULT_NOTARIZE_PROFILE=...
 #   OPENVAULT_MACOS_APP_PROFILE=OpenVault macOS Dev
 #   OPENVAULT_MACOS_AUTOFILL_PROFILE=OpenVault AutoFill macOS Dev
-#   OPENVAULT_MACOS_CORE_PROFILE=OpenVault Core macOS Dev
 #   OPENVAULT_MACOS_DEVID_APP_PROFILE=OpenVault macOS Developer ID
 #   OPENVAULT_MACOS_DEVID_AUTOFILL_PROFILE=OpenVault AutoFill macOS Developer ID
-#   OPENVAULT_MACOS_DEVID_CORE_PROFILE=OpenVault Core macOS Developer ID
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 LOCAL_SIGNING_CONFIG="$REPO_ROOT/.openvault.signing.local"
@@ -41,10 +39,8 @@ if [[ -f "$LOCAL_SIGNING_CONFIG" ]]; then
       OPENVAULT_NOTARIZE_PROFILE) : "${OPENVAULT_NOTARIZE_PROFILE:=$val}" ;;
       OPENVAULT_MACOS_APP_PROFILE) : "${OPENVAULT_MACOS_APP_PROFILE:=$val}" ;;
       OPENVAULT_MACOS_AUTOFILL_PROFILE) : "${OPENVAULT_MACOS_AUTOFILL_PROFILE:=$val}" ;;
-      OPENVAULT_MACOS_CORE_PROFILE) : "${OPENVAULT_MACOS_CORE_PROFILE:=$val}" ;;
       OPENVAULT_MACOS_DEVID_APP_PROFILE) : "${OPENVAULT_MACOS_DEVID_APP_PROFILE:=$val}" ;;
       OPENVAULT_MACOS_DEVID_AUTOFILL_PROFILE) : "${OPENVAULT_MACOS_DEVID_AUTOFILL_PROFILE:=$val}" ;;
-      OPENVAULT_MACOS_DEVID_CORE_PROFILE) : "${OPENVAULT_MACOS_DEVID_CORE_PROFILE:=$val}" ;;
     esac
   done < "$LOCAL_SIGNING_CONFIG"
 fi
@@ -56,13 +52,10 @@ SIGN_IDENTITY="${OPENVAULT_SIGN_IDENTITY:-}"
 NOTARIZE_PROFILE="${OPENVAULT_NOTARIZE_PROFILE:-}"
 MACOS_APP_PROFILE="${OPENVAULT_MACOS_APP_PROFILE:-}"
 MACOS_AUTOFILL_PROFILE="${OPENVAULT_MACOS_AUTOFILL_PROFILE:-}"
-MACOS_CORE_PROFILE="${OPENVAULT_MACOS_CORE_PROFILE:-}"
 MACOS_DEVID_APP_PROFILE="${OPENVAULT_MACOS_DEVID_APP_PROFILE:-}"
 MACOS_DEVID_AUTOFILL_PROFILE="${OPENVAULT_MACOS_DEVID_AUTOFILL_PROFILE:-}"
-MACOS_DEVID_CORE_PROFILE="${OPENVAULT_MACOS_DEVID_CORE_PROFILE:-}"
 CLI_APP_PROFILE_SET=0
 CLI_AUTOFILL_PROFILE_SET=0
-CLI_CORE_PROFILE_SET=0
 DEVELOPER_ID=0
 ALLOW_PROVISIONING_UPDATES=1
 INSTALL_APP=0
@@ -80,7 +73,6 @@ Usage: export-macos.sh [options]
   --sign-identity ID         Explicit signing identity override (switches to Manual signing)
   --app-profile NAME         Manual provisioning profile name/UUID for OpenVault (macOS)
   --autofill-profile NAME    Manual provisioning profile name/UUID for OpenVaultAutoFill-macOS
-  --core-profile NAME        Manual provisioning profile name/UUID for OpenVaultCore (Mach Agent)
   --notarize-profile NAME    notarytool keychain profile for notarization + stapling (implies --developer-id)
   --no-provisioning-updates  Disable xcodebuild -allowProvisioningUpdates (for offline/manual profiles)
   --install                  Install verified OpenVault.app into --install-dir (default: /Applications)
@@ -99,7 +91,6 @@ while [[ $# -gt 0 ]]; do
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
     --app-profile) MACOS_APP_PROFILE="$2"; CLI_APP_PROFILE_SET=1; shift 2 ;;
     --autofill-profile) MACOS_AUTOFILL_PROFILE="$2"; CLI_AUTOFILL_PROFILE_SET=1; shift 2 ;;
-    --core-profile) MACOS_CORE_PROFILE="$2"; CLI_CORE_PROFILE_SET=1; shift 2 ;;
     --notarize-profile) NOTARIZE_PROFILE="$2"; shift 2 ;;
     --no-provisioning-updates) ALLOW_PROVISIONING_UPDATES=0; shift ;;
     --install) INSTALL_APP=1; shift ;;
@@ -123,9 +114,6 @@ if [[ "$DEVELOPER_ID" -eq 1 ]]; then
   if [[ "$CLI_AUTOFILL_PROFILE_SET" -eq 0 && -n "$MACOS_DEVID_AUTOFILL_PROFILE" ]]; then
     MACOS_AUTOFILL_PROFILE="$MACOS_DEVID_AUTOFILL_PROFILE"
   fi
-  if [[ "$CLI_CORE_PROFILE_SET" -eq 0 && -n "$MACOS_DEVID_CORE_PROFILE" ]]; then
-    MACOS_CORE_PROFILE="$MACOS_DEVID_CORE_PROFILE"
-  fi
 fi
 
 if [[ -z "$TEAM_ID" ]]; then
@@ -134,10 +122,10 @@ if [[ -z "$TEAM_ID" ]]; then
 fi
 
 HAS_MANUAL_PROFILES=0
-if [[ -n "$MACOS_APP_PROFILE" || -n "$MACOS_AUTOFILL_PROFILE" || -n "$MACOS_CORE_PROFILE" ]]; then
+if [[ -n "$MACOS_APP_PROFILE" || -n "$MACOS_AUTOFILL_PROFILE" ]]; then
   HAS_MANUAL_PROFILES=1
-  if [[ -z "$MACOS_AUTOFILL_PROFILE" || -z "$MACOS_CORE_PROFILE" ]]; then
-    echo "Manual macOS signing requires OPENVAULT_MACOS_AUTOFILL_PROFILE and OPENVAULT_MACOS_CORE_PROFILE (OPENVAULT_MACOS_APP_PROFILE is optional)." >&2
+  if [[ -z "$MACOS_APP_PROFILE" || -z "$MACOS_AUTOFILL_PROFILE" ]]; then
+    echo "Manual macOS signing requires both OPENVAULT_MACOS_APP_PROFILE and OPENVAULT_MACOS_AUTOFILL_PROFILE." >&2
     exit 1
   fi
 fi
@@ -225,7 +213,6 @@ if [[ -n "$SIGN_IDENTITY" || "$HAS_MANUAL_PROFILES" -eq 1 ]]; then
     BUILD_ARGS+=(
       "OPENVAULT_MACOS_APP_PROFILE=$MACOS_APP_PROFILE"
       "OPENVAULT_MACOS_AUTOFILL_PROFILE=$MACOS_AUTOFILL_PROFILE"
-      "OPENVAULT_MACOS_CORE_PROFILE=$MACOS_CORE_PROFILE"
     )
   fi
 elif [[ "$ALLOW_PROVISIONING_UPDATES" -eq 1 ]]; then
@@ -240,10 +227,10 @@ if [[ "$DEVELOPER_ID" -eq 1 ]]; then
   echo "==> Archiving OpenVault for Developer ID distribution (archs=$ARCHS, signingStyle=$SIGNING_STYLE)..."
   xcodebuild "${BUILD_ARGS[@]}" -archivePath "$ARCHIVE_PATH" archive
 
-  python3 -I - "$EXPORT_OPTIONS" "$TEAM_ID" "$SIGNING_STYLE" "$RESOLVED_SIGN_IDENTITY" "$BUNDLE_ID" "$MACOS_APP_PROFILE" "$MACOS_CORE_PROFILE" "$MACOS_AUTOFILL_PROFILE" <<'PY'
+  python3 -I - "$EXPORT_OPTIONS" "$TEAM_ID" "$SIGNING_STYLE" "$RESOLVED_SIGN_IDENTITY" "$BUNDLE_ID" "$MACOS_APP_PROFILE" "$MACOS_AUTOFILL_PROFILE" <<'PY'
 import plistlib, sys
 
-out_path, team_id, signing_style, sign_cert, bundle_id, app_prof, core_prof, autofill_prof = sys.argv[1:9]
+out_path, team_id, signing_style, sign_cert, bundle_id, app_prof, autofill_prof = sys.argv[1:8]
 options: dict = {
     "method": "developer-id",
     "signingStyle": signing_style,
@@ -255,8 +242,6 @@ if signing_style == "manual":
     profiles: dict[str, str] = {}
     if app_prof:
         profiles[bundle_id] = app_prof
-    if core_prof:
-        profiles[f"{bundle_id}.core"] = core_prof
     if autofill_prof:
         profiles[f"{bundle_id}.autofill"] = autofill_prof
     if profiles:
@@ -285,21 +270,15 @@ else
   APP_PATH="$DERIVED/Build/Products/Release/OpenVault.app"
 fi
 
-CORE_PATH="$APP_PATH/Contents/Helpers/OpenVaultCore.app"
-SSH_BRIDGE_PATH="$APP_PATH/Contents/MacOS/OpenVaultSSHBridge"
 AUTOFILL_PATH="$APP_PATH/Contents/PlugIns/OpenVaultAutoFill.appex"
 test -d "$APP_PATH" || { echo "Missing built app at $APP_PATH" >&2; exit 1; }
-test -d "$CORE_PATH" || { echo "Missing nested OpenVaultCore helper at $CORE_PATH" >&2; exit 1; }
-test -x "$SSH_BRIDGE_PATH" || { echo "Missing embedded OpenVaultSSHBridge binary at $SSH_BRIDGE_PATH" >&2; exit 1; }
 test -d "$AUTOFILL_PATH" || { echo "Missing embedded macOS AutoFill extension at $AUTOFILL_PATH" >&2; exit 1; }
 
 echo "==> Verifying bundle signatures..."
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-codesign --verify --deep --strict --verbose=2 "$CORE_PATH"
-codesign --verify --deep --strict --verbose=2 "$SSH_BRIDGE_PATH"
 codesign --verify --deep --strict --verbose=2 "$AUTOFILL_PATH"
 
-echo "==> Verifying Option A zero-privilege security boundaries..."
+echo "==> Verifying Architecture v4 security & App Store compliance boundaries..."
 "$SRC_DIR/Scripts/verify-security-boundaries.sh" --app "$APP_PATH"
 
 if [[ "$DEVELOPER_ID" -eq 1 ]]; then
