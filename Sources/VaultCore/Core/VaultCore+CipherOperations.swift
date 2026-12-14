@@ -1129,16 +1129,6 @@ extension VaultContainer {
                 return await IdentityPublicationContext.$lease.withValue(lease) {
                     await self.performOSCredentialStoreProjectionPublish(accountID: acctID)
                 }
-            },
-            publishDelta: { [weak self] acctID, target, ids in
-                guard let self, (try? await self.database.accepts(lease)) == true else { return false }
-                if target == .autofillSnapshot {
-                    return await self.performAutoFillSnapshotDeltaPublish(accountID: acctID, changedCipherIDs: ids)
-                }
-                guard let engine = try? await self.syncEngine(for: acctID) else { return false }
-                return await IdentityPublicationContext.$lease.withValue(lease) {
-                    await engine.publishIncrementalDiff(accountID: acctID, changedCipherIDs: ids)
-                }
             }
         )
         await runtime.projectionCoordinator.reconcile(
@@ -1184,35 +1174,6 @@ extension VaultContainer {
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
         guard let engine = try? await syncEngine(for: accountID) else { return false }
         return await engine.publishAllIdentities(accountID: accountID)
-    }
-
-    /// O(|changed|) incremental `.ovdel v3` delta append for single-item or small batch mutations.
-    /// Returns `true` when the delta was durably appended and `false` when a full compacted base
-    /// rewrite is required (no base exists yet or compaction threshold crossed).
-    private nonisolated func performAutoFillSnapshotDeltaPublish(
-        accountID: String,
-        changedCipherIDs: [String]
-    ) async -> Bool {
-        guard let snapshotStore else { return true }
-        guard !changedCipherIDs.isEmpty else { return true }
-        guard await keyring.isUnlocked(accountID: accountID),
-              let snapshotKey = try? await keyring.deriveAutoFillSnapshotKey(accountID: accountID) else {
-            return false
-        }
-        defer { snapshotKey.erase() }
-
-        guard let deltaInput = try? await database.snapshotDelta(
-            accountID: accountID, changedIDs: changedCipherIDs, date: now()
-        ) else { return false }
-        do {
-            let result = try await snapshotStore.publishDelta(deltaInput, snapshotKey: snapshotKey)
-            if case .appended = result {
-                return true
-            }
-            return false
-        } catch {
-            return false
-        }
     }
 
     private nonisolated func performAutoFillSnapshotPublish(accountID: String) async -> Bool {

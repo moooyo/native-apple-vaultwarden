@@ -87,8 +87,8 @@ struct AutoFillV3CoreTests {
         return info
     }
 
-    @Test("Single cipher create/edit/delete publishes incremental .ovdel v3 deltas without rewriting base")
-    func singleCipherMutationPublishesIncrementalDelta() async throws {
+    @Test("Single cipher create/delete atomically publishes updated .ovsnap snapshot")
+    func singleCipherMutationPublishesUpdatedSnapshot() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -100,11 +100,10 @@ struct AutoFillV3CoreTests {
             accountID: account.id,
             snapshotKey: snapKey
         )
-        let initialBaseGen = initialReader.baseGeneration
         let initialGen = initialReader.generation
         initialReader.close()
 
-        // Create a single login -> should append an incremental .ovdel delta keeping the same baseGeneration!
+        // Create a single login -> publishes a fresh atomic snapshot advancing generation.
         let created = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(
@@ -122,20 +121,17 @@ struct AutoFillV3CoreTests {
             accountID: account.id,
             snapshotKey: snapKey
         )
-        #expect(afterCreate.baseGeneration == initialBaseGen)
         #expect(afterCreate.generation == initialGen + 1)
-        #expect(afterCreate.deltaCount == 1)
         #expect(try afterCreate.cipher(id: afterCreate.resolveCipherID(created.id)) != nil)
         afterCreate.close()
 
-        // Delete (trash) the login -> appends another delta tombstoning it cleanly.
+        // Delete (trash) the login -> publishes a fresh atomic snapshot omitting the trashed item.
         try await harness.container.trashCipher(accountID: account.id, cipherID: created.id)
         let afterDelete = try await harness.snapshotStore.openSnapshot(
             accountID: account.id,
             snapshotKey: snapKey
         )
-        #expect(afterDelete.baseGeneration == initialBaseGen)
-        #expect(afterDelete.deltaCount == 2)
+        #expect(afterDelete.generation == initialGen + 2)
         #expect(try afterDelete.cipher(id: afterDelete.resolveCipherID(created.id)) == nil)
         afterDelete.close()
     }

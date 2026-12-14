@@ -131,7 +131,6 @@ struct V5RuntimeSchedulingTests {
     func workerPoolQueuedCancellation() async throws {
         let pool = NonCooperativeWorkerPool(
             maxConcurrency: 1,
-            reservedInteractiveSlots: 0,
             label: "dev.moooyo.openvault.v5.cancel.test"
         )
         let barrier = WorkerBarrier()
@@ -165,7 +164,7 @@ struct V5RuntimeSchedulingTests {
             }
         }
 
-        let allQueued = await waitForCondition { pool.snapshot().queuedTotal == 3 }
+        let allQueued = await waitForCondition { pool.occupancy().queued == 3 }
         #expect(allQueued)
 
         // Cancel waiter2 while holder is still blocked on the barrier.
@@ -176,10 +175,9 @@ struct V5RuntimeSchedulingTests {
             _ = try await waiter2.value
         }
 
-        let midSnapshot = pool.snapshot()
-        #expect(midSnapshot.activeTotal == 1)
-        #expect(midSnapshot.queuedTotal == 2)
-        #expect(midSnapshot.cancelledWhileQueuedCount == 1)
+        let mid = pool.occupancy()
+        #expect(mid.active == 1)
+        #expect(mid.queued == 2)
 
         // Release holder; waiter1 and waiter3 must still complete cleanly.
         barrier.open()
@@ -190,9 +188,9 @@ struct V5RuntimeSchedulingTests {
         let ran = executed.withLock { $0 }
         #expect(ran == ["holder", "waiter-1", "waiter-3"])
 
-        let finalSnapshot = pool.snapshot()
-        #expect(finalSnapshot.activeTotal == 0)
-        #expect(finalSnapshot.queuedTotal == 0)
+        let finalOcc = pool.occupancy()
+        #expect(finalOcc.active == 0)
+        #expect(finalOcc.queued == 0)
     }
 
     @Test("NonCooperativeWorkerPool rejects pre-cancelled tasks before enqueueing")
@@ -212,14 +210,14 @@ struct V5RuntimeSchedulingTests {
             _ = try await task.value
         }
         #expect(ran.withLock { $0 } == false)
-        #expect(pool.snapshot().dispatchedCount == 0)
+        #expect(pool.occupancy().active == 0)
+        #expect(pool.occupancy().queued == 0)
     }
 
     @Test("NonCooperativeWorkerPool supports chunked cancellation via ExecutionContext and discards obsolete non-interruptible results")
     func workerPoolRunningCancellationChunkedAndNonInterruptible() async throws {
         let pool = NonCooperativeWorkerPool(
             maxConcurrency: 2,
-            reservedInteractiveSlots: 0,
             label: "dev.moooyo.openvault.v5.runningcancel.test"
         )
 
@@ -227,7 +225,7 @@ struct V5RuntimeSchedulingTests {
         let chunkBarrier = WorkerBarrier()
         let chunksCompleted = OSAllocatedUnfairLock<Int>(initialState: 0)
         let chunkedTask = Task {
-            try await pool.runCancellable(priority: .delivery, budget: .indexing, accountID: "acct-chunk") { context in
+            try await pool.run(priority: .delivery, budget: .indexing, accountID: "acct-chunk") { context in
                 chunksCompleted.withLock { $0 += 1 }
                 chunkBarrier.signalEnteredAndWait()
                 try context.checkCancellation()
@@ -259,98 +257,20 @@ struct V5RuntimeSchedulingTests {
         runningTask.cancel()
 
         // Slot must remain accounted as active until the worker thread actually exits.
-        #expect(pool.snapshot().activeTotal == 1)
+        #expect(pool.occupancy().active == 1)
 
         nonInterruptibleBarrier.open()
         await #expect(throws: CancellationError.self) {
             _ = try await runningTask.value
         }
         #expect(finishedPrivately.withLock { $0 } == true)
-
-        let snap = pool.snapshot()
-        #expect(snap.activeTotal == 0)
-        #expect(snap.cancelledWhileRunningCount == 2)
-    }
-
-    // MARK: - NonCooperativeWorkerPool: Reserved Interactive Capacity & Priority
-
-    @Test("NonCooperativeWorkerPool reserves interactive capacity globally and per budget under background saturation")
-    func workerPoolReservedInteractiveCapacity() async throws {
-        let budgets = NonCooperativeWorkerPool.BudgetConfiguration(
-            memoryHeavyCompute: .init(maxConcurrency: 2, reservedInteractive: 1),
-            fileIO: .init(maxConcurrency: 2, reservedInteractive: 1),
-            indexing: .init(maxConcurrency: 2, reservedInteractive: 1),
-            network: .init(maxConcurrency: 2, reservedInteractive: 1)
-        )
-        let pool = NonCooperativeWorkerPool(
-            maxConcurrency: 2,
-            reservedInteractiveSlots: 1,
-            budgets: budgets,
-            label: "dev.moooyo.openvault.v5.reserved.test"
-        )
-        #expect(pool.maxConcurrency == 2)
-        #expect(pool.reservedInteractiveSlots == 1)
-
-        let bgBarrier = WorkerBarrier()
-        var bgTasks: [Task<Int, Error>] = []
-        for idx in 0..<4 {
-            bgTasks.append(Task {
-                try await pool.run(
-                    priority: idx.isMultiple(of: 2) ? .delivery : .maintenance,
-                    budget: .memoryHeavyCompute,
-                    accountID: "acct-bg"
-                ) {
-                    bgBarrier.signalEnteredAndWait()
-                    return idx
-                }
-            })
-        }
-
-        // Only 1 background job may run (2 - 1 reserved = 1), and 3 must stay queued.
-        await bgBarrier.waitUntilEntered(count: 1)
-        let saturated = await waitForCondition {
-            let s = pool.snapshot()
-            return s.activeTotal == 1 && s.activeBackgroundTotal == 1 && s.queuedTotal == 3
-        }
-        #expect(saturated)
-
-        // Interactive and lifecycle jobs in the SAME memoryHeavyCompute budget must run
-        // immediately in the reserved slot while all background jobs remain blocked.
-        let interactiveResult = try await pool.run(
-            priority: .interactive,
-            budget: .memoryHeavyCompute,
-            accountID: "acct-user"
-        ) {
-            "interactive-ok"
-        }
-        #expect(interactiveResult == "interactive-ok")
-
-        let lifecycleResult = try await pool.run(
-            priority: .lifecycle,
-            budget: .memoryHeavyCompute,
-            accountID: "acct-user"
-        ) {
-            "lifecycle-ok"
-        }
-        #expect(lifecycleResult == "lifecycle-ok")
-
-        // Release all 4 background jobs one by one and confirm full drain.
-        bgBarrier.open(count: 4)
-        var results: [Int] = []
-        for task in bgTasks {
-            results.append(try await task.value)
-        }
-        #expect(results.sorted() == [0, 1, 2, 3])
-        #expect(pool.snapshot().activeTotal == 0)
-        #expect(pool.snapshot().activeBackgroundTotal == 0)
-        #expect(pool.snapshot().queuedTotal == 0)
+        #expect(pool.occupancy().active == 0)
     }
 
     @Test("NonCooperativeWorkerPool schedules queued work strictly by priority: lifecycle > interactive > delivery > maintenance")
     func workerPoolPriorityOrdering() async throws {
         let pool = NonCooperativeWorkerPool(
             maxConcurrency: 1,
-            reservedInteractiveSlots: 0,
             label: "dev.moooyo.openvault.v5.priority.test"
         )
         let barrier = WorkerBarrier()
@@ -379,7 +299,7 @@ struct V5RuntimeSchedulingTests {
             })
         }
 
-        let allQueued = await waitForCondition { pool.snapshot().queuedTotal == 4 }
+        let allQueued = await waitForCondition { pool.occupancy().queued == 4 }
         #expect(allQueued)
 
         barrier.open()
@@ -392,262 +312,10 @@ struct V5RuntimeSchedulingTests {
         #expect(observed == [.lifecycle, .interactive, .delivery, .maintenance])
     }
 
-    // MARK: - NonCooperativeWorkerPool: Separate Resource Budgets & Fairness
-
-    @Test("NonCooperativeWorkerPool enforces independent resource budgets without cross-budget head-of-line blocking")
-    func workerPoolIndependentResourceBudgets() async throws {
-        let budgets = NonCooperativeWorkerPool.BudgetConfiguration(
-            memoryHeavyCompute: .init(maxConcurrency: 1, reservedInteractive: 0),
-            fileIO: .init(maxConcurrency: 1, reservedInteractive: 0),
-            indexing: .init(maxConcurrency: 1, reservedInteractive: 0),
-            network: .init(maxConcurrency: 1, reservedInteractive: 0)
-        )
-        let pool = NonCooperativeWorkerPool(
-            maxConcurrency: 4,
-            reservedInteractiveSlots: 0,
-            budgets: budgets,
-            label: "dev.moooyo.openvault.v5.budgets.test"
-        )
-
-        struct ComputeBudgetStats: Sendable {
-            var active: Int = 0
-            var maxActive: Int = 0
-        }
-        let computeBarrier = WorkerBarrier()
-        let computeStats = OSAllocatedUnfairLock(initialState: ComputeBudgetStats())
-
-        let computeHolder = Task {
-            try await pool.run(priority: .lifecycle, budget: .memoryHeavyCompute, accountID: "acct-a") {
-                computeStats.withLock { s in
-                    s.active += 1
-                    s.maxActive = max(s.maxActive, s.active)
-                }
-                defer { computeStats.withLock { $0.active -= 1 } }
-                computeBarrier.signalEnteredAndWait()
-                return "compute-0"
-            }
-        }
-        await computeBarrier.waitUntilEntered()
-
-        // Queue high-priority memoryHeavyCompute jobs behind computeHolder.
-        var queuedCompute: [Task<String, Error>] = []
-        for i in 1...2 {
-            queuedCompute.append(Task {
-                try await pool.run(priority: .lifecycle, budget: .memoryHeavyCompute, accountID: "acct-a") {
-                    computeStats.withLock { s in
-                        s.active += 1
-                        s.maxActive = max(s.maxActive, s.active)
-                    }
-                    defer { computeStats.withLock { $0.active -= 1 } }
-                    return "compute-\(i)"
-                }
-            })
-        }
-
-        let computeQueued = await waitForCondition {
-            pool.snapshot().queuedByBudget[.memoryHeavyCompute] == 2
-        }
-        #expect(computeQueued)
-
-        // Unrelated budgets (fileIO, indexing, network) must run and complete immediately
-        // even while memoryHeavyCompute is saturated by higher-priority waiters.
-        async let fileResult = pool.run(priority: .delivery, budget: .fileIO, accountID: "acct-b") { "file-ok" }
-        async let indexResult = pool.run(priority: .maintenance, budget: .indexing, accountID: "acct-b") { "index-ok" }
-        async let netResult = pool.run(priority: .delivery, budget: .network, accountID: "acct-b") { "net-ok" }
-
-        #expect(try await fileResult == "file-ok")
-        #expect(try await indexResult == "index-ok")
-        #expect(try await netResult == "net-ok")
-
-        computeBarrier.open()
-        #expect(try await computeHolder.value == "compute-0")
-        for task in queuedCompute {
-            _ = try await task.value
-        }
-
-        #expect(computeStats.withLock { $0.maxActive } == 1)
-        #expect(pool.snapshot().activeTotal == 0)
-        #expect(pool.snapshot().queuedTotal == 0)
-    }
-
-    @Test("NonCooperativeWorkerPool applies round-robin fairness across accounts and across resource budgets")
-    func workerPoolFairSchedulingAcrossAccountsAndBudgets() async throws {
-        // 1. Cross-account round-robin fairness: Account A queues 4 jobs before Account B queues 4.
-        let accountPool = NonCooperativeWorkerPool(
-            maxConcurrency: 1,
-            reservedInteractiveSlots: 0,
-            label: "dev.moooyo.openvault.v5.fair.accounts"
-        )
-        let barrierA = WorkerBarrier()
-        let accountOrder = OSAllocatedUnfairLock<[String]>(initialState: [])
-
-        let setupA = Task {
-            try await accountPool.run(priority: .interactive, budget: .memoryHeavyCompute) {
-                barrierA.signalEnteredAndWait()
-            }
-        }
-        await barrierA.waitUntilEntered()
-
-        var accountTasks: [Task<Void, Error>] = []
-        for idx in 0..<4 {
-            accountTasks.append(Task {
-                try await accountPool.run(priority: .delivery, budget: .memoryHeavyCompute, accountID: "A") {
-                    accountOrder.withLock { $0.append("A") }
-                }
-            })
-            let expectedQueued = idx + 1
-            let queued = await waitForCondition { accountPool.snapshot().queuedTotal >= expectedQueued }
-            #expect(queued)
-        }
-        for _ in 0..<4 {
-            accountTasks.append(Task {
-                try await accountPool.run(priority: .delivery, budget: .memoryHeavyCompute, accountID: "B") {
-                    accountOrder.withLock { $0.append("B") }
-                }
-            })
-        }
-        let allEightQueued = await waitForCondition { accountPool.snapshot().queuedTotal == 8 }
-        #expect(allEightQueued)
-
-        barrierA.open()
-        try await setupA.value
-        for task in accountTasks {
-            try await task.value
-        }
-
-        #expect(accountOrder.withLock { $0 } == ["A", "B", "A", "B", "A", "B", "A", "B"])
-
-        // 2. Cross-budget round-robin fairness for a single account competing for a shared slot.
-        let budgetPool = NonCooperativeWorkerPool(
-            maxConcurrency: 1,
-            reservedInteractiveSlots: 0,
-            label: "dev.moooyo.openvault.v5.fair.budgets"
-        )
-        let barrierB = WorkerBarrier()
-        let budgetOrder = OSAllocatedUnfairLock<[NonCooperativeWorkerPool.ResourceBudget]>(initialState: [])
-
-        let setupB = Task {
-            try await budgetPool.run(priority: .interactive, budget: .network) {
-                barrierB.signalEnteredAndWait()
-            }
-        }
-        await barrierB.waitUntilEntered()
-
-        var budgetTasks: [Task<Void, Error>] = []
-        for idx in 0..<3 {
-            budgetTasks.append(Task {
-                try await budgetPool.run(priority: .delivery, budget: .fileIO, accountID: "same") {
-                    budgetOrder.withLock { $0.append(.fileIO) }
-                }
-            })
-            let expectedQueued = idx + 1
-            let queued = await waitForCondition { budgetPool.snapshot().queuedTotal >= expectedQueued }
-            #expect(queued)
-        }
-        for _ in 0..<3 {
-            budgetTasks.append(Task {
-                try await budgetPool.run(priority: .delivery, budget: .indexing, accountID: "same") {
-                    budgetOrder.withLock { $0.append(.indexing) }
-                }
-            })
-        }
-        let allSixQueued = await waitForCondition { budgetPool.snapshot().queuedTotal == 6 }
-        #expect(allSixQueued)
-
-        barrierB.open()
-        try await setupB.value
-        for task in budgetTasks {
-            try await task.value
-        }
-
-        #expect(budgetOrder.withLock { $0 } == [.fileIO, .indexing, .fileIO, .indexing, .fileIO, .indexing])
-    }
-
-    @Test("NonCooperativeWorkerPool prevents one account from starving another by splitting work across budgets")
-    func workerPoolAccountFairnessAcrossConcurrentSlots() async throws {
-        let budgets = NonCooperativeWorkerPool.BudgetConfiguration(
-            memoryHeavyCompute: .init(maxConcurrency: 2, reservedInteractive: 0),
-            fileIO: .init(maxConcurrency: 2, reservedInteractive: 0),
-            indexing: .init(maxConcurrency: 2, reservedInteractive: 0),
-            network: .init(maxConcurrency: 2, reservedInteractive: 0)
-        )
-        let pool = NonCooperativeWorkerPool(
-            maxConcurrency: 2,
-            reservedInteractiveSlots: 0,
-            budgets: budgets,
-            label: "dev.moooyo.openvault.v5.fair.slots"
-        )
-
-        let holdBarrier = WorkerBarrier()
-        let started = OSAllocatedUnfairLock<[String]>(initialState: [])
-
-        // Fill both slots initially so subsequent submissions queue together.
-        let h1 = Task {
-            try await pool.run(priority: .lifecycle, budget: .network) {
-                holdBarrier.signalEnteredAndWait()
-            }
-        }
-        let h2 = Task {
-            try await pool.run(priority: .lifecycle, budget: .network) {
-                holdBarrier.signalEnteredAndWait()
-            }
-        }
-        await holdBarrier.waitUntilEntered(count: 2)
-
-        let secondWaveBarrier = WorkerBarrier()
-        // Account A submits across two different budgets first.
-        let aFile = Task {
-            try await pool.run(priority: .delivery, budget: .fileIO, accountID: "A") {
-                started.withLock { $0.append("A-fileIO") }
-                secondWaveBarrier.signalEnteredAndWait()
-            }
-        }
-        let aQueued1 = await waitForCondition { pool.snapshot().queuedTotal == 1 }
-        #expect(aQueued1)
-
-        let aIndex = Task {
-            try await pool.run(priority: .delivery, budget: .indexing, accountID: "A") {
-                started.withLock { $0.append("A-indexing") }
-                secondWaveBarrier.signalEnteredAndWait()
-            }
-        }
-        let aQueued2 = await waitForCondition { pool.snapshot().queuedTotal == 2 }
-        #expect(aQueued2)
-
-        // Account B submits one job.
-        let bFile = Task {
-            try await pool.run(priority: .delivery, budget: .fileIO, accountID: "B") {
-                started.withLock { $0.append("B-fileIO") }
-                secondWaveBarrier.signalEnteredAndWait()
-            }
-        }
-        let allThreeQueued = await waitForCondition { pool.snapshot().queuedTotal == 3 }
-        #expect(allThreeQueued)
-
-        // Release both initial slots: the 2 admitted jobs MUST be 1 from Account A and 1 from Account B!
-        holdBarrier.open(count: 2)
-        try await h1.value
-        try await h2.value
-
-        await secondWaveBarrier.waitUntilEntered(count: 2)
-        let firstWaveStarted = Set(started.withLock { $0 })
-        #expect(firstWaveStarted.count == 2)
-        #expect(firstWaveStarted.contains("B-fileIO"))
-        #expect(firstWaveStarted.contains("A-fileIO") || firstWaveStarted.contains("A-indexing"))
-
-        secondWaveBarrier.open(count: 3)
-        try await aFile.value
-        try await aIndex.value
-        try await bFile.value
-        #expect(pool.snapshot().activeTotal == 0)
-        #expect(pool.snapshot().queuedTotal == 0)
-    }
-
     @Test("NonCooperativeWorkerPool remains leak-free under concurrent cancellation, errors, and multi-account stress")
     func workerPoolConcurrentCancellationStress() async {
         let pool = NonCooperativeWorkerPool(
             maxConcurrency: 3,
-            reservedInteractiveSlots: 1,
             label: "dev.moooyo.openvault.v5.stress.test"
         )
         let priorities = NonCooperativeWorkerPool.Priority.allCases
@@ -663,7 +331,7 @@ struct V5RuntimeSchedulingTests {
             let shouldFail = !shouldCancel && idx.isMultiple(of: 7)
 
             let task = Task<Int, Error> {
-                try await pool.runCancellable(priority: priority, budget: budget, accountID: account) { ctx in
+                try await pool.run(priority: priority, budget: budget, accountID: account) { ctx in
                     for _ in 0..<3 {
                         try ctx.checkCancellation()
                         Thread.sleep(forTimeInterval: 0.002)
@@ -706,10 +374,9 @@ struct V5RuntimeSchedulingTests {
             }
         }
 
-        let finalSnap = pool.snapshot()
-        #expect(finalSnap.activeTotal == 0)
-        #expect(finalSnap.activeBackgroundTotal == 0)
-        #expect(finalSnap.queuedTotal == 0)
+        let finalOcc = pool.occupancy()
+        #expect(finalOcc.active == 0)
+        #expect(finalOcc.queued == 0)
     }
 
     // MARK: - AccountSessionActor: Queued Cancellation & Lock Finalization

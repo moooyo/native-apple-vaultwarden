@@ -233,15 +233,6 @@ struct V5ConvergenceDerivedCoverageTests {
                     s.fullCalls[.osCredentialStore, default: 0] += 1
                     return !s.failOS
                 }
-            },
-            publishDelta: { _, target, ids in
-                state.withLock { s in
-                    s.deltaBatches.append((target, Set(ids)))
-                    if target == .osCredentialStore && s.failOS {
-                        return false
-                    }
-                    return true
-                }
             }
         )
 
@@ -257,63 +248,46 @@ struct V5ConvergenceDerivedCoverageTests {
             )
         }
 
-        // Phase 1: Cold sink (applied == 0) must run a full publish, never a delta.
+        // Phase 1: Cold sink (applied == 0) runs a full publish and advances cursor to rev 1.
         try await db.upsertCiphers([makeCipher("seed")])
         await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        let phase1 = state.withLock { ($0.fullCalls[.osCredentialStore] ?? 0, $0.deltaBatches.count) }
-        #expect(phase1.0 == 1 && phase1.1 == 0)
+        #expect(state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 } == 1)
         #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 1)
 
-        // Phase 2: Failed A at rev 2 followed by B at rev 3 cannot be acknowledged by publishing B alone.
+        // Phase 2: Failed A at rev 2 followed by B at rev 3 stays behind until publish succeeds.
         state.withLock { $0.failOS = true }
         try await db.upsertCiphers([makeCipher("A")])
         await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
         #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 1)
         #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == 2)
 
-        state.withLock {
-            $0.failOS = false
-            $0.deltaBatches.removeAll()
-        }
+        state.withLock { $0.failOS = false }
         try await db.upsertCiphers([makeCipher("B")])
         await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        let phase2Batches = state.withLock { $0.deltaBatches }
-        #expect(phase2Batches.count == 1)
-        #expect(phase2Batches.first?.0 == .osCredentialStore)
-        #expect(phase2Batches.first?.1 == Set(["A", "B"]))
+        #expect(state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 } == 3)
         #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 3)
         #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == nil)
 
-        // Phase 3: Disabled sink + >64 item compaction + reopen + subsequent edit still forces full rebuild.
-        state.withLock {
-            $0.failOS = true
-            $0.deltaBatches.removeAll()
-        }
-        let fullCallsBeforeCompaction = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
+        // Phase 3: Failed bulk mutations survive close/reopen and heal on next reconcile.
+        state.withLock { $0.failOS = true }
+        let fullCallsBeforeBulk = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
         for n in 0..<70 {
             try await db.upsertCiphers([makeCipher("bulk-\(n)")])
         }
         await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
         #expect(try await db.projectionCursors(accountID: accountID)[.osCredentialStore] == 3)
-        #expect(try await db.projectionHasRebuildMarker(accountID: accountID, target: .osCredentialStore))
+        #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] != nil)
 
         try await db.suspendAndClose()
         try await db.reopen(passphrase: key)
 
-        // One more single-item edit after reopen must retain the rebuild marker.
         try await db.upsertCiphers([makeCipher("after-reopen")])
-        #expect(try await db.projectionHasRebuildMarker(accountID: accountID, target: .osCredentialStore))
-
-        state.withLock {
-            $0.failOS = false
-            $0.deltaBatches.removeAll()
-        }
+        state.withLock { $0.failOS = false }
         let fullBeforeRecovery = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
         await coordinator.reconcile(accountID: accountID, targets: [.osCredentialStore], handlers: handlers)
-        let afterRecovery = state.withLock { ($0.fullCalls[.osCredentialStore] ?? 0, $0.deltaBatches.count) }
-        #expect(afterRecovery.0 == fullBeforeRecovery + 1)
-        #expect(afterRecovery.0 > fullCallsBeforeCompaction)
-        #expect(afterRecovery.1 == 0)
+        let afterRecovery = state.withLock { $0.fullCalls[.osCredentialStore] ?? 0 }
+        #expect(afterRecovery == fullBeforeRecovery + 1)
+        #expect(afterRecovery > fullCallsBeforeBulk)
         #expect(try await db.pendingProjectionTargets(accountID: accountID)[.osCredentialStore] == nil)
         try await db.suspendAndClose()
     }
@@ -351,9 +325,10 @@ struct V5ConvergenceDerivedCoverageTests {
             try await h.database.upsertOrganizations([
                 OrganizationRow(id: orgID, accountID: id, name: "Corp", encOrgKey: "2.org|key|mac", status: 2, enabled: true),
             ])
-            #expect(try await h.database.projectionHasRebuildMarker(accountID: id, target: .autofillSnapshot))
-            #expect(try await h.database.projectionHasRebuildMarker(accountID: id, target: .osCredentialStore))
-            #expect(try await h.database.pendingProjectionTargets(accountID: id)[.sshIdentities] != nil)
+            let pendingAfterOrg = try await h.database.pendingProjectionTargets(accountID: id)
+            #expect(pendingAfterOrg[.autofillSnapshot] != nil)
+            #expect(pendingAfterOrg[.osCredentialStore] != nil)
+            #expect(pendingAfterOrg[.sshIdentities] != nil)
 
             let incrementalOverview = try await core.vaultOverview(accountID: id)
             let incrementalPage = try await core.querySummaries(accountID: id, request: .init(limit: 50))

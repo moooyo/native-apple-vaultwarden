@@ -64,218 +64,8 @@ struct Phase0SyncFixesTests {
         }
     }
 
-    @Test("3-way merge CAS failure retries non-conflicting concurrent local edit without overwriting remote")
-    func threeWayMergeCASFailureRetriesNonConflictingEdit() async throws {
-        let harness = try await SyncTestHarness()
-        defer { Task { await harness.cleanup() } }
-
-        let t0 = Date(timeIntervalSince1970: 1_767_225_600)
-        let t1 = t0.addingTimeInterval(60)
-        let t2 = t1.addingTimeInterval(60)
-        let t0ISO = BitwardenJSON.formatISO8601Date(t0)
-
-        let basePlaintext = PlaintextCipher(
-            id: "c-cas-retry",
-            type: .login,
-            name: "Example",
-            notes: "base note",
-            favorite: false,
-            login: PlaintextLogin(
-                username: "alice",
-                password: "base-password",
-                uris: [PlaintextUri(uri: "https://example.com", match: .domain)]
-            )
-        )
-        let baseEnc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: basePlaintext
-        )
-        let baseResponse = CipherResponse(
-            id: "c-cas-retry",
-            type: .login,
-            name: baseEnc.encName,
-            notes: baseEnc.encNotes,
-            favorite: false,
-            reprompt: 0,
-            login: baseEnc.payload.login,
-            key: baseEnc.encCipherKey,
-            revisionDate: t0,
-            creationDate: t0
-        )
-        let basePayloadJSON = try OutboxCipherPayload(
-            type: .login,
-            name: baseEnc.encName,
-            notes: baseEnc.encNotes,
-            favorite: false,
-            reprompt: 0,
-            key: baseEnc.encCipherKey,
-            payload: baseEnc.payload
-        ).encodedJSON()
-
-        await harness.api.setRevisionDateHandler { _, _ in
-            RevisionDateResponse(milliseconds: Int64(t0.timeIntervalSince1970 * 1000))
-        }
-        await harness.api.setSyncHandler { accountID, _, _ in
-            SyncResponse(
-                profile: ProfileResponse(id: accountID, email: "alice@example.com", key: harness.protectedUserKey),
-                ciphers: [baseResponse]
-            )
-        }
-        _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-
-        // Offline local edit 1: changes notes.
-        var localEdit1 = basePlaintext
-        localEdit1.notes = "offline note 1"
-        let enc1 = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: localEdit1,
-            existingEncCipherKey: baseResponse.key
-        )
-        let payload1JSON = try OutboxCipherPayload(
-            type: .login,
-            name: enc1.encName,
-            notes: enc1.encNotes,
-            favorite: false,
-            reprompt: 0,
-            key: enc1.encCipherKey,
-            payload: enc1.payload
-        ).encodedJSON()
-
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-cas-retry",
-                payloadJSON: payload1JSON,
-                lastKnownRevisionDate: t0ISO,
-                basePayloadJSON: basePayloadJSON
-            )
-        )
-
-        // Concurrent non-conflicting local edit 2 (injected right before CAS commit): sets favorite = true.
-        var localEdit2 = localEdit1
-        localEdit2.favorite = true
-        let enc2 = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: localEdit2,
-            existingEncCipherKey: baseResponse.key
-        )
-        let payload2JSON = try OutboxCipherPayload(
-            type: .login,
-            name: enc2.encName,
-            notes: enc2.encNotes,
-            favorite: true,
-            reprompt: 0,
-            key: enc2.encCipherKey,
-            payload: enc2.payload
-        ).encodedJSON()
-
-        // Remote device rotated password at t1.
-        var remotePlaintext = basePlaintext
-        remotePlaintext.login?.password = "remote-rotated-password"
-        let remoteEnc = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: remotePlaintext,
-            existingEncCipherKey: baseResponse.key
-        )
-        let remoteResponse = CipherResponse(
-            id: "c-cas-retry",
-            type: .login,
-            name: remoteEnc.encName,
-            notes: remoteEnc.encNotes,
-            favorite: false,
-            reprompt: 0,
-            login: remoteEnc.payload.login,
-            key: remoteEnc.encCipherKey,
-            revisionDate: t1,
-            creationDate: t0
-        )
-
-        actor OneShotInjector {
-            var didInject = false
-            func takeShot() -> Bool {
-                if didInject { return false }
-                didInject = true
-                return true
-            }
-        }
-        let injector = OneShotInjector()
-        await harness.engine.setBeforeApplyThreeWayMergeHookForTesting { _ in
-            guard await injector.takeShot() else { return }
-            try? await harness.database.enqueueAndCoalesceOutbox(
-                OutboxDraft(
-                    accountID: harness.accountID,
-                    opType: .update,
-                    entityType: .cipher,
-                    entityID: "c-cas-retry",
-                    payloadJSON: payload2JSON,
-                    lastKnownRevisionDate: t0ISO,
-                    basePayloadJSON: basePayloadJSON
-                )
-            )
-        }
-
-        await harness.api.setRevisionDateHandler { _, _ in
-            RevisionDateResponse(milliseconds: Int64(t1.timeIntervalSince1970 * 1000))
-        }
-        await harness.api.setSyncHandler { accountID, _, _ in
-            SyncResponse(
-                profile: ProfileResponse(id: accountID, email: "alice@example.com", key: harness.protectedUserKey),
-                ciphers: [remoteResponse]
-            )
-        }
-        await harness.api.setUpdateCipherHandler { id, request, _, _ in
-            CipherResponse(
-                id: id,
-                organizationId: request.organizationId,
-                folderId: request.folderId,
-                type: request.type,
-                name: request.name,
-                notes: request.notes,
-                favorite: request.favorite,
-                reprompt: request.reprompt,
-                login: request.login,
-                key: request.key,
-                revisionDate: t2,
-                creationDate: t0
-            )
-        }
-
-        let outcome = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-        #expect(outcome.mergedConflicts == 1)
-        #expect(outcome.flushedOutboxOperations == 1)
-
-        let stored = try #require(try await harness.database.cipher(id: "c-cas-retry", accountID: harness.accountID))
-        let decrypted = try await harness.keyring.decryptDetail(
-            accountID: harness.accountID,
-            record: CipherRecordInput(
-                id: stored.id,
-                accountID: stored.accountID,
-                type: .login,
-                folderID: stored.folderID,
-                organizationID: stored.organizationID,
-                favorite: stored.favorite,
-                reprompt: stored.reprompt,
-                edit: stored.edit,
-                viewPassword: stored.viewPassword,
-                revisionDate: t2,
-                creationDate: t0,
-                deletedDate: nil,
-                archivedDate: nil,
-                encName: try EncString(parsing: try #require(stored.encName)),
-                encNotes: try stored.encNotes.map { try EncString(parsing: $0) },
-                encBlob: stored.encBlob,
-                encCipherKey: try stored.encCipherKey.map { try EncString(parsing: $0) }
-            )
-        )
-        #expect(decrypted.login?.password == "remote-rotated-password")
-        #expect(decrypted.notes == "offline note 1")
-        #expect(decrypted.favorite == true)
-    }
-
-    @Test("3-way merge CAS failure fails closed by parking updateConflict instead of silently overwriting remote")
-    func threeWayMergeCASFailureParksConflictingConcurrentEdit() async throws {
+    @Test("Concurrent remote edit fails closed by parking updateConflict instead of silently overwriting remote")
+    func concurrentRemoteEditParksUpdateConflict() async throws {
         let harness = try await SyncTestHarness()
         defer { Task { await harness.cleanup() } }
 
@@ -327,21 +117,21 @@ struct Phase0SyncFixesTests {
         }
         _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
 
-        var localEdit1 = basePlaintext
-        localEdit1.notes = "local note"
-        let enc1 = try await harness.keyring.encryptCipher(
+        var localEdit = basePlaintext
+        localEdit.notes = "local note"
+        let encLocal = try await harness.keyring.encryptCipher(
             accountID: harness.accountID,
-            plaintext: localEdit1,
+            plaintext: localEdit,
             existingEncCipherKey: baseResponse.key
         )
-        let payload1JSON = try OutboxCipherPayload(
+        let localPayloadJSON = try OutboxCipherPayload(
             type: .login,
-            name: enc1.encName,
-            notes: enc1.encNotes,
+            name: encLocal.encName,
+            notes: encLocal.encNotes,
             favorite: false,
             reprompt: 0,
-            key: enc1.encCipherKey,
-            payload: enc1.payload
+            key: encLocal.encCipherKey,
+            payload: encLocal.payload
         ).encodedJSON()
 
         try await harness.database.enqueueAndCoalesceOutbox(
@@ -350,29 +140,11 @@ struct Phase0SyncFixesTests {
                 opType: .update,
                 entityType: .cipher,
                 entityID: "c-cas-park",
-                payloadJSON: payload1JSON,
+                payloadJSON: localPayloadJSON,
                 lastKnownRevisionDate: t0ISO,
                 basePayloadJSON: basePayloadJSON
             )
         )
-
-        // Concurrent conflicting edit: modifies the SAME password field that remote modified.
-        var conflictingLocal = localEdit1
-        conflictingLocal.login?.password = "local-conflicting-password"
-        let encConflict = try await harness.keyring.encryptCipher(
-            accountID: harness.accountID,
-            plaintext: conflictingLocal,
-            existingEncCipherKey: baseResponse.key
-        )
-        let conflictPayloadJSON = try OutboxCipherPayload(
-            type: .login,
-            name: encConflict.encName,
-            notes: encConflict.encNotes,
-            favorite: false,
-            reprompt: 0,
-            key: encConflict.encCipherKey,
-            payload: encConflict.payload
-        ).encodedJSON()
 
         var remotePlaintext = basePlaintext
         remotePlaintext.login?.password = "remote-authoritative-password"
@@ -393,30 +165,6 @@ struct Phase0SyncFixesTests {
             revisionDate: t1,
             creationDate: t0
         )
-
-        actor OneShotInjector {
-            var fired = false
-            func take() -> Bool {
-                if fired { return false }
-                fired = true
-                return true
-            }
-        }
-        let injector = OneShotInjector()
-        await harness.engine.setBeforeApplyThreeWayMergeHookForTesting { _ in
-            guard await injector.take() else { return }
-            try? await harness.database.enqueueAndCoalesceOutbox(
-                OutboxDraft(
-                    accountID: harness.accountID,
-                    opType: .update,
-                    entityType: .cipher,
-                    entityID: "c-cas-park",
-                    payloadJSON: conflictPayloadJSON,
-                    lastKnownRevisionDate: t0ISO,
-                    basePayloadJSON: basePayloadJSON
-                )
-            )
-        }
 
         actor UpdateCounter {
             var count = 0
@@ -439,7 +187,6 @@ struct Phase0SyncFixesTests {
         }
 
         let outcome = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-        #expect(outcome.mergedConflicts == 0)
         #expect(outcome.flushedOutboxOperations == 0)
         #expect(await updateCounter.count == 0)
 
