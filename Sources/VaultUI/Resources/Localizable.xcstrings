@@ -961,6 +961,374 @@
         }
       }
     },
+    "Queued changes: %lld. File uploads: %lld. AutoFill events: %lld. Unfinished imports: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued changes: %lld. File uploads: %lld. AutoFill events: %lld. Unfinished imports: %lld."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待同步更改：%lld。待处理文件上传：%lld。自动填充事件：%lld。未完成的导入：%lld。"
+          }
+        }
+      }
+    },
+    "File saved on this device. Open Sync Status to continue or check the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File saved on this device. Open Sync Status to continue or check the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件已保存在此设备。请打开「同步状态」以继续上传或检查服务器。"
+          }
+        }
+      }
+    },
+    "Pending File Uploads (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending File Uploads (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待处理文件上传（%lld）"
+          }
+        }
+      }
+    },
+    "Attachment": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "附件"
+          }
+        }
+      }
+    },
+    "File Send": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Send"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件 Send"
+          }
+        }
+      }
+    },
+    "In Progress": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In Progress"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在处理"
+          }
+        }
+      }
+    },
+    "Ready to Upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to Upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备上传"
+          }
+        }
+      }
+    },
+    "Upload Reserved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload Reserved"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已预留上传"
+          }
+        }
+      }
+    },
+    "Verifying on Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying on Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待服务器核实"
+          }
+        }
+      }
+    },
+    "Needs Review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要核查"
+          }
+        }
+      }
+    },
+    "Source Unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "源文件不可用"
+          }
+        }
+      }
+    },
+    "This upload is currently in progress. Wait for it to finish before taking action.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This upload is currently in progress. Wait for it to finish before taking action."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此上传正在进行中。请等待其完成后再操作。"
+          }
+        }
+      }
+    },
+    "Encrypted file is saved on this device and ready to upload.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted file is saved on this device and ready to upload."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密文件已保存在此设备，可随时继续上传。"
+          }
+        }
+      }
+    },
+    "Upload slot is reserved on the server and ready to continue.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upload slot is reserved on the server and ready to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器已预留上传位置，可安全继续上传。"
+          }
+        }
+      }
+    },
+    "Waiting to verify whether the uploaded file reached the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to verify whether the uploaded file reached the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待核实上传的文件是否已到达服务器。"
+          }
+        }
+      }
+    },
+    "Cannot automatically verify whether this file reached the server. OpenVault will not resend it automatically. Check the server or discard the local upload.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot automatically verify whether this file reached the server. OpenVault will not resend it automatically. Check the server or discard the local upload."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法自动核实此文件是否已到达服务器。OpenVault 不会自动重新发送。请检查服务器或丢弃此本地上传。"
+          }
+        }
+      }
+    },
+    "The encrypted local file is no longer accessible on this device. Discard this local upload to remove it from the list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The encrypted local file is no longer accessible on this device. Discard this local upload to remove it from the list."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此设备上的加密本地源文件已无法访问。请丢弃此本地上传以将其从列表中移除。"
+          }
+        }
+      }
+    },
+    "Continue Upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue Upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续上传"
+          }
+        }
+      }
+    },
+    "Check Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查服务器"
+          }
+        }
+      }
+    },
+    "Discard Local Upload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Local Upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "丢弃本地上传"
+          }
+        }
+      }
+    },
+    "Discard Local File Upload?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Local File Upload?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "丢弃本地文件上传？"
+          }
+        }
+      }
+    },
+    "Discard Local Copy": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Local Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "丢弃本地副本"
+          }
+        }
+      }
+    },
+    "This removes only the saved upload on this device. It does not delete any file or Send that may already exist on the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This removes only the saved upload on this device. It does not delete any file or Send that may already exist on the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这只会移除此设备上保存的上传任务，不会删除可能已存在于服务器上的文件或 Send。"
+          }
+        }
+      }
+    },
     "Remove this local vault and its settings? The server account will not be deleted.": {
       "localizations": {
         "en": {

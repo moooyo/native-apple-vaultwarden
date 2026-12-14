@@ -28,6 +28,8 @@ public final class SyncStatusViewModel {
     public private(set) var lastSyncedAt: Date?
     public private(set) var projectionHealth: ProjectionHealth?
     public private(set) var pendingOutbox: [PendingChangeSummary] = []
+    public private(set) var pendingFileUploads: [PendingFileUpload] = []
+    public private(set) var activeFileUploadID: UUID?
     public private(set) var isResolvingOutbox: Bool = false
     public private(set) var isDrainingPasskeys: Bool = false
     public private(set) var lastDrainedPasskeyCount: Int = 0
@@ -53,12 +55,38 @@ public final class SyncStatusViewModel {
         !queuedOutbox.isEmpty
     }
 
+    public var isUpdatingFileUpload: Bool {
+        activeFileUploadID != nil
+    }
+
+    public var hasPendingFileUploads: Bool {
+        !pendingFileUploads.isEmpty
+    }
+
+    public var fileUploadIssueCount: Int {
+        pendingFileUploads.filter { $0.state == .needsReview || $0.state == .unavailable }.count
+    }
+
+    public var hasFileUploadIssues: Bool {
+        fileUploadIssueCount > 0
+    }
+
+    public func canResumeFileUpload(_ upload: PendingFileUpload) -> Bool {
+        !upload.isActive && activeFileUploadID == nil && upload.state != .unavailable
+    }
+
+    public func canDiscardFileUpload(_ upload: PendingFileUpload) -> Bool {
+        !upload.isActive && activeFileUploadID == nil
+    }
+
     public var hasPendingAutoFillHandoffs: Bool {
         pendingAutoFillStatus.hasAnyPendingWork || isAutoFillStatusIndeterminate
     }
 
     private let core: any VaultCoreServicing
     private var generation: UInt64 = 0
+    private var scopedAccountID: String?
+    private var uploadReadGeneration: UInt64 = 0
     private var queuedFollowUpSyncAccountID: String?
     private var pendingImportedCountForSync: Int = 0
 
@@ -66,9 +94,17 @@ public final class SyncStatusViewModel {
         self.core = core
     }
 
+    private func ensureAccountScope(_ accountID: String) {
+        if let previous = scopedAccountID, previous != accountID {
+            clear()
+        }
+        scopedAccountID = accountID
+    }
+
     /// Triggers a vault sync (incremental by default, or full when `forceFullSync` is `true`).
     @discardableResult
     public func sync(accountID: String, forceFullSync: Bool = false) async throws -> SyncOutcome {
+        ensureAccountScope(accountID)
         let opGeneration = generation
         isSyncing = true
         errorMessage = nil
@@ -144,13 +180,17 @@ public final class SyncStatusViewModel {
         return try? await sync(accountID: accountID, forceFullSync: forceFullSync)
     }
 
-    /// Loads pending and conflicted outbox rows for `accountID`.
+    /// Loads pending and conflicted outbox rows, projection health, and pending file uploads for `accountID`.
     public func loadOutbox(accountID: String) async {
         await loadOutbox(accountID: accountID, preserveExistingError: false)
     }
 
     private func loadOutbox(accountID: String, preserveExistingError: Bool) async {
+        ensureAccountScope(accountID)
         let opGeneration = generation
+        if !preserveExistingError {
+            errorMessage = nil
+        }
         do {
             let rows = try await core.pendingChanges(accountID: accountID)
             guard generation == opGeneration else { return }
@@ -165,6 +205,137 @@ public final class SyncStatusViewModel {
                 errorMessage = error.localizedDescription
             }
         }
+        guard generation == opGeneration else { return }
+        await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+    }
+
+    /// Subscribe before reading so an upload completing in another scene cannot
+    /// leave a disabled row visible until the next manual refresh.
+    func observeSyncStatus(accountID: String) async {
+        ensureAccountScope(accountID)
+        let captured = generation
+        let events = await core.events()
+        guard !Task.isCancelled, generation == captured else { return }
+        await loadOutbox(accountID: accountID)
+        guard !Task.isCancelled, generation == captured else { return }
+        await refreshPendingAutoFillHandoffs(accountID: accountID)
+        for await event in events {
+            guard !Task.isCancelled, generation == captured else { return }
+            switch event {
+            case .vaultChanged(let id) where id == accountID:
+                await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+            case .locked(let id) where id == accountID, .signedOut(let id) where id == accountID:
+                clear()
+                return
+            default: continue
+            }
+        }
+    }
+
+    /// Loads redacted pending file upload jobs for `accountID`.
+    public func loadPendingFileUploads(accountID: String) async {
+        await loadPendingFileUploads(accountID: accountID, preserveExistingError: false)
+    }
+
+    private func loadPendingFileUploads(accountID: String, preserveExistingError: Bool) async {
+        ensureAccountScope(accountID)
+        let opGeneration = generation
+        uploadReadGeneration &+= 1
+        let read = uploadReadGeneration
+        if !preserveExistingError {
+            errorMessage = nil
+        }
+        guard let service = core as? any FileUploadRecoveryServicing else {
+            if generation == opGeneration && uploadReadGeneration == read {
+                pendingFileUploads = []
+            }
+            return
+        }
+        do {
+            let uploads = try await service.pendingFileUploads(accountID: accountID)
+            guard generation == opGeneration && uploadReadGeneration == read else { return }
+            pendingFileUploads = uploads
+        } catch {
+            if generation == opGeneration && uploadReadGeneration == read && (!preserveExistingError || errorMessage == nil) {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Continues known-safe upload work or checks the server for `jobID`.
+    /// Never runs against an active or unavailable job, and passes `repromptPassword` when required.
+    public func resumeFileUpload(
+        accountID: String,
+        jobID: UUID,
+        repromptPassword: String? = nil
+    ) async throws {
+        ensureAccountScope(accountID)
+        if let existing = pendingFileUploads.first(where: { $0.id == jobID }),
+           existing.isActive || existing.state == .unavailable {
+            return
+        }
+        guard activeFileUploadID == nil else { return }
+        guard let service = core as? any FileUploadRecoveryServicing else { return }
+
+        let opGeneration = generation
+        activeFileUploadID = jobID
+        errorMessage = nil
+        defer {
+            if generation == opGeneration, activeFileUploadID == jobID {
+                activeFileUploadID = nil
+            }
+        }
+
+        do {
+            try await service.resumeFileUpload(
+                accountID: accountID,
+                jobID: jobID,
+                repromptPassword: repromptPassword
+            )
+            guard generation == opGeneration else { return }
+            await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+        } catch {
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+                await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+            }
+            throw error
+        }
+    }
+
+    /// Explicitly discards only the local file upload job on this device without deleting remote files.
+    /// Never runs against an active job.
+    public func discardFileUpload(
+        accountID: String,
+        jobID: UUID
+    ) async throws {
+        ensureAccountScope(accountID)
+        if pendingFileUploads.first(where: { $0.id == jobID })?.isActive == true {
+            return
+        }
+        guard activeFileUploadID == nil else { return }
+        guard let service = core as? any FileUploadRecoveryServicing else { return }
+
+        let opGeneration = generation
+        activeFileUploadID = jobID
+        errorMessage = nil
+        defer {
+            if generation == opGeneration, activeFileUploadID == jobID {
+                activeFileUploadID = nil
+            }
+        }
+
+        do {
+            try await service.discardFileUpload(accountID: accountID, jobID: jobID)
+            guard generation == opGeneration else { return }
+            await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+        } catch {
+            if generation == opGeneration {
+                errorMessage = error.localizedDescription
+                await loadPendingFileUploads(accountID: accountID, preserveExistingError: true)
+            }
+            throw error
+        }
     }
 
     /// Refreshes non-sensitive account-level counts of staged and quarantined AutoFill inbox files.
@@ -176,6 +347,7 @@ public final class SyncStatusViewModel {
         accountID: String,
         isAccountLocked: Bool = false
     ) async -> PendingAutoFillHandoffStatus? {
+        ensureAccountScope(accountID)
         let opGeneration = generation
         do {
             let status = try await core.pendingAutoFillHandoffStatus(accountID: accountID)
@@ -223,6 +395,7 @@ public final class SyncStatusViewModel {
         outboxID: Int64,
         action: OutboxResolutionAction
     ) async throws {
+        ensureAccountScope(accountID)
         let opGeneration = generation
         isResolvingOutbox = true
         errorMessage = nil
@@ -258,6 +431,7 @@ public final class SyncStatusViewModel {
         accountID: String,
         queueSyncAfterImport: Bool = false
     ) async throws -> Int {
+        ensureAccountScope(accountID)
         let opGeneration = generation
         isDrainingPasskeys = true
         errorMessage = nil
@@ -312,6 +486,7 @@ public final class SyncStatusViewModel {
         accountID: String,
         importedCount: Int
     ) async -> SyncOutcome? {
+        ensureAccountScope(accountID)
         let opGeneration = generation
         if importedCount > 0 && pendingImportedCountForSync == 0 {
             pendingImportedCountForSync = importedCount
@@ -339,10 +514,13 @@ public final class SyncStatusViewModel {
 
     public func clear() {
         generation &+= 1
+        scopedAccountID = nil
         isSyncing = false
         lastOutcome = nil
         lastSyncedAt = nil
         pendingOutbox = []
+        pendingFileUploads = []
+        activeFileUploadID = nil
         projectionHealth = nil
         isResolvingOutbox = false
         isDrainingPasskeys = false

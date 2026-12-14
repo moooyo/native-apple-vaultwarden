@@ -395,6 +395,21 @@ extension OutboxEntityType {
     }
 }
 
+extension PendingFileUpload.Kind {
+    var localizationKey: LocalizedStringKey {
+        switch self {
+        case .attachment:
+            return "Attachment"
+        case .fileSend:
+            return "File Send"
+        }
+    }
+
+    var labelText: Text {
+        Text(localizationKey, bundle: .module)
+    }
+}
+
 extension OutboxIssue {
     var localizationKey: LocalizedStringKey {
         switch self {
@@ -587,6 +602,66 @@ public struct ErrorBannerView: View {
         .padding(VaultTokens.Spacing.md)
         .background(
             VaultTokens.Colors.weak.opacity(0.10),
+            in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
+        )
+        .accessibilityElement(children: .contain)
+        .onAppear {
+            VaultAccessibility.announce(localizedMessage)
+        }
+        .onChange(of: message) { _, newValue in
+            VaultAccessibility.announce(VaultSharedStrings.localized(newValue, locale: locale))
+        }
+    }
+}
+
+/// Non-error informational notice banner (e.g., locally saved pending file upload or Sync Status guidance).
+public struct StatusNoticeBannerView: View {
+    @Environment(\.locale) private var locale
+    public let message: String
+    public var onDismiss: (() -> Void)?
+
+    public init(message: String, onDismiss: (() -> Void)? = nil) {
+        self.message = message
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        let localizedMessage = VaultSharedStrings.localized(message, locale: locale)
+
+        HStack(alignment: .top, spacing: VaultTokens.Spacing.sm) {
+            Image(systemName: "icloud.and.arrow.up")
+                .foregroundStyle(VaultTokens.Colors.fair)
+                .accessibilityHidden(true)
+
+            Text(localizedMessage)
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: VaultTokens.Spacing.xs)
+
+            if let onDismiss {
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        #if !os(macOS)
+                        .frame(
+                            minWidth: VaultTokens.Spacing.minTouchTarget,
+                            minHeight: VaultTokens.Spacing.minTouchTarget
+                        )
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text("Dismiss", bundle: .module))
+            }
+        }
+        .padding(VaultTokens.Spacing.md)
+        .background(
+            VaultTokens.Colors.fair.opacity(0.12),
             in: RoundedRectangle(cornerRadius: VaultTokens.compactRadius, style: .continuous)
         )
         .accessibilityElement(children: .contain)

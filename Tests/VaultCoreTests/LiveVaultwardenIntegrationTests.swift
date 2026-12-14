@@ -719,6 +719,21 @@ struct LiveVaultwardenIntegrationTests {
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         let detailAfterDelete = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
         #expect(detailAfterDelete.attachments.isEmpty)
+
+        // Exercise the host's durable staging and finalization, not only the wire client.
+        let staged = try await harness.container.uploadAttachment(
+            accountID: account.id, cipherID: created.id, fileURL: plainFileURL,
+            fileName: "staged.txt", repromptPassword: nil
+        )
+        let stagedID = try #require(staged.attachments.first?.id)
+        #expect(try await harness.container.pendingFileUploads(accountID: account.id).isEmpty)
+        let roundTrip = try await harness.container.downloadAttachment(
+            accountID: account.id, cipherID: created.id, attachmentID: stagedID, repromptPassword: nil
+        )
+        #expect(roundTrip.data == originalPlaintext)
+        _ = try await harness.container.deleteAttachment(
+            accountID: account.id, cipherID: created.id, attachmentID: stagedID, repromptPassword: nil
+        )
     }
 
     @Test("Login with Device: live Vaultwarden requester/approver approve, decrypt without master password, TOCTOU rejection, and deny")

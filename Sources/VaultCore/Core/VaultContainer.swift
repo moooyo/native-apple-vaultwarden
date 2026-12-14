@@ -159,6 +159,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    var activeFileUploads: Set<UUID> = []
     var removalAssessments: [String: (assessment: RemovalAssessment, lease: AccountSessionLease, revision: UInt64)] = [:]
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
     var inFlightDeviceLoginPolls: Set<String> = []

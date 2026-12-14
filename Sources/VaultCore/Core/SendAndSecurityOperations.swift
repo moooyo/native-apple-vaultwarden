@@ -135,7 +135,6 @@ extension VaultContainer {
                                           vaultBaseURL: vaultBaseURL)
 
         case .file:
-            let client = try await apiClient(for: accountID)
             guard let sourceURL = fileURL else {
                 throw VaultCoreError.invalidInput("A file URL is required to create a file Send.")
             }
@@ -168,26 +167,10 @@ extension VaultContainer {
             }
             defer { encrypted.contentKey.erase() }
 
-            let encryptedTempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("openvault-send-\(UUID().uuidString).enc")
-            let tempFD = Darwin.open(
-                encryptedTempURL.path,
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                0o600
-            )
-            guard tempFD >= 0 else {
-                throw VaultCoreError.storage("Unable to create temporary file for Send encryption.")
-            }
-            _ = Darwin.close(tempFD)
-            #if os(iOS)
-            try? FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.complete],
-                ofItemAtPath: encryptedTempURL.path
-            )
-            #endif
-            defer {
-                try? FileManager.default.removeItem(at: encryptedTempURL)
-            }
+            let encryptedTempURL = try Self.createPrivateAttachmentTempFile(prefix: "openvault-send")
+            defer { try? FileManager.default.removeItem(at: encryptedTempURL) }
+            let scoped = sourceURL.startAccessingSecurityScopedResource()
+            defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
 
             let encryptedByteCount: Int
             let contentKey = encrypted.contentKey
@@ -213,66 +196,12 @@ extension VaultContainer {
             var fileRequest = encrypted.request
             fileRequest.fileLength = encryptedByteCount
 
-            let uploadResponse: SendUploadResponse
-            do {
-                uploadResponse = try await client.createFileSend(
-                    fileRequest,
-                    accountID: accountID,
-                    lease: lease
-                )
-            } catch {
-                throw VaultCoreError.map(error)
+            guard let send = try await stageAndDeliverFile(.fileSend(fileRequest), encryptedURL: encryptedTempURL,
+                                                           byteCount: encryptedByteCount, lease: lease) else {
+                throw VaultCoreError.storage("Missing file Send confirmation.")
             }
-
-            let fileID = uploadResponse.sendResponse.file?.id ?? uploadResponse.sendResponse.id
-            let uploadType = FileUploadType(rawValue: uploadResponse.fileUploadType) ?? .direct
-
-            do {
-                try await client.uploadSendFile(
-                    sendID: uploadResponse.sendResponse.id,
-                    fileID: fileID,
-                    fileURL: encryptedTempURL,
-                    encryptedFileName: uploadResponse.sendResponse.file?.fileName.stringValue
-                        ?? encrypted.request.file?.fileName.stringValue,
-                    uploadURL: uploadResponse.url,
-                    uploadType: uploadType,
-                    accountID: accountID,
-                    lease: lease
-                )
-            } catch {
-                // Best-effort cleanup of orphaned metadata if file upload failed.
-                try? await client.deleteSend(
-                    id: uploadResponse.sendResponse.id,
-                    accountID: accountID,
-                    lease: lease
-                )
-                throw VaultCoreError.map(error)
-            }
-
-            let receipt: SendLocalCommitReceipt
-            do {
-                receipt = try await mutationCoordinator(for: accountID).run { [database] in
-                    try await database.inTransaction { db in
-                        guard try db.accepts(lease) else {
-                            throw VaultCoreError.notAuthenticated
-                        }
-                        return try db.commitConfirmedSendUpdate(
-                            accountID: accountID, serverSend: uploadResponse.sendResponse, clearOpTypes: []
-                        )
-                    }
-                }
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-
-            emit(.vaultChanged(accountID: accountID))
-            return try await decryptSendWithState(
-                accountID: accountID,
-                send: uploadResponse.sendResponse,
-                outboxRows: [],
-                vaultBaseURL: vaultBaseURL,
-                receipt: receipt
-            )
+            return try await decryptSendWithState(accountID: accountID, send: send, outboxRows: [],
+                                                  vaultBaseURL: vaultBaseURL, receipt: nil)
         }
     }
 
@@ -303,6 +232,9 @@ extension VaultContainer {
         }
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
+        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
+            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
+        }
 
         let resolvedFileName: String?
         if existing.type == .file {
@@ -434,6 +366,9 @@ extension VaultContainer {
         }
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
+        if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
+            throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
+        }
         return try await saveTextSend(removePasswordDraft, optimistic: makeOptimisticWithoutPassword(existing),
                                       expected: existing, lease: lease, vaultBaseURL: vaultBaseURL)
     }
@@ -502,7 +437,11 @@ extension VaultContainer {
         vaultBaseURL: URL?,
         receipt: SendLocalCommitReceipt?
     ) async throws -> PlaintextSend {
-        let derived = VaultDatabase.deriveSendPublicationState(send: send, outboxRows: outboxRows)
+        var derived = VaultDatabase.deriveSendPublicationState(send: send, outboxRows: outboxRows)
+        if send.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: send.key),
+           !outboxRows.contains(where: { $0.opType == .delete }) {
+            derived = (.publishUncertain, .unconfirmedCreate)
+        }
         let effectiveBaseURL: URL? = (derived.state.allowsSharing
             && !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             ? vaultBaseURL

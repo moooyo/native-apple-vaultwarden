@@ -401,6 +401,9 @@ public actor VaultDatabase {
                 try exec(handle, "PRAGMA secure_delete = ON;")
                 try SchemaMigrations.migrate(handle)
                 try recoverInterruptedAttempts(handle)
+                // Before acceptance no network request is possible and the caller
+                // still owns the source. Never clear a ready or claimed job here.
+                try exec(handle, "DELETE FROM file_upload WHERE phase = 'preparing';")
                 if !isInMemory {
                     sidecarsProtected = applyFileProtectionIfNeeded(
                         openPath: openPath,

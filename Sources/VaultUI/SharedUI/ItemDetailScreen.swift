@@ -621,6 +621,12 @@ public struct ItemDetailScreen: View {
                         )
                     }
 
+                    if let status = viewModel.statusMessage {
+                        StatusNoticeBannerView(message: status) {
+                            viewModel.statusMessage = nil
+                        }
+                    }
+
                     if !cipher.passwordHistoryDates.isEmpty && cipher.viewPassword {
                         passwordHistorySection(dates: cipher.passwordHistoryDates)
                     }
@@ -1002,19 +1008,31 @@ public struct ItemDetailScreen: View {
         case .uploadAttachment(let fileURL):
             // Keep `stagedAttachmentUploadURL` intact if reprompt password verification fails so
             // the user can retry inside the sheet without losing the staged file; clean up on
-            // success or when the sheet dismisses.
-            _ = try await viewModel.uploadAttachment(
-                fileURL: fileURL,
-                fileName: fileURL.lastPathComponent,
-                repromptPassword: password
-            )
-            if stagedAttachmentUploadURL == fileURL {
-                stagedAttachmentUploadURL = nil
+            // success, on FileUploadPendingError (already saved durably), or when the sheet dismisses.
+            do {
+                _ = try await viewModel.uploadAttachment(
+                    fileURL: fileURL,
+                    fileName: fileURL.lastPathComponent,
+                    repromptPassword: password
+                )
+                if stagedAttachmentUploadURL == fileURL {
+                    stagedAttachmentUploadURL = nil
+                }
+                platformBridge.cleanupStagedSendFile(at: fileURL)
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                pendingRepromptAction = nil
+                showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
+            } catch let pending as FileUploadPendingError {
+                // Password verified and encrypted upload job is durable on this device. Dismiss
+                // the reprompt sheet rather than shaking or inviting a duplicate submission.
+                if stagedAttachmentUploadURL == fileURL {
+                    stagedAttachmentUploadURL = nil
+                }
+                platformBridge.cleanupStagedSendFile(at: fileURL)
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                pendingRepromptAction = nil
+                showToast(VaultSharedStrings.localized(pending.localizedDescription, locale: locale))
             }
-            platformBridge.cleanupStagedSendFile(at: fileURL)
-            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
-            pendingRepromptAction = nil
-            showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
         case .downloadAttachment(let attachment):
             let downloaded = try await viewModel.downloadAttachment(
                 id: attachment.id,
@@ -1192,9 +1210,12 @@ public struct ItemDetailScreen: View {
                 )
                 guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
                 showToast(VaultSharedStrings.localized("Attachment added", locale: locale))
+            } catch let pending as FileUploadPendingError {
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                showToast(VaultSharedStrings.localized(pending.localizedDescription, locale: locale))
             } catch {
                 guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
-                showToast(error.localizedDescription)
+                showToast(VaultSharedStrings.localized(error.localizedDescription, locale: locale))
             }
         }
     }

@@ -371,11 +371,28 @@ public struct SendWorkspaceScreen: View {
                         }
                         .padding(VaultTokens.Spacing.lg)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let status = viewModel.statusMessage {
+                        VStack(spacing: VaultTokens.Spacing.md) {
+                            StatusNoticeBannerView(message: status) {
+                                viewModel.statusMessage = nil
+                            }
+                            .padding(.horizontal, VaultTokens.Spacing.lg)
+                            .padding(.top, VaultTokens.Spacing.sm)
+                            emptyStateView
+                        }
                     } else {
                         emptyStateView
                     }
                 } else {
                     List(selection: $activeSplitSendID) {
+                        if let status = viewModel.statusMessage {
+                            Section {
+                                StatusNoticeBannerView(message: status) {
+                                    viewModel.statusMessage = nil
+                                }
+                            }
+                        }
+
                         if let error = viewModel.errorMessage {
                             Section {
                                 ErrorBannerView(message: error) {
@@ -431,6 +448,14 @@ public struct SendWorkspaceScreen: View {
             sendFilterCapsules(viewModel: viewModel)
                 .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                 .listRowBackground(Color.clear)
+        }
+
+        if let status = viewModel.statusMessage {
+            Section {
+                StatusNoticeBannerView(message: status) {
+                    viewModel.statusMessage = nil
+                }
+            }
         }
 
         if let error = viewModel.errorMessage {

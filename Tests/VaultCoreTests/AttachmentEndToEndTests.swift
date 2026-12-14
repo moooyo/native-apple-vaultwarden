@@ -168,8 +168,8 @@ struct AttachmentEndToEndTests {
         }
     }
 
-    @Test("Reprompt, read-only, trashed guards, filename sanitization, and failed-upload orphan cleanup")
-    func securityGuardsSanitizationAndOrphanCleanup() async throws {
+    @Test("Reprompt, read-only, trashed guards, filename sanitization, and ambiguous upload retention")
+    func securityGuardsSanitizationAndUploadRetention() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -257,14 +257,14 @@ struct AttachmentEndToEndTests {
             repromptPassword: fixture.password
         )
 
-        // Failed step-2 binary upload triggers best-effort DELETE cleanup of orphaned metadata.
+        // A 5xx can follow a successful upload. Keep both the source and the reservation until verified.
         let normalCipher = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(type: .secureNote, name: "Cleanup Item")
         )
         let deletesBefore = harness.server.deletedAttachmentIDs.count
         harness.server.setFailNextAttachmentUpload(true)
-        await #expect(throws: VaultCoreError.self) {
+        await #expect(throws: FileUploadPendingError.self) {
             _ = try await harness.container.uploadAttachment(
                 accountID: account.id,
                 cipherID: normalCipher.id,
@@ -273,7 +273,11 @@ struct AttachmentEndToEndTests {
                 repromptPassword: nil
             )
         }
-        #expect(harness.server.deletedAttachmentIDs.count == deletesBefore + 1)
+        #expect(harness.server.deletedAttachmentIDs.count == deletesBefore)
+        let pending = try #require(try await harness.container.pendingFileUploads(accountID: account.id).first)
+        #expect(pending.state == .verifying)
+        try await harness.container.discardFileUpload(accountID: account.id, jobID: pending.id)
+        #expect(harness.server.deletedAttachmentIDs.count == deletesBefore)
 
         // Trashed cipher rejects upload and delete while permitting download.
         let detailBeforeTrash = try await harness.container.uploadAttachment(
@@ -283,7 +287,7 @@ struct AttachmentEndToEndTests {
             fileName: "kept.pdf",
             repromptPassword: nil
         )
-        let keptAttID = try #require(detailBeforeTrash.attachments.first?.id)
+        let keptAttID = try #require(detailBeforeTrash.attachments.first { $0.fileName == "kept.pdf" }?.id)
         try await harness.container.trashCipher(accountID: account.id, cipherID: normalCipher.id)
 
         await #expect(throws: VaultCoreError.self) {

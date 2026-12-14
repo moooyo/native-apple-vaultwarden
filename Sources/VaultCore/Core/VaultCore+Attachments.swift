@@ -45,7 +45,7 @@ extension VaultContainer {
     // MARK: - Cipher Attachments
 
     /// Encrypts a local file under a fresh 64-byte per-attachment symmetric key wrapped by the
-    /// cipher's effective key (per-item -> org -> user), uploads it via Bitwarden's 2-step
+    /// cipher's effective key (per-item -> org -> user), stages it and attempts the two-step
     /// attachment API, refreshes local storage + summary projections, and returns the updated
     /// redacted `CipherDetailView`.
     public func uploadAttachment(
@@ -55,7 +55,7 @@ extension VaultContainer {
         fileName: String?,
         repromptPassword: String?
     ) async throws -> CipherDetailView {
-        try await requireUnlocked(accountID: accountID)
+        let lease = try await activeLease(for: accountID)
 
         let existingRow = try await loadResolvedCipherRow(accountID: accountID, cipherID: cipherID)
         guard existingRow.edit else {
@@ -70,22 +70,12 @@ extension VaultContainer {
             repromptPassword: repromptPassword
         )
 
-        let pendingOps = try await database.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: existingRow.id)
-        if pendingOps.contains(where: {
-            $0.entityType == .cipher && $0.entityID == existingRow.id && $0.opType == .create
-        }) {
-            throw VaultCoreError.invalidInput("Sync this item before adding attachments.")
-        }
-
         let candidateName = (fileName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? fileName!
             : fileURL.lastPathComponent
         guard let sanitizedName = Self.sanitizeAttachmentFileName(candidateName) else {
             throw VaultCoreError.invalidInput("Attachment filename is required.")
         }
-
-        let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
 
         let encCipherKey: EncString?
         do {
@@ -139,83 +129,13 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let uploadInit: AttachmentUploadResponse
-        do {
-            uploadInit = try await client.createAttachment(
-                cipherID: existingRow.id,
-                request: AttachmentUploadRequest(
-                    key: prepared.wrappedKey,
-                    fileName: prepared.encryptedFileName,
-                    fileSize: encryptedByteCount
-                ),
-                accountID: accountID,
-                lease: lease
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        let uploadType = FileUploadType(rawValue: uploadInit.fileUploadType) ?? .direct
-        do {
-            try await client.uploadAttachment(
-                cipherID: existingRow.id,
-                attachmentID: uploadInit.attachmentId,
-                fileURL: encryptedTempURL,
-                uploadURL: uploadInit.url,
-                uploadType: uploadType,
-                accountID: accountID,
-                lease: lease
-            )
-        } catch {
-            // Best-effort cleanup of orphaned server attachment metadata if binary upload fails.
-            try? await client.deleteAttachment(
-                cipherID: existingRow.id,
-                attachmentID: uploadInit.attachmentId,
-                accountID: accountID,
-                lease: lease
-            )
-            throw VaultCoreError.map(error)
-        }
-
-        // Refresh local cipher + attachment rows from server when available, falling back to
-        // merging the newly uploaded attachment metadata locally.
-        if let serverCipher = try? await client.fetchCipher(
-            id: existingRow.id,
-            accountID: accountID,
-            lease: lease
-        ) {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
-        } else {
-            let sizeName = ByteCountFormatter.string(
-                fromByteCount: Int64(encryptedByteCount),
-                countStyle: .file
-            )
-            let newModel = AttachmentModel(
-                id: uploadInit.attachmentId,
-                url: nil,
-                fileName: prepared.encryptedFileName,
-                key: prepared.wrappedKey,
-                size: String(encryptedByteCount),
-                sizeName: sizeName
-            )
-            let newRow = AttachmentRow(
-                id: uploadInit.attachmentId,
-                accountID: accountID,
-                cipherID: existingRow.id,
-                encKey: prepared.wrappedKey.stringValue,
-                encFileName: prepared.encryptedFileName.stringValue,
-                fileSize: Int64(encryptedByteCount),
-                url: nil
-            )
-            try await applyLocalAttachmentAddition(
-                existingRow: existingRow,
-                attachmentModel: newModel,
-                attachmentRow: newRow,
-                lease: lease
-            )
-        }
-
-        await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: [existingRow.id])
+        let request = AttachmentUploadRequest(key: prepared.wrappedKey, fileName: prepared.encryptedFileName,
+                                              fileSize: encryptedByteCount)
+        _ = try await stageAndDeliverFile(
+            .attachment(owner: cipherID, itemKey: existingRow.encCipherKey, organization: existingRow.organizationID,
+                        reprompt: existingRow.reprompt != 0, request: request),
+            encryptedURL: encryptedTempURL, byteCount: encryptedByteCount, lease: lease
+        )
         return try await cipherDetail(accountID: accountID, cipherID: existingRow.id)
     }
 
@@ -432,8 +352,8 @@ extension VaultContainer {
 
     // MARK: - Attachment Persistence & Security Helpers
 
-    private func persistAuthoritativeAttachmentCipher(
-        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease
+    func persistAuthoritativeAttachmentCipher(
+        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease, job: FileUploadJob? = nil
     ) async throws {
         let accountID = lease.accountID
         guard serverCipher.id == expected.id else { throw VaultCoreError.conflict("Attachment owner changed.") }
@@ -450,6 +370,7 @@ extension VaultContainer {
             }
             try db.upsertCiphers([updated])
             try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+            if let job { try db.removeUpload(job, lease: lease, confirmed: true) }
         }
     }
 
@@ -466,21 +387,6 @@ extension VaultContainer {
                 }
                 try mutation(db, latest)
             }
-        }
-    }
-
-    private func applyLocalAttachmentAddition(
-        existingRow: CipherRow, attachmentModel: AttachmentModel, attachmentRow: AttachmentRow, lease: AccountSessionLease
-    ) async throws {
-        try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
-            var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
-            var attachments = payload.attachments ?? []
-            attachments.removeAll { $0.id == attachmentModel.id }
-            attachments.append(attachmentModel)
-            payload.attachments = attachments
-            let updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
-            try db.upsertCiphers([updated])
-            try db.upsertAttachments([attachmentRow])
         }
     }
 
@@ -553,7 +459,7 @@ extension VaultContainer {
 
     /// Creates an owner-only (`0o600`), non-symlink temporary file (`O_EXCL | O_NOFOLLOW | O_CLOEXEC`)
     /// with `NSFileProtectionComplete` on iOS.
-    private static func createPrivateAttachmentTempFile(prefix: String) throws -> URL {
+    static func createPrivateAttachmentTempFile(prefix: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(prefix)-\(UUID().uuidString.lowercased()).tmp", isDirectory: false)
         let fd = Darwin.open(
@@ -566,10 +472,12 @@ extension VaultContainer {
         }
         _ = Darwin.close(fd)
         #if os(iOS)
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.complete],
-            ofItemAtPath: url.path
-        )
+        do {
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw VaultCoreError.storage("Could not protect the temporary encrypted file.")
+        }
         #endif
         return url
     }

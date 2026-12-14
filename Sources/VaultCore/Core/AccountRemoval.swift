@@ -11,7 +11,8 @@ extension VaultContainer: AccountRemovalServicing {
             accountID: accountID,
             queued: try await database.pendingChangeSummaries(accountID: accountID).count,
             staged: staged.pendingEventCount + staged.quarantinedEventCount,
-            unfinishedImports: try transferCheckpointStore()?.checkedIncomplete(accountID: accountID).count ?? 0
+            unfinishedImports: try transferCheckpointStore()?.checkedIncomplete(accountID: accountID).count ?? 0,
+            pendingUploads: try await database.uploadCount(accountID: accountID)
         )
         removalAssessments[accountID] = (assessment, lease, version)
         return assessment
@@ -42,6 +43,7 @@ extension VaultContainer: AccountRemovalServicing {
         guard await engine.currentSessionLease()?.matches(lease) == true,
               try await database.vaultRevisionState(accountID: id).revision == revision,
               try await database.pendingChangeSummaries(accountID: id).isEmpty,
+              try await database.uploadCount(accountID: id) == 0,
               try transferCheckpointStore()?.checkedIncomplete(accountID: id).isEmpty != false else {
             throw VaultCoreError.conflict("Account state changed. Review it again.")
         }
@@ -52,6 +54,7 @@ extension VaultContainer: AccountRemovalServicing {
         try await database.inTransaction { db in
             guard try db.session(accountID: id) == nil,
                   try db.vaultRevisionState(accountID: id).revision == revision + 1,
+                  try db.uploadCount(accountID: id) == 0,
                   try db.outbox(accountID: id).isEmpty else {
                 throw VaultCoreError.conflict("New local work was retained. Sign in again to review it.")
             }
