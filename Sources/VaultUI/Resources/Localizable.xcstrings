@@ -13618,6 +13618,214 @@
           }
         }
       }
+    },
+    "Rebuilding search index": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rebuilding search index"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在重建搜索索引"
+          }
+        }
+      }
+    },
+    "Preparing search index…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing search index…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备搜索索引…"
+          }
+        }
+      }
+    },
+    "Showing items newest first while search is rebuilding.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing items newest first while search is rebuilding."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重建搜索期间，项目暂时按最新修改优先显示。"
+          }
+        }
+      }
+    },
+    "Search index unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search index unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索索引不可用"
+          }
+        }
+      }
+    },
+    "Showing items newest first. Retry to rebuild local search.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Showing items newest first. Retry to rebuild local search."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "项目暂时按最新修改优先显示。请重试以重建本地搜索。"
+          }
+        }
+      }
+    },
+    "Retry to rebuild local search.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry to rebuild local search."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重试以重建本地搜索。"
+          }
+        }
+      }
+    },
+    "Search Paused While Rebuilding": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Paused While Rebuilding"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重建期间暂停搜索"
+          }
+        }
+      }
+    },
+    "Search Unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索暂不可用"
+          }
+        }
+      }
+    },
+    "Search results for “%@” will load automatically once rebuilding finishes (%lld/%lld). Clear search to browse items newest first.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search results for “%@” will load automatically once rebuilding finishes (%lld/%lld). Clear search to browse items newest first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重建完成后将自动加载“%@”的搜索结果（%lld/%lld）。清除搜索即可按最新修改浏览项目。"
+          }
+        }
+      }
+    },
+    "Search results for “%@” will load automatically once rebuilding finishes. Clear search to browse items newest first.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search results for “%@” will load automatically once rebuilding finishes. Clear search to browse items newest first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重建完成后将自动加载“%@”的搜索结果。清除搜索即可按最新修改浏览项目。"
+          }
+        }
+      }
+    },
+    "Search for “%@” requires the local search index. Retry rebuilding search, or clear search to browse items newest first.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search for “%@” requires the local search index. Retry rebuilding search, or clear search to browse items newest first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索“%@”需要本地搜索索引。请重试重建搜索索引，或清除搜索以按最新修改浏览项目。"
+          }
+        }
+      }
+    },
+    "Clear Search to Browse": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Search to Browse"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除搜索以浏览"
+          }
+        }
+      }
+    },
+    "Retry Search Index": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Search Index"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试重建搜索索引"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

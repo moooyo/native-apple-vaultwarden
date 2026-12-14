@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLCipher
 import VaultPrimitives
 
@@ -38,6 +39,21 @@ public actor VaultDatabase {
     var activeWriterLeases: [String: AccountSessionLease] = [:]
     // Scoped to the outer transaction, including nested repository calls.
     var transactionRevisions: [String: UInt64] = [:]
+    // Publish only committed revision numbers, never item data. A warm read on
+    // account B should not wait behind account A's import or sync transaction.
+    private nonisolated let committedRevisions = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
+
+    nonisolated func committedRevision(accountID: String) async throws -> UInt64 {
+        if let revision = committedRevisions.withLock({ $0[accountID] }) { return revision }
+        return try await loadCommittedRevision(accountID: accountID)
+    }
+
+    private func loadCommittedRevision(accountID: String) throws -> UInt64 {
+        let value = try vaultRevisionState(accountID: accountID).revision
+        committedRevisions.withLock { $0[accountID] = value }
+        return value
+    }
+
     private var sidecarsProtected: Bool = false
 
     /// Returns `true` when the underlying SQLCipher connection is currently open.
@@ -117,6 +133,7 @@ public actor VaultDatabase {
         // 4. Close the writer connection cleanly.
         sqlite3_close_v2(handle)
         db = nil
+        committedRevisions.withLock { $0.removeAll() }
         sidecarsProtected = false
     }
 
@@ -227,6 +244,10 @@ public actor VaultDatabase {
         do {
             let value = try body()
             try Self.exec(handle, "COMMIT;")
+            if !transactionRevisions.isEmpty {
+                let updates = transactionRevisions
+                committedRevisions.withLock { $0.merge(updates) { _, next in next } }
+            }
             isInTransaction = false
             ensureSidecarProtectionIfNeeded()
             return value

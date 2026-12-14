@@ -355,11 +355,12 @@ struct V5TransferR6Tests {
         _ = try await core.sync(accountID: b.id, forceFullSync: true)
         let request = SummaryQueryRequest(searchQuery: "Reader", limit: 50)
         let clock = ContinuousClock()
+        try await core.syncSearchIndex(accountID: b.id)
         func read() async throws -> Double {
             let start = clock.now
-            let page = try await core.querySummaries(accountID: b.id, request: request)
+            let result = try await core.interactiveSummaries(accountID: b.id, request: request)
             let elapsed = start.duration(to: clock.now).components
-            #expect(page.items.map(\.id) == [item.id])
+            #expect(result.status == .ready && result.page.items.map(\.id) == [item.id])
             return Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
         }
         _ = try await read()

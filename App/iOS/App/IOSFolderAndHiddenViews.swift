@@ -18,20 +18,74 @@ struct IOSFolderDetailView: View {
     let onDeleteFolder: (FolderSummary) -> Void
     let onMutated: () -> Void
 
-    @State private var folderItems: [CipherSummary] = []
-    @State private var isLoading = false
+    @State private var folderModel: VaultListViewModel
     @State private var trashHapticTrigger = 0
+
+    init(
+        core: any VaultCoreServicing,
+        account: AccountInfo,
+        folderID: String,
+        revisionToken: String,
+        settingsModel: SettingsViewModel,
+        vaultListModel: VaultListViewModel,
+        onCopyPassword: @escaping (CipherSummary) -> Void,
+        onNewItemInFolder: @escaping () -> Void,
+        onRenameFolder: @escaping (FolderSummary) -> Void,
+        onDeleteFolder: @escaping (FolderSummary) -> Void,
+        onMutated: @escaping () -> Void
+    ) {
+        self.core = core
+        self.account = account
+        self.folderID = folderID
+        self.revisionToken = revisionToken
+        self.settingsModel = settingsModel
+        self.vaultListModel = vaultListModel
+        self.onCopyPassword = onCopyPassword
+        self.onNewItemInFolder = onNewItemInFolder
+        self.onRenameFolder = onRenameFolder
+        self.onDeleteFolder = onDeleteFolder
+        self.onMutated = onMutated
+        let model = VaultListViewModel(core: core)
+        model.sortOrder = vaultListModel.sortOrder
+        model.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
+        _folderModel = State(initialValue: model)
+    }
 
     private var folder: FolderSummary? {
         vaultListModel.folders.first { $0.id == folderID }
+            ?? folderModel.folders.first { $0.id == folderID }
     }
 
     var body: some View {
         List {
-            if isLoading && folderItems.isEmpty {
+            if let error = folderModel.errorMessage {
+                Section {
+                    ErrorBannerView(message: error) {
+                        Task { await loadFolderItems() }
+                    }
+                }
+            }
+
+            if folderModel.searchIndexStatus != .ready {
+                Section {
+                    SearchRecoveryStatusBanner(
+                        status: folderModel.searchIndexStatus,
+                        isRetrying: folderModel.isRetryingSearchIndex,
+                        onRetry: {
+                            Task {
+                                await folderModel.retrySearchIndex(accountID: account.id)
+                            }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
+            }
+
+            if folderModel.isLoading && folderModel.summaries.isEmpty {
                 ProgressView()
                     .frame(maxWidth: .infinity, alignment: .center)
-            } else if folderItems.isEmpty {
+            } else if folderModel.summaries.isEmpty && folderModel.errorMessage == nil {
                 ContentUnavailableView(
                     "Empty Folder",
                     systemImage: "folder",
@@ -39,13 +93,21 @@ struct IOSFolderDetailView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
-                ForEach(folderItems) { summary in
+                ForEach(folderModel.summaries) { summary in
                     NavigationLink(value: IOSVaultRoute.item(summary.id)) {
                         VaultItemRow(
                             summary: summary,
                             showUsername: settingsModel.showUsernamesInList,
                             showWebsiteIcons: settingsModel.showWebsiteIcons
                         )
+                    }
+                    .onAppear {
+                        Task {
+                            await folderModel.loadNextPageIfNeeded(
+                                accountID: account.id,
+                                currentItemID: summary.id
+                            )
+                        }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         if summary.type == .login {
@@ -150,42 +212,10 @@ struct IOSFolderDetailView: View {
         }
     }
 
-    private func sortFolderItems(_ items: [CipherSummary]) -> [CipherSummary] {
-        items.sorted { lhs, rhs in
-            switch vaultListModel.sortOrder {
-            case .name:
-                let cmp = lhs.name.localizedStandardCompare(rhs.name)
-                if cmp != .orderedSame { return cmp == .orderedAscending }
-                return lhs.id < rhs.id
-            case .modifiedDate:
-                if lhs.revisionDate != rhs.revisionDate { return lhs.revisionDate > rhs.revisionDate }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            case .type:
-                if lhs.type.rawValue != rhs.type.rawValue { return lhs.type.rawValue < rhs.type.rawValue }
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-            }
-        }
-    }
-
     private func loadFolderItems() async {
-        isLoading = true
-        defer { isLoading = false }
-        let sortOrder: SummarySortOrder = switch vaultListModel.sortOrder {
-        case .name: .name
-        case .modifiedDate: .modifiedDate
-        case .type: .type
-        }
-        if let page = try? await core.querySummaries(
-            accountID: account.id,
-            request: SummaryQueryRequest(
-                scope: .active,
-                folderID: folderID,
-                sortOrder: sortOrder,
-                limit: SummaryQueryRequest.maximumPageSize
-            )
-        ) {
-            folderItems = sortFolderItems(page.items)
-        }
+        folderModel.sortOrder = vaultListModel.sortOrder
+        folderModel.applyFilters(scope: .active, typeFilter: nil, folderFilter: folderID)
+        await folderModel.load(accountID: account.id)
     }
 }
 
@@ -256,6 +286,28 @@ struct IOSHiddenItemsView: View {
             if let error = viewModel.errorMessage ?? archivedViewModel.errorMessage {
                 Section {
                     ErrorBannerView(message: error)
+                }
+            }
+
+            let degradedStatus: SearchIndexStatus = viewModel.searchIndexStatus != .ready
+                ? viewModel.searchIndexStatus
+                : archivedViewModel.searchIndexStatus
+            if degradedStatus != .ready {
+                Section {
+                    SearchRecoveryStatusBanner(
+                        status: degradedStatus,
+                        isRetrying: viewModel.isRetryingSearchIndex || archivedViewModel.isRetryingSearchIndex,
+                        onRetry: {
+                            Task {
+                                await viewModel.retrySearchIndex(accountID: accountID)
+                                if includeArchivedSection {
+                                    await archivedViewModel.load(accountID: accountID)
+                                }
+                            }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
                 }
             }
 

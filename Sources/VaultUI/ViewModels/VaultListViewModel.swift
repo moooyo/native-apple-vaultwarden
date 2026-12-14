@@ -189,6 +189,17 @@ public final class VaultListViewModel {
     public var pageSize: Int = SummaryQueryRequest.defaultPageSize
     public var errorMessage: String?
     public private(set) var undoBanner: UndoBannerState?
+    /// Availability of the local derived search index for foreground degraded browsing.
+    public private(set) var searchIndexStatus: SearchIndexStatus = .ready
+    /// `true` when a nonblank search query was deferred because the search index is not ready.
+    public private(set) var isSearchDeferred: Bool = false
+    /// `true` while a user-initiated `retrySearchIndex(accountID:)` request is in flight.
+    public private(set) var isRetryingSearchIndex: Bool = false
+
+    /// `true` when browse pages are temporarily shown newest-first while the index is not ready.
+    public var isUsingTemporarySortOrder: Bool {
+        searchIndexStatus != .ready
+    }
 
     private static let prefetchThreshold = 20
 
@@ -218,6 +229,8 @@ public final class VaultListViewModel {
     }
 
     private let core: any VaultCoreServicing
+    private let searchIndexPollInterval: Duration
+    private let maxSearchIndexPollAttempts: Int
     private var rawSummaries: [CipherSummary] = []
     private var nextCursor: SummaryPageCursor?
     private var loadedAccountID: String?
@@ -230,9 +243,28 @@ public final class VaultListViewModel {
     private var requestID: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
     private var activeFilterReloadTask: Task<Void, Never>?
+    private var searchIndexPollTask: Task<Void, Never>?
+    private var searchIndexPollToken: UInt64 = 0
+    private var searchIndexPollAccountID: String?
+    private var searchIndexPollSessionGeneration: UInt64 = 0
 
-    public init(core: any VaultCoreServicing) {
+    private var searchRecoveryCore: (any SearchRecoveryServicing)? {
+        core as? any SearchRecoveryServicing
+    }
+
+    public init(
+        core: any VaultCoreServicing,
+        searchIndexPollInterval: Duration = .milliseconds(500),
+        maxSearchIndexPollAttempts: Int = 240
+    ) {
         self.core = core
+        self.searchIndexPollInterval = searchIndexPollInterval
+        self.maxSearchIndexPollAttempts = max(0, maxSearchIndexPollAttempts)
+    }
+
+    isolated deinit {
+        activeFilterReloadTask?.cancel()
+        searchIndexPollTask?.cancel()
     }
 
     private func summarySortOrder(for order: VaultSortOrder) -> SummarySortOrder {
@@ -316,17 +348,54 @@ public final class VaultListViewModel {
 
     private var needsServerReloadForCurrentFilters: Bool {
         guard let loaded = loadedFilterSnapshot else { return true }
-        return hasMorePages || !loaded.covers(currentFilterSnapshot)
+        return hasMorePages || isSearchDeferred || !loaded.covers(currentFilterSnapshot)
     }
 
     /// Reloads the first non-search page for `(accountID, scope)` (for example when clearing a
     /// search query back to empty or widening a SQL-pushed filter) directly from Core.
     public func restoreCachedSnapshotIfAvailable(accountID: String) async {
         if hasLoadedSnapshot(accountID: accountID, scope: scope) {
-            guard isSearchResult || needsServerReloadForCurrentFilters else { return }
+            guard isSearchResult || isSearchDeferred || needsServerReloadForCurrentFilters else { return }
             await reloadQuery(accountID: accountID)
         } else {
             await load(accountID: accountID)
+        }
+    }
+
+    /// Clears the active search query and reloads the browsable list for `accountID`.
+    public func clearSearchAndBrowse(accountID: String) async {
+        searchQuery = ""
+        await reloadQuery(accountID: accountID)
+    }
+
+    /// Requests a local search index rebuild after `.unavailable` and reloads the active view.
+    public func retrySearchIndex(accountID: String) async {
+        guard let recovery = searchRecoveryCore, !isRetryingSearchIndex else { return }
+        if let previousAccountID = loadedAccountID, previousAccountID != accountID {
+            resetForAccountSwitch()
+        }
+        let capturedSession = sessionGeneration
+        isRetryingSearchIndex = true
+        errorMessage = nil
+        defer {
+            if sessionGeneration == capturedSession {
+                isRetryingSearchIndex = false
+            }
+        }
+
+        do {
+            try await recovery.retrySearchIndex(accountID: accountID)
+            guard sessionGeneration == capturedSession, !Task.isCancelled else { return }
+            await load(accountID: accountID)
+        } catch {
+            guard sessionGeneration == capturedSession else { return }
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            if isLockedError(error) {
+                resetForAccountSwitch()
+            }
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -367,11 +436,16 @@ public final class VaultListViewModel {
     }
 
     /// Loads compact `vaultOverview` + first bounded page of `querySummaries` for `accountID`.
+    /// Prefers `SearchRecoveryServicing` interactive methods when `core` conforms.
     public func load(accountID: String) async {
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = nil
+        if let previousAccountID = loadedAccountID, previousAccountID != accountID {
+            resetForAccountSwitch()
+        }
         requestID &+= 1
         let currentRequestID = requestID
+        let capturedSession = sessionGeneration
         let requestedScope = scope
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
@@ -388,37 +462,53 @@ public final class VaultListViewModel {
         errorMessage = nil
 
         do {
-            let overview = try await core.vaultOverview(accountID: accountID)
-            guard currentRequestID == requestID else { return }
-            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
-            guard currentRequestID == requestID else { return }
+            let overview = try await fetchOverview(accountID: accountID)
+            guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
+            let interactive = try await fetchSummaryPage(accountID: accountID, request: queryRequest)
+            guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
 
             applyOverview(overview)
             loadedAccountID = accountID
             loadedScope = requestedScope
             loadedFilterSnapshot = requestedFilterSnapshot
-            rawSummaries = page.items
-            nextCursor = page.nextCursor
-            hasMorePages = page.nextCursor != nil
-            totalMatchedCount = page.totalMatchedCount
-            isSearchResult = page.isSearchResult
-            searchAppliedTypeFilter = page.isSearchResult ? requestedTypeFilter : nil
-            searchAppliedFolderFilter = page.isSearchResult ? requestedFolderFilter : nil
-            recomputeDisplayedSummaries()
+            applySummaryPage(
+                interactive.page,
+                status: interactive.status,
+                hasNonblankQuery: queryRequest.searchQuery != nil,
+                requestedTypeFilter: requestedTypeFilter,
+                requestedFolderFilter: requestedFolderFilter
+            )
             isLoading = false
+            reconcileSearchIndexMonitoring(accountID: accountID, status: interactive.status)
         } catch {
-            guard currentRequestID == requestID else { return }
+            guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
             isLoading = false
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            resetListState()
+            resetOverviewState()
+            loadedAccountID = nil
+            loadedScope = nil
+            searchIndexStatus = .ready
+            stopSearchIndexMonitoring()
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Reloads only the current filtered/sorted/searched summary page without re-fetching `vaultOverview`.
+    /// Reloads only the current filtered/sorted/searched summary page without re-fetching `vaultOverview`,
+    /// except when the search index transitions from degraded to `.ready`.
     public func reloadQuery(accountID: String) async {
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = nil
+        if let previousAccountID = loadedAccountID, previousAccountID != accountID {
+            resetForAccountSwitch()
+        }
         requestID &+= 1
         let currentRequestID = requestID
+        let capturedSession = sessionGeneration
+        let previousStatus = searchIndexStatus
+        let requestedScope = scope
         let requestedTypeFilter = typeFilter
         let requestedFolderFilter = folderFilter
         let requestedFilterSnapshot = currentFilterSnapshot
@@ -428,29 +518,47 @@ public final class VaultListViewModel {
         errorMessage = nil
 
         do {
-            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
-            guard currentRequestID == requestID else { return }
+            let interactive = try await fetchSummaryPage(accountID: accountID, request: queryRequest)
+            guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
+
+            if previousStatus != .ready && interactive.status == .ready {
+                let overview = try await fetchOverview(accountID: accountID)
+                guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
+                applyOverview(overview)
+            }
 
             loadedAccountID = accountID
-            loadedScope = scope
+            loadedScope = requestedScope
             loadedFilterSnapshot = requestedFilterSnapshot
-            rawSummaries = page.items
-            nextCursor = page.nextCursor
-            hasMorePages = page.nextCursor != nil
-            totalMatchedCount = page.totalMatchedCount
-            isSearchResult = page.isSearchResult
-            searchAppliedTypeFilter = page.isSearchResult ? requestedTypeFilter : nil
-            searchAppliedFolderFilter = page.isSearchResult ? requestedFolderFilter : nil
-            recomputeDisplayedSummaries()
+            applySummaryPage(
+                interactive.page,
+                status: interactive.status,
+                hasNonblankQuery: queryRequest.searchQuery != nil,
+                requestedTypeFilter: requestedTypeFilter,
+                requestedFolderFilter: requestedFolderFilter
+            )
             isLoading = false
+            reconcileSearchIndexMonitoring(accountID: accountID, status: interactive.status)
         } catch {
-            guard currentRequestID == requestID else { return }
+            guard currentRequestID == requestID, capturedSession == sessionGeneration else { return }
             isLoading = false
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            resetListState()
+            stopSearchIndexMonitoring()
+            if loadedAccountID != accountID || isLockedError(error) {
+                resetOverviewState()
+                loadedAccountID = nil
+                loadedScope = nil
+                searchIndexStatus = .ready
+            }
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Delegates search directly to `core.querySummaries(...)` with monotonic `requestID` fencing.
+    /// Delegates search directly to `core.querySummaries(...)` (or `interactiveSummaries(...)`)
+    /// with monotonic `requestID` fencing.
     public func search(accountID: String) async {
         await reloadQuery(accountID: accountID)
     }
@@ -458,21 +566,64 @@ public final class VaultListViewModel {
     /// Prefetches the next cursor page when `currentItemID` approaches the end of `summaries`.
     public func loadNextPageIfNeeded(accountID: String, currentItemID: String) async {
         guard let cursor = nextCursor,
+              loadedAccountID == accountID,
               !isLoading,
               !isLoadingNextPage,
+              !isSearchDeferred,
               let index = summaries.firstIndex(where: { $0.id == currentItemID }),
               index >= max(0, summaries.count - Self.prefetchThreshold) else {
             return
         }
 
         let capturedRequestID = requestID
+        let capturedSession = sessionGeneration
+        let previousStatus = searchIndexStatus
         let queryRequest = makeQueryRequest(cursor: cursor, limit: pageSize)
         isLoadingNextPage = true
 
         do {
-            let page = try await core.querySummaries(accountID: accountID, request: queryRequest)
-            guard capturedRequestID == requestID else { return }
+            let interactive = try await fetchSummaryPage(accountID: accountID, request: queryRequest)
+            guard capturedRequestID == requestID, capturedSession == sessionGeneration else { return }
 
+            let page = interactive.page
+            let status = interactive.status
+
+            if status != .ready && queryRequest.searchQuery != nil {
+                applySummaryPage(
+                    page,
+                    status: status,
+                    hasNonblankQuery: true,
+                    requestedTypeFilter: typeFilter,
+                    requestedFolderFilter: folderFilter
+                )
+                isLoadingNextPage = false
+                reconcileSearchIndexMonitoring(accountID: accountID, status: status)
+                return
+            }
+
+            if previousStatus != .ready && status == .ready {
+                isLoadingNextPage = false
+                stopSearchIndexMonitoring()
+                if page.didRestartPagination {
+                    let overview = try await fetchOverview(accountID: accountID)
+                    guard capturedRequestID == requestID, capturedSession == sessionGeneration else { return }
+                    applyOverview(overview)
+                    applySummaryPage(
+                        page,
+                        status: .ready,
+                        hasNonblankQuery: queryRequest.searchQuery != nil,
+                        requestedTypeFilter: typeFilter,
+                        requestedFolderFilter: folderFilter
+                    )
+                } else {
+                    await load(accountID: accountID)
+                }
+                return
+            }
+
+            if searchIndexStatus != status {
+                searchIndexStatus = status
+            }
             if page.didRestartPagination { rawSummaries.removeAll(keepingCapacity: true) }
             var seen = Set(rawSummaries.map(\.id))
             let newItems = page.items.filter { seen.insert($0.id).inserted }
@@ -482,9 +633,17 @@ public final class VaultListViewModel {
             totalMatchedCount = page.totalMatchedCount
             recomputeDisplayedSummaries()
             isLoadingNextPage = false
+            reconcileSearchIndexMonitoring(accountID: accountID, status: status)
         } catch {
-            guard capturedRequestID == requestID else { return }
+            guard capturedRequestID == requestID, capturedSession == sessionGeneration else { return }
             isLoadingNextPage = false
+            if error is CancellationError || Task.isCancelled {
+                return
+            }
+            if isLockedError(error) {
+                resetForAccountSwitch()
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -492,8 +651,10 @@ public final class VaultListViewModel {
         guard let accountID = loadedAccountID, needsServerReloadForCurrentFilters else { return }
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = Task { [weak self] in
-            guard !Task.isCancelled else { return }
-            await self?.reloadQuery(accountID: accountID)
+            guard !Task.isCancelled, let self else { return }
+            // Detach before calling `reloadQuery` so it does not cancel its own running task.
+            self.activeFilterReloadTask = nil
+            await self.reloadQuery(accountID: accountID)
         }
     }
 
@@ -502,42 +663,22 @@ public final class VaultListViewModel {
     public func clear() {
         activeFilterReloadTask?.cancel()
         activeFilterReloadTask = nil
+        stopSearchIndexMonitoring()
         requestID &+= 1
         sessionGeneration &+= 1
-        rawSummaries = []
-        nextCursor = nil
-        hasMorePages = false
-        totalMatchedCount = 0
+        resetListState()
+        resetOverviewState()
         loadedAccountID = nil
         loadedScope = nil
-        loadedFilterSnapshot = nil
         selectedCipherID = nil
-        selectedCipherIDs = []
         isMultiSelectMode = false
         isPerformingBulkAction = false
-        summaries = []
-        folders = []
-        organizations = []
-        collections = []
-        pendingOutboxCount = 0
-        outboxIssuesCount = 0
-        totalActiveCount = 0
-        pinnedCount = 0
-        codesCount = 0
-        unfiledCount = 0
-        archivedCount = 0
-        trashedCount = 0
-        typeCounts = [:]
-        pinnedSummaries = []
-        recentActiveSummaries = []
-        selectedCipherID = nil
         undoBanner = nil
         errorMessage = nil
         isLoading = false
         isLoadingNextPage = false
-        isSearchResult = false
-        searchAppliedTypeFilter = nil
-        searchAppliedFolderFilter = nil
+        searchIndexStatus = .ready
+        isRetryingSearchIndex = false
         organizationFilter = nil
         collectionFilter = nil
     }
@@ -965,6 +1106,228 @@ public final class VaultListViewModel {
 
     // MARK: - Private Helpers
 
+    private func fetchOverview(accountID: String) async throws -> VaultOverview {
+        if let recovery = searchRecoveryCore {
+            return try await recovery.interactiveVaultOverview(accountID: accountID)
+        }
+        return try await core.vaultOverview(accountID: accountID)
+    }
+
+    private func fetchSummaryPage(
+        accountID: String,
+        request: SummaryQueryRequest
+    ) async throws -> InteractiveSummaryPage {
+        if let recovery = searchRecoveryCore {
+            return try await recovery.interactiveSummaries(accountID: accountID, request: request)
+        }
+        let page = try await core.querySummaries(accountID: accountID, request: request)
+        return InteractiveSummaryPage(page: page, status: .ready)
+    }
+
+    private func applySummaryPage(
+        _ page: SummaryPageResponse,
+        status: SearchIndexStatus,
+        hasNonblankQuery: Bool,
+        requestedTypeFilter: CipherType?,
+        requestedFolderFilter: String?
+    ) {
+        if searchIndexStatus != status {
+            searchIndexStatus = status
+        }
+        let deferred = (status != .ready) && hasNonblankQuery
+        if isSearchDeferred != deferred {
+            isSearchDeferred = deferred
+        }
+        if deferred {
+            rawSummaries = []
+            nextCursor = nil
+            hasMorePages = false
+            totalMatchedCount = 0
+            isSearchResult = true
+            searchAppliedTypeFilter = requestedTypeFilter
+            searchAppliedFolderFilter = requestedFolderFilter
+        } else {
+            rawSummaries = page.items
+            nextCursor = page.nextCursor
+            hasMorePages = page.nextCursor != nil
+            totalMatchedCount = page.totalMatchedCount
+            isSearchResult = page.isSearchResult
+            searchAppliedTypeFilter = page.isSearchResult ? requestedTypeFilter : nil
+            searchAppliedFolderFilter = page.isSearchResult ? requestedFolderFilter : nil
+        }
+        recomputeDisplayedSummaries()
+    }
+
+    private func resetListState() {
+        rawSummaries = []
+        summaries = []
+        nextCursor = nil
+        hasMorePages = false
+        totalMatchedCount = 0
+        loadedFilterSnapshot = nil
+        selectedCipherIDs = []
+        isSearchResult = false
+        isSearchDeferred = false
+        searchAppliedTypeFilter = nil
+        searchAppliedFolderFilter = nil
+    }
+
+    private func resetOverviewState() {
+        folders = []
+        organizations = []
+        collections = []
+        pendingOutboxCount = 0
+        outboxIssuesCount = 0
+        totalActiveCount = 0
+        pinnedCount = 0
+        codesCount = 0
+        unfiledCount = 0
+        archivedCount = 0
+        trashedCount = 0
+        typeCounts = [:]
+        pinnedSummaries = []
+        recentActiveSummaries = []
+    }
+
+    private func resetForAccountSwitch() {
+        stopSearchIndexMonitoring()
+        sessionGeneration &+= 1
+        resetListState()
+        resetOverviewState()
+        loadedAccountID = nil
+        loadedScope = nil
+        selectedCipherID = nil
+        isMultiSelectMode = false
+        searchIndexStatus = .ready
+        isRetryingSearchIndex = false
+    }
+
+    private func isLockedError(_ error: Error) -> Bool {
+        if let coreError = error as? VaultCoreError, case .locked = coreError {
+            return true
+        }
+        return false
+    }
+
+    private func reconcileSearchIndexMonitoring(accountID: String, status: SearchIndexStatus) {
+        guard searchRecoveryCore != nil else {
+            stopSearchIndexMonitoring()
+            return
+        }
+        switch status {
+        case .rebuilding:
+            if searchIndexPollTask != nil,
+               searchIndexPollAccountID == accountID,
+               searchIndexPollSessionGeneration == sessionGeneration {
+                return
+            }
+            startSearchIndexMonitoring(accountID: accountID)
+        case .ready, .unavailable:
+            stopSearchIndexMonitoring()
+        }
+    }
+
+    private func stopSearchIndexMonitoring() {
+        searchIndexPollToken &+= 1
+        searchIndexPollTask?.cancel()
+        searchIndexPollTask = nil
+        searchIndexPollAccountID = nil
+    }
+
+    private func startSearchIndexMonitoring(accountID: String) {
+        stopSearchIndexMonitoring()
+        guard maxSearchIndexPollAttempts > 0, searchRecoveryCore != nil else { return }
+        searchIndexPollToken &+= 1
+        let token = searchIndexPollToken
+        let capturedSession = sessionGeneration
+        let interval = searchIndexPollInterval
+        let maxAttempts = maxSearchIndexPollAttempts
+        searchIndexPollAccountID = accountID
+        searchIndexPollSessionGeneration = capturedSession
+
+        searchIndexPollTask = Task { [weak self] in
+            defer {
+                if let self, self.searchIndexPollToken == token {
+                    self.searchIndexPollTask = nil
+                    self.searchIndexPollAccountID = nil
+                }
+            }
+
+            for _ in 0..<maxAttempts {
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.searchIndexPollToken == token,
+                      self.sessionGeneration == capturedSession,
+                      self.loadedAccountID == accountID,
+                      let recovery = self.searchRecoveryCore else {
+                    return
+                }
+
+                let polledStatus: SearchIndexStatus
+                do {
+                    polledStatus = try await recovery.searchIndexStatus(accountID: accountID)
+                } catch {
+                    guard !Task.isCancelled,
+                          self.searchIndexPollToken == token,
+                          self.sessionGeneration == capturedSession else {
+                        return
+                    }
+                    if error is CancellationError {
+                        return
+                    }
+                    if self.isLockedError(error) {
+                        self.resetForAccountSwitch()
+                    } else if self.loadedAccountID == accountID {
+                        self.searchIndexStatus = .unavailable
+                    }
+                    return
+                }
+
+                guard !Task.isCancelled,
+                      self.searchIndexPollToken == token,
+                      self.sessionGeneration == capturedSession,
+                      self.loadedAccountID == accountID else {
+                    return
+                }
+
+                switch polledStatus {
+                case .rebuilding:
+                    if self.searchIndexStatus != polledStatus {
+                        self.searchIndexStatus = polledStatus
+                    }
+                case .ready:
+                    // Detach polling state without cancelling this task so `load` runs uncancelled.
+                    self.searchIndexPollToken &+= 1
+                    self.searchIndexPollTask = nil
+                    self.searchIndexPollAccountID = nil
+                    if self.searchIndexStatus != .ready {
+                        self.searchIndexStatus = .ready
+                    }
+                    await self.load(accountID: accountID)
+                    return
+                case .unavailable:
+                    self.searchIndexStatus = .unavailable
+                    return
+                }
+            }
+
+            // Bounded polling exhausted while still rebuilding: expose retry instead of hanging forever.
+            if !Task.isCancelled,
+               let self,
+               self.searchIndexPollToken == token,
+               self.sessionGeneration == capturedSession,
+               self.loadedAccountID == accountID,
+               case .rebuilding = self.searchIndexStatus {
+                self.searchIndexStatus = .unavailable
+            }
+        }
+    }
+
     private func cipherName(for cipherID: String) -> String {
         summaries.first(where: { $0.id == cipherID })?.name
             ?? rawSummaries.first(where: { $0.id == cipherID })?.name
@@ -1012,6 +1375,16 @@ public final class VaultListViewModel {
     }
 
     private func recomputeDisplayedSummaries() {
+        if isSearchDeferred {
+            if !summaries.isEmpty {
+                summaries = []
+            }
+            if !selectedCipherIDs.isEmpty {
+                selectedCipherIDs = []
+            }
+            return
+        }
+
         let applyTypeFilter = !isSearchResult || typeFilter != searchAppliedTypeFilter
         let applyFolderFilter = !isSearchResult || folderFilter != searchAppliedFolderFilter
         var filtered: [CipherSummary] = []
@@ -1046,8 +1419,9 @@ public final class VaultListViewModel {
             filtered.append(summary)
         }
 
-        // Preserve Core's BM25 relevance order when displaying active search results.
-        if !isSearchResult {
+        // Preserve Core's BM25 relevance order during search and temporary newest-first
+        // fallback order while the derived search index is not ready.
+        if !isSearchResult && searchIndexStatus == .ready {
             switch sortOrder {
             case .name:
                 filtered.sort { lhs, rhs in

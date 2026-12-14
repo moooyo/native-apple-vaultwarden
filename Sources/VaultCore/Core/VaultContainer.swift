@@ -415,9 +415,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     /// Returns (opening lazily if needed) the per-account `HKDF(UserKey)`-encrypted SQLCipher
     /// search index database for an unlocked account, executing strictly on `accountID`'s `AccountEngine`.
-    nonisolated func searchIndexDatabase(for accountID: String) async throws -> VaultSearchIndexDatabase {
-        try await requireUnlocked(accountID: accountID)
-        let engine = accountEngine(for: accountID)
+    nonisolated func searchIndexDatabase(engine: AccountEngine, lease: AccountSessionLease) async throws -> VaultSearchIndexDatabase {
+        let accountID = lease.accountID
+        _ = try await engine.indexStatus(for: lease)
         if let existing = await engine.currentSearchIndexDatabase(), await existing.isOpen {
             return existing
         }
@@ -437,30 +437,19 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             indexURL = URL(fileURLWithPath: ":memory:")
         }
 
-        let opened: VaultSearchIndexDatabase
+        // Only the per-account writer opens derived handles. A cancelled pass
+        // must not create or install a database for the next unlock generation.
+        try Task.checkCancellation()
+        guard await engine.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
+        let opened = try VaultSearchIndexDatabase.openOrRecreate(databaseURL: indexURL, key: indexKey)
         do {
-            opened = try VaultSearchIndexDatabase.openOrRecreate(databaseURL: indexURL, key: indexKey)
+            let previous = try await engine.installSearchIndexDatabase(opened, lease: lease)
+            try? await previous?.suspendAndClose()
+            return opened
         } catch {
-            throw VaultCoreError.map(error)
-        }
-
-        // Re-verify account did not lock across any suspension points before installing.
-        guard await keyring.isUnlocked(accountID: accountID) else {
             try? await opened.suspendAndClose()
-            throw VaultCoreError.locked
+            throw error
         }
-        // If another concurrent caller already opened and installed a live search index DB while
-        // we were suspended, reuse the live handle instead of closing it out from under active queries.
-        if let alreadyInstalled = await engine.currentSearchIndexDatabase(),
-           await alreadyInstalled.isOpen {
-            try? await opened.suspendAndClose()
-            return alreadyInstalled
-        }
-        let previous = await engine.installSearchIndexDatabase(opened)
-        if let previous {
-            try? await previous.suspendAndClose()
-        }
-        return opened
     }
 
     /// Atomically tears down all unlocked runtime resources for `accountID` (SignalR push,
@@ -478,6 +467,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 await fetcher.clearCache()
             }
         }
+        _ = await detached.searchWorker?.result
         if let indexDB = detached.searchIndexDatabase {
             try? await indexDB.suspendAndClose()
         }
@@ -507,6 +497,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                     await fetcher.clearCache()
                 }
             }
+            _ = await detached.searchWorker?.result
             if let indexDB = detached.searchIndexDatabase {
                 try? await indexDB.suspendAndClose()
             }
@@ -528,6 +519,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 await fetcher.clearCache()
             }
         }
+        _ = await detached?.searchWorker?.result
         if let indexDB = detached?.searchIndexDatabase {
             try? await indexDB.suspendAndClose()
         }
@@ -542,7 +534,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     nonisolated func closeAllSearchIndexDatabases() async {
         var openDBs: [VaultSearchIndexDatabase] = []
         for engine in allAccountEngines() {
-            if let db = await engine.detachSearchIndexDatabase() {
+            if let db = await engine.suspendSearch() {
                 openDBs.append(db)
             }
         }
@@ -632,6 +624,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
         // Restart SignalR real-time push for any accounts that remained unlocked across backgrounding.
         for engine in allAccountEngines() {
+            await engine.resumeSearch()
             if let lease = await engine.currentSessionLease(),
                await keyring.isUnlocked(accountID: engine.accountID) {
                 await startRealtimePushIfEnabled(accountID: engine.accountID, lease: lease)

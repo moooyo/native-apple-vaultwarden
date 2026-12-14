@@ -2,6 +2,7 @@ import Foundation
 import os
 import VaultAutoFillEngine
 import VaultPrimitives
+import VaultCoreAPI
 
 /// Dedicated per-account execution actor owned by `VaultHub` (`VaultContainer`).
 ///
@@ -14,6 +15,7 @@ import VaultPrimitives
 /// shared, so interference must be measured under concurrent workloads.
 public actor AccountEngine {
     public struct DetachedLockResources: Sendable {
+        let searchWorker: Task<Void, Error>?
         public let pushTask: Task<Void, Never>?
         public let signalRClient: SignalRClient?
         public let searchIndexDatabase: VaultSearchIndexDatabase?
@@ -21,6 +23,7 @@ public actor AccountEngine {
     }
 
     public struct DetachedSignOutResources: Sendable {
+        let searchWorker: Task<Void, Error>?
         public let pushTask: Task<Void, Never>?
         public let signalRClient: SignalRClient?
         public let searchIndexDatabase: VaultSearchIndexDatabase?
@@ -79,10 +82,15 @@ public actor AccountEngine {
         }
         return local
     }
+    var coveredVaultRevision: UInt64?
     var syncedIndexGeneration: UInt64?
     var fullIndexSyncCount: Int = 0
     var masterPasswordUnlockGeneration: UInt64 = 0
 
+    nonisolated let indexWriteGate = VaultMutationCoordinator()
+    var searchPass: (id: UUID, task: Task<Void, Error>)?
+    var searchProgress: SearchIndexStatus?
+    var searchSuspended = false
     var searchIndexDatabase: VaultSearchIndexDatabase?
     var pushTask: Task<Void, Never>?
     var retryTask: Task<Void, Never>?
@@ -161,7 +169,10 @@ public actor AccountEngine {
     }
 
     func setSessionLease(_ lease: AccountSessionLease?) {
-        if sessionLease != lease { cancelDelivery() }
+        if sessionLease != lease {
+            cancelDelivery()
+            cancelSearchPass()
+        }
         sessionLease = lease
     }
 
@@ -191,17 +202,16 @@ public actor AccountEngine {
 
     func markSearchIndexSyncedIfGenerationMatches(
         expectedGeneration: UInt64,
-        incrementFullSyncCount: Bool = true
+        sourceRevision: UInt64
     ) {
         guard indexGeneration == expectedGeneration else { return }
         syncedIndexGeneration = expectedGeneration
-        if incrementFullSyncCount {
-            fullIndexSyncCount += 1
-        }
+        coveredVaultRevision = sourceRevision
+        fullIndexSyncCount += 1
     }
 
     func beginSummaryCachePatch() -> (patchGeneration: UInt64, indexDB: VaultSearchIndexDatabase, cachedMeta: VaultContainer.SnapshotMetadataCache?)? {
-        guard syncedIndexGeneration == indexGeneration,
+        guard searchPass == nil, syncedIndexGeneration == indexGeneration,
               let indexDB = searchIndexDatabase else {
             syncedIndexGeneration = nil
             indexGeneration &+= 1
@@ -212,8 +222,13 @@ public actor AccountEngine {
         return (next, indexDB, metadataCache)
     }
 
-    func completeSummaryCachePatch(patchGeneration: UInt64) {
+    func completeSummaryCachePatch(patchGeneration: UInt64, revision: UInt64) {
         if indexGeneration == patchGeneration {
+            // Never let a small patch certify an unobserved gap. Reconcile it
+            // from authoritative rows before the next interactive read.
+            if let coveredVaultRevision, revision == coveredVaultRevision &+ 1 {
+                self.coveredVaultRevision = revision
+            }
             syncedIndexGeneration = patchGeneration
         }
     }
@@ -273,15 +288,23 @@ public actor AccountEngine {
         searchIndexDatabase
     }
 
-    func installSearchIndexDatabase(_ db: VaultSearchIndexDatabase) -> VaultSearchIndexDatabase? {
+    func installSearchIndexDatabase(_ db: VaultSearchIndexDatabase, lease: AccountSessionLease) throws -> VaultSearchIndexDatabase? {
+        try Task.checkCancellation()
+        guard sessionLease?.matches(lease) == true else { throw VaultCoreError.locked }
         let old = searchIndexDatabase
         searchIndexDatabase = db
         return old
     }
 
-    func detachSearchIndexDatabase() -> VaultSearchIndexDatabase? {
+    func resumeSearch() { searchSuspended = false }
+
+    func suspendSearch() async -> VaultSearchIndexDatabase? {
+        searchSuspended = true
+        let worker = searchPass?.task
+        cancelSearchPass()
         let db = searchIndexDatabase
         searchIndexDatabase = nil
+        _ = await worker?.result
         return db
     }
 
@@ -317,7 +340,10 @@ public actor AccountEngine {
 
     func detachResourcesForLock() -> DetachedLockResources {
         cancelDelivery()
+        let worker = searchPass?.task
+        cancelSearchPass()
         let detached = DetachedLockResources(
+            searchWorker: worker,
             pushTask: pushTask,
             signalRClient: signalRClient,
             searchIndexDatabase: searchIndexDatabase,
@@ -342,6 +368,7 @@ public actor AccountEngine {
         apiClient = nil
         autoFillAccessMode = nil
         return DetachedSignOutResources(
+            searchWorker: lockResources.searchWorker,
             pushTask: lockResources.pushTask,
             signalRClient: lockResources.signalRClient,
             searchIndexDatabase: lockResources.searchIndexDatabase,

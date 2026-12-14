@@ -4,6 +4,9 @@ import Testing
 import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultCore
+#if os(macOS)
+import Darwin
+#endif
 
 @Suite("v5 Phase 6: Search CJK Bigram Index, Mixed Queries, Bounded Ranking & R7 20k Benchmark")
 struct Phase6SearchR7Tests {
@@ -311,21 +314,21 @@ struct Phase6SearchR7Tests {
         try await indexDB.suspendAndClose()
     }
 
-    @Test("openOrRecreate cleanly rebuilds an older schema v3 search index database into schema v4")
-    func openOrRecreateUpgradesSchemaV3ToV4() async throws {
+    @Test("openOrRecreate replaces the previous derived schema with the current one")
+    func openOrRecreateReplacesPreviousSchema() async throws {
         let dir = try TestDBFactory.makeTempDirectory()
         defer { TestDBFactory.removeTempDirectory(dir) }
-        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-v3", in: dir)
+        let indexURL = VaultSearchIndexDatabase.databaseURL(for: "acct-prior", in: dir)
         let keyBytes = TestDBFactory.makePassphrase(0xA2)
 
-        // Create a valid encrypted DB and downgrade its PRAGMA user_version to 3.
+        // Create a valid encrypted DB and downgrade its PRAGMA user_version by one.
         let initial = try VaultSearchIndexDatabase(databaseURL: indexURL, key: keyBytes)
         try await initial.inTransaction { isolatedDB in
-            try isolatedDB.prepare("PRAGMA user_version = 3;").stepDone()
+            try isolatedDB.prepare("PRAGMA user_version = \(VaultSearchIndexDatabase.schemaVersion - 1);").stepDone()
         }
         try await initial.suspendAndClose()
 
-        // Direct open fails closed on schema mismatch; openOrRecreate unlinks and recreates at v4.
+        // Direct open fails closed on schema mismatch; openOrRecreate unlinks and recreates the cache.
         #expect(throws: VaultStorageError.self) {
             _ = try VaultSearchIndexDatabase(databaseURL: indexURL, key: keyBytes)
         }
@@ -334,11 +337,41 @@ struct Phase6SearchR7Tests {
         defer { keyBuffer.erase() }
         let recreated = try VaultSearchIndexDatabase.openOrRecreate(databaseURL: indexURL, key: keyBuffer)
         try await recreated.upsertEntries([
-            CipherSearchIndexEntry(cipherID: "c-v4", contentHash: Data([1]), name: "银行账户"),
+            CipherSearchIndexEntry(cipherID: "c-current", contentHash: Data([1]), name: "银行账户"),
         ])
-        #expect(try await recreated.searchCipherIDs(query: "银行", scope: .active, typeFilter: nil, folderID: nil) == ["c-v4"])
+        #expect(try await recreated.searchCipherIDs(query: "银行", scope: .active, typeFilter: nil, folderID: nil) == ["c-current"])
         try await recreated.suspendAndClose()
     }
+
+    #if os(macOS)
+    @Test("Process exit during search finalization cannot commit a partial coverage stamp")
+    func interruptedMaterialization() async throws {
+        let dir = try TestDBFactory.makeTempDirectory()
+        defer { TestDBFactory.removeTempDirectory(dir) }
+        let url = VaultSearchIndexDatabase.databaseURL(for: "interrupted", in: dir)
+        _ = try await #require(processExitsWith: .exitCode(76)) { [url = url as URL] in
+            let index = try VaultSearchIndexDatabase(databaseURL: url, key: TestDBFactory.makePassphrase(0xA2))
+            try await index.upsertEntries([CipherSearchIndexEntry(cipherID: "first", contentHash: Data([1]), name: "Alpha")])
+            try await index.finishBackfill(sourceRevision: 1, expectedRows: 1)
+            try await index.upsertEntries([CipherSearchIndexEntry(cipherID: "second", contentHash: Data([2]), name: "Beta")])
+            try await index.inTransaction { db -> Void in
+                try db.finishBackfill(sourceRevision: 2, expectedRows: 2)
+                Darwin._exit(76)
+            }
+        }
+        let reopened = try VaultSearchIndexDatabase(databaseURL: url, key: TestDBFactory.makePassphrase(0xA2))
+        let unstamped = try await reopened.inTransaction { db in
+            let stmt = try db.prepare("SELECT source_revision FROM search_index_meta WHERE id = 1;")
+            guard try stmt.step() == .row else { throw VaultStorageError.notFound }
+            return stmt.isNull(at: 0)
+        }
+        #expect(unstamped)
+        #expect(try await reopened.contentHashes().count == 2)
+        await #expect(throws: VaultStorageError.self) { try await reopened.finishBackfill(sourceRevision: 3, expectedRows: 3) }
+        try await reopened.finishBackfill(sourceRevision: 2, expectedRows: 2)
+        try await reopened.suspendAndClose()
+    }
+    #endif
 
     // MARK: - 2. Exact Rank Oracle Parity, Mixed Queries & Filters
 

@@ -723,6 +723,23 @@ struct IOSVaultTab: View {
                 }
             }
 
+            if vaultListModel.searchIndexStatus != .ready && !vaultListModel.isSearchDeferred {
+                Section {
+                    SearchRecoveryStatusBanner(
+                        status: vaultListModel.searchIndexStatus,
+                        isRetrying: vaultListModel.isRetryingSearchIndex,
+                        onRetry: {
+                            onActivity()
+                            Task {
+                                await vaultListModel.retrySearchIndex(accountID: account.id)
+                            }
+                        }
+                    )
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
+            }
+
             // 4-column Pinned overview grid (2-column at AX1-AX5) with matched zoom transition (§3.7, §5.3)
             if showPinnedOverview {
                 let pinnedColumns = dynamicTypeSize.isAccessibilitySize ? 2 : 4
@@ -947,7 +964,29 @@ struct IOSVaultTab: View {
             }
 
             Section {
-                if (vaultListModel.isLoading || syncModel.isSyncing) && vaultListModel.summaries.isEmpty {
+                if vaultListModel.isLoading && vaultListModel.summaries.isEmpty {
+                    ProgressView()
+                        .frame(maxWidth: .infinity, alignment: .center)
+                } else if vaultListModel.isSearchDeferred {
+                    DeferredSearchStateView(
+                        status: vaultListModel.searchIndexStatus,
+                        query: vaultListModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+                        isRetrying: vaultListModel.isRetryingSearchIndex,
+                        onClearSearch: {
+                            onActivity()
+                            Task {
+                                await vaultListModel.clearSearchAndBrowse(accountID: account.id)
+                            }
+                        },
+                        onRetry: {
+                            onActivity()
+                            Task {
+                                await vaultListModel.retrySearchIndex(accountID: account.id)
+                            }
+                        }
+                    )
+                    .listRowBackground(Color.clear)
+                } else if syncModel.isSyncing && vaultListModel.summaries.isEmpty {
                     ProgressView()
                         .frame(maxWidth: .infinity, alignment: .center)
                 } else if vaultListModel.summaries.isEmpty {
@@ -1303,7 +1342,13 @@ struct IOSVaultTab: View {
             trashedCount = vaultListModel.trashedCount
             return
         }
-        if let overview = try? await core.vaultOverview(accountID: account.id) {
+        let overview: VaultOverview?
+        if let recovery = core as? any SearchRecoveryServicing {
+            overview = try? await recovery.interactiveVaultOverview(accountID: account.id)
+        } else {
+            overview = try? await core.vaultOverview(accountID: account.id)
+        }
+        if let overview {
             archivedCount = overview.archivedCount
             trashedCount = overview.trashedCount
         }

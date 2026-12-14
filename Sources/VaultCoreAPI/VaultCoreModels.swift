@@ -409,6 +409,8 @@ public enum SummaryPageCursor: Codable, Sendable, Equatable, Hashable {
         cipherTypeRaw: Int,
         cipherID: String
     )
+    /// Position within authoritative rows, used only inside a bound recovery cursor.
+    case direct(revisionDate: String, cipherID: String)
     /// Ranked offset cursor for BM25 / short-token search result pagination.
     case searchOffset(Int)
     /// A continuation is valid only for its original account, query and index revision.
