@@ -35,6 +35,7 @@ struct V5ProjectionJournalTests {
         let db = try VaultDatabase(databaseURL: dir.appendingPathComponent("db"), passphrase: TestDBFactory.makePassphrase())
         let id = "acct-1"
         try await db.upsertAccount(TestDBFactory.makeAccount())
+        #expect(try await db.committedRevision(accountID: id) == 0)
         do {
             try await db.inTransaction { store in
                 try store.completePasskeyImport(id: "event", accountID: id)
@@ -49,9 +50,11 @@ struct V5ProjectionJournalTests {
         #expect(try await db.outbox(accountID: id).isEmpty)
         #expect(try await !db.isPasskeyImportCompleted(id: "event", accountID: id))
         #expect(try await db.vaultRevisionState(accountID: id).revision == 0)
+        #expect(try await db.committedRevision(accountID: id) == 0)
         for n in 0..<70 { try await db.upsertCiphers([TestDBFactory.makeCipher(id: "item-\(n)")]) }
         let high = try await db.vaultRevisionState(accountID: id).revision
         #expect(high == 70)
+        #expect(try await db.committedRevision(accountID: id) == high)
         #expect(try await db.projectionDelta(accountID: id, target: .autofillSnapshot, through: high) == nil)
         let count = try await db.inTransaction { store in
             let stmt = try store.prepare("SELECT count(*) FROM projection_change;")

@@ -313,9 +313,16 @@ struct ServerRelocationTests {
         try await fixture { h, id, target in
             try target.restoreFixture(from: h.server, email: email)
             h.server.setOffline(true)
-            let item = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .login, name: "Retain"))
+            // Stage a queued create without the single-save delivery race. If an
+            // attempt changes after preview, validation correctly stops before SQL
+            // and this test would never exercise the injected session failure.
+            let data = Data("name,url,username,password,note\nRetain,https://demo.example.test,user,test,note\n".utf8)
+            _ = try await h.container.importVault(accountID: id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil)
+            await h.container.accountEngine(for: id).cancelDelivery()
+            let item = try #require(try await h.database.ciphers(accountID: id).first)
             let original = try await h.container.activeLease(for: id)
             let ticket = try await preview(h, id: id, target: target)
+            try #require(ticket.canRelocate && ticket.queuedChanges == 1)
             try await h.database.inTransaction { db in
                 let trigger = try db.prepareWrite("""
                     CREATE TEMP TRIGGER fail_activation BEFORE INSERT ON account_session

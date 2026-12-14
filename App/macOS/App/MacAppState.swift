@@ -1070,7 +1070,13 @@ final class MacAppState {
             recentActiveSummaries = vaultListModel.recentActiveSummaries
             return
         }
-        if let overview = try? await core.vaultOverview(accountID: accountID) {
+        let overview: VaultOverview?
+        if let recovery = core as? any SearchRecoveryServicing {
+            overview = try? await recovery.interactiveVaultOverview(accountID: accountID)
+        } else {
+            overview = try? await core.vaultOverview(accountID: accountID)
+        }
+        if let overview {
             vaultListModel.applyOverview(overview)
             recentActiveSummaries = overview.recentActiveSummaries
         }

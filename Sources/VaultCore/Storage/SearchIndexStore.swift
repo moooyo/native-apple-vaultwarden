@@ -319,9 +319,10 @@ public struct SearchIndexOverviewStats: Sendable, Equatable {
 /// - This database can only be opened after Master Password or biometric unlock unwraps `UserKey`,
 ///   and is closed immediately on lock or background suspension and deleted on sign-out.
 public actor VaultSearchIndexDatabase {
-    public static let schemaVersion = 4
+    public static let schemaVersion = 5
 
     public let databaseURL: URL
+    nonisolated let cursorNamespace = UUID().uuidString
 
     private nonisolated(unsafe) var db: OpaquePointer?
     private nonisolated(unsafe) var statementCache: SQLiteStatementCache?
@@ -456,20 +457,17 @@ public actor VaultSearchIndexDatabase {
             // Only unlink & rebuild on key mismatch or corruption; never delete a live DB on
             // transient lock contention (`database is locked` / `busy`) or suspension.
             switch error {
-            case VaultStorageError.suspended,
-                 VaultStorageError.readOnlyDatabase,
-                 VaultStorageError.encryptionUnavailable:
-                throw error
-            case VaultStorageError.openFailed(let message),
-                 VaultStorageError.prepareFailed(let message),
-                 VaultStorageError.stepFailed(let message),
-                 VaultStorageError.migrationFailed(_, let message):
-                let lower = message.lowercased()
-                if lower.contains("locked") || lower.contains("busy") {
-                    throw error
-                }
-            default:
+            case VaultStorageError.migrationFailed(_, let message)
+                where message.hasPrefix("Unexpected search index schema") || message == "Incomplete derived index":
                 break
+            case VaultStorageError.keyValidationFailed(let message),
+                 VaultStorageError.prepareFailed(let message),
+                 VaultStorageError.stepFailed(let message):
+                let lower = message.lowercased()
+                guard ["not a database", "malformed", "corrupt", "no such table", "no such column"]
+                    .contains(where: lower.contains) else { throw error }
+            default:
+                throw error
             }
             removeFiles(at: databaseURL)
             return try VaultSearchIndexDatabase(databaseURL: databaseURL, key: key)
@@ -560,6 +558,22 @@ public actor VaultSearchIndexDatabase {
             return stmt.int64(at: 0) ?? 0
         }
         return 0
+    }
+
+    /// Partial batches advance pagination but are never a completed materialization.
+    func finishBackfill(sourceRevision: UInt64, expectedRows: Int) throws {
+        try inTransaction { db in
+            let check = try db.prepare("SELECT (SELECT count(*) FROM cipher_summary), (SELECT count(*) FROM cipher_fts);")
+            guard try check.step() == .row, check.int(at: 0) == expectedRows, check.int(at: 1) == expectedRows else {
+                throw VaultStorageError.constraintViolation("Incomplete search materialization")
+            }
+            let stamp = try db.prepare("""
+                UPDATE search_index_meta SET source_revision = ?, posting_count = (SELECT count(*) FROM cipher_cjk_bigram)
+                WHERE id = 1;
+                """)
+            try stamp.bind(Int64(bitPattern: sourceRevision), at: 1)
+            try stamp.stepDone()
+        }
     }
 
     /// Returns the number of rows currently stored in `cipher_cjk_bigram`.
@@ -966,7 +980,7 @@ public actor VaultSearchIndexDatabase {
     private func bumpIndexRevision() throws {
         let stmt = try prepare("""
         UPDATE search_index_meta
-        SET index_revision = index_revision + 1
+        SET index_revision = index_revision + 1, source_revision = NULL
         WHERE id = 1;
         """)
         try stmt.stepDone()
@@ -1197,7 +1211,7 @@ public actor VaultSearchIndexDatabase {
 
         let boundedLimit = min(max(request.limit, 1), SummaryQueryRequest.maximumPageSize)
         let trimmedQuery = request.searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let fingerprint = Self.queryFingerprint(for: request, trimmedQuery: trimmedQuery)
+        let fingerprint = cursorNamespace + Self.queryFingerprint(for: request, trimmedQuery: trimmedQuery)
 
         return try await withTaskCancellationHandler {
             try await withReadSnapshot { _, stmtCache in
@@ -1470,6 +1484,18 @@ public actor VaultSearchIndexDatabase {
     private static func migrateSchema(_ db: OpaquePointer) throws {
         let existing = try SchemaMigrations.userVersion(of: db)
         if existing == schemaVersion {
+            // A schema number alone does not establish that all derived tables
+            // survived. Reject missing metadata or interrupted FTS coverage.
+            let check = try SQLiteStatement(db: db, sql: """
+                SELECT schema_version, source_revision, (SELECT count(*) FROM cipher_summary),
+                       (SELECT count(*) FROM cipher_fts), posting_count, (SELECT count(*) FROM cipher_cjk_bigram)
+                FROM search_index_meta WHERE id = 1;
+                """)
+            guard try check.step() == .row, check.int(at: 0) == schemaVersion,
+                  check.int(at: 2) == check.int(at: 3),
+                  check.isNull(at: 1) || check.int(at: 4) == check.int(at: 5) else {
+                throw VaultStorageError.migrationFailed(existing, "Incomplete derived index")
+            }
             return
         }
         if existing != 0 {
@@ -1485,6 +1511,8 @@ public actor VaultSearchIndexDatabase {
             CREATE TABLE IF NOT EXISTS search_index_meta (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 index_revision INTEGER NOT NULL DEFAULT 0,
+                source_revision INTEGER,
+                posting_count INTEGER,
                 schema_version INTEGER NOT NULL
             );
 
@@ -1731,7 +1759,7 @@ public actor VaultSearchIndexDatabase {
         return value
     }
 
-    private nonisolated static func queryFingerprint(
+    nonisolated static func queryFingerprint(
         for request: SummaryQueryRequest,
         trimmedQuery: String
     ) -> String {
