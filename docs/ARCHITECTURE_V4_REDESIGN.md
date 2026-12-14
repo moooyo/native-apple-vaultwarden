@@ -1,8 +1,8 @@
 # OpenVault Architecture v4 Redesign Specification (Plan B — Unified App Store-Compliant Native Architecture)
 
-Status: Proposed Target Design  
+Status: Implemented & Verified (Phases 1–5 Complete)  
 Date: 2026-12-14  
-Supersedes: [ARCHITECTURE_V3_REDESIGN.md](ARCHITECTURE_V3_REDESIGN.md), [ARCHITECTURE_V3_PLAN.md](ARCHITECTURE_V3_PLAN.md)  
+Supersedes: Architecture v3 (macOS 3-process XPC/LaunchAgent design, retired and removed in Phase 5)  
 Decision: **Unified In-Process Core Across macOS & iOS, Zero-Exception App Store Compliance, In-Process Sandbox SSH Agent, Incremental AutoFill `.ovsnap v3` (Base + Delta), True Per-Account `VaultHub` / `AccountEngine`, and Audited Upstream Cryptography**
 
 ---

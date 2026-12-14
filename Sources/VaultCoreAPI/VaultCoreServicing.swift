@@ -167,6 +167,11 @@ public protocol VaultToolsServicing: Sendable {
     func setAutoFillIndependentBiometric(_ enabled: Bool, accountID: String?) async throws
     func corePolicyPreferences() async throws -> CorePolicySnapshot
     func updateCorePolicyPreferences(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot
+    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig
+    func updateHomelabNetworkConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig
     func fetchWebsiteIcon(accountID: String, domain: String) async throws -> Data?
     func twoFactorProviderStatuses(accountID: String) async throws -> [TwoFactorProviderStatus]
     func beginAuthenticatorTwoFactorSetup(
@@ -315,6 +320,19 @@ public extension VaultToolsServicing {
     ) async throws -> AccountCredentialChangeResult {
         _ = (accountID, masterPassword, newParameters)
         throw VaultCoreError.invalidInput("Changing KDF settings is unavailable.")
+    }
+
+    func homelabNetworkConfig(accountID: String) async throws -> HomelabNetworkConfig {
+        _ = accountID
+        return HomelabNetworkConfig()
+    }
+
+    func updateHomelabNetworkConfig(
+        accountID: String,
+        patch: HomelabNetworkConfigPatch
+    ) async throws -> HomelabNetworkConfig {
+        _ = (accountID, patch)
+        throw VaultCoreError.invalidInput("Updating Homelab network settings is unavailable.")
     }
 }
 

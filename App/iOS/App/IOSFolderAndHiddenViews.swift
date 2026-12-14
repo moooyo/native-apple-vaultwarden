@@ -1,5 +1,5 @@
 import SwiftUI
-import VaultCore
+import VaultCoreAPI
 import VaultUI
 import VaultPrimitives
 
@@ -226,7 +226,7 @@ struct IOSHiddenItemsView: View {
         clipboardLifetime: TimeInterval?,
         folders: [FolderSummary],
         showUsername: Bool,
-        showWebsiteIcons: Bool = true,
+        showWebsiteIcons: Bool = false,
         revisionToken: UInt64 = 0,
         onSelectCipher: ((String) -> Void)? = nil,
         onMutated: @escaping () -> Void

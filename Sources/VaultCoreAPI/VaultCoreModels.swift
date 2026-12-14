@@ -45,6 +45,73 @@ public struct AccountInfo: Identifiable, Codable, Sendable, Equatable, Hashable 
     }
 }
 
+/// Redacted per-account Homelab networking configuration safe for UI display.
+/// Sensitive custom HTTP header values, mTLS PKCS#12 archives, and passphrases never leave
+/// Core's private Keychain and are surfaced only as header names and `hasClientCertificate`.
+public struct HomelabNetworkConfig: Codable, Sendable, Equatable, Hashable {
+    public let notificationsURL: String?
+    public let iconsURL: String?
+    public let pinnedSPKISHA256: [String]
+    public let customRootCADER: [Data]
+    public let customHeaderNames: [String]
+    public let hasClientCertificate: Bool
+
+    public var hasCustomConfiguration: Bool {
+        notificationsURL != nil
+            || iconsURL != nil
+            || !pinnedSPKISHA256.isEmpty
+            || !customRootCADER.isEmpty
+            || !customHeaderNames.isEmpty
+            || hasClientCertificate
+    }
+
+    public init(
+        notificationsURL: String? = nil,
+        iconsURL: String? = nil,
+        pinnedSPKISHA256: [String] = [],
+        customRootCADER: [Data] = [],
+        customHeaderNames: [String] = [],
+        hasClientCertificate: Bool = false
+    ) {
+        self.notificationsURL = notificationsURL
+        self.iconsURL = iconsURL
+        self.pinnedSPKISHA256 = pinnedSPKISHA256
+        self.customRootCADER = customRootCADER
+        self.customHeaderNames = customHeaderNames
+        self.hasClientCertificate = hasClientCertificate
+    }
+}
+
+/// Write-only patch updating per-account Homelab networking configuration.
+/// Omitted (`nil`) properties preserve existing stored values.
+public struct HomelabNetworkConfigPatch: Codable, Sendable, Equatable {
+    public let notificationsURL: String??
+    public let iconsURL: String??
+    public let pinnedSPKISHA256: [String]?
+    public let customRootCADER: [Data]?
+    public let customHeaders: [String: String]?
+    public let clientCertificatePKCS12: Data??
+    public let clientCertificatePassword: String??
+
+    public init(
+        notificationsURL: String?? = nil,
+        iconsURL: String?? = nil,
+        pinnedSPKISHA256: [String]? = nil,
+        customRootCADER: [Data]? = nil,
+        customHeaders: [String: String]? = nil,
+        clientCertificatePKCS12: Data?? = nil,
+        clientCertificatePassword: String?? = nil
+    ) {
+        self.notificationsURL = notificationsURL
+        self.iconsURL = iconsURL
+        self.pinnedSPKISHA256 = pinnedSPKISHA256
+        self.customRootCADER = customRootCADER
+        self.customHeaders = customHeaders
+        self.clientCertificatePKCS12 = clientCertificatePKCS12
+        self.clientCertificatePassword = clientCertificatePassword
+    }
+}
+
 /// Credentials and endpoint configuration required to sign in to a Bitwarden or Vaultwarden account.
 public struct LoginRequest: Codable, Sendable, Equatable {
     public let serverURL: String
@@ -55,6 +122,7 @@ public struct LoginRequest: Codable, Sendable, Equatable {
     public let twoFactorProvider: TwoFactorProvider?
     public let twoFactorToken: String?
     public let rememberTwoFactor: Bool
+    public let homelabConfig: HomelabNetworkConfigPatch?
 
     public init(
         serverURL: String,
@@ -64,7 +132,8 @@ public struct LoginRequest: Codable, Sendable, Equatable {
         password: String,
         twoFactorProvider: TwoFactorProvider? = nil,
         twoFactorToken: String? = nil,
-        rememberTwoFactor: Bool = false
+        rememberTwoFactor: Bool = false,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) {
         self.serverURL = serverURL
         self.identityURL = identityURL
@@ -74,6 +143,7 @@ public struct LoginRequest: Codable, Sendable, Equatable {
         self.twoFactorProvider = twoFactorProvider
         self.twoFactorToken = twoFactorToken
         self.rememberTwoFactor = rememberTwoFactor
+        self.homelabConfig = homelabConfig
     }
 }
 

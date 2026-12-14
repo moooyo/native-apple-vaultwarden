@@ -67,35 +67,8 @@ enum MacSidebarDestination: Hashable {
 }
 
 extension CipherType {
-    var macDisplayTitle: LocalizedStringKey {
-        switch self {
-        case .login:
-            return "Logins"
-        case .secureNote:
-            return "Secure Notes"
-        case .card:
-            return "Cards"
-        case .identity:
-            return "Identities"
-        case .sshKey:
-            return "SSH Keys"
-        }
-    }
-
-    var macSystemImage: String {
-        switch self {
-        case .login:
-            return "key.fill"
-        case .secureNote:
-            return "note.text"
-        case .card:
-            return "creditcard.fill"
-        case .identity:
-            return "person.text.rectangle.fill"
-        case .sshKey:
-            return "terminal.fill"
-        }
-    }
+    var macDisplayTitle: LocalizedStringKey { pluralLocalizationKey }
+    var macSystemImage: String { symbolName }
 }
 
 extension VaultSortOrder {

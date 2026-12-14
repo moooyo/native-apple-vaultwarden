@@ -2,102 +2,97 @@
 
 OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**.
 
-> **Architecture v3 Design & Implementation Record**:
-> - [docs/ARCHITECTURE_V3_REDESIGN.md](ARCHITECTURE_V3_REDESIGN.md) — Approved Architecture v3 specification.
-> - [docs/ARCHITECTURE_V3_PLAN.md](ARCHITECTURE_V3_PLAN.md) — Phased execution plan (Phases 0–4 implemented & verified).
-> - Historical Wave 1 / Option A references: [docs/XPC_TRUST_BOUNDARY_DESIGN.md](XPC_TRUST_BOUNDARY_DESIGN.md) and [docs/SIGNED_ARCHITECTURE_REDESIGN.md](SIGNED_ARCHITECTURE_REDESIGN.md).
+> **Architecture v4 Specification**:
+> - [docs/ARCHITECTURE_V4_REDESIGN.md](ARCHITECTURE_V4_REDESIGN.md) — Approved Architecture v4 (Plan B) specification covering Phases 1–5 (fully implemented and verified).
 
 ## Core Security & Architectural Principles
 
-1. **Zero-Privilege macOS UI & Nested `SMAppService` Mach Agent Core**:
-   - `OpenVault.app` is a strictly sandboxed UI shell holding **zero** App Group, **zero** Keychain, and **zero** network entitlements. Its only IPC capability is a single Mach lookup exception for `$(TeamIdentifierPrefix)$(OPENVAULT_BUNDLE_ID).shared.core-ui` (explicitly excluding `core-ssh`).
-   - All cryptographic keys (`~Copyable` zeroing `SecretBox` buffers in `VaultKeyring`), private SQLCipher WAL storage, incremental sync, Touch ID `LAContext` prompts, and SSH key signing execute inside the nested background helper `OpenVault.app/Contents/Helpers/OpenVaultCore.app` (`CFBundlePackageType = APPL`, `LSBackgroundOnly = YES`), launched on demand via `SMAppService.agent` (`RunAtLoad = false`, `KeepAlive = false`, `ProcessType = Interactive`).
-   - `OpenVaultCore.app` hosts two code-signature-pinned Mach listeners: `core-ui` (pinned to `OpenVault.app` + Team ID) and `core-ssh` (pinned to `OpenVaultSSHBridge` + Team ID). When no accounts remain unlocked and no UI/SSH clients remain active, Core cleanly tears down and calls `_exit(0)` so macOS reclaims all memory pages immediately.
-2. **Compile-Time `@CoreRPC` Swift Macro IPC**:
-   - `VaultCoreAPIMacros` is a build-time-only Swift compiler plugin (`swift-syntax` is confined strictly to build time and never shipped in app bundles).
-   - `@CoreRPC` and `@RPCMethod` synthesize strongly typed `Request`/`Response` enums, protocol `schemaDigest`, `"OVRP"` binary-plist framing, pre-decode 4 MiB frame caps, `.secretReveal` rate limiting, single dying-PID retries for idempotent RPCs, and automatic biometric cancellation (`withTaskCancellationHandler`).
-   - All IPC payloads are redacted by construction (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, tri-state `CipherPatch`); `PlaintextCipher` never crosses `VaultCoreServicing` or XPC boundaries.
-3. **Per-Account State Machine & Encrypted SQLCipher FTS5**:
-   - `VaultHub` routes account operations to isolated per-account `AccountSessionActor` finite state machines (`SignedOut -> Locked <-> Unlocking -> Unlocked -> Locking`) guarded by monotonic `sessionEpoch` checks across every `await` boundary. Heavy KDF, attachment streaming, and bulk import tasks run on a dedicated non-cooperative compute pool.
-   - Private SQLCipher 4.17.0 storage runs with raw hex keys (`x'<64-hex>'`), `PRAGMA cipher_compatibility = 4`, `synchronous = FULL`, `secure_delete = ON`, a single-writer + bounded WAL read pool, and iOS backup exclusion (`isExcludedFromBackup = true`).
-   - Encrypted full-field search pairs a trigram FTS5 index (`cipher_fts`) with `cipher_search_meta` for dual-path BM25 queries (`< 5 ms` at 20,000 items) while enforcing a strict allowlist that never indexes passwords, TOTP seeds, private keys, full card numbers/CVVs, sensitive IDs, hidden custom fields, or `reprompt != 0` notes.
-4. **Zero-SQLCipher Anti-Rollback AutoFill & ECIES Write-Back**:
+1. **Unified Isomorphic 2-Product Topology (macOS & iOS)**:
+   - Both macOS and iOS ship exactly two targets: **`OpenVault.app`** (thin UI shell + in-process `VaultCore`) and **`OpenVaultAutoFill.appex`** (zero-SQLCipher, zero-network AutoFill extension).
+   - **Zero** `com.apple.security.temporary-exception.*` entitlements and **2 Apple Developer App IDs** (`dev.moooyo.openvault` and `dev.moooyo.openvault.autofill`), ensuring full compliance with Development, Developer ID + Notarization, TestFlight, iOS App Store, and Mac App Store distribution.
+   - Thin UI shell views and platform bridges import **only** `VaultCoreAPI` and `VaultUI` (never `VaultCore`), enforced statically by `Scripts/verify-security-boundaries.sh`. Only composition roots (`IOSCompositionRoot.swift`, `MacCompositionRoot.swift`) and the macOS SSH approval presenter wire concrete `VaultCore` types.
+   - All `VaultCoreServicing` payloads are redacted by construction (`CipherSummary`, `CipherDetailView`, `CipherEditDraft`, tri-state `CipherPatch`, redacted `HomelabNetworkConfig`); `PlaintextCipher` never crosses the UI boundary.
+2. **Per-Account `VaultHub` + `AccountEngine` Isolation**:
+   - `VaultHub` (`VaultContainer`) is a lock-free `OSAllocatedUnfairLock`-backed router that dispatches single-account operations directly to isolated per-account **`AccountEngine`** actors.
+   - Each `AccountEngine` owns its own `AccountSessionActor` FSM (`SignedOut -> Locked <-> Unlocking -> Unlocked -> Locking` guarded by monotonic `sessionEpoch`), `VaultMutationCoordinator`, `ProjectionCoordinator`, `SyncEngine`, `BitwardenAPIClient`, `WebsiteIconFetcher`, SignalR push loop, and `VaultSearchIndexDatabase`. Heavy operations on Account A never block unlock, search, or detail reads on Account B.
+   - Heavy KDF, attachment streaming, and bulk transfer tasks run on a dedicated non-cooperative compute pool.
+3. **Hardened SQLCipher Storage & Zero-Secret Full-Field CJK Search**:
+   - Private SQLCipher 4.17.0 storage runs with raw hex keys (`x'<64-hex>'`), `PRAGMA cipher_compatibility = 4`, `synchronous = FULL`, `secure_delete = ON`, a single-writer main DB connection (no unused WAL reader pool), and iOS backup exclusion (`isExcludedFromBackup = true`).
+   - All OAuth refresh tokens, remembered-device 2FA tokens, sensitive Homelab HTTP header values (e.g., Cloudflare Access tokens), and mTLS PKCS#12 credentials live strictly in Core's process-private Data Protection Keychain (`OpenVaultPrivateKeychainAccessGroup`), never in SQLCipher or the shared AutoFill Keychain access group.
+   - Per-account `VaultSearchIndexDatabase` (encrypted with `HKDF(UserKey)`) uses `BEGIN DEFERRED` read-snapshot transactions, non-blocking async teardown, and a zero-secret `decryptSearchDocument` path that never decrypts passwords, TOTP seeds, private keys, full card numbers/CVVs, hidden custom fields, or `reprompt != 0` notes. Queries combine trigram FTS5 BM25 with full-field 1–2 character CJK matching.
+4. **Zero-SQLCipher AutoFill v3 (`.ovsnap v3` Base + Delta, Multi-Account, Race-Free ECIES Inbox)**:
    - `OpenVaultAutoFill.appex` (macOS & iOS) carries **zero SQLCipher** and **zero network** entitlements.
-   - Core publishes paged AES-256-GCM `.ovsnap v2` snapshots via a per-account single-flight streaming publisher, pinning each account's `minGeneration` in shared Keychain (`AutoFillControlPlane`) so rollback or truncated files fail closed. Frequently updated usage recency is isolated to a sealed `< 8 KiB` `recents.ovrec` file.
-   - `VaultReader` discovers credentials and checks `excludeCredentials` in O(1) via HKDF-scoped blind tokens and streams search/Text-to-Insert pages with bounded memory (`< 25 MB` peak RAM on 20,000-item vaults). Passkey assertions and new password saves are encrypted under P-256 ECIES into `AutoFillEventInbox` and drained crash-safely by Core.
-5. **Independent `OpenVaultSSHBridge` LaunchAgent**:
-   - `OpenVaultSSHBridge` is a minimal, zero-network, zero-Keychain `SMAppService` LaunchAgent (`RunAtLoad = true`, zero `MachServices`) linked only against `VaultCoreAPI` (`VaultSSHWire`) and `VaultPrimitives`.
-   - It serves `~/.bitwarden-ssh-agent.sock` directly from Core's public-key `identities.bin` projection, verifies `session-bind@openssh.com` signatures and peer code signatures (`SecCode`), and connects on demand to `OpenVaultCore.app`'s `core-ssh` Mach service for Core-owned Touch ID signing even when `OpenVault.app` is quit.
+   - Core publishes paged AES-256-GCM `.ovsnap v3` base snapshots plus append-only encrypted `.ovdel` delta segments (per-delta HKDF subkeys, 72-byte AAD headers, Keychain `minGeneration` anti-rollback, compaction at 64 deltas or 25% churn, and 2-generation lock-free GC), eliminating full-vault rewrites on single edits and supporting equivalent-domain matching (`EquivalentDomainMatcher`).
+   - Multi-account `LockFreeAutoFillLease` resolves QuickType targets via cryptographic v4 `CredentialRecordIdentifier` SHA-256 binding tags without leaking plaintext `accountID` into `ASCredentialIdentityStore`; per-account published identities persist in SQLCipher V8 (`published_credential_identities`) so cold-launch sync never wipes secondary accounts.
+   - Passkey assertions, newly created passkeys, and saved logins write back through unique-UUID P-256 ECIES `AutoFillEventInbox` files (eliminating lost-update races), cached in-session by `VaultReader`, registered immediately with QuickType, and drained in the background via `DispatchSource` on macOS (`MacInboxDirectoryWatcher`) and `BGProcessingTask` (`$(PRODUCT_BUNDLE_IDENTIFIER).inbox-sync`) on iOS.
+5. **In-Process Sandbox macOS SSH Agent**:
+   - `SSHAgentServer` runs inside `OpenVault.app` listening on a sandbox-native Unix socket (`~/Library/Containers/<bundleID>/Data/ssh/agent.sock`, well under Darwin's 104-byte `sun_path` limit).
+   - Remains resident across window closes via `MenuBarExtra` and optional MAS-compliant `SMAppService.mainApp` Login Item, verifies `session-bind@openssh.com` and peer code signatures (`SecCode`), and presents non-activating Liquid Glass approval prompts with anti-clickjacking cooldowns.
+6. **Audited Upstream Cryptography & Unified Command Outbox**:
+   - `CArgon2` vendors unmodified upstream `phc-winner-argon2` (`20190702`, `pthreads` + Apple Silicon NEON) with a 64 MiB extension memory ceiling (`KDF.extensionSafeMaximumMemoryKiB`).
+   - Full Bitwarden protocol parity including Type 7 `COSE_Encrypt0` (`XChaCha20-Poly1305` / `COSE_Key`), spec-aligned WebAuthn L3 / CTAP2 SHA-256 `prf`, read-only/upgrade-only guards for legacy 32-byte keys, and a Unified Command Outbox supporting offline create/update/delete/trash/restore/archive/unarchive/collections/sends with opposite-axis cancellation and topological flush.
 
-## 6-Module Security-Boundary Dependency Graph
+## 5-Library Module Dependency Graph
 
-OpenVault converges all domain and UI logic into **6 SwiftPM libraries** plus **1 build-time macro plugin**, aligned to **iOS 26.0 / macOS 26.0**:
+OpenVault organizes all domain and UI logic into **5 SwiftPM libraries** plus **1 internal C target**, targeting **iOS 26.0 / macOS 26.0** with zero compiler macro plugins and zero `swift-syntax` dependency:
 
 ```text
                          ┌───────────────────────┐
-                         │        CArgon2        │  Internal C Argon2id (pthreads + NEON)
-                         └───────────┬───────────┘
+                         │        CArgon2        │  Vendored upstream phc-winner-argon2
+                         └───────────┬───────────┘  (20190702, pthreads + NEON)
                                      ▼
                          ┌───────────────────────┐
                          │    VaultPrimitives    │  Pure Crypto, Fido2, Generators, Protocol
-                         │ (zero I/O, no SQLite) │  CipherEnvelope, PSL, Linear-Time Regex
-                         └─────┬───────────┬─────┘
+                         │ (zero I/O, no SQLite) │  CipherEnvelope (incl. COSE Type 7), PSL,
+                         └─────┬───────────┬─────┘  Linear-Time Regex, EquivalentDomainMatcher
                                │           │
               ┌────────────────┘           └────────────────┐
               ▼                                             ▼
 ┌───────────────────────────┐                 ┌───────────────────────────┐
-│       VaultCoreAPI        │◄─(build-time)── │    VaultCoreAPIMacros     │
-│ @CoreRPC, OVRP, SSHWire   │                 │  swift-syntax macro plugin│
-└─────┬───────────────┬─────┘                 └───────────────────────────┘
-      │               │
-      │               ├───────────────────────┐
-      │               ▼                       ▼
-      │   ┌───────────────────────┐   ┌───────────────────────┐
-      │   │        VaultUI        │   │  VaultAutoFillEngine  │  Zero-SQLCipher Keyring,
-      │   │ DesignSystem, VMs,    │   │ SecurityBridge,       │  .ovsnap v2, recents.ovrec,
-      │   │ SharedUI, Resources   │   │ VaultReader           │  ECIES Inbox, Keychain
-      │   └───────────────────────┘   └───────────┬───────────┘
-      │                                           │
-      └─────────────────────┬─────────────────────┘
-                            ▼
-              ┌───────────────────────────┐
-              │         VaultCore         │  Privileged Domain Engine:
-              │  SQLCipher + FTS5, Sync,  │  VaultHub + AccountSessionActor,
-              │  Network, SignalR, Audit, │  Homelab TLS/mTLS, Transfer,
-              │  Transfer, SSHAgentCore   │  ASCredentialIdentityPublisher
-              └───────────────────────────┘
+│       VaultCoreAPI        │                 │    VaultAutoFillEngine    │
+│  Redacted Service Contract│                 │  Zero-SQLCipher Keyring,  │
+│  Models, Errors, Patches  │                 │  .ovsnap v3 Base+Delta,   │
+└─────┬───────────────┬─────┘                 │  Multi-Account Lease,     │
+      │               │                       │  ECIES Inbox, VaultReader │
+      ▼               │                       └─────────────┬─────────────┘
+┌───────────────┐     │                                     │
+│    VaultUI    │     └──────────────────┬──────────────────┘
+│ DesignSystem, │                        ▼
+│ VMs, SharedUI │          ┌───────────────────────────┐
+└───────────────┘          │         VaultCore         │  Privileged Domain Engine:
+                           │  VaultHub, AccountEngine, │  SQLCipher WAL, Zero-Secret CJK
+                           │  Unified Outbox, SignalR, │  Search, Homelab TLS/mTLS/Headers,
+                           │  Transfer, Audit, SSHAgent│  ASCredentialIdentityPublisher
+                           └───────────────────────────┘
 ```
 
 ### Module Responsibilities
 
 | Module | Dependencies | Security Role & Key Contents |
 | :--- | :--- | :--- |
-| **`CArgon2`** | None | RFC 9106 Argon2id C engine compiled with `OPENVAULT_ARGON2_PTHREADS=1` and Apple Silicon NEON vectorization. |
-| **`VaultPrimitives`** | `CArgon2` | Pure value-type foundation with zero filesystem/network/SQLCipher dependencies: `SecretBox` (`~Copyable` zeroing buffers), `SymmetricCrypto`, `RSACrypto`, `CipherEnvelope` (legacy & modern Bitwarden encryption types), `PublicSuffixList` (UTS #46 IDNA compiled trie), linear-time Thompson NFA/DFA regex matcher, `Fido2` WebAuthn L3 (ES256/EdDSA/RS256, `prf`), `PasswordGenerator` / `PassphraseGenerator` / `UsernameGenerator` / `TOTP`, and canonical wire + redacted boundary DTOs. |
-| **`VaultCoreAPIMacros`** | `swift-syntax` (build-time only) | Compiler plugin expanding `@CoreRPC` and `@RPCMethod` into typed XPC request/response enums, clients, dispatchers, and protocol schema digests. |
-| **`VaultCoreAPI`** | `VaultPrimitives`, `VaultCoreAPIMacros` | Redacted `VaultCoreServicing` protocol, `VaultCoreUIService` & `VaultCoreSSHService` `@CoreRPC` contracts, `"OVRP"` binary-plist wire codec, `VaultCoreError`, and shared `VaultSSHWire` (OpenSSH agent framing, `session-bind` verification, `SSHPeerIdentity`, non-blocking `AsyncUnixSocket`). |
-| **`VaultAutoFillEngine`** | `VaultPrimitives` | Least-privilege security substrate with **zero SQLCipher** and **zero network**: multi-account `VaultKeyring`, Data Protection `KeychainBackend`, `AutoFillControlPlane` (anti-rollback `minGeneration` & biometric leases), `.ovsnap v2` `AutoFillSnapshotStore`, `recents.ovrec`, P-256 ECIES `AutoFillEventInbox`, and streaming `VaultReader`. |
-| **`VaultCore`** | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` | Privileged domain engine: `VaultHub` + per-account `AccountSessionActor` FSM, SQLCipher 4.17.0 WAL `VaultDatabase` + trigram FTS5 search, `BitwardenAPIClient` + `AuthMiddleware` + Homelab TLS/mTLS/custom headers, `SignalRClient` + `RealtimePushCoordinator`, `SyncEngine` (incremental sync, dependency-aware outbox, fail-closed 3-way merge, `ASCredentialIdentityPublisher`), `VaultTransfer` (Bitwarden JSON/Encrypted/CSV, CXF, `.kdbx`, `.1pux`), `VaultAudit`, and `SSHAgentCore`. |
-| **`VaultUI`** | `VaultPrimitives`, `VaultCoreAPI` | Zero-privilege presentation layer unifying design tokens (`VaultTokens`, `GlassResolution`, `OTPRingMath`, `PasswordStrengthStyle`, `VaultMotion`), `@MainActor @Observable` view models, canonical cross-platform SwiftUI screens (`SettingsScreen`, `ItemEditSheet`, `ItemDetailScreen`, `SyncStatusScreen`, `TransferScreen`, `AuditScreen`, `CodesScreen`, `GeneratorScreen`, `SendWorkspaceScreen`), and the merged `OpenVault_VaultUI` localization catalog (`en` & `zh-Hans`). |
+| **`CArgon2`** | None | Unmodified upstream `phc-winner-argon2` (`20190702`) compiled with `pthreads` lane parallelism and Apple Silicon NEON vectorization. |
+| **`VaultPrimitives`** | `CArgon2` | Pure value-type foundation with zero filesystem/network/SQLCipher dependencies: `SecretBox` (`~Copyable` zeroing buffers), `SymmetricCrypto`, `RSACrypto`, `CipherEnvelope` (Types `0`–`6` + Type `7` `COSE_Encrypt0` XChaCha20-Poly1305 / `COSE_Key`), `PublicSuffixList` (UTS #46 IDNA compiled trie), `EquivalentDomainMatcher`, linear-time Thompson NFA/DFA regex matcher, `Fido2` WebAuthn L3 (ES256/EdDSA/RS256, CTAP2 SHA-256 `prf`), `PasswordGenerator` / `PassphraseGenerator` / `UsernameGenerator` / `TOTP`, and canonical wire + redacted boundary DTOs. |
+| **`VaultCoreAPI`** | `VaultPrimitives` | Redacted `VaultCoreServicing` protocol family (`VaultAuthServicing`, `VaultCipherServicing`, `VaultFolderServicing`, `VaultSyncServicing`, `VaultToolsServicing`, `VaultSSHServicing`), `HomelabNetworkConfig` / `HomelabNetworkConfigPatch`, `CipherSummary` / `CipherDetailView` / `CipherEditDraft` / `CipherPatch`, and `VaultCoreError`. |
+| **`VaultAutoFillEngine`** | `VaultPrimitives` | Least-privilege security substrate with **zero SQLCipher** and **zero network**: multi-account `VaultKeyring`, Data Protection `KeychainBridge`, Core-private `SessionTokenStoring` (`KeychainSessionTokenStore` with `HomelabSecretBundle`), multi-account `LockFreeAutoFillLease` & 4-slot `ConditionalPasskeyUpgradeTicketStore`, `.ovsnap v3` Base + Delta `AutoFillSnapshotStore`, `recents.ovrec`, race-free unique-UUID P-256 ECIES `AutoFillEventInbox`, and streaming `VaultReader`. |
+| **`VaultCore`** | `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `SQLCipher` | Privileged domain engine: `VaultHub` (`VaultContainer`) + per-account `AccountEngine` actors, `AccountSessionActor` FSM, SQLCipher 4.17.0 single-writer `VaultDatabase`, per-account `UserKey`-encrypted `VaultSearchIndexDatabase` (trigram + CJK zero-secret indexing), `BitwardenAPIClient` + `AuthMiddleware` + per-account Homelab TLS/mTLS/CA/SPKI/custom headers, `SignalRClient` + `RealtimePushCoordinator`, `SyncEngine` (incremental sync, Unified Command Outbox, fail-closed 3-way merge, DB-hydrated `MultiAccountIdentityCoordinator`), `VaultTransfer`, `VaultAudit`, and in-process `SSHAgentServer`. |
+| **`VaultUI`** | `VaultPrimitives`, `VaultCoreAPI` | Zero-privilege presentation layer unifying design tokens (`VaultTokens`, `GlassResolution`, `OTPRingMath`, `PasswordStrengthStyle`, `VaultMotion`), `@MainActor @Observable` view models (with opt-in `showWebsiteIcons = false` default), canonical cross-platform SwiftUI screens (`LoginScreen`, `SettingsScreen`, `HomelabNetworkSheet`, `ItemEditSheet`, `ItemDetailScreen`, `SyncStatusScreen`, `TransferScreen`, `AuditScreen`, `CodesScreen`, `GeneratorScreen`, `SendWorkspaceScreen`), and the merged `OpenVault_VaultUI` localization catalog (`en` & `zh-Hans`). |
 
 ## Platform Targets & Trust Boundaries (`Config/project.yml`)
 
 | Target | Bundle / Type | Linked Products | Entitlements & Trust Boundary |
 | :--- | :--- | :--- | :--- |
-| **`OpenVault`** (macOS) | `OpenVault.app` (`application`) | `VaultUI`, `VaultCoreAPI`, `VaultPrimitives` | App Sandbox + user-selected files + single `core-ui` Mach lookup. **No** App Group, **no** Keychain, **no** network, **no** `core-ssh`, **no** `VaultCore` or `SQLCipher`. Embeds `OpenVaultCore.app`, `OpenVaultAutoFill.appex`, `OpenVaultSSHBridge`, and rendered LaunchAgent plists. |
-| **`OpenVaultCore`** (macOS) | `OpenVault.app/Contents/Helpers/OpenVaultCore.app` (`application`, `LSBackgroundOnly=YES`) | `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | App Sandbox, network client, Data Protection Keychain (private + shared), App Group. Serves `core-ui` and `core-ssh` Mach endpoints on demand via `SMAppService.agent`. No home-directory socket exception. |
-| **`OpenVaultSSHBridge`** (macOS) | `OpenVault.app/Contents/MacOS/OpenVaultSSHBridge` (`tool`) | `VaultCoreAPI`, `VaultPrimitives` | App Sandbox, App Group, home-relative socket exception (`~/.bitwarden-ssh-agent.sock`), `core-ssh` Mach lookup. **No** network, **no** Keychain, **no** `VaultCore`/`VaultAutoFillEngine`/`VaultUI`/`SQLCipher`, **zero** `MachServices`. |
-| **`OpenVaultAutoFill-macOS` / `-iOS`** | `OpenVaultAutoFill.appex` (`app-extension`) | `VaultAutoFillEngine`, `VaultUI`, `VaultPrimitives` | App Group + shared Data Protection Keychain. **Zero** network entitlements, **zero** `VaultCore`, **zero** `SQLCipher`. |
-| **`OpenVault-iOS`** | `OpenVault.app` (`application`, iOS/iPadOS) | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | In-process `VaultCore` with iOS background SQLCipher suspension, backup-excluded private DB, App Group + Data Protection Keychain, and embedded `OpenVaultAutoFill.appex`. |
+| **`OpenVault`** (macOS) | `OpenVault.app` (`application`) | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | App Sandbox, network client, user-selected files + app-scope bookmarks, App Group, Data Protection Keychain (process-private + shared). **Zero** `temporary-exception.*` entitlements. Runs `VaultHub` and sandbox-native `SSHAgentServer` in-process; embeds `OpenVaultAutoFill.appex`. |
+| **`OpenVault-iOS`** (iOS / iPadOS) | `OpenVault.app` (`application`) | `VaultUI`, `VaultCore`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultPrimitives` | In-process `VaultHub` with iOS background SQLCipher suspension, backup-excluded private DB, `BGProcessingTask` inbox drain, App Group, Data Protection Keychain (process-private + shared), and embedded `OpenVaultAutoFill.appex`. |
+| **`OpenVaultAutoFill-macOS` / `-iOS`** | `OpenVaultAutoFill.appex` (`app-extension`) | `VaultAutoFillEngine`, `VaultUI`, `VaultPrimitives` | App Group + shared Data Protection Keychain only. **Zero** network entitlements, **zero** `VaultCore`, **zero** `SQLCipher`, **zero** access to Core's process-private Keychain access group. |
 
 ## Automated Boundary & Release Verification
 
-- **Static & Live Bundle Guard (`Scripts/verify-security-boundaries.sh`)**: Verifies macOS UI entitlement allowlisting, absence of `PlaintextCipher` across IPC surfaces, zero-SQLCipher AutoFill targets, `OpenVaultSSHBridge` isolation, `OpenVaultCore.app` LaunchAgent templates, SQLCipher V1 schema hygiene, and (with `--app`) live `codesign` entitlements, embedded provisioning profiles, and rendered LaunchAgent plists.
+- **Static & Live Bundle Guard (`Scripts/verify-security-boundaries.sh`)**: Verifies zero `temporary-exception.*` entitlements across all targets, strict macOS host entitlement allowlisting, zero-network / zero-SQLCipher AutoFill extensions, process-private Keychain Info.plist keys, redacted `VaultCoreServicing` (zero `PlaintextCipher`), absence of obsolete v3 XPC/LaunchAgent/macro artifacts and `swift-syntax`, SQLCipher V1/V6 schema hygiene, thin UI shell `import VaultCore` isolation, and (with `--app`) live `codesign` entitlement verification.
 - **Distribution Pipelines**:
-  - `Scripts/export-macos.sh` supports both fast local signed builds (`--install`) and Developer ID distribution (`--developer-id`, `--notarize-profile`) via `xcodebuild archive` + `-exportArchive` + `notarytool` + `stapler`.
+  - `Scripts/export-macos.sh` supports fast local signed builds (`--install`) and Developer ID distribution (`--developer-id`, `--notarize-profile`) via `xcodebuild archive` + `-exportArchive` + `notarytool` + `stapler`.
   - `Scripts/build-ios.sh` supports Simulator builds, connected-device installs via `xcrun devicectl`, and distributable `.ipa` exports (`--ipa --export-method app-store-connect|development|ad-hoc`).
 - **4-Gate Verification**:
-  1. SwiftPM unit, macro expansion (`VaultCoreAPIMacrosTests`), and unified UI (`VaultUITests`, `VaultDesignSystemTests`, `VaultViewModelsTests`) suites.
-  2. Bitwarden/Vaultwarden protocol interoperability golden vector tests.
+  1. Full Swift Testing suite across all 17 test targets (`swift test`), including Deterministic Simulation Testing (`DeterministicSimulationTests`), AutoFill v3 delta/multi-account tests, per-account `AccountEngine` & Unified Outbox tests, Homelab networking tests, and unified UI tests.
+  2. Bitwarden/Vaultwarden protocol interoperability golden vector tests (including RFC 9106 Argon2id, WebAuthn L3 PRF, and COSE Type 7).
   3. Live Vaultwarden integration (`Scripts/test-integration.sh`) and dual-platform UI regression (`Scripts/test-ui-regression.sh`).
-  4. Scale, memory (`< 25 MB` AutoFill RAM), latency (`< 5 ms` FTS5), and crash/concurrency fault-injection verification.
+  4. Scale, memory (`< 25 MB` AutoFill RAM, 64 MiB extension KDF ceiling), latency (`< 5 ms` FTS5/CJK search), and crash/concurrency fault-injection verification.

@@ -97,6 +97,10 @@ public enum OpenVaultConstants {
         public static func rememberedDevice(accountID: String) -> String {
             "openvault.remembered-device|\(accountID)"
         }
+
+        public static func homelabSecrets(accountID: String) -> String {
+            "openvault.homelab-secrets|\(accountID)"
+        }
     }
 
     /// Shared `UserDefaults` preference keys and helpers.

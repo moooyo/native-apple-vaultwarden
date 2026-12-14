@@ -2,19 +2,19 @@
 
 OpenVault is a native Swift 6.2 client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**. It implements the Bitwarden client protocol directly without embedding the Bitwarden SDK and is independent of Bitwarden, Inc.
 
-## Highlights (Architecture v3)
+## Highlights (Architecture v4)
 
-- **6 Security-Boundary Modules**: Consolidated SwiftPM dependency graph built strictly around privilege boundaries — `CArgon2`, `VaultPrimitives`, `VaultCoreAPI` (with build-time-only `@CoreRPC` Swift Macro plugin `VaultCoreAPIMacros`), `VaultAutoFillEngine`, `VaultCore`, and `VaultUI` — with zero runtime `swift-syntax` shipping into app bundles.
-- **Process-Isolated `OpenVaultCore.app` Mach Agent**: On macOS, `OpenVault.app` is a zero-privilege sandboxed UI shell (no App Group, no Keychain, no network entitlements). All keys (`~Copyable` zeroing `SecretBox` buffers), SQLCipher storage, sync, Touch ID `LAContext`, and SSH signing run inside a nested `SMAppService` Mach Agent (`OpenVault.app/Contents/Helpers/OpenVaultCore.app`) exposing isolated `core-ui` and `core-ssh` endpoints. Locking or quitting tears down the agent (`_exit(0)`) so macOS reclaims its memory pages directly.
-- **Compile-Time `@CoreRPC` IPC & Shared `VaultSSHWire`**: Typed binary-plist (`OVRP`) Mach RPC generated at compile time with automatic biometric cancellation, pre-decode frame caps, rate-limited secret reveal, and a shared zero-key OpenSSH agent wire engine powering the independent `OpenVaultSSHBridge` LaunchAgent.
-- **Zero-SQLCipher Anti-Rollback AutoFill (`.ovsnap v2` + `recents.ovrec` + ECIES Inbox)**: `OpenVaultAutoFill.appex` links only `VaultAutoFillEngine`, `VaultUI`, and `VaultPrimitives` (zero SQLCipher, zero network entitlements). It streams paged AES-256-GCM `.ovsnap v2` snapshots pinned to a Keychain `minGeneration` floor, updates `recents.ovrec` independently, indexes domains/passkeys with HKDF-scoped blind tokens for O(1) discovery, and writes back passkey/password changes through P-256 ECIES `AutoFillEventInbox`.
-- **Encrypted SQLCipher FTS5 Full-Field Search**: SQLCipher 4.17.0 WAL engine (`cipher_compatibility = 4`, `synchronous = FULL`, `secure_delete = ON`) with dual-path trigram FTS5 BM25 + `cipher_search_meta` search and strict field allowlisting (passwords, TOTP seeds, private keys, hidden fields, and reprompt-protected notes are never indexed).
-- **Multi-Threaded NEON Argon2id & Hardened Crypto**: `CArgon2` compiled with `pthreads` lane parallelism and Apple Silicon NEON vectorization, Darwin `timingsafe_bcmp`, PKCS#7 slack erasure, and CoW-safe secret handling.
-- **First-Class Homelab Networking**: Per-account custom Root CA and SPKI certificate pinning, mTLS PKCS#12 client certificates, custom HTTP headers (e.g., Cloudflare Access), split-origin `notificationsURL` / `iconsURL`, and opt-in SSRF-filtered website icons.
-- **Incremental SignalR Sync & Fail-Closed 3-Way Merge**: `/negotiate` + MessagePack/JSON WebSocket push with 300 ms entity coalescing and `GET /api/ciphers/{id}` incremental pulls, dependency-aware offline outbox, and fail-closed field-level 3-way conflict resolution.
-- **Full Bitwarden Protocol Parity**: `CipherEnvelope` supporting legacy and modern encryption types (`0`/`1`/`2`/`3`/`4`/`5`/`6` + v2/v3 COSE Encrypt0 seam), organizations and collections (RSA-2048 OAEP), per-item cipher keys, file attachments, Bitwarden Send, WebAuthn Level 3 Passkeys (`BE`/`BS`/`ED`, ES256/EdDSA/RS256, `prf`), UTS #46 IDNA Public Suffix List + linear-time Thompson NFA/DFA regex URI matching, equivalent domains, and rich vault transfer (Bitwarden JSON/Encrypted JSON/CSV, Apple/FIDO2 CXF, KeePass `.kdbx`, 1Password `.1pux` with passkeys, and browser CSV).
+- **Unified Isomorphic Topology & Zero-Exception App Store Compliance**: Identical 2-product process model on both macOS and iOS — a sandboxed host application (`OpenVault.app` running `VaultCore` in-process) and a zero-SQLCipher, zero-network AutoFill extension (`OpenVaultAutoFill.appex`). Requires only **2 Apple Developer App IDs** (`dev.moooyo.openvault` and `dev.moooyo.openvault.autofill`) and **zero** `com.apple.security.temporary-exception.*` entitlements, supporting local development, Developer ID + Notarization, TestFlight, iOS App Store, and Mac App Store.
+- **5 SwiftPM Libraries + Vendored Upstream `CArgon2`**: Clean dependency graph built around security and domain boundaries — `CArgon2` (unmodified upstream `phc-winner-argon2` `20190702` with `pthreads` + Apple Silicon NEON), `VaultPrimitives`, `VaultCoreAPI`, `VaultAutoFillEngine`, `VaultCore`, and `VaultUI` — with zero Swift compiler macro plugins and zero `swift-syntax` dependency.
+- **Per-Account `VaultHub` + `AccountEngine` Isolation**: Lock-free `VaultHub` routes single-account calls directly to isolated per-account `AccountEngine` actors, each owning its own `AccountSessionActor` FSM, `VaultMutationCoordinator`, `ProjectionCoordinator`, `SyncEngine`, `BitwardenAPIClient`, SignalR loop, and per-account `VaultSearchIndexDatabase` (`HKDF(UserKey)`-encrypted).
+- **Zero-Secret Full-Field CJK & Trigram Search**: SQLCipher 4.17.0 WAL engine (`cipher_compatibility = 4`, `synchronous = FULL`, `secure_delete = ON`) paired with a `UserKey`-encrypted per-account search index. `decryptSearchDocument` extracts searchable non-secret fields without ever materializing passwords, TOTP seeds, private keys, CVVs, hidden fields, or reprompt-protected notes, supporting both trigram FTS5 BM25 and 1–2 character CJK full-field matching.
+- **AutoFill v3 (`.ovsnap v3` Base + Delta, Multi-Account QuickType, Race-Free ECIES Inbox)**: `OpenVaultAutoFill.appex` links only `VaultAutoFillEngine`, `VaultUI`, and `VaultPrimitives` (zero SQLCipher, zero network). Core publishes incremental AES-256-GCM delta segments (`.ovdel`) on top of paged base snapshots (`.ovsnap v3`) with Keychain `minGeneration` anti-rollback, multi-account `LockFreeAutoFillLease` cryptographic target resolution, DB-hydrated multi-account `ASCredentialIdentityStore` publishing, equivalent-domain matching, and unique-UUID P-256 ECIES `AutoFillEventInbox` write-back drained via `DispatchSource` on macOS and `BGProcessingTask` on iOS.
+- **In-Process Sandbox macOS SSH Agent**: `SSHAgentServer` runs inside `OpenVault.app` on a sandbox-native Unix socket (`~/Library/Containers/<bundleID>/Data/ssh/agent.sock`), resident across window closes via `MenuBarExtra` and optional `SMAppService.mainApp` Login Item, with full peer code-signature inspection (`SecCode`), `session-bind@openssh.com` verification, and non-activating Liquid Glass approval prompts.
+- **First-Class Homelab Networking & Opt-In Privacy**: Per-account custom Root CA DER certificates, SPKI SHA-256 certificate pinning, mTLS PKCS#12 client certificates, custom HTTP headers (e.g., Cloudflare Access service tokens stored strictly in Core-private Keychain), split-origin `notificationsURL` / `iconsURL`, and opt-in (`false` by default) SSRF-filtered website icons.
+- **Unified Command Outbox & Incremental SignalR Sync**: `/negotiate` + MessagePack/JSON WebSocket push with 300 ms entity coalescing, `GET /api/ciphers/{id}` incremental pulls, topological offline outbox covering create/update/delete/trash/restore/archive/unarchive/collections/sends with opposite-axis cancellation, and fail-closed field-level 3-way conflict resolution.
+- **Full Bitwarden Protocol Parity**: `CipherEnvelope` supporting legacy and modern encryption types (`0`/`1`/`2`/`3`/`4`/`5`/`6` + Type 7 `COSE_Encrypt0` XChaCha20-Poly1305 / `COSE_Key`), organizations & collections (RSA-2048 OAEP), per-item cipher keys, file attachments, Bitwarden Send, WebAuthn Level 3 Passkeys (`BE`/`BS`/`ED`, ES256/EdDSA/RS256, spec-compliant SHA-256 `prf` with CTAP2 HMAC-Secret salt framing), UTS #46 IDNA Public Suffix List + linear-time Thompson NFA/DFA regex URI matching, equivalent domains, and rich vault transfer (Bitwarden JSON/Encrypted JSON/CSV, Apple/FIDO2 CXF, KeePass `.kdbx`, 1Password `.1pux` with passkeys, and browser CSV).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full 6-module dependency graph, process isolation model, and security invariants.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full module dependency graph, runtime topology, and security invariants.
 
 ## Build & Test
 
@@ -22,7 +22,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full 6-module dependenc
 
 - macOS 26.0+ with Xcode 26+ (Swift 6.2)
 - `xcodegen` (`brew install xcodegen`)
-- An Apple Developer Team ID for signed macOS/iOS builds (Data Protection Keychain, App Groups, `SMAppService` Mach Agent, and system AutoFill/Passkeys)
+- An Apple Developer Team ID for signed macOS/iOS builds (Data Protection Keychain, App Groups, and system AutoFill/Passkeys)
 
 ### Run the Full Swift Testing Suite
 
@@ -37,7 +37,7 @@ swift test
 ./Scripts/verify-security-boundaries.sh
 ```
 
-To inspect a built macOS `.app` bundle's live signed entitlements, nested `OpenVaultCore.app` helper, embedded provisioning profile, and rendered LaunchAgent plists:
+To inspect a built macOS `.app` bundle's live signed entitlements and embedded `OpenVaultAutoFill.appex`:
 
 ```sh
 ./Scripts/verify-security-boundaries.sh --app /path/to/OpenVault.app
@@ -64,10 +64,8 @@ OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
 # OPENVAULT_NOTARIZE_PROFILE=...
 # OPENVAULT_MACOS_APP_PROFILE=...
 # OPENVAULT_MACOS_AUTOFILL_PROFILE=...
-# OPENVAULT_MACOS_CORE_PROFILE=...
 # OPENVAULT_MACOS_DEVID_APP_PROFILE=...
 # OPENVAULT_MACOS_DEVID_AUTOFILL_PROFILE=...
-# OPENVAULT_MACOS_DEVID_CORE_PROFILE=...
 # OPENVAULT_IOS_APP_PROFILE=...
 # OPENVAULT_IOS_AUTOFILL_PROFILE=...
 ```
@@ -122,4 +120,4 @@ OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
 
 ## License
 
-[MIT](LICENSE). The bundled EFF passphrase wordlist has [separate attribution](Sources/VaultPrimitives/Resources/README.md).
+[MIT](LICENSE). The bundled EFF passphrase wordlist has [separate attribution](Sources/VaultPrimitives/Resources/README.md), and `Sources/CArgon2` vendors unmodified upstream [phc-winner-argon2](https://github.com/P-H-C/phc-winner-argon2) (`20190702`, CC0 / Apache-2.0).

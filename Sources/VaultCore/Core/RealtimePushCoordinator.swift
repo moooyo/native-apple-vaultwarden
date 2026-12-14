@@ -72,7 +72,7 @@ extension VaultContainer {
             let environment: ServerEnvironment
             do {
                 let row = try await requireAccountRow(accountID: accountID)
-                environment = try serverEnvironment(for: row)
+                environment = try await serverEnvironment(for: row)
             } catch {
                 return
             }

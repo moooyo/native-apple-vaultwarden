@@ -36,6 +36,10 @@ public final class LoginViewModel {
     public var serverURL: String
     public var identityURL: String = ""
     public var apiURL: String = ""
+    public var notificationsURL: String = ""
+    public var iconsURL: String = ""
+    public var pinnedSPKISHA256Text: String = ""
+    public var customHeadersText: String = ""
     public var email: String = ""
     public var password: String = ""
     public private(set) var recentServers: [String]
@@ -80,6 +84,9 @@ public final class LoginViewModel {
     /// Ephemeral password retained privately only while completing an active 2FA challenge
     /// so the observable `password` text field remains cleared immediately on submit.
     private var pendingTwoFactorPassword: String?
+    /// Ephemeral Homelab patch retained privately while completing an active 2FA challenge
+    /// so sensitive custom header values do not remain in observable text state.
+    private var pendingTwoFactorHomelabConfig: HomelabNetworkConfigPatch?
     /// Monotonic token incremented whenever device-login flow is started, cancelled, or reset
     /// so late `requestDeviceLogin()` / `pollDeviceLogin()` completions cannot resurrect stale state.
     private var deviceLoginGeneration: UInt64 = 0
@@ -239,8 +246,18 @@ public final class LoginViewModel {
             capturedPassword = ""
         }
 
-        // Clear observable password immediately before any suspension point.
+        let capturedHomelabConfig: HomelabNetworkConfigPatch?
+        if let built = buildHomelabConfigPatch() {
+            capturedHomelabConfig = built
+        } else if isTwoFactorStep {
+            capturedHomelabConfig = pendingTwoFactorHomelabConfig
+        } else {
+            capturedHomelabConfig = nil
+        }
+
+        // Clear observable password and custom header secrets immediately before any suspension point.
         password = ""
+        customHeadersText = ""
         errorMessage = nil
         emailCodeSentMessage = nil
         passwordHintMessage = nil
@@ -331,7 +348,8 @@ public final class LoginViewModel {
             password: capturedPassword,
             twoFactorProvider: isTwoFactorStep ? twoFactorProvider : nil,
             twoFactorToken: isTwoFactorStep ? trimmedCode : nil,
-            rememberTwoFactor: rememberTwoFactor
+            rememberTwoFactor: rememberTwoFactor,
+            homelabConfig: capturedHomelabConfig
         )
 
         isSubmitting = true
@@ -343,6 +361,7 @@ public final class LoginViewModel {
             case .authenticated(let account):
                 recordRecentServer(trimmedServer)
                 pendingTwoFactorPassword = nil
+                pendingTwoFactorHomelabConfig = nil
                 twoFactorChallenge = nil
                 twoFactorProvider = nil
                 twoFactorCode = ""
@@ -352,6 +371,7 @@ public final class LoginViewModel {
 
             case .twoFactorRequired(let providers, let details):
                 pendingTwoFactorPassword = capturedPassword
+                pendingTwoFactorHomelabConfig = capturedHomelabConfig
                 let challenge = TwoFactorChallenge(providers: providers, details: details)
                 twoFactorChallenge = challenge
                 if let current = twoFactorProvider, providers.contains(current) {
@@ -366,6 +386,7 @@ public final class LoginViewModel {
         } catch {
             if !isTwoFactorStep {
                 pendingTwoFactorPassword = nil
+                pendingTwoFactorHomelabConfig = nil
             }
             errorMessage = error.localizedDescription
             return nil
@@ -463,6 +484,7 @@ public final class LoginViewModel {
             }
         }
         pendingTwoFactorPassword = nil
+        pendingTwoFactorHomelabConfig = nil
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""
@@ -494,6 +516,7 @@ public final class LoginViewModel {
         }
         password = ""
         pendingTwoFactorPassword = nil
+        pendingTwoFactorHomelabConfig = nil
         twoFactorChallenge = nil
         twoFactorProvider = nil
         twoFactorCode = ""
@@ -514,6 +537,43 @@ public final class LoginViewModel {
         let configured = defaults?.string(forKey: OpenVaultConstants.Preference.customIdentityURL)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return configured.isEmpty ? nil : configured
+    }
+
+    private func buildHomelabConfigPatch() -> HomelabNetworkConfigPatch? {
+        let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pins = Self.parseSPKIPins(pinnedSPKISHA256Text)
+        let headers = Self.parseCustomHeaders(customHeadersText)
+
+        guard !trimmedNotif.isEmpty || !trimmedIcons.isEmpty || !pins.isEmpty || !headers.isEmpty else {
+            return nil
+        }
+        return HomelabNetworkConfigPatch(
+            notificationsURL: trimmedNotif.isEmpty ? nil : .some(trimmedNotif),
+            iconsURL: trimmedIcons.isEmpty ? nil : .some(trimmedIcons),
+            pinnedSPKISHA256: pins.isEmpty ? nil : pins,
+            customHeaders: headers.isEmpty ? nil : headers
+        )
+    }
+
+    public static func parseSPKIPins(_ raw: String) -> [String] {
+        raw
+            .components(separatedBy: CharacterSet.newlines.union(CharacterSet(charactersIn: ",")))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    public static func parseCustomHeaders(_ raw: String) -> [String: String] {
+        var parsed: [String: String] = [:]
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let colon = trimmed.firstIndex(of: ":") else { continue }
+            let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            parsed[key] = value
+        }
+        return parsed
     }
 
     private func resolvedAPIURL() -> String? {

@@ -36,6 +36,7 @@ public struct SettingsScreen: View {
     @State var showTwoFactorSheet = false
     @State var showChangeMasterPasswordSheet = false
     @State var showKDFSettingsSheet = false
+    @State var showHomelabNetworkSheet = false
     @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
     @State var copiedSocketTrigger = 0
@@ -140,6 +141,7 @@ public struct SettingsScreen: View {
                 showTwoFactorSheet = false
                 showChangeMasterPasswordSheet = false
                 showKDFSettingsSheet = false
+                showHomelabNetworkSheet = false
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
@@ -147,6 +149,7 @@ public struct SettingsScreen: View {
             showTwoFactorSheet = false
             showChangeMasterPasswordSheet = false
             showKDFSettingsSheet = false
+            showHomelabNetworkSheet = false
         }
         .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
             guard case .unlocked(let unlockedAccount) = sessionModel.phase,
@@ -181,6 +184,13 @@ public struct SettingsScreen: View {
                 sessionModel: sessionModel,
                 account: account,
                 onDismiss: { showKDFSettingsSheet = false }
+            )
+        }
+        .sheet(isPresented: $showHomelabNetworkSheet) {
+            HomelabNetworkSheet(
+                settingsModel: settingsModel,
+                account: account,
+                onDismiss: { showHomelabNetworkSheet = false }
             )
         }
         .alert(
