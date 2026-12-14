@@ -125,7 +125,8 @@ public final class LoginViewModel {
         return !password.isEmpty
     }
 
-    private let core: any VaultCoreServicing
+    private let core: any VaultSessionServicing
+    private let relocationService: (any ServerRelocationServicing)?
     private let defaults: UserDefaults?
     @ObservationIgnored private let nowProvider: @Sendable () -> ContinuousClock.Instant
     /// Ephemeral password retained privately only while completing an active 2FA challenge
@@ -151,11 +152,13 @@ public final class LoginViewModel {
     private var deviceLoginGeneration: UInt64 = 0
 
     public init(
-        core: any VaultCoreServicing,
+        core: any VaultSessionServicing,
+        relocationService: (any ServerRelocationServicing)? = nil,
         defaults: UserDefaults? = OpenVaultConstants.Preference.defaults,
         initialServerURL: String = OpenVaultConstants.defaultServerURL
     ) {
         self.core = core
+        self.relocationService = relocationService ?? (core as? any ServerRelocationServicing)
         self.defaults = defaults
         self.relocationAccountID = nil
         self.nowProvider = { ContinuousClock().now }
@@ -167,12 +170,14 @@ public final class LoginViewModel {
     /// Creates a fresh ViewModel strictly scoped to per-account server relocation.
     /// Never reads `UserDefaults`, recent servers, old credentials, or previous Homelab settings.
     public init(
-        core: any VaultCoreServicing,
+        core: any VaultSessionServicing,
+        relocationService: (any ServerRelocationServicing)? = nil,
         relocationAccountID: String,
         initialEmail: String = "",
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }
     ) {
         self.core = core
+        self.relocationService = relocationService ?? (core as? any ServerRelocationServicing)
         self.defaults = nil
         self.relocationAccountID = relocationAccountID
         self.nowProvider = now
@@ -184,13 +189,15 @@ public final class LoginViewModel {
     /// Factory creating a fresh pre-login `LoginViewModel` bound to server relocation
     /// (`defaults: nil`, `initialServerURL: ""`, no old credentials, headers, or defaults).
     public static func forServerRelocation(
-        core: any VaultCoreServicing,
+        core: any VaultSessionServicing,
+        relocationService: (any ServerRelocationServicing)? = nil,
         accountID: String,
         email: String = "",
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }
     ) -> LoginViewModel {
         LoginViewModel(
             core: core,
+            relocationService: relocationService,
             relocationAccountID: accountID,
             initialEmail: email,
             now: now
@@ -335,7 +342,7 @@ public final class LoginViewModel {
         passwordHintMessage = nil
         didInvalidateRelocationPreviewAfterError = false
 
-        guard let relocationService = core as? any ServerRelocationServicing else {
+        guard let relocationService else {
             errorMessage = VaultCoreError.invalidInput("Server relocation is unavailable.").localizedDescription
             return nil
         }
@@ -418,7 +425,7 @@ public final class LoginViewModel {
         emailCodeSentMessage = nil
         passwordHintMessage = nil
         errorMessage = nil
-        if let stalePreview, let relocationService = core as? any ServerRelocationServicing {
+        if let stalePreview, let relocationService {
             await relocationService.cancelServerRelocation(stalePreview)
         }
     }
@@ -428,7 +435,7 @@ public final class LoginViewModel {
     public func cancelRelocation() async {
         guard isRelocationMode else { return }
         let stalePreview = beginRelocationScrub()
-        if let stalePreview, let relocationService = core as? any ServerRelocationServicing {
+        if let stalePreview, let relocationService {
             await relocationService.cancelServerRelocation(stalePreview)
         }
     }
@@ -439,7 +446,7 @@ public final class LoginViewModel {
     public func scrubRelocationState() {
         guard isRelocationMode else { return }
         let stalePreview = beginRelocationScrub()
-        if let stalePreview, let relocationService = core as? any ServerRelocationServicing {
+        if let stalePreview, let relocationService {
             Task {
                 await relocationService.cancelServerRelocation(stalePreview)
             }
@@ -738,7 +745,7 @@ public final class LoginViewModel {
         do {
             let outcome: LoginOutcome
             if isRelocationMode {
-                guard let preview, let service = core as? any ServerRelocationServicing else {
+                guard let preview, let service = relocationService else {
                     throw VaultCoreError.invalidInput("Server relocation is unavailable.")
                 }
                 outcome = try await service.confirmServerRelocation(preview, request: request)
@@ -814,7 +821,7 @@ public final class LoginViewModel {
         guard let preview = relocationPreview, isRelocationPreviewExpired, !isSubmitting else { return }
         invalidateRelocationPreview()
         errorMessage = VaultCoreError.invalidInput("Relocation preview expired. Review the destination again before confirming.").localizedDescription
-        await (core as? any ServerRelocationServicing)?.cancelServerRelocation(preview)
+        await relocationService?.cancelServerRelocation(preview)
     }
 
     /// Requests a two-factor verification email code from the server.

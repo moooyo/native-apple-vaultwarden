@@ -77,17 +77,79 @@ public struct VaultRevisionState: Sendable, Equatable {
 }
 
 extension VaultDatabase {
-    /// Monotonically increments `vault_revision.revision` for `accountID` and advances ONLY
-    /// the target-specific required revision columns specified in `dirtyTargets`.
+    static let searchSourceRevisionCursorKey = "search_source_required"
+
+    /// Advances the durable source and search revision for `accountID` inside the current
+    /// transaction without dirtying external AutoFill, SSH, or OS credential projections.
+    @discardableResult
+    func bumpSourceRevisionInCurrentTransaction(
+        accountID: String,
+        at date: Date = Date()
+    ) throws -> UInt64 {
+        try bumpVaultRevisionInCurrentTransaction(
+            accountID: accountID,
+            dirtyTargets: [],
+            changedIDs: [],
+            affectsSearch: true,
+            at: date
+        )
+    }
+
+    /// Atomically advances the durable source and search revision for `accountID` in its own
+    /// transaction without dirtying external AutoFill, SSH, or OS credential projections.
+    @discardableResult
+    public func bumpSourceRevision(
+        accountID: String,
+        at date: Date = Date()
+    ) throws -> UInt64 {
+        try transaction {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID, at: date)
+        }
+    }
+
+    /// Returns the durable source revision required by the per-account search and summary index.
+    /// Recent-use-only and equivalent-domain-only updates do not advance this watermark.
+    public func searchRequiredRevision(accountID: String) throws -> UInt64 {
+        let stmt = try prepare("""
+        SELECT applied_revision
+        FROM projection_cursor
+        WHERE account_id = ?1 AND target = ?2
+        LIMIT 1;
+        """)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(Self.searchSourceRevisionCursorKey, at: 2)
+        if try stmt.step() == .row {
+            return UInt64(max(0, stmt.int64(at: 0) ?? 0))
+        }
+        return try vaultRevisionState(accountID: accountID).revision
+    }
+
+    /// Monotonically increments `vault_revision.revision` for `accountID` (once per outer SQL
+    /// transaction) and advances ONLY the target-specific required revision columns specified in
+    /// `dirtyTargets`, plus the durable search coverage watermark when `affectsSearch` holds.
     /// Must be invoked inside an active write transaction when paired with data mutations.
     @discardableResult
     func bumpVaultRevisionInCurrentTransaction(
         accountID: String,
         dirtyTargets: ProjectionTargetSet,
         changedIDs: [String] = [],
+        affectsSearch: Bool? = nil,
         at date: Date = Date()
     ) throws -> UInt64 {
-        guard !accountID.isEmpty, !dirtyTargets.isEmpty else { return 0 }
+        guard !accountID.isEmpty else { return 0 }
+        let marksSearchDirty = affectsSearch ?? (dirtyTargets != [.autofillRecents])
+        guard !dirtyTargets.isEmpty || marksSearchDirty else { return 0 }
+        guard isInTransaction else {
+            return try transaction {
+                try bumpVaultRevisionInCurrentTransaction(
+                    accountID: accountID,
+                    dirtyTargets: dirtyTargets,
+                    changedIDs: changedIDs,
+                    affectsSearch: marksSearchDirty,
+                    at: date
+                )
+            }
+        }
 
         let readStmt = try prepare("""
         SELECT revision, autofill_snapshot_rev, autofill_recents_rev,
@@ -141,6 +203,37 @@ extension VaultDatabase {
         try upsert.bind(date.timeIntervalSince1970, at: 7)
         try upsert.stepDone()
         try upsert.reset()
+
+        if marksSearchDirty {
+            let searchStamp = try prepareWrite("""
+            INSERT INTO projection_cursor (account_id, target, applied_revision, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(account_id, target) DO UPDATE SET
+                applied_revision = MAX(projection_cursor.applied_revision, excluded.applied_revision),
+                updated_at = excluded.updated_at;
+            """)
+            try searchStamp.bind(accountID, at: 1)
+            try searchStamp.bind(Self.searchSourceRevisionCursorKey, at: 2)
+            try searchStamp.bind(Int64(bitPattern: nextRev), at: 3)
+            try searchStamp.bind(date.timeIntervalSince1970, at: 4)
+            try searchStamp.stepDone()
+            try searchStamp.reset()
+            transactionSearchRevisions[accountID] = nextRev
+        } else {
+            // Pin the search watermark at the prior revision when an update only touches
+            // non-search targets (such as recent-use ordering or equivalent domains).
+            let pinSearch = try prepareWrite("""
+            INSERT OR IGNORE INTO projection_cursor (account_id, target, applied_revision, updated_at)
+            VALUES (?1, ?2, ?3, ?4);
+            """)
+            try pinSearch.bind(accountID, at: 1)
+            try pinSearch.bind(Self.searchSourceRevisionCursorKey, at: 2)
+            try pinSearch.bind(Int64(bitPattern: currentRev), at: 3)
+            try pinSearch.bind(date.timeIntervalSince1970, at: 4)
+            try pinSearch.stepDone()
+            try pinSearch.reset()
+        }
+
         for (mask, target) in [(ProjectionTargetSet.autofillSnapshot, ProjectionTarget.autofillSnapshot),
                                (.osCredentialStore, .osCredentialStore)] where dirtyTargets.contains(mask) {
             try recordChanges(accountID: accountID, target: target, revision: nextRev, ids: changedIDs)
@@ -218,6 +311,8 @@ extension VaultDatabase {
             if let lease {
                 guard lease.accountID == accountID, try accepts(lease) else { throw VaultStorageError.notFound }
             }
+            let required = try vaultRevisionState(accountID: accountID).requiredRevision(for: target)
+            let boundedApplied = min(appliedRevision, required)
             let stmt = try prepareWrite("""
             INSERT INTO projection_cursor (account_id, target, applied_revision, updated_at)
             VALUES (?1, ?2, ?3, ?4)
@@ -227,13 +322,13 @@ extension VaultDatabase {
             """)
             try stmt.bind(accountID, at: 1)
             try stmt.bind(target.rawValue, at: 2)
-            try stmt.bind(Int64(bitPattern: appliedRevision), at: 3)
+            try stmt.bind(Int64(bitPattern: boundedApplied), at: 3)
             try stmt.bind(date.timeIntervalSince1970, at: 4)
             try stmt.stepDone()
             let prune = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ? AND revision <= ?;")
             try prune.bind(accountID, at: 1)
             try prune.bind(target.rawValue, at: 2)
-            try prune.bind(Int64(appliedRevision), at: 3)
+            try prune.bind(Int64(bitPattern: boundedApplied), at: 3)
             try prune.stepDone()
         }
     }
@@ -241,6 +336,19 @@ extension VaultDatabase {
     /// The empty ID is a structural rebuild marker. A newer change to the same item
     /// supersedes the older row; pruning an in-flight prefix cannot erase that change.
     private func recordChanges(accountID: String, target: ProjectionTarget, revision: UInt64, ids: [String]) throws {
+        var uniqueIDs: [String] = []
+        var seen = Set<String>()
+        var containsRebuildMarker = false
+        for id in ids {
+            if id.isEmpty {
+                containsRebuildMarker = true
+                break
+            }
+            if seen.insert(id).inserted {
+                uniqueIDs.append(id)
+            }
+        }
+
         let stmt = try prepareWrite("""
             INSERT INTO projection_change(account_id, target, revision, cipher_id) VALUES (?, ?, ?, ?)
             ON CONFLICT(account_id, target, cipher_id) DO UPDATE SET revision = excluded.revision;
@@ -254,7 +362,9 @@ extension VaultDatabase {
         try size.bind(accountID, at: 1)
         try size.bind(target.rawValue, at: 2)
         guard try size.step() == .row else { throw VaultStorageError.stepFailed("Projection count failed") }
-        let rebuild = ids.isEmpty || size.text(at: 1) == "" || (size.int(at: 0) ?? 0) + ids.count > 64
+        let existingCount = size.int(at: 0) ?? 0
+        let existingHasRebuild = size.text(at: 1) == ""
+        let rebuild = containsRebuildMarker || uniqueIDs.isEmpty || existingHasRebuild || existingCount + uniqueIDs.count > 64
         try size.reset()
         if rebuild {
             let discard = try prepareWrite("DELETE FROM projection_change WHERE account_id = ? AND target = ?;")
@@ -262,14 +372,25 @@ extension VaultDatabase {
             try discard.bind(target.rawValue, at: 2)
             try discard.stepDone()
         }
-        for id in rebuild ? [""] : ids {
+        for id in rebuild ? [""] : uniqueIDs {
             try stmt.bind(accountID, at: 1)
             try stmt.bind(target.rawValue, at: 2)
-            try stmt.bind(Int64(revision), at: 3)
+            try stmt.bind(Int64(bitPattern: revision), at: 3)
             try stmt.bind(id, at: 4)
             try stmt.stepDone()
             try stmt.reset()
         }
+    }
+
+    /// Returns `true` when `projection_change` currently holds a structural rebuild marker
+    /// for `(accountID, target)`.
+    func projectionHasRebuildMarker(accountID: String, target: ProjectionTarget) throws -> Bool {
+        let stmt = try prepare("""
+            SELECT 1 FROM projection_change WHERE account_id = ?1 AND target = ?2 AND cipher_id = '' LIMIT 1;
+            """)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(target.rawValue, at: 2)
+        return try stmt.step() == .row
     }
 
     /// A nil result requires a full reconcile. If a newer transaction already
@@ -366,7 +487,8 @@ extension VaultDatabase {
 
     // MARK: - Persisted Equivalent Domains (`/api/sync` `DomainsResponse`)
 
-    /// Replaces the persisted equivalent-domain groups for `accountID` inside the active transaction.
+    /// Replaces the persisted equivalent-domain groups for `accountID` inside the active transaction
+    /// and marks `.autofillSnapshot` for a structural rebuild without forcing a search index rebuild.
     func setEquivalentDomainsInCurrentTransaction(
         accountID: String,
         equivalentDomains: [[String]],
@@ -385,6 +507,13 @@ extension VaultDatabase {
         try stmt.bind(payload, at: 2)
         try stmt.bind(date.timeIntervalSince1970, at: 3)
         try stmt.stepDone()
+        try bumpVaultRevisionInCurrentTransaction(
+            accountID: accountID,
+            dirtyTargets: [.autofillSnapshot],
+            changedIDs: [],
+            affectsSearch: false,
+            at: date
+        )
     }
 
     /// Replaces the persisted equivalent-domain groups for `accountID`.
@@ -397,11 +526,6 @@ extension VaultDatabase {
             try setEquivalentDomainsInCurrentTransaction(
                 accountID: accountID,
                 equivalentDomains: equivalentDomains,
-                at: date
-            )
-            try bumpVaultRevisionInCurrentTransaction(
-                accountID: accountID,
-                dirtyTargets: [.autofillSnapshot],
                 at: date
             )
         }

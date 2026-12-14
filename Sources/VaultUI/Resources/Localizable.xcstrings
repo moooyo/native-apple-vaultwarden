@@ -4750,6 +4750,22 @@
         }
       }
     },
+    "Encrypted JSON exports must fit within 24 MiB of plaintext (32 MiB encrypted).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted JSON exports must fit within 24 MiB of plaintext (32 MiB encrypted)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 JSON 导出明文不得超过 24 MiB（加密后不超过 32 MiB）。"
+          }
+        }
+      }
+    },
     "Encrypted with a password you choose. Compatible with Bitwarden and Vaultwarden.": {
       "localizations": {
         "en": {
@@ -13823,6 +13839,710 @@
           "stringUnit": {
             "state": "translated",
             "value": "重试重建搜索索引"
+          }
+        }
+      }
+    },
+    "Partial Sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial Sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分同步"
+          }
+        }
+      }
+    },
+    "Refresh Required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh Required"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要刷新"
+          }
+        }
+      }
+    },
+    "Updating Device": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updating Device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在更新设备数据"
+          }
+        }
+      }
+    },
+    "Up to Date": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to Date"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已是最新"
+          }
+        }
+      }
+    },
+    "Some server data could not be confirmed in a previous sync. Permitted local data was kept. Run Full Sync to refresh.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some server data could not be confirmed in a previous sync. Permitted local data was kept. Run Full Sync to refresh."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次同步未能确认部分服务器数据。已保留允许访问的本地数据。请运行完整同步以刷新。"
+          }
+        }
+      }
+    },
+    "Server data is up to date.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server data is up to date."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器数据已是最新。"
+          }
+        }
+      }
+    },
+    "Server refresh complete: %lld items, %lld folders.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server refresh complete: %lld items, %lld folders."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器刷新完成：%1$lld 个项目，%2$lld 个文件夹。"
+          }
+        }
+      }
+    },
+    "Partial refresh: %lld items, %lld folders refreshed; %lld server records could not be loaded.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial refresh: %lld items, %lld folders refreshed; %lld server records could not be loaded."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分刷新：已刷新 %1$lld 个项目、%2$lld 个文件夹；另有 %3$lld 条服务器记录未能加载。"
+          }
+        }
+      }
+    },
+    "Permitted local data was retained. Retry sync to refresh missing records.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permitted local data was retained. Retry sync to refresh missing records."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保留允许访问的本地数据。请重试同步以刷新缺失记录。"
+          }
+        }
+      }
+    },
+    "Could not refresh from the server. Saved data on this device was kept.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not refresh from the server. Saved data on this device was kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从服务器刷新。已保留保存在此设备上的数据。"
+          }
+        }
+      }
+    },
+    "Delivery interrupted: %lld change(s) confirmed, %lld still waiting on this device.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery interrupted: %lld change(s) confirmed, %lld still waiting on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交中断：已确认 %1$lld 项更改，另有 %2$lld 项仍在此设备上等待发送。"
+          }
+        }
+      }
+    },
+    "Delivery interrupted: %lld local change(s) could not be confirmed on the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery interrupted: %lld local change(s) could not be confirmed on the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交中断：%lld 项本地更改未能获得服务器确认。"
+          }
+        }
+      }
+    },
+    "Delivery interrupted before all local changes could be confirmed.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery interrupted before all local changes could be confirmed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在确认全部本地更改前，提交已中断。"
+          }
+        }
+      }
+    },
+    "%lld change(s) confirmed on the server; %lld change(s) need review.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld change(s) confirmed on the server; %lld change(s) need review."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在服务器确认 %1$lld 项更改；另有 %2$lld 项更改需要处理。"
+          }
+        }
+      }
+    },
+    "Review %lld item(s) before all local changes can be confirmed on the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review %lld item(s) before all local changes can be confirmed on the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需先处理 %lld 项问题，才能在服务器上确认全部本地更改。"
+          }
+        }
+      }
+    },
+    "%lld change(s) scheduled to retry %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld change(s) scheduled to retry %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 项更改计划于 %2$@ 重试。"
+          }
+        }
+      }
+    },
+    "%lld change(s) waiting to retry.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld change(s) waiting to retry."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项更改正在等待重试。"
+          }
+        }
+      }
+    },
+    "%lld change(s) waiting on an earlier change.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld change(s) waiting on an earlier change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项更改正在等待前置更改完成。"
+          }
+        }
+      }
+    },
+    "Server delivery confirmed (%lld change(s)).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server delivery confirmed (%lld change(s))."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器已确认提交（%lld 项更改）。"
+          }
+        }
+      }
+    },
+    "All local changes confirmed on the server.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All local changes confirmed on the server."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有本地更改均已在服务器上确认。"
+          }
+        }
+      }
+    },
+    "On-Device Data": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On-Device Data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机派生数据"
+          }
+        }
+      }
+    },
+    "Local Repair Needed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Repair Needed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要本地修复"
+          }
+        }
+      }
+    },
+    "Updating Locally": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updating Locally"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在本地更新"
+          }
+        }
+      }
+    },
+    "Server changes are confirmed, but derived data on this device is still catching up.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server changes are confirmed, but derived data on this device is still catching up."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器更改已确认，但此设备上的派生数据仍在同步更新。"
+          }
+        }
+      }
+    },
+    "Local search index is rebuilding (%lld/%lld).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local search index is rebuilding (%lld/%lld)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在重建本地搜索索引（%1$lld/%2$lld）。"
+          }
+        }
+      }
+    },
+    "Local search index is rebuilding on this device.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local search index is rebuilding on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在此设备上重建本地搜索索引。"
+          }
+        }
+      }
+    },
+    "Local search index is unavailable and needs repair.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local search index is unavailable and needs repair."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地搜索索引不可用，需要修复。"
+          }
+        }
+      }
+    },
+    "Sync to verify whether this item already reached the server. OpenVault will not blindly create a duplicate.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync to verify whether this item already reached the server. OpenVault will not blindly create a duplicate."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请同步以确认该项目是否已到达服务器。OpenVault 不会盲目创建重复项。"
+          }
+        }
+      }
+    },
+    "Checking server for earlier creation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking server for earlier creation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在向服务器核对先前的创建请求"
+          }
+        }
+      }
+    },
+    "Saved on this device · Ready to send": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved on this device · Ready to send"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已保存在此设备 · 等待发送"
+          }
+        }
+      }
+    },
+    "Waiting on an earlier change": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on an earlier change"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待前置更改完成"
+          }
+        }
+      }
+    },
+    "Unknown server result · Sync to verify": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unknown server result · Sync to verify"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器结果未知 · 请同步以核实"
+          }
+        }
+      }
+    },
+    "Needs review · Conflict with server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Needs review · Conflict with server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要处理 · 与服务器存在冲突"
+          }
+        }
+      }
+    },
+    "Sign-in or review required · Encryption key changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in or review required · Encryption key changed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要重新登录或处理 · 加密密钥已更改"
+          }
+        }
+      }
+    },
+    "Blocked · Rejected by server or permission": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked · Rejected by server or permission"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已阻止 · 被服务器或权限拒绝"
+          }
+        }
+      }
+    },
+    "Ready to Send": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready to Send"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待发送"
+          }
+        }
+      }
+    },
+    "Waiting for Retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待重试"
+          }
+        }
+      }
+    },
+    "Waiting on Prerequisite": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting on Prerequisite"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待前置项"
+          }
+        }
+      }
+    },
+    "Unknown Result": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unknown Result"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结果未知"
+          }
+        }
+      }
+    },
+    "Key Changed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Key Changed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密钥已更改"
+          }
+        }
+      }
+    },
+    "Rejected by Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejected by Server"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "被服务器拒绝"
+          }
+        }
+      }
+    },
+    "Key changed · Review needed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Key changed · Review needed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密钥已更改 · 需要处理"
+          }
+        }
+      }
+    },
+    "Delivery interrupted": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery interrupted"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提交已中断"
+          }
+        }
+      }
+    },
+    "Partial sync · Retry needed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial sync · Retry needed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分同步 · 需要重试"
           }
         }
       }

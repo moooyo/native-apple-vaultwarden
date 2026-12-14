@@ -2,12 +2,33 @@ import Foundation
 
 // MARK: - Sync Response
 
+/// Wire evidence survives lossy element decoding. Only a present, unpaged
+/// inventory with no dropped members can certify absence in its own scope.
+package enum FieldPresence: Sendable, Equatable { case missing, null, present }
+
 /// Full `/api/sync` response.
 ///
 /// `profile` is required (a missing or corrupt profile makes the vault unopenable).
 /// `ciphers`, `folders`, `collections`, and `sends` are decoded element-by-element via
 /// `Failable<T>` so one malformed item never drops the rest of the vault.
 public struct SyncResponse: Decodable, Sendable, Equatable {
+    package enum Scope: String, Sendable, CaseIterable { case ciphers, folders, collections, sends, organizations, policies }
+    private var observations: [Scope: FieldPresence] = [:]
+    package private(set) var hasContinuation = false
+    package private(set) var droppedPolicies = false
+
+    package func presence(_ scope: Scope) -> FieldPresence {
+        if scope == .organizations { return profile.organizationPresence }
+        return observations[scope] ?? .present
+    }
+
+    package func enumerated(_ scope: Scope) -> Bool {
+        presence(scope) == .present && !hasContinuation
+    }
+
+    package var hasCompleteSends: Bool { enumerated(.sends) && droppedSendErrors.isEmpty }
+    package var hasCompleteCiphers: Bool { enumerated(.ciphers) && droppedCipherErrors.isEmpty }
+
     public let profile: ProfileResponse
     public let cipherResults: [Failable<CipherResponse>]
     public let folderResults: [Failable<FolderResponse>]
@@ -72,17 +93,27 @@ public struct SyncResponse: Decodable, Sendable, Equatable {
         case sends
         case domains
         case policies
+        case continuationToken
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try CaseInsensitiveDecodingContainer(decoder: decoder)
+        _ = try container.presence(of: CodingKeys.profile)
         self.profile = try container.decode(ProfileResponse.self, forKey: CodingKeys.profile)
+        _ = try container.presence(of: CodingKeys.continuationToken)
+        self.hasContinuation = try !(container.decodeIfPresent(String.self, forKey: CodingKeys.continuationToken) ?? "").isEmpty
+        for scope in Scope.allCases where scope != .organizations {
+            guard let key = CodingKeys(rawValue: scope.rawValue) else { continue }
+            let evidence = try container.presence(of: key)
+            if evidence != .present { observations[scope] = evidence }
+        }
         self.cipherResults = try container.decodeIfPresent([Failable<CipherResponse>].self, forKey: CodingKeys.ciphers) ?? []
         self.folderResults = try container.decodeIfPresent([Failable<FolderResponse>].self, forKey: CodingKeys.folders) ?? []
         self.collectionResults = try container.decodeIfPresent([Failable<CollectionResponse>].self, forKey: CodingKeys.collections) ?? []
         self.sendResults = try container.decodeIfPresent([Failable<SendResponse>].self, forKey: CodingKeys.sends) ?? []
         self.domains = try container.decodeIfPresent(DomainsResponse.self, forKey: CodingKeys.domains)
         if let failablePolicies = try container.decodeIfPresent([Failable<PolicyResponse>].self, forKey: CodingKeys.policies) {
+            self.droppedPolicies = failablePolicies.contains { $0.value == nil }
             self.policies = failablePolicies.compactMap(\.value)
         } else {
             self.policies = nil
@@ -241,6 +272,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
     public let key: EncString?
     public let privateKey: EncString?
     public let organizations: [ProfileOrganization]
+    package private(set) var organizationPresence: FieldPresence = .present
     public let securityStamp: String?
     public let emailVerified: Bool?
     public let twoFactorEnabled: Bool?
@@ -290,6 +322,7 @@ public struct ProfileResponse: Codable, Sendable, Equatable {
         self.name = try container.decodeIfPresent(String.self, forKey: CodingKeys.name)
         self.key = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.key)
         self.privateKey = try container.decodeIfPresent(EncString.self, forKey: CodingKeys.privateKey)
+        self.organizationPresence = try container.presence(of: CodingKeys.organizations)
         self.organizations = try container.decodeIfPresent([ProfileOrganization].self, forKey: CodingKeys.organizations) ?? []
         self.securityStamp = try container.decodeIfPresent(String.self, forKey: CodingKeys.securityStamp)
         self.emailVerified = try container.decodeIfPresent(Bool.self, forKey: CodingKeys.emailVerified)

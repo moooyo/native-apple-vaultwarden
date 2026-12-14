@@ -311,7 +311,7 @@ extension VaultContainer {
 
         var protectedOrgKeys: [String: EncString] = [:]
         if let profile {
-            for org in profile.organizations where org.enabled {
+            for org in profile.organizations where org.enabled && org.status == 2 {
                 if let orgKey = org.key {
                     protectedOrgKeys[org.id] = orgKey
                 }

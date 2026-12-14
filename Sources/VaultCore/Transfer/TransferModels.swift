@@ -4,6 +4,7 @@ import VaultPrimitives
 /// Domain errors thrown during vault import and export operations.
 public enum TransferError: Error, Equatable, Sendable {
     case fileTooLarge
+    case recordTooLarge(maxBytes: Int)
     case invalidFormat(String)
     case passwordRequired
     case decryptionFailed
@@ -17,6 +18,8 @@ extension TransferError: LocalizedError {
         switch self {
         case .fileTooLarge:
             return "The transfer payload exceeds the 32 MB size limit."
+        case .recordTooLarge(let maxBytes):
+            return "A single vault record exceeds the maximum transfer size limit (\(maxBytes) bytes)."
         case .invalidFormat(let detail):
             return "Invalid transfer format: \(detail)"
         case .passwordRequired:

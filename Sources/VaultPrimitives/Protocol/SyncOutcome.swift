@@ -20,7 +20,10 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
     /// Number of offline cipher update conflicts automatically resolved via field-level 3-way merge.
     public let mergedConflicts: Int
     /// Number of queued outbox operations successfully flushed to the server.
-    public let flushedOutboxOperations: Int
+    public package(set) var flushedOutboxOperations: Int
+    /// The pull committed, but the delivery round could not finish.
+    public package(set) var deliveryInterrupted: Bool
+    public var partialPull: Bool { !droppedMessages.isEmpty }
     /// Redacted diagnostic messages for soft-failed / dropped wire records.
     public let droppedMessages: [String]
     /// `true` when `profile.key` differed from the stored `account.encUserKey`;
@@ -39,6 +42,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         reconciledCreates: Int = 0,
         mergedConflicts: Int = 0,
         flushedOutboxOperations: Int = 0,
+        deliveryInterrupted: Bool = false,
         droppedMessages: [String] = [],
         accountKeyChanged: Bool = false,
         revisionDate: String? = nil
@@ -52,6 +56,7 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         self.reconciledCreates = reconciledCreates
         self.mergedConflicts = mergedConflicts
         self.flushedOutboxOperations = flushedOutboxOperations
+        self.deliveryInterrupted = deliveryInterrupted
         self.droppedMessages = droppedMessages
         self.accountKeyChanged = accountKeyChanged
         self.revisionDate = revisionDate

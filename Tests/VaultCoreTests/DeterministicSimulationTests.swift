@@ -104,6 +104,7 @@ struct DeterministicSimulationTests {
             case 0..<12:
                 // Toggle network partition.
                 isOffline.toggle()
+                if !isOffline { try await harness.advancePastRetries() }
                 harness.server.setOffline(isOffline)
 
             case 12..<28:
@@ -306,6 +307,7 @@ struct DeterministicSimulationTests {
         }
 
         // Heal network, resolve all remaining conflicts, and converge via full sync.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         for c in harness.server.ciphers(forEmail: fixture.email) {
             harness.server.setConflict(cipherID: c.id, enabled: false)

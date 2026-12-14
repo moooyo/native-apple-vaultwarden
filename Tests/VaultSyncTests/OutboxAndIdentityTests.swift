@@ -261,6 +261,7 @@ struct OutboxAndIdentityTests {
                 creationDate: now.addingTimeInterval(10)
             )
         }
+        harness.advanceClock(by: 5)
         let flushed = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
         #expect(flushed == 1)
         #expect(try await harness.database.outbox(accountID: harness.accountID).isEmpty)
@@ -763,7 +764,8 @@ struct OutboxAndIdentityTests {
         #expect(storedFolder == localFolderID)
         #expect(try await harness.database.resolveFolderID(localFolderID, accountID: harness.accountID) == serverFolderID)
 
-        // Second flush succeeds with mapped server folder UUID.
+        // Second flush after R10 retry deadline succeeds with mapped server folder UUID.
+        harness.advanceClock(by: 5)
         let flushedSecond = try await harness.engine.flushOutbox(accountID: harness.accountID, lease: harness.lease)
         #expect(flushedSecond == 1)
         #expect(await tracker.events == ["folder.create", "cipher.create", "cipher.create"])

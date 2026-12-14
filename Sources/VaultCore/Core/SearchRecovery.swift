@@ -23,9 +23,20 @@ extension AccountEngine {
     }
 
     func checkSearchCoverage(_ revision: UInt64, lease: AccountSessionLease) throws {
-        if try indexStatus(for: lease) == .ready, coveredVaultRevision != revision {
+        let status = try indexStatus(for: lease)
+        guard coveredVaultRevision != revision else { return }
+        if status == .ready {
             invalidateSearchIndex()
+        } else if searchPass == nil, metadataCache != nil {
+            // Keep `.unavailable` status intact, but drop cached folder/organization/collection
+            // metadata when an unobserved source mutation advances the search watermark.
+            invalidateMetadata()
         }
+    }
+
+    func freshMetadataCache(for searchRevision: UInt64) -> VaultContainer.SnapshotMetadataCache? {
+        guard coveredVaultRevision == searchRevision else { return nil }
+        return metadataCache
     }
 
     func failSearchRead(generation: UInt64, lease: AccountSessionLease) {
@@ -80,7 +91,7 @@ extension VaultContainer: SearchRecoveryServicing {
         let lease = try await activeLease(for: accountID)
         let engine = accountEngine(for: accountID)
         _ = try await engine.indexStatus(for: lease)
-        let revision = try await database.committedRevision(accountID: accountID)
+        let revision = try await database.committedSearchRevision(accountID: accountID)
         try await engine.checkSearchCoverage(revision, lease: lease)
         return try await startInteractiveSearch(lease: lease)
     }
@@ -105,7 +116,7 @@ extension VaultContainer: SearchRecoveryServicing {
         direct: (SearchIndexStatus) async throws -> T
     ) async throws -> T {
         let engine = accountEngine(for: lease.accountID)
-        let revision = try await database.committedRevision(accountID: lease.accountID)
+        let revision = try await database.committedSearchRevision(accountID: lease.accountID)
         try await engine.checkSearchCoverage(revision, lease: lease)
         var status = try await startInteractiveSearch(lease: lease)
         let state = await engine.currentIndexState()
@@ -113,7 +124,7 @@ extension VaultContainer: SearchRecoveryServicing {
             do {
                 let result = try await indexed(db)
                 try Task.checkCancellation()
-                let current = try await database.committedRevision(accountID: lease.accountID)
+                let current = try await database.committedSearchRevision(accountID: lease.accountID)
                 try await engine.checkSearchCoverage(current, lease: lease)
                 if try await engine.indexStatus(for: lease) == .ready,
                    await engine.currentIndexState().generation == state.generation { return result }

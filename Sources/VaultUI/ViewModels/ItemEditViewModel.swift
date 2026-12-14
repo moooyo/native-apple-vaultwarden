@@ -141,7 +141,7 @@ public final class ItemEditViewModel {
     public private(set) var isTOTPRedacted: Bool = false
     public private(set) var isCardCodeRedacted: Bool = false
 
-    private let core: any VaultCoreServicing
+    private let service: any ItemEditorServicing
     private let originalLoginTOTP: String?
     private var originalCollectionIDs: Set<String>
     private var patchAlreadyCommittedForCurrentEdit: Bool = false
@@ -185,13 +185,13 @@ public final class ItemEditViewModel {
 
     /// Creates a draft editor for a new cipher of `type`.
     public init(
-        core: any VaultCoreServicing,
+        service: any ItemEditorServicing,
         type: CipherType = .login,
         folderID: String? = nil,
         organizationID: String? = nil,
         collectionIDs: [String] = []
     ) {
-        self.core = core
+        self.service = service
         self.isEditing = false
         self.existingCipherID = nil
         self.type = type
@@ -208,13 +208,31 @@ public final class ItemEditViewModel {
         self.repromptPassword = nil
     }
 
+    public convenience init(
+        core: any VaultItemServicing,
+        type: CipherType = .login,
+        folderID: String? = nil,
+        organizationID: String? = nil,
+        collectionIDs: [String] = []
+    ) {
+        let editorService: any ItemEditorServicing = (core as? any ItemEditorServicing)
+            ?? VaultItemEditorServiceAdapter(items: core)
+        self.init(
+            service: editorService,
+            type: type,
+            folderID: folderID,
+            organizationID: organizationID,
+            collectionIDs: collectionIDs
+        )
+    }
+
     /// Creates an editor pre-populated with a redacted `CipherEditDraft` returned by Core.
     public init(
-        core: any VaultCoreServicing,
+        service: any ItemEditorServicing,
         existing: CipherEditDraft,
         repromptPassword: String? = nil
     ) {
-        self.core = core
+        self.service = service
         self.isEditing = true
         self.existingCipherID = existing.cipherID
         self.baseVersion = existing.baseVersion
@@ -285,6 +303,20 @@ public final class ItemEditViewModel {
         self.preservedViewPassword = existing.viewPassword
         self.existingReprompt = existing.reprompt
         self.repromptPassword = existing.reprompt != 0 ? repromptPassword : nil
+    }
+
+    public convenience init(
+        core: any VaultItemServicing,
+        existing: CipherEditDraft,
+        repromptPassword: String? = nil
+    ) {
+        let editorService: any ItemEditorServicing = (core as? any ItemEditorServicing)
+            ?? VaultItemEditorServiceAdapter(items: core)
+        self.init(
+            service: editorService,
+            existing: existing,
+            repromptPassword: repromptPassword
+        )
     }
 
     /// Supplies a freshly entered master password for saving a reprompt-protected cipher.
@@ -584,14 +616,14 @@ public final class ItemEditViewModel {
 
                 if !patchAlreadyCommittedForCurrentEdit {
                     let patch = try buildPatch()
-                    summary = try await core.patchCipher(accountID: accountID, patch: patch)
+                    summary = try await service.patchCipher(accountID: accountID, patch: patch)
                     guard generation == opGeneration else {
                         throw VaultCoreError.locked
                     }
                     patchAlreadyCommittedForCurrentEdit = true
                 } else {
                     // Retry path after a prior `patchCipher` succeeded and only collection reassignment failed.
-                    let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
+                    let detail = try await service.cipherDetail(accountID: accountID, cipherID: cipherID)
                     summary = CipherSummary(
                         id: detail.id,
                         accountID: accountID,
@@ -609,7 +641,7 @@ public final class ItemEditViewModel {
 
                 if needsCollectionUpdate {
                     let sortedIDs = Array(selectedCollectionIDs).sorted()
-                    summary = try await core.updateCipherCollections(
+                    summary = try await service.updateCipherCollections(
                         accountID: accountID,
                         cipherID: cipherID,
                         collectionIDs: sortedIDs,
@@ -623,7 +655,7 @@ public final class ItemEditViewModel {
                 patchAlreadyCommittedForCurrentEdit = false
             } else {
                 let draft = try buildCreateInput()
-                summary = try await core.createCipher(accountID: accountID, draft: draft)
+                summary = try await service.createCipher(accountID: accountID, draft: draft)
             }
             guard generation == opGeneration else {
                 throw VaultCoreError.locked

@@ -14,7 +14,8 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 SSH_HOST=""
 PORT="${OPENVAULT_INTEGRATION_PORT:-18080}"
 URL_OVERRIDE="${OPENVAULT_INTEGRATION_URL:-}"
-IMAGE="${OPENVAULT_VAULTWARDEN_IMAGE:-docker.io/vaultwarden/server:latest}"
+# Keep qualification runs reproducible. Override explicitly for a compatibility probe.
+IMAGE="${OPENVAULT_VAULTWARDEN_IMAGE:-docker.io/vaultwarden/server:1.37.5}"
 CONTAINER_NAME="openvault-vw-integration-$$"
 LOCAL_RUNTIME=""
 REMOTE_RUNTIME=""
@@ -110,5 +111,13 @@ else
   wait_for_alive "$OPENVAULT_INTEGRATION_URL"
 fi
 
-echo "==> Running LiveVaultwardenIntegrationTests against $OPENVAULT_INTEGRATION_URL..."
+# Record the binary version of our own disposable fixture. An overridden
+# external endpoint is never inspected or printed by this runner.
+if [[ "$STARTED_REMOTE" -eq 1 ]]; then
+  ssh -o BatchMode=yes "$SSH_HOST" "$REMOTE_RUNTIME exec '$CONTAINER_NAME' /vaultwarden --version"
+elif [[ "$STARTED_LOCAL" -eq 1 ]]; then
+  "$LOCAL_RUNTIME" exec "$CONTAINER_NAME" /vaultwarden --version
+fi
+
+echo "==> Running LiveVaultwardenIntegrationTests..."
 swift test --test-product VaultCoreTests --filter LiveVaultwardenIntegrationTests

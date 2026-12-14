@@ -33,14 +33,27 @@ public final class ItemDetailViewModel {
         (cipher?.reprompt ?? 0) != 0
     }
 
-    private let core: any VaultCoreServicing
+    private let core: any VaultItemServicing
+    private let breachChecker: (any PasswordBreachCheckingServicing)?
     private var loadRequestID: UInt64 = 0
     private var lastTOTPRefreshedAt: Date?
     private var lastTOTPRefreshedCipherID: String?
     private var pendingEditRepromptPassword: String?
 
-    public init(core: any VaultCoreServicing) {
+    public init(
+        core: any VaultItemServicing,
+        breachChecker: (any PasswordBreachCheckingServicing)? = nil
+    ) {
         self.core = core
+        if let breachChecker {
+            self.breachChecker = breachChecker
+        } else if let direct = core as? any PasswordBreachCheckingServicing {
+            self.breachChecker = direct
+        } else if let tools = core as? any VaultToolsServicing {
+            self.breachChecker = VaultPasswordBreachCheckAdapter(tools: tools)
+        } else {
+            self.breachChecker = nil
+        }
     }
 
     /// Loads a single redacted `CipherDetailView` JIT, immediately hiding any previously revealed secrets.
@@ -422,7 +435,10 @@ public final class ItemDetailViewModel {
             }
         }
 
-        let result = try await core.checkCipherPasswordBreach(
+        guard let breachChecker else {
+            throw VaultCoreError.invalidInput("Breach check is unavailable.")
+        }
+        let result = try await breachChecker.checkCipherPasswordBreach(
             accountID: accountID,
             cipherID: cipherID,
             repromptPassword: repromptPassword

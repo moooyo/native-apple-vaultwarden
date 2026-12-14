@@ -22,36 +22,43 @@ extension VaultContainer {
             guard runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
             let engine = try await self.syncEngine(for: accountID)
 
-            let outcome: SyncOutcome
+            let permit = engine.writerPermit(lease)
             do {
-                outcome = try await engine.syncIfNeeded(
-                    accountID: accountID,
-                    lease: lease,
-                    forceFullSync: forceFullSync
+                let outcome = try await engine.syncIfNeeded(
+                    accountID: accountID, lease: lease, forceFullSync: forceFullSync
                 )
+                try await self.finishSync(outcome, lease: lease, permit: permit)
+                return outcome
             } catch {
+                // A failed request may follow a committed pull or local change.
+                // Repair only derived state, never replay a mutation here.
+                if (try? await self.database.requireSyncPermit(permit)) != nil {
+                    await self.reconcileProjections(accountID: accountID, expectedLease: lease)
+                }
                 throw VaultCoreError.map(error)
             }
-
-            guard let runtime = self.existingAccountEngine(for: accountID),
-                  await runtime.currentSessionLease()?.matches(lease) == true else { throw VaultCoreError.locked }
-            if outcome.accountKeyChanged {
-                await self.invalidateSummaryCache(accountID: accountID)
-                await self.keychain.disableBiometricUnlock(accountID: accountID)
-                _ = await self.lock(accountID: accountID)
-                self.emit(.syncCompleted(accountID: accountID, outcome: outcome))
-                throw VaultCoreError.keyChanged
-            }
-
-            if !outcome.skippedUnchanged {
-                await self.invalidateSummaryCache(accountID: accountID)
-                self.emit(.vaultChanged(accountID: accountID))
-            }
-            // An unchanged remote revision does not mean all local sinks are current.
-            await self.reconcileProjections(accountID: accountID)
-            self.emit(.syncCompleted(accountID: accountID, outcome: outcome))
-            return outcome
         }
+    }
+
+    /// Push, foreground and retry work share the same completion fence. Never
+    /// replace an obsolete initiating lease with the active account's new lease.
+    nonisolated func finishSync(
+        _ outcome: SyncOutcome, lease: AccountSessionLease, permit: SyncWritePermit
+    ) async throws {
+        let id = lease.accountID
+        try await database.requireSyncPermit(permit)
+        if outcome.accountKeyChanged {
+            try await lockForRemoteChange(lease: lease, permit: permit, changedKey: true)
+            throw VaultCoreError.keyChanged
+        }
+        if !outcome.skippedUnchanged {
+            await invalidateSummaryCache(accountID: id)
+            try await database.requireSyncPermit(permit)
+            emit(.vaultChanged(accountID: id))
+        }
+        await reconcileProjections(accountID: id, expectedLease: lease)
+        try await database.requireSyncPermit(permit)
+        emit(.syncCompleted(accountID: id, outcome: outcome))
     }
 
     public func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
@@ -73,14 +80,13 @@ extension VaultContainer {
         outboxID: Int64,
         action: OutboxResolutionAction
     ) async throws {
-        try await requireUnlocked(accountID: accountID)
-
+        let lease = try await activeLease(for: accountID)
+        let route = try await database.syncRoute(accountID: accountID)
         let rows = try await pendingOutbox(accountID: accountID)
         guard let target = rows.first(where: { $0.id == outboxID }) else {
             throw VaultCoreError.invalidInput("Outbox entry \(outboxID) was not found.")
         }
 
-        let lease = try await activeLease(for: accountID)
         guard target.issue != nil else { throw VaultCoreError.conflict("This command is not blocked.") }
         if target.issue == .unconfirmedCreate && action == .keepLocalCopy {
             throw VaultCoreError.conflict("Sync to verify the original creation before making another copy.")
@@ -94,7 +100,7 @@ extension VaultContainer {
         switch target.entityType {
         case .folder, .send:
             try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.inTransaction { db in
+                try await database.withSyncPermit(.host(lease, route)) { db in
                     guard try db.accepts(lease),
                           try db.outboxRowsForEntity(accountID: accountID, entityType: target.entityType,
                                                      entityID: target.entityID) == [target],
@@ -127,7 +133,7 @@ extension VaultContainer {
         case .cipher:
             let resolvedID = try await database.resolveCipherID(target.entityID, accountID: accountID)
             let serverCipherResponse = try await fetchServerCipherForResolution(
-                accountID: accountID,
+                lease: lease, route: route,
                 cipherID: resolvedID
             )
 
@@ -242,7 +248,7 @@ extension VaultContainer {
 
             do {
                 try await mutationCoordinator(for: accountID).run { [database, copyRow, copyOperation, serverRow, serverBlindIndexes, copyBlindIndexes] in
-                    try await database.inTransaction { db in
+                    try await database.withSyncPermit(.host(lease, route)) { db in
                         guard try db.accepts(lease),
                               try !db.hasActiveAttempt(commandID: target.id) else {
                             throw VaultCoreError.conflict("Delivery state changed. Sync before resolving this change.")
@@ -1189,6 +1195,7 @@ extension VaultContainer {
         try await requireUnlocked(accountID: accountID)
 
         let lease = try await activeLease(for: accountID)
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
         let client = try await apiClient(for: accountID)
 
         let activeRows: [CipherRow]
@@ -1266,7 +1273,13 @@ extension VaultContainer {
             )
 
             do {
-                let wireID = try await database.resolveCipherID(row.id, accountID: accountID)
+                let wireID = try await database.withSyncPermit(permit) { db in
+                    guard try db.cipher(id: row.id, accountID: accountID) == row,
+                          try db.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: row.id).isEmpty else {
+                        throw VaultCoreError.conflict("Item changed before upgrade.")
+                    }
+                    return try db.resolveCipherID(row.id, accountID: accountID)
+                }
                 let remote = try await client.updateCipher(
                     id: wireID,
                     request: request,
@@ -1277,12 +1290,14 @@ extension VaultContainer {
                 let response = try await database.localCipherResponse(remote, accountID: accountID)
                 let serverRow = try Self.makeCipherRow(from: response, accountID: accountID)
                 try await mutationCoordinator(for: accountID).run { [database] in
-                    try await database.upsertCiphers([serverRow])
-                    try await database.replaceBlindIndexes(
-                        accountID: accountID,
-                        cipherID: serverRow.id,
-                        entries: blindEntries
-                    )
+                    try await database.withSyncPermit(permit) { db in
+                        guard try db.cipher(id: row.id, accountID: accountID) == row,
+                              try db.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: row.id).isEmpty else {
+                            throw VaultCoreError.conflict("Item changed during upgrade. Sync again.")
+                        }
+                        try db.upsertCiphersInCurrentTransaction([serverRow])
+                        try db.replaceBlindIndexesInCurrentTransaction(accountID: accountID, cipherID: serverRow.id, entries: blindEntries)
+                    }
                 }
                 upgradedCount += 1
                 upgradedIDs.append(serverRow.id)
@@ -1303,6 +1318,7 @@ extension VaultContainer {
             }
         }
 
+        try await database.requireSyncPermit(permit)
         if !upgradedIDs.isEmpty {
             await postVaultMutationRefresh(accountID: accountID, changedCipherIDs: upgradedIDs)
         }
@@ -1317,10 +1333,10 @@ extension VaultContainer {
     // MARK: - Internal Helpers
 
     private func fetchServerCipherForResolution(
-        accountID: String,
+        lease: AccountSessionLease, route: SyncRoute,
         cipherID: String
     ) async throws -> CipherResponse? {
-        let lease = try await activeLease(for: accountID)
+        let accountID = lease.accountID
         let client = try await apiClient(for: accountID)
         do {
             let syncResponse = try await client.sync(
@@ -1328,11 +1344,14 @@ extension VaultContainer {
                 lease: lease,
                 excludeDomains: true
             )
-            let match = syncResponse.ciphers.first(where: { $0.id == cipherID })
-            guard match != nil || syncResponse.droppedCipherErrors.isEmpty else {
+            try await database.requireSyncPermit(.host(lease, route))
+            try syncResponse.validateInventoryIdentities()
+            guard syncResponse.profile.id == route.subject.rawValue,
+                  SyncEngine.collectRawDecodeDrops(from: syncResponse).isEmpty,
+                  syncResponse.ciphers.allSatisfy({ SyncEngine.firstNonType2EncryptionType(in: $0) == nil }) else {
                 throw VaultCoreError.conflict("Incomplete server listing. Sync again before resolving this change.")
             }
-            guard let match else { return nil }
+            guard let match = syncResponse.ciphers.first(where: { $0.id == cipherID }) else { return nil }
             return try await database.localCipherResponse(match, accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)

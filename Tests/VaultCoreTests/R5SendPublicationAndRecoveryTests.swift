@@ -347,6 +347,7 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(listedOffline[0].shareURL == nil)
 
         // Reconnect and sync -> confirmed server identity and usable share URL appear.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let outcome = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(outcome.flushedOutboxOperations == 1)
@@ -458,6 +459,7 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(persistedOutbox[0].opType == .delete)
 
         // Reconnect and sync -> server confirms deletion and cache + outbox clear atomically.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let syncOutcome = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(syncOutcome.flushedOutboxOperations == 1)
@@ -526,6 +528,7 @@ struct R5SendPublicationAndRecoveryTests {
         try await harness.container.deleteSend(accountID: account.id, sendID: sendC.id)
 
         // Go back online and call `listSends` BEFORE `sync()`: none of A/B/C may be clobbered.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let listed = try await harness.container.listSends(accountID: account.id)
         let byID = Dictionary(uniqueKeysWithValues: listed.map { ($0.id, $0) })
@@ -710,11 +713,13 @@ struct R5SendPublicationAndRecoveryTests {
 
         let keyring = VaultKeyring()
         let api = SendFaultSyncAPI(accountID: accountID)
+        let clock = DeliveryTestClock()
         let engine = SyncEngine(
             api: api,
             database: db,
             keyring: keyring,
-            identityPublisher: NoopCredentialIdentityPublisher()
+            identityPublisher: NoopCredentialIdentityPublisher(),
+            now: clock.now
         )
         let lease = AccountSessionLease(accountID: accountID, sessionID: UUID(), generation: 1)
 
@@ -765,6 +770,8 @@ struct R5SendPublicationAndRecoveryTests {
         #expect(afterOffline.count == 1)
         #expect(afterOffline[0].issue == nil)
 
+        let deadline = try #require(try await db.pendingChangeSummaries(accountID: accountID).first?.retryAt)
+        clock.advance(to: deadline)
         // 2. Post-connect failure leaves `.unconfirmedCreate` parked.
         await api.setCreateTextSendHandler { _, _, _ in
             throw NetworkingError.transport(code: URLError.timedOut.rawValue, description: "Timed out")
@@ -883,7 +890,7 @@ struct R5SendPublicationAndRecoveryTests {
         _ = try await engine.flushOutbox(accountID: accountID, lease: lease)
         #expect(await api.deleteSendWireIDs == ["srv-send-1"])
         let deleteRows = try await db.sendOutboxRowsBySendID(accountID: accountID)[localID] ?? []
-        #expect(deleteRows.count == 1)
+        try #require(deleteRows.count == 1)
         #expect(deleteRows[0].entityID == localID)
         #expect(deleteRows[0].issue == .deleteConflict)
         let retainedSend = try #require(try await db.cachedSend(id: localID, accountID: accountID))

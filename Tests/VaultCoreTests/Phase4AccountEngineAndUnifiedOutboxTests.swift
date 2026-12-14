@@ -208,6 +208,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(queued.contains { $0.entityID == login3.id && $0.opType == .archive })
 
         // Reconnect and sync -> topological flush replays create -> remap ID -> archive & trash!
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let outcome = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(outcome.flushedOutboxOperations >= 3)
@@ -281,6 +282,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(sendOutbox[0].opType == .create)
 
         // Reconnect and sync -> flushes createTextSend to MockBitwardenServer!
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         let syncOutcome = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect(syncOutcome.flushedOutboxOperations == 1)
@@ -303,6 +305,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(removePassOutbox.count == 1)
         #expect(removePassOutbox[0].opType == .removePassword)
 
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)

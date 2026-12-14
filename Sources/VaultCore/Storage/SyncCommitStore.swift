@@ -102,18 +102,70 @@ public struct SyncBatch: Sendable, Equatable {
     }
 }
 
+/// Missing arrays never become replacement authority. Incremental fetches
+/// provide no inventory evidence, even if their individual item is valid.
+struct InventoryCoverage: Sendable {
+    private let complete: Set<SyncResponse.Scope>
+    private let accountID: String
+    private let supportsDomains: Bool
+
+    init(accountID: String, response: SyncResponse, itemsReady: Bool, collectionsReady: Bool) {
+        self.accountID = accountID
+        var scopes = Set<SyncResponse.Scope>()
+        if response.enumerated(.organizations) { scopes.insert(.organizations) }
+        if scopes.contains(.organizations), response.enumerated(.collections), collectionsReady,
+           response.droppedCollectionErrors.isEmpty { scopes.insert(.collections) }
+        if scopes.contains(.collections), response.enumerated(.folders), response.droppedFolderErrors.isEmpty,
+           response.hasCompleteCiphers, itemsReady { scopes.formUnion([.ciphers, .folders]) }
+        if response.hasCompleteSends { scopes.insert(.sends) }
+        self.complete = scopes
+        self.supportsDomains = !response.hasContinuation && response.domains != nil
+    }
+
+    func validate(_ batch: SyncBatch) throws {
+        guard batch.accountID == accountID,
+              batch.organizations == nil || complete.contains(.organizations),
+              batch.collections == nil || complete.contains(.collections),
+              batch.sends == nil || complete.contains(.sends),
+              batch.equivalentDomains == nil || supportsDomains,
+              batch.deleteFolderIDs.isEmpty || complete.contains(.folders),
+              (batch.deleteCipherIDs.isEmpty && batch.unconfirmedCreateReconciliations.isEmpty) || complete.contains(.ciphers),
+              batch.syncState?.lastRevisionDate == nil || complete.isSuperset(of: [.ciphers, .folders, .organizations, .collections, .sends]) else {
+            throw VaultStorageError.constraintViolation("Inventory coverage does not authorize this change")
+        }
+    }
+}
+
 extension VaultDatabase {
     /// Commits an entire `SyncBatch` (account, organizations, collections, folders,
     /// unconfirmed create reconciliations, ciphers, visibility/classification updates,
     /// attachments, blind indexes, sends, and sync watermark) inside a single atomic
     /// `BEGIN IMMEDIATE` transaction. Any failure rolls back the entire batch cleanly.
-    public func applySyncBatch(_ batch: SyncBatch, expectedSessionID: UUID? = nil) throws {
-        try validateSyncBatchOwnership(batch)
-
-        try transaction {
-            if let expectedSessionID, try session(accountID: batch.accountID)?.sessionID != expectedSessionID {
-                throw VaultStorageError.constraintViolation("The sync session has ended")
+    func applySyncBatch(_ batch: SyncBatch, permit: SyncWritePermit, coverage: InventoryCoverage?) throws {
+        try requireSyncPermit(permit)
+        guard permit.accountID == batch.accountID else { throw VaultCoreError.locked }
+        if let coverage {
+            try coverage.validate(batch)
+        } else {
+            guard batch.account == nil, batch.syncState == nil, batch.organizations == nil,
+                  batch.collections == nil, batch.sends == nil, batch.equivalentDomains == nil,
+                  batch.deleteFolderIDs.isEmpty, batch.deleteCipherIDs.isEmpty,
+                  batch.unconfirmedCreateReconciliations.isEmpty else {
+                throw VaultStorageError.constraintViolation("Incremental changes cannot replace an inventory")
             }
+        }
+        try commitSyncRows(batch)
+    }
+
+    /// Isolated storage fixtures cannot mutate a signed-in store.
+    package func applySyncBatch(_ batch: SyncBatch) throws {
+        try requireSyncPermit(.isolatedStore(batch.accountID))
+        try commitSyncRows(batch)
+    }
+
+    private func commitSyncRows(_ batch: SyncBatch) throws {
+        try validateSyncBatchOwnership(batch)
+        try transaction {
             if let account = batch.account {
                 try upsertAccountsInCurrentTransaction([account])
             }
@@ -176,6 +228,10 @@ extension VaultDatabase {
             }
 
             if !batch.deleteCipherIDs.isEmpty {
+                let recent = try recentUseCipherIDsInCurrentTransaction(accountID: batch.accountID)
+                if !recent.isDisjoint(with: batch.deleteCipherIDs) {
+                    try bumpVaultRevisionInCurrentTransaction(accountID: batch.accountID, dirtyTargets: [.autofillRecents])
+                }
                 let deleteCipherStmt = try prepareWrite("""
                 DELETE FROM cipher WHERE account_id = ?1 AND id = ?2;
                 """)
@@ -237,7 +293,9 @@ extension VaultDatabase {
                 || !batch.classificationUpdates.isEmpty
                 || !batch.blindIndexesByCipherID.isEmpty
                 || batch.organizations != nil
-                || batch.equivalentDomains != nil
+            if !touchedProjectionData && (!batch.attachmentsByCipherID.isEmpty || batch.collections != nil) {
+                try bumpSourceRevisionInCurrentTransaction(accountID: batch.accountID)
+            }
             if touchedProjectionData {
                 try bumpVaultRevisionInCurrentTransaction(
                     accountID: batch.accountID,
@@ -245,6 +303,19 @@ extension VaultDatabase {
                 )
             }
         }
+    }
+
+    /// Omission checks need keys, not another copy of every encrypted body
+    /// inside the writer transaction. Only enum-backed table names are used.
+    func inventoryIDs(accountID: String, kind: OutboxEntityType) throws -> Set<String> {
+        let query = try prepare("SELECT id FROM \(kind.rawValue) WHERE account_id = ?;")
+        try query.bind(accountID, at: 1)
+        var result = Set<String>()
+        while try query.step() == .row {
+            guard let id = query.text(at: 0) else { throw VaultStorageError.notFound }
+            result.insert(id)
+        }
+        return result
     }
 
     private func validateSyncBatchOwnership(_ batch: SyncBatch) throws {
@@ -281,8 +352,26 @@ extension VaultDatabase {
         _ organizations: [OrganizationRow],
         accountID: String
     ) throws {
+        // Revocation is positive evidence, unlike an incomplete item list.
+        // Preserve accepted encrypted intents but block their dispatch before
+        // the next delivery pass; no stale snapshot may carry a usable key.
+        let active = Set(organizations.filter { $0.enabled && $0.status == 2 }.map(\.id))
+        let previous = try self.organizations(accountID: accountID)
+        let revoked = Set(previous.map(\.id)).union(organizations.map(\.id)).subtracting(active)
+        if !revoked.isEmpty {
+            let park = try prepareWrite("""
+                UPDATE outbox SET issue = 'validationRejected' WHERE account_id = ?1 AND entity_type = 'cipher'
+                AND issue IS NULL AND entity_id IN (SELECT id FROM cipher WHERE account_id = ?1 AND organization_id = ?2);
+                """)
+            for id in revoked {
+                try park.bind(accountID, at: 1)
+                try park.bind(id, at: 2)
+                try park.stepDone()
+                try park.reset()
+            }
+        }
         let keepIDs = Set(organizations.map(\.id))
-        let existingIDs = try self.organizations(accountID: accountID).map(\.id)
+        let existingIDs = previous.map(\.id)
         let removeIDs = existingIDs.filter { !keepIDs.contains($0) }
 
         if !removeIDs.isEmpty {

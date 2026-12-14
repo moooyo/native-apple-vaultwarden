@@ -154,7 +154,11 @@ public struct ProjectionHealth: Sendable, Equatable {
     public let snapshotPending: Bool
     public let suggestionsPending: Bool
 
-    public init(snapshotPending: Bool, suggestionsPending: Bool) {
+    /// A previous pull left no safe revision shortcut, including after restart.
+    public let requiresFullRefresh: Bool
+
+    public init(snapshotPending: Bool, suggestionsPending: Bool, requiresFullRefresh: Bool = false) {
+        self.requiresFullRefresh = requiresFullRefresh
         self.snapshotPending = snapshotPending
         self.suggestionsPending = suggestionsPending
     }
@@ -182,8 +186,8 @@ public protocol VaultSendServicing: Sendable {
     func deleteSend(accountID: String, sendID: String) async throws
 }
 
-/// Import/export, security audit, generator history, and AutoFill policy tools.
-public protocol VaultToolsServicing: Sendable {
+/// Transfer screens cannot access account credentials, audit data or generator history.
+public protocol VaultTransferServicing: Sendable {
     func importVault(
         accountID: String,
         data: Data,
@@ -197,6 +201,10 @@ public protocol VaultToolsServicing: Sendable {
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload
+}
+
+/// Import/export, security audit, generator history, and AutoFill policy tools.
+public protocol VaultToolsServicing: VaultTransferServicing {
     func healthReport(accountID: String) async throws -> VaultHealthReport
     func upgradeLegacyCipherKeys(accountID: String) async throws -> CipherKeyUpgradeSummary
     func generatorHistory(accountID: String) async throws -> [GeneratorHistoryItem]

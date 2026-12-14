@@ -78,6 +78,7 @@ struct ServerRelocationTests {
             #expect(target.requestCount == requests)
             #expect(try await h.container.cipherDetail(accountID: id, cipherID: original.id).name == "Existing")
             #expect(try await h.container.cipherDetail(accountID: id, cipherID: local.id).name == "Offline")
+            try await h.advancePastRetries()
             _ = try await h.container.sync(accountID: id, forceFullSync: false)
             #expect(try await h.container.pendingChanges(accountID: id).isEmpty)
             #expect(h.server.ciphers(forEmail: email).count == 1)
@@ -282,7 +283,8 @@ struct ServerRelocationTests {
             try #require(review.canRelocate && review.queuedChanges == 1)
             let row = try #require(try await h.database.outbox(accountID: id).first)
             let lease = try await h.container.activeLease(for: id)
-            _ = try #require(try await h.database.beginAttempt(row, sessionID: lease.sessionID, runtime: lease))
+            try await h.advancePastRetries()
+            _ = try #require(try await h.database.beginAttempt(row, permit: .session(lease), now: h.clock.now()))
             await #expect(throws: VaultCoreError.self) {
                 _ = try await h.container.confirmServerRelocation(review, request: request(target))
             }

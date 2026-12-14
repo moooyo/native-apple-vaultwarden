@@ -37,18 +37,34 @@ public final class UnlockViewModel {
         account.biometricEnabled && !biometricUnavailable && biometricRetryCount < maxBiometricRetries
     }
 
-    private let core: any VaultCoreServicing
+    private let service: any VaultUnlockServicing
     private var activeAttemptID: UInt64 = 0
 
     public init(
-        core: any VaultCoreServicing,
+        service: any VaultUnlockServicing,
         account: AccountInfo,
         maxBiometricRetries: Int = 2
     ) {
-        self.core = core
+        self.service = service
         self.account = account
         self.maxBiometricRetries = max(maxBiometricRetries, 1)
         self.showPasswordInput = !account.biometricEnabled
+    }
+
+    public convenience init(
+        core: any VaultSessionServicing,
+        account: AccountInfo,
+        maxBiometricRetries: Int = 2
+    ) {
+        if let direct = core as? any VaultUnlockServicing {
+            self.init(service: direct, account: account, maxBiometricRetries: maxBiometricRetries)
+        } else {
+            self.init(
+                service: VaultSessionUnlockServiceAdapter(session: core),
+                account: account,
+                maxBiometricRetries: maxBiometricRetries
+            )
+        }
     }
 
     /// Attempts to unlock the account using the current `password`.
@@ -71,7 +87,7 @@ public final class UnlockViewModel {
         errorMessage = nil
 
         do {
-            let unlocked = try await core.unlockWithMasterPassword(
+            let unlocked = try await service.unlockWithMasterPassword(
                 accountID: account.id,
                 password: attemptPassword
             )
@@ -130,7 +146,7 @@ public final class UnlockViewModel {
         errorMessage = nil
 
         do {
-            let unlocked = try await core.unlockWithBiometrics(
+            let unlocked = try await service.unlockWithBiometrics(
                 accountID: account.id,
                 reason: reason
             )

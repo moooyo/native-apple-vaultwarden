@@ -78,6 +78,7 @@ struct FileUploadRecoveryTests {
             await #expect(throws: VaultCoreError.self) { _ = try await h.container.pendingFileUploads(accountID: id) }
             try await h.database.suspendAndClose()
             try await h.database.reopen(passphrase: h.databasePassphrase)
+            try await h.advancePastRetries()
             h.server.setOffline(false)
             #expect(try await authenticate(h, email: "upload@example.test") == id)
             let other = try await login(h, email: "other@example.test")
@@ -107,8 +108,8 @@ struct FileUploadRecoveryTests {
             let reserved = try #require(try await h.container.listSends(accountID: id).first)
             #expect(reserved.shareURL == nil)
             #expect(reserved.publicationState == .publishUncertain)
-            try await h.database.suspendAndClose()
-            try await h.database.reopen(passphrase: h.databasePassphrase)
+            try await h.container.suspendForBackground()
+            try await h.container.resumeFromBackground(passphrase: h.databasePassphrase)
             try await h.container.resumeFileUpload(accountID: id, jobID: job.id, repromptPassword: nil)
             #expect(h.server.reservationPosts == 1 && h.server.binaryPosts == 1)
             #expect(try await h.container.pendingFileUploads(accountID: id).isEmpty)
@@ -188,6 +189,7 @@ struct FileUploadRecoveryTests {
             }
             let job = try #require(try await h.container.pendingFileUploads(accountID: id).first)
             #expect(job.requiresReprompt)
+            try await h.advancePastRetries()
             h.server.setOffline(false)
             await #expect(throws: VaultCoreError.self) {
                 try await h.container.resumeFileUpload(accountID: id, jobID: job.id, repromptPassword: "synthetic-only")
@@ -239,6 +241,7 @@ struct FileUploadRecoveryTests {
             let folder = try await h.container.createFolder(accountID: id, name: "Recovery Folder")
             let owner = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(
                 type: .secureNote, name: "Offline Recovery Owner", folderID: folder.id))
+            try await h.advancePastRetries()
             h.server.setOffline(false)
             _ = try await h.container.sync(accountID: id, forceFullSync: true)
             let wireID = try await h.database.resolveCipherID(owner.id, accountID: id)
@@ -309,6 +312,7 @@ struct FileUploadRecoveryTests {
                 try stmt.bind(job.id.uuidString, at: 2)
                 try stmt.stepDone()
             }
+            try await h.advancePastRetries()
             h.server.setOffline(false)
             #expect(try await h.container.pendingFileUploads(accountID: id).first?.state == .unavailable)
             await #expect(throws: VaultCoreError.self) {
@@ -337,8 +341,8 @@ struct FileUploadRecoveryTests {
                 _ = try await h.database.moveUpload(partial, to: .ready, lease: lease)
             }
             #expect(try await h.database.uploadCount(accountID: id) == 2)
-            try await h.database.suspendAndClose()
-            try await h.database.reopen(passphrase: h.databasePassphrase)
+            try await h.container.suspendForBackground()
+            try await h.container.resumeFromBackground(passphrase: h.databasePassphrase)
             #expect(try await h.database.uploadCount(accountID: id) == 1)
             #expect(try await h.container.pendingFileUploads(accountID: id).map(\.id) == [job.id])
             await #expect(throws: VaultStorageError.notFound) { _ = try await h.database.stagedChunk(partial, ordinal: 0) }

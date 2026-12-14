@@ -10,7 +10,31 @@ extension VaultDatabase {
         guard try session(accountID: lease.accountID)?.sessionID == lease.sessionID else {
             throw VaultStorageError.constraintViolation("Session is no longer available")
         }
+        if activeWriterLeases[lease.accountID]?.matches(lease) != true {
+            try transaction { try recoverRetiredWriter(accountID: lease.accountID) }
+        }
         activeWriterLeases[lease.accountID] = lease
+    }
+
+    /// Called only by a transition owner with the old writer excluded. As at
+    /// process restart, a create without its dispatch marker is still safe.
+    func recoverRetiredWriter(accountID: String) throws {
+        let recover = try prepareWrite("""
+            UPDATE command_attempt SET state = CASE WHEN command_id IN (
+                SELECT id FROM outbox WHERE account_id = ?1 AND op_type = 'create' AND issue IS NULL
+            ) THEN 'retryScheduled' ELSE 'uncertain' END, next_attempt_at = NULL
+            WHERE state = 'inFlight' AND command_id IN (SELECT id FROM outbox WHERE account_id = ?1);
+            """)
+        try recover.bind(accountID, at: 1)
+        try recover.stepDone()
+        let park = try prepareWrite("""
+            UPDATE outbox SET issue = CASE WHEN op_type = 'delete' THEN 'deleteConflict' ELSE 'updateConflict' END
+            WHERE account_id = ? AND op_type <> 'create' AND issue IS NULL AND id IN
+                (SELECT command_id FROM command_attempt WHERE state = 'uncertain');
+            """)
+        try park.bind(accountID, at: 1)
+        try park.stepDone()
+        if try changes() > 0 { try bumpSourceRevisionInCurrentTransaction(accountID: accountID) }
     }
 
     func fenceWriter(accountID: String) { activeWriterLeases.removeValue(forKey: accountID) }

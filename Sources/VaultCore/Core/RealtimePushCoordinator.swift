@@ -71,7 +71,9 @@ extension VaultContainer {
             }
 
             let environment: ServerEnvironment
+            let route: SyncRoute
             do {
+                route = try await database.syncRoute(accountID: accountID)
                 let row = try await requireAccountRow(accountID: accountID)
                 environment = try await serverEnvironment(for: row)
             } catch {
@@ -104,7 +106,8 @@ extension VaultContainer {
 
             guard !Task.isCancelled,
                   let postAuthLease = await engine.currentSessionLease(),
-                  postAuthLease.matches(lease) else {
+                  postAuthLease.matches(lease),
+                  (try? await database.syncRoute(accountID: accountID)) == route else {
                 return
             }
 
@@ -142,7 +145,7 @@ extension VaultContainer {
                 await self.executeCoalescedPushAction(
                     action,
                     accountID: accountID,
-                    expectedLease: lease
+                    expectedLease: lease, route: route
                 )
             }
 
@@ -163,6 +166,7 @@ extension VaultContainer {
 
                 guard let currentLease = await engine.currentSessionLease(),
                       currentLease.matches(lease),
+                      (try? await database.requireSyncPermit(.host(lease, route))) != nil,
                       await keyring.isUnlocked(accountID: accountID) else {
                     break
                 }
@@ -171,11 +175,11 @@ extension VaultContainer {
                 case .logOut:
                     loggedOut = true
                     await coalescer.cancel()
-                    await lock(accountID: accountID)
+                    try? await lockForRemoteChange(lease: lease, permit: .host(lease, route), changedKey: false)
 
                 case .syncSendCreate, .syncSendUpdate, .syncSendDelete:
-                    try? await database.clearSendCache(accountID: accountID)
-                    emit(.vaultChanged(accountID: accountID))
+                    // A hint cannot invalidate the last usable offline listing.
+                    await coalescer.enqueue(.syncVault)
 
                 case .authRequest(let requestID):
                     emit(.deviceApprovalRequested(accountID: accountID, requestID: requestID))
@@ -250,7 +254,7 @@ extension VaultContainer {
     private nonisolated func executeCoalescedPushAction(
         _ action: CoalescedPushAction,
         accountID: String,
-        expectedLease: AccountSessionLease
+        expectedLease: AccountSessionLease, route: SyncRoute
     ) async {
         guard !Task.isCancelled,
               let currentLease = await accountEngine(for: accountID).currentSessionLease(),
@@ -261,7 +265,7 @@ extension VaultContainer {
 
         do {
             let engine = try await syncEngine(for: accountID)
-
+            guard engine.route == route else { return }
             switch action {
             case .incrementalCiphers(let cipherIDs):
                 var syncedCount = 0
@@ -292,40 +296,17 @@ extension VaultContainer {
                         skippedUnchanged: false,
                         syncedCiphers: syncedCount
                     )
-                    await finalizeRealtimeSyncOutcome(outcome, accountID: accountID)
+                    try await finishSync(outcome, lease: expectedLease, permit: engine.writerPermit(expectedLease))
                     return
                 }
-
-                let fallbackOutcome = try await engine.syncIfNeeded(
-                    accountID: accountID,
-                    lease: currentLease,
-                    forceFullSync: true
-                )
-                await finalizeRealtimeSyncOutcome(fallbackOutcome, accountID: accountID)
-
             case .fullSync:
-                let outcome = try await engine.syncIfNeeded(
-                    accountID: accountID,
-                    lease: currentLease,
-                    forceFullSync: true
-                )
-                await finalizeRealtimeSyncOutcome(outcome, accountID: accountID)
+                break
             }
+            try await database.requireSyncPermit(engine.writerPermit(expectedLease))
+            let outcome = try await engine.syncIfNeeded(accountID: accountID, lease: expectedLease, forceFullSync: true)
+            try await finishSync(outcome, lease: expectedLease, permit: engine.writerPermit(expectedLease))
         } catch {
-            // Transient sync failures during push handling are retried on the next push or manual sync.
+            // The next reconnect or foreground pull recovers missed updates.
         }
-    }
-
-    private func finalizeRealtimeSyncOutcome(_ outcome: SyncOutcome, accountID: String) async {
-        await invalidateSummaryCache(accountID: accountID)
-        if outcome.accountKeyChanged {
-            await keychain.disableBiometricUnlock(accountID: accountID)
-            _ = await lock(accountID: accountID)
-            emit(.syncCompleted(accountID: accountID, outcome: outcome))
-            return
-        }
-        await reconcileProjections(accountID: accountID)
-        emit(.syncCompleted(accountID: accountID, outcome: outcome))
-        emit(.vaultChanged(accountID: accountID))
     }
 }

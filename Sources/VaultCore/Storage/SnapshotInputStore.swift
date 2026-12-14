@@ -8,7 +8,7 @@ extension VaultDatabase {
     func snapshotBase(accountID: String, date: Date) throws -> AutoFillSnapshotBuildInput {
         guard let owner = try account(id: accountID) else { throw VaultStorageError.notFound }
         let orgs = try organizations(accountID: accountID).compactMap { row -> AutoFillSnapshotOrganization? in
-            guard row.enabled, let key = row.encOrgKey, !key.isEmpty else { return nil }
+            guard row.enabled, row.status == 2, let key = row.encOrgKey, !key.isEmpty else { return nil }
             return AutoFillSnapshotOrganization(id: row.id, encOrgKey: key)
         }
         return try AutoFillSnapshotBuildInput(

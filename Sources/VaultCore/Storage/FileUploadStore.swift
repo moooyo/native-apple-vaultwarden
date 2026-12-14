@@ -114,6 +114,13 @@ extension VaultDatabase {
         return stmt.int(at: 0) == job.byteCount && count > 0 && stmt.int(at: 2) == count - 1
     }
 
+    func moveRemoteUpload(_ job: FileUploadJob, route: SyncRoute, to phase: FileUploadJob.Phase,
+                          lease: AccountSessionLease) throws -> FileUploadJob {
+        try withSyncPermit(.host(lease, route)) { db in
+            try db.moveUpload(job, to: phase, lease: lease)
+        }
+    }
+
     func moveUpload(_ job: FileUploadJob, to phase: FileUploadJob.Phase, lease: AccountSessionLease) throws -> FileUploadJob {
         try transaction {
             guard lease.accountID == job.accountID, try accepts(lease) else { throw VaultCoreError.locked }

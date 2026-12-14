@@ -324,6 +324,7 @@ extension VaultContainer {
             repromptPassword: repromptPassword
         )
 
+        let route = try await database.syncRoute(accountID: accountID)
         let wireCipherID = try await resolveAttachmentWireCipherID(
             expected: existingRow,
             requireEditable: true,
@@ -363,12 +364,12 @@ extension VaultContainer {
         }
 
         if let serverCipher = fetchedCipher {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
+            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease, route: route)
         } else {
             try await applyLocalAttachmentDeletion(
                 existingRow: existingRow,
                 attachmentID: attachmentID,
-                lease: lease
+                lease: lease, route: route
             )
         }
 
@@ -420,10 +421,10 @@ extension VaultContainer {
     }
 
     func persistAuthoritativeAttachmentCipher(
-        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease, job: FileUploadJob? = nil
+        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease, route: SyncRoute, job: FileUploadJob? = nil
     ) async throws {
         let accountID = lease.accountID
-        try await commitAttachment(lease: lease, expected: expected) { db, latest in
+        try await commitAttachment(lease: lease, route: route, expected: expected) { db, latest in
             let pending = try db.outboxRowsForEntity(
                 accountID: accountID,
                 entityType: .cipher,
@@ -459,15 +460,12 @@ extension VaultContainer {
     }
 
     private func commitAttachment(
-        lease: AccountSessionLease, expected: CipherRow,
+        lease: AccountSessionLease, route: SyncRoute, expected: CipherRow,
         mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> Void
     ) async throws {
         do {
             try await mutationCoordinator(for: lease.accountID).run { [database] in
-                try await database.inTransaction { db in
-                    guard try db.accepts(lease) else {
-                        throw VaultCoreError.locked
-                    }
+                try await database.withSyncPermit(.host(lease, route)) { db in
                     guard let latest = try db.resolvedCipher(expected.id, accountID: lease.accountID),
                           latest.id == expected.id,
                           latest.encCipherKey == expected.encCipherKey,
@@ -485,9 +483,9 @@ extension VaultContainer {
     }
 
     private func applyLocalAttachmentDeletion(
-        existingRow: CipherRow, attachmentID: String, lease: AccountSessionLease
+        existingRow: CipherRow, attachmentID: String, lease: AccountSessionLease, route: SyncRoute
     ) async throws {
-        try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
+        try await commitAttachment(lease: lease, route: route, expected: existingRow) { db, latest in
             var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
             if var attachments = payload.attachments {
                 attachments.removeAll { $0.id == attachmentID }

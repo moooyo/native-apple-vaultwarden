@@ -100,6 +100,8 @@ OPENVAULT_BUNDLE_ID=dev.moooyo.openvault
 
 ### Local Vaultwarden Integration Tests
 
+The disposable runner defaults to Vaultwarden 1.37.5. The device login and password/KDF change scenarios did not pass against 1.34.3. See the [operation matrix](docs/V5_INTEROP.md) for tested scope and limitations. Use synthetic accounts only.
+
 ```sh
 # Uses local Docker/Podman or OPENVAULT_INTEGRATION_URL
 ./Scripts/test-integration.sh

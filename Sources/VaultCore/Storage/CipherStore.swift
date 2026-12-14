@@ -33,8 +33,63 @@ extension VaultDatabase {
         }
     }
 
+    func hasRecentUseInCurrentTransaction(cipherID: String, accountID: String) throws -> Bool {
+        let stmt = try prepare("""
+        SELECT 1
+        FROM recent_use
+        WHERE account_id = ?1 AND cipher_id = ?2
+        LIMIT 1;
+        """)
+        try stmt.bind(accountID, at: 1)
+        try stmt.bind(cipherID, at: 2)
+        let exists = try stmt.step() == .row
+        try stmt.reset()
+        return exists
+    }
+
+    func recentUseCipherIDsInCurrentTransaction(accountID: String) throws -> Set<String> {
+        let stmt = try prepare("""
+        SELECT cipher_id
+        FROM recent_use
+        WHERE account_id = ?1;
+        """)
+        try stmt.bind(accountID, at: 1)
+        var ids = Set<String>()
+        while try stmt.step() == .row {
+            if let cipherID = stmt.text(at: 0) {
+                ids.insert(cipherID)
+            }
+        }
+        try stmt.reset()
+        return ids
+    }
+
     func upsertCiphersInCurrentTransaction(_ rows: [CipherRow]) throws {
         guard !rows.isEmpty else { return }
+        let groupedByAccount = Dictionary(grouping: rows, by: \.accountID)
+        var recentCipherIDsByAccount: [String: Set<String>] = [:]
+        if rows.count > 1 {
+            for accountID in groupedByAccount.keys {
+                recentCipherIDsByAccount[accountID] = try recentUseCipherIDsInCurrentTransaction(accountID: accountID)
+            }
+        }
+
+        // Primary-keyed O(log N) lookup avoids full-table scans on single-row acknowledgements
+        // and multi-batch imports while still detecting SSH type changes and recent-use visibility changes.
+        let singlePriorStmt = rows.count == 1 ? try prepare("""
+        SELECT type, (deleted_date IS NULL AND archived_date IS NULL),
+               EXISTS(SELECT 1 FROM recent_use WHERE account_id = ?1 AND cipher_id = ?2)
+        FROM cipher
+        WHERE account_id = ?1 AND id = ?2
+        LIMIT 1;
+        """) : nil
+        let batchPriorStmt = rows.count > 1 ? try prepare("""
+        SELECT type, (deleted_date IS NULL AND archived_date IS NULL)
+        FROM cipher
+        WHERE account_id = ?1 AND id = ?2
+        LIMIT 1;
+        """) : nil
+
         let sql = """
         INSERT INTO cipher (
             id, account_id, type, folder_id, organization_id, favorite, reprompt, edit,
@@ -61,6 +116,47 @@ extension VaultDatabase {
         let stmt = try prepareWrite(sql)
         var dirtyByAccount: [String: ProjectionTargetSet] = [:]
         for row in rows {
+            var targets = dirtyByAccount[row.accountID] ?? [.autofillSnapshot, .osCredentialStore]
+            if row.type == CipherType.sshKey.rawValue {
+                targets.insert(.sshIdentities)
+            }
+            if let singlePriorStmt {
+                try singlePriorStmt.bind(row.accountID, at: 1)
+                try singlePriorStmt.bind(row.id, at: 2)
+                if try singlePriorStmt.step() == .row {
+                    if singlePriorStmt.int(at: 0) == CipherType.sshKey.rawValue {
+                        targets.insert(.sshIdentities)
+                    }
+                    if singlePriorStmt.bool(at: 2) == true, let wasActive = singlePriorStmt.bool(at: 1) {
+                        let isActive = row.deletedDate == nil && row.archivedDate == nil
+                        if wasActive != isActive {
+                            targets.insert(.autofillRecents)
+                        }
+                    }
+                }
+                try singlePriorStmt.reset()
+            } else if let batchPriorStmt {
+                let checkPreviousSSH = !targets.contains(.sshIdentities)
+                let checkRecentVisibility = !targets.contains(.autofillRecents)
+                    && (recentCipherIDsByAccount[row.accountID]?.contains(row.id) == true)
+                if checkPreviousSSH || checkRecentVisibility {
+                    try batchPriorStmt.bind(row.accountID, at: 1)
+                    try batchPriorStmt.bind(row.id, at: 2)
+                    if try batchPriorStmt.step() == .row {
+                        if checkPreviousSSH, batchPriorStmt.int(at: 0) == CipherType.sshKey.rawValue {
+                            targets.insert(.sshIdentities)
+                        }
+                        if checkRecentVisibility, let wasActive = batchPriorStmt.bool(at: 1) {
+                            let isActive = row.deletedDate == nil && row.archivedDate == nil
+                            if wasActive != isActive {
+                                targets.insert(.autofillRecents)
+                            }
+                        }
+                    }
+                    try batchPriorStmt.reset()
+                }
+            }
+
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
             try stmt.bind(row.type, at: 3)
@@ -81,17 +177,14 @@ extension VaultDatabase {
             try stmt.stepDone()
             try stmt.reset()
 
-            var targets = dirtyByAccount[row.accountID] ?? [.autofillSnapshot, .osCredentialStore]
-            if row.type == CipherType.sshKey.rawValue {
-                targets.insert(.sshIdentities)
-            }
             dirtyByAccount[row.accountID] = targets
         }
 
-        let ids = Dictionary(grouping: rows, by: \.accountID)
         for (accountID, targets) in dirtyByAccount {
             try bumpVaultRevisionInCurrentTransaction(
-                accountID: accountID, dirtyTargets: targets, changedIDs: ids[accountID]?.map(\.id) ?? []
+                accountID: accountID,
+                dirtyTargets: targets,
+                changedIDs: groupedByAccount[accountID]?.map(\.id) ?? []
             )
         }
     }
@@ -156,6 +249,7 @@ extension VaultDatabase {
     /// Throws `VaultStorageError.notFound` if no matching row exists.
     public func deleteCipher(id: String, accountID: String) throws {
         try transaction {
+            let hadRecentUse = try hasRecentUseInCurrentTransaction(cipherID: id, accountID: accountID)
             let stmt = try prepareWrite("DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;")
             try stmt.bind(id, at: 1)
             try stmt.bind(accountID, at: 2)
@@ -163,9 +257,14 @@ extension VaultDatabase {
             if try changes() == 0 {
                 throw VaultStorageError.notFound
             }
+            var dirtyTargets: ProjectionTargetSet = .allCipherProjections
+            if hadRecentUse {
+                dirtyTargets.insert(.autofillRecents)
+            }
             try bumpVaultRevisionInCurrentTransaction(
                 accountID: accountID,
-                dirtyTargets: .allCipherProjections, changedIDs: [id]
+                dirtyTargets: dirtyTargets,
+                changedIDs: [id]
             )
         }
     }
@@ -193,6 +292,26 @@ extension VaultDatabase {
         deletedDate: String?,
         archivedDate: String?
     ) throws {
+        let priorStmt = try prepare("""
+        SELECT (deleted_date IS NULL AND archived_date IS NULL),
+               EXISTS(SELECT 1 FROM recent_use WHERE account_id = ?2 AND cipher_id = ?1)
+        FROM cipher
+        WHERE id = ?1 AND account_id = ?2
+        LIMIT 1;
+        """)
+        try priorStmt.bind(id, at: 1)
+        try priorStmt.bind(accountID, at: 2)
+        let wasActive: Bool?
+        let hasRecentUse: Bool
+        if try priorStmt.step() == .row {
+            wasActive = priorStmt.bool(at: 0)
+            hasRecentUse = priorStmt.bool(at: 1) ?? false
+        } else {
+            wasActive = nil
+            hasRecentUse = false
+        }
+        try priorStmt.reset()
+
         let stmt = try prepareWrite("""
         UPDATE cipher
         SET deleted_date = ?3, archived_date = ?4
@@ -206,9 +325,15 @@ extension VaultDatabase {
         if try changes() == 0 {
             throw VaultStorageError.notFound
         }
+        let isActive = deletedDate == nil && archivedDate == nil
+        var dirtyTargets: ProjectionTargetSet = .allCipherProjections
+        if let wasActive, wasActive != isActive, hasRecentUse {
+            dirtyTargets.insert(.autofillRecents)
+        }
         try bumpVaultRevisionInCurrentTransaction(
             accountID: accountID,
-            dirtyTargets: .allCipherProjections, changedIDs: [id]
+            dirtyTargets: dirtyTargets,
+            changedIDs: [id]
         )
     }
 
@@ -304,6 +429,7 @@ extension VaultDatabase {
             revision_date = excluded.revision_date;
         """
         let stmt = try prepareWrite(sql)
+        var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -311,6 +437,10 @@ extension VaultDatabase {
             try stmt.bind(row.revisionDate, at: 4)
             try stmt.stepDone()
             try stmt.reset()
+            accounts.insert(row.accountID)
+        }
+        for accountID in accounts {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }
 
@@ -377,7 +507,8 @@ extension VaultDatabase {
         try remove.bind(id, at: 1)
         try remove.bind(accountID, at: 2)
         try remove.stepDone()
-        if requireExisting, try changes() == 0 {
+        let removedFolderCount = try changes()
+        if requireExisting, removedFolderCount == 0 {
             throw VaultStorageError.notFound
         }
 
@@ -389,6 +520,7 @@ extension VaultDatabase {
         try detachCiphers.bind(id, at: 1)
         try detachCiphers.bind(accountID, at: 2)
         try detachCiphers.stepDone()
+        let detachedCipherCount = try changes()
 
         let detachOutbox = try prepareWrite("""
         UPDATE outbox
@@ -399,6 +531,11 @@ extension VaultDatabase {
         try detachOutbox.bind(id, at: 1)
         try detachOutbox.bind(accountID, at: 2)
         try detachOutbox.stepDone()
+        let detachedOutboxCount = try changes()
+
+        if removedFolderCount > 0 || detachedCipherCount > 0 || detachedOutboxCount > 0 {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+        }
     }
 
     // MARK: - Organizations
@@ -423,6 +560,7 @@ extension VaultDatabase {
             enabled = excluded.enabled;
         """
         let stmt = try prepareWrite(sql)
+        var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -432,6 +570,15 @@ extension VaultDatabase {
             try stmt.bind(row.enabled, at: 6)
             try stmt.stepDone()
             try stmt.reset()
+            accounts.insert(row.accountID)
+        }
+        // Organization key/status changes can affect any number of organization ciphers;
+        // record a structural rebuild obligation for all cipher-derived projections.
+        for accountID in accounts {
+            try bumpVaultRevisionInCurrentTransaction(
+                accountID: accountID,
+                dirtyTargets: .allCipherProjections
+            )
         }
     }
 
@@ -469,6 +616,10 @@ extension VaultDatabase {
             if try changes() == 0 {
                 throw VaultStorageError.notFound
             }
+            try bumpVaultRevisionInCurrentTransaction(
+                accountID: accountID,
+                dirtyTargets: .allCipherProjections
+            )
         }
     }
 
@@ -492,6 +643,7 @@ extension VaultDatabase {
             enc_name = excluded.enc_name;
         """
         let stmt = try prepareWrite(sql)
+        var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -499,6 +651,10 @@ extension VaultDatabase {
             try stmt.bind(row.encName, at: 4)
             try stmt.stepDone()
             try stmt.reset()
+            accounts.insert(row.accountID)
+        }
+        for accountID in accounts {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }
 
@@ -546,6 +702,7 @@ extension VaultDatabase {
             url = excluded.url;
         """
         let stmt = try prepareWrite(sql)
+        var accounts = Set<String>()
         for row in rows {
             try stmt.bind(row.id, at: 1)
             try stmt.bind(row.accountID, at: 2)
@@ -556,6 +713,10 @@ extension VaultDatabase {
             try stmt.bind(row.url, at: 7)
             try stmt.stepDone()
             try stmt.reset()
+            accounts.insert(row.accountID)
+        }
+        for accountID in accounts {
+            try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }
 
@@ -572,9 +733,12 @@ extension VaultDatabase {
             try deleteStmt.bind(accountID, at: 1)
             try deleteStmt.bind(cipherID, at: 2)
             try deleteStmt.stepDone()
+            let removedCount = try changes()
 
             if !rows.isEmpty {
                 try upsertAttachmentsInCurrentTransaction(rows)
+            } else if removedCount > 0 {
+                try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
             }
         }
     }
@@ -589,6 +753,9 @@ extension VaultDatabase {
             try stmt.bind(cipherID, at: 2)
             try stmt.bind(id, at: 3)
             try stmt.stepDone()
+            if try changes() > 0 {
+                try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
+            }
         }
     }
 

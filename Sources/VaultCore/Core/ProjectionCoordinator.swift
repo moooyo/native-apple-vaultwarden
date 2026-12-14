@@ -55,6 +55,7 @@ public actor ProjectionCoordinator {
         var needsRerun: Bool = false
         var pendingTargets: Set<ProjectionTarget> = []
         var pendingLease: AccountSessionLease?
+        var pendingHandlers: Handlers?
         var pendingForceTargets: Set<ProjectionTarget> = []
         var waiters: [CheckedContinuation<Void, Never>] = []
     }
@@ -92,7 +93,12 @@ public actor ProjectionCoordinator {
         var slot = slots[accountID] ?? AccountSlot()
         if slot.inFlight {
             slot.needsRerun = true
-            slot.pendingLease = lease
+            if let lease {
+                slot.pendingLease = lease
+                slot.pendingHandlers = handlers
+            } else if slot.pendingLease == nil {
+                slot.pendingHandlers = handlers
+            }
             slot.pendingTargets.formUnion(targets ?? Set(ProjectionTarget.allCases))
             slot.pendingForceTargets.formUnion(forceTargets)
             slots[accountID] = slot
@@ -112,18 +118,26 @@ public actor ProjectionCoordinator {
         var nextTargets = targets.map { $0.union(forceTargets) }
         var nextForceTargets = forceTargets
         var nextLease = lease
+        var nextHandlers = handlers
         while true {
             await performSinglePass(
                 accountID: accountID,
                 allowedTargets: nextTargets,
                 forceTargets: nextForceTargets,
-                handlers: handlers, lease: nextLease
+                handlers: nextHandlers, lease: nextLease
             )
 
             var current = slots[accountID] ?? AccountSlot()
             if current.needsRerun {
                 current.needsRerun = false
-                nextLease = current.pendingLease
+                if let pendingLease = current.pendingLease {
+                    nextLease = pendingLease
+                    nextHandlers = current.pendingHandlers ?? nextHandlers
+                } else if let pendingHandlers = current.pendingHandlers {
+                    nextHandlers = pendingHandlers
+                }
+                current.pendingLease = nil
+                current.pendingHandlers = nil
                 nextTargets = current.pendingTargets.union(current.pendingForceTargets)
                 current.pendingTargets = []
                 nextForceTargets = current.pendingForceTargets
@@ -195,7 +209,8 @@ public actor ProjectionCoordinator {
             }
 
             var usedDelta = false
-            if !isForced, let publish = handlers.publishDelta,
+            // Never trust an incremental delta before a target has a certified base revision.
+            if !isForced, applied > 0, let publish = handlers.publishDelta,
                target == .autofillSnapshot || target == .osCredentialStore,
                let ids = try? await database.projectionDelta(accountID: accountID, target: target, through: required) {
                 usedDelta = await publish(accountID, target, ids)

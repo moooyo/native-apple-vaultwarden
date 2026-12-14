@@ -95,6 +95,12 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
     public func removeAll() async {}
 }
 
+/// Propagate the initiating host session through the system publisher's
+/// account-only callback. A missing value never authorizes host persistence.
+enum IdentityPublicationContext {
+    @TaskLocal static var lease: AccountSessionLease?
+}
+
 /// Coordinates AutoFill credential identity publishing across multiple accounts sharing
 /// one underlying `CredentialIdentityPublishing` store (such as `ASCredentialIdentityStore`).
 ///

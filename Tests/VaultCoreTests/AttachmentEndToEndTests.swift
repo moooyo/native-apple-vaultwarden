@@ -389,6 +389,7 @@ struct AttachmentEndToEndTests {
         try plaintext.write(to: sourceURL)
 
         // Even while online, unsynced offline parents MUST NOT dispatch placeholder IDs to the server.
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         await #expect(throws: VaultCoreError.self) {
             _ = try await harness.container.downloadAttachment(
@@ -553,6 +554,7 @@ struct AttachmentEndToEndTests {
                 secureNote: PlaintextSecureNote(type: .generic)
             )
         )
+        try await harness.advancePastRetries()
         harness.server.setOffline(false)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
 
@@ -566,6 +568,7 @@ struct AttachmentEndToEndTests {
         let reservedFolder = try await harness.container.createFolder(accountID: account.id, name: "Reserved Offline Folder")
         let expectedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: account.id))
         let lease = try await harness.container.activeLease(for: account.id)
+        let route = try await harness.database.syncRoute(accountID: account.id)
         let encName = try EncString(parsing: try #require(expectedRow.encName))
         let encKey = try expectedRow.encCipherKey.map(EncString.init(parsing:))
 
@@ -600,7 +603,7 @@ struct AttachmentEndToEndTests {
             try await harness.container.persistAuthoritativeAttachmentCipher(
                 wrongIDResponse,
                 expected: expectedRow,
-                lease: lease
+                lease: lease, route: route
             )
         }
 
@@ -635,7 +638,7 @@ struct AttachmentEndToEndTests {
             try await harness.container.persistAuthoritativeAttachmentCipher(
                 collidingFolderResponse,
                 expected: expectedRow,
-                lease: lease
+                lease: lease, route: route
             )
         }
 
@@ -683,7 +686,7 @@ struct AttachmentEndToEndTests {
         try await harness.container.persistAuthoritativeAttachmentCipher(
             validResponse,
             expected: expectedRow,
-            lease: lease
+            lease: lease, route: route
         )
         let afterConcurrentPersist = try await harness.container.cipherDetail(accountID: account.id, cipherID: created.id)
         #expect(afterConcurrentPersist.id == created.id)
@@ -699,7 +702,7 @@ struct AttachmentEndToEndTests {
             try await harness.container.persistAuthoritativeAttachmentCipher(
                 validResponse,
                 expected: expectedRow,
-                lease: lease
+                lease: lease, route: route
             )
         }
     }

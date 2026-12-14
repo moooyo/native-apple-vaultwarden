@@ -119,6 +119,38 @@ final class MacPlatformBridge: PlatformBridge {
         return true
     }
 
+    func saveExportFile(at sourceURL: URL, suggestedName: String) async throws -> Bool {
+        let startGeneration = contentGenerationProvider?()
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggestedName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.prompt = localized("Export")
+
+        let ext = (suggestedName as NSString).pathExtension
+        if !ext.isEmpty, let contentType = UTType(filenameExtension: ext) {
+            panel.allowedContentTypes = [contentType]
+        }
+
+        let response = await presentPanel(panel)
+        guard response == .OK,
+              !Task.isCancelled,
+              contentGenerationProvider?() == startGeneration,
+              let url = panel.url else {
+            return false
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        try TransferFileHandoff.copyToPrivateFile(from: sourceURL, to: url)
+        return true
+    }
+
     /// Writes `data` directly to `url` with strict owner-only (`0o600`) POSIX permissions
     /// enforced before any plaintext bytes are written to disk.
     private static func writePrivateFile(_ data: Data, to url: URL) throws {
