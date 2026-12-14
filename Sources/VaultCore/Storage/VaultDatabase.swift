@@ -100,7 +100,8 @@ public actor VaultDatabase {
             openPath: location.openPath,
             passphrase: passphrase,
             mode: mode,
-            isInMemory: inMemory
+            isInMemory: inMemory,
+            allowCreate: mode == .readWrite
         )
         let cache = SQLiteStatementCache(db: opened.handle)
 
@@ -164,7 +165,8 @@ public actor VaultDatabase {
             openPath: resolvedDatabasePath,
             passphrase: passphrase,
             mode: mode,
-            isInMemory: isInMemory
+            isInMemory: isInMemory,
+            allowCreate: false
         )
         let newCache = SQLiteStatementCache(db: opened.handle)
         db = opened.handle
@@ -394,7 +396,8 @@ public actor VaultDatabase {
         openPath: String,
         passphrase: Data,
         mode: DatabaseOpenMode,
-        isInMemory: Bool
+        isInMemory: Bool,
+        allowCreate: Bool
     ) throws -> (handle: OpaquePointer, sidecarsProtected: Bool) {
         guard !passphrase.isEmpty, passphrase.count <= Int(Int32.max) else {
             throw VaultStorageError.invalidPassphrase
@@ -407,12 +410,19 @@ public actor VaultDatabase {
                     throw VaultStorageError.openFailed("Refusing to open symlinked database path.")
                 }
             }
+            if !allowCreate && !FileManager.default.fileExists(atPath: openPath) {
+                throw VaultStorageError.openFailed("Database file does not exist.")
+            }
         }
 
         var handle: OpaquePointer?
         let flags: Int32 = switch mode {
         case .readWrite:
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+            if allowCreate || isInMemory {
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+            } else {
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+            }
         case .readOnly:
             SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
         }
@@ -436,6 +446,28 @@ public actor VaultDatabase {
             // after `sqlite3_open_v2`, before any PRAGMA (including `busy_timeout`) or SQL statement.
             try applyEncryption(db: handle, passphrase: passphrase)
             try registerRevisionOrder(handle)
+
+            // Validate schema version BEFORE running persistent PRAGMAs (such as WAL) or migrations.
+            let existingVersion = try SchemaMigrations.userVersion(of: handle)
+            if existingVersion > SchemaMigrations.currentVersion {
+                throw VaultStorageError.migrationFailed(
+                    existingVersion,
+                    "Database schema version \(existingVersion) is newer than supported version \(SchemaMigrations.currentVersion)"
+                )
+            }
+            if mode == .readOnly && existingVersion != SchemaMigrations.currentVersion {
+                throw VaultStorageError.migrationFailed(
+                    existingVersion,
+                    "Read-only open requires schema version \(SchemaMigrations.currentVersion), found \(existingVersion)"
+                )
+            }
+            if !allowCreate && !isInMemory && existingVersion == 0 {
+                throw VaultStorageError.migrationFailed(
+                    0,
+                    "Refusing to reopen an uninitialized database."
+                )
+            }
+
             try exec(handle, "PRAGMA temp_store = MEMORY;")
             // Cap SQLite page cache at ~4 MB to keep AutoFill extensions well within 120 MB limit.
             try exec(handle, "PRAGMA cache_size = -4000;")

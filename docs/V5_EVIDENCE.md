@@ -629,4 +629,9 @@ Repeat the two cost commands serially three times each; the measured order was c
 
 Replaced the secondary SQLCipher FTS5 search database (`SearchIndexStore`, `SearchCoveragePlan`, `VaultReadPool`, `DirectBrowseStore`, `SearchRecovery*`) with `InMemoryVaultIndex` built lazily while unlocked, refreshed incrementally via `contentHash` diffs, and wiped on lock/sign-out/removal. Preserved `SearchIndexDocumentBuilder`'s strict secret-exclusion allowlist. Verified with full SwiftPM suite (17 products, 762 tests across 132 suites, 0 failures), `./Scripts/verify-security-boundaries.sh`, and unsigned macOS + iOS Simulator builds.
 
+## Option C simplification (Stage 3) — 2026-12-15
+
+Completed the personal-vault simplification on host schema 11: moved text Sends and interactive Folder CRUD to online-only direct server operations (closing R16, R18, R19, R23), removed `OutboxSuffix`, added pre-head `deletedDate`/`archivedDate` lifecycle ancestor comparison to `OutboxCipherPayload` and `mustFailClosedOnRemoteState` (closing R17), added monotonic `syncExecutionSequence` fencing and `SyncOutcome.isIncremental` isolation to `SyncStatusViewModel` and `RealtimePushCoordinator` (closing R20/R24), bounded `.unconfirmedCreate` verification to 8 exponential-backoff rounds before parking on `command_attempt` (closing R21), and enforced open-time `user_version` checks on `.readWrite`/`.readOnly` and no-create-on-reopen / no-create-on-iOS-resume guards. Verified with full SwiftPM suite (17 products, 761 tests across 134 suites, 0 failures), `./Scripts/verify-security-boundaries.sh`, and unsigned macOS + iOS Simulator builds.
+
+
 

@@ -1483,7 +1483,9 @@ extension VaultContainer {
             favorite: row.favorite,
             reprompt: row.reprompt,
             key: encKey,
-            payload: payload
+            payload: payload,
+            deletedDate: row.deletedDate,
+            archivedDate: row.archivedDate
         )
         return try? base.encodedJSON()
     }

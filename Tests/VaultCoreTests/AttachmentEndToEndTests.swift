@@ -371,9 +371,9 @@ struct AttachmentEndToEndTests {
             return
         }
 
-        // Create both folder and cipher offline so their local IDs differ from server wire IDs after sync.
+        // Create folder online (online-only) and cipher offline so the cipher's local ID differs from its server wire ID after sync.
+        let folder = try await harness.container.createFolder(accountID: account.id, name: "Online Folder")
         harness.server.setOffline(true)
-        let folder = try await harness.container.createFolder(accountID: account.id, name: "Offline Folder")
         let created = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(
@@ -426,12 +426,10 @@ struct AttachmentEndToEndTests {
         }
         try await harness.container.discardFileUpload(accountID: account.id, jobID: stagedJob.id)
 
-        // Sync offline folder + cipher; wire IDs must diverge while local IDs remain canonical forever.
+        // Sync offline cipher; wire cipher ID diverges while local IDs remain canonical forever.
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
         let wireCipherID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
-        let wireFolderID = try #require(try await harness.database.resolveFolderID(folder.id, accountID: account.id))
         #expect(wireCipherID != created.id)
-        #expect(wireFolderID != folder.id)
         #expect(try await harness.database.resolvedCipher(created.id, accountID: account.id)?.folderID == folder.id)
         #expect(try await harness.database.resolvedCipher(wireCipherID, accountID: account.id) == nil)
 
@@ -543,8 +541,8 @@ struct AttachmentEndToEndTests {
             return
         }
 
-        harness.server.setOffline(true)
         let folder = try await harness.container.createFolder(accountID: account.id, name: "Primary Folder")
+        harness.server.setOffline(true)
         let created = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(
@@ -559,13 +557,17 @@ struct AttachmentEndToEndTests {
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
 
         let wireCipherID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
-        let wireFolderID = try #require(try await harness.database.resolveFolderID(folder.id, accountID: account.id))
+        let wireFolderID = folder.id
         #expect(wireCipherID != created.id)
-        #expect(wireFolderID != folder.id)
 
-        // Create an unrelated offline folder so its local ID is reserved and must reject wire collisions.
+        // Stage an unrelated offline import folder so its local ID is reserved and must reject wire collisions.
         harness.server.setOffline(true)
-        let reservedFolder = try await harness.container.createFolder(accountID: account.id, name: "Reserved Offline Folder")
+        let reservedFolder = try await harness.container.saveFolder(
+            accountID: account.id,
+            folderID: nil,
+            name: "Reserved Offline Folder",
+            receipt: "att-meta-reserved"
+        )
         let expectedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: account.id))
         let lease = try await harness.container.activeLease(for: account.id)
         let route = try await harness.database.syncRoute(accountID: account.id)

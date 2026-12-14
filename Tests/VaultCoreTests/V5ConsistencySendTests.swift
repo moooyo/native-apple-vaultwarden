@@ -1023,23 +1023,18 @@ struct V5ConsistencySendTests {
         return info
     }
 
-    // MARK: - 7. VaultContainer end-to-end UI state, receipt accuracy, and reopen
+    // MARK: - 7. VaultContainer online-only Send edits preserve wire precision and password protection
 
-    @Test("L3 Send VaultContainer: concurrent updateSend while PUT is in flight preserves receipt, UI state and drains cleanly")
-    func vaultContainerConcurrentUpdateSendWhileInFlight() async throws {
+    @Test("Online-only updateSend preserves wire revision precision and password protection without outbox receipts")
+    func vaultContainerOnlineUpdateSendPreservesPasswordAndPrecision() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
-        // The wire millisecond .005 used to drift to .004 and then .003 on cache rewrites.
         harness.server.setTextSendCreationRevision(try #require(BitwardenJSON.parseISO8601Date("2026-12-15T01:01:01.005500Z")))
-
-        let proxy = SendBarrierProxy(upstream: harness.server)
-        defer { proxy.cleanup() }
 
         let account = try await signInAccount(
             in: harness,
             email: "v5-send-container@example.test",
-            password: "V5SendContainer!2026",
-            serverURLOverride: proxy.baseURLString
+            password: "V5SendContainer!2026"
         )
 
         let created = try await harness.container.createSend(
@@ -1053,34 +1048,25 @@ struct V5ConsistencySendTests {
             ),
             fileURL: nil
         )
-        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == created.id })
-        #expect(published.publicationState == .published)
-        #expect(published.hasPassword == true)
+        #expect(created.publicationState == .published)
+        #expect(created.hasPassword == true)
 
-        // Hold PUT for update A in flight at the network boundary.
-        proxy.armPutBarrier()
-        let editATask = Task {
-            try await harness.container.updateSend(
-                accountID: account.id,
-                sendID: published.id,
-                draft: SendDraftInput(
-                    type: .text,
-                    name: "Container v1-A",
-                    text: "body A",
-                    deletionDate: Date().addingTimeInterval(3600)
-                )
-            )
-        }
-        await proxy.waitForPutArrival()
-        let editAResult = try await editATask.value
-        #expect(editAResult.publicationState == .updatePending)
-        let rowAID = try #require(editAResult.localCommitReceipt?.outboxRowID)
-
-        // Accept edit B while edit A's PUT is still blocked on the network.
-        let editBResult = try await harness.container.updateSend(
+        let editA = try await harness.container.updateSend(
             accountID: account.id,
-            sendID: published.id,
+            sendID: created.id,
+            draft: SendDraftInput(
+                type: .text,
+                name: "Container v1-A",
+                text: "body A",
+                deletionDate: Date().addingTimeInterval(3600)
+            )
+        )
+        #expect(editA.publicationState == .published)
+        #expect(editA.hasPassword == true)
+
+        let editB = try await harness.container.updateSend(
+            accountID: account.id,
+            sendID: created.id,
             draft: SendDraftInput(
                 type: .text,
                 name: "Container v2-B",
@@ -1088,28 +1074,10 @@ struct V5ConsistencySendTests {
                 deletionDate: Date().addingTimeInterval(3600)
             )
         )
-        #expect(editBResult.name == "Container v2-B")
-        #expect(editBResult.publicationState == .updatePending)
-        let rowBID = try #require(editBResult.localCommitReceipt?.outboxRowID)
-        #expect(rowBID != rowAID)
-
-        let midOutbox = try await harness.database.outbox(accountID: account.id)
-        #expect(midOutbox.map(\.id) == [rowAID, rowBID])
-        let expectedConfirmedRev = BitwardenJSON.formatISO8601Date(published.revisionDate)
-        #expect(midOutbox[0].lastKnownRevisionDate == expectedConfirmedRev)
-        #expect(midOutbox[1].lastKnownRevisionDate == expectedConfirmedRev)
-        #expect(BitwardenJSON.formatISO8601Date(editBResult.revisionDate) == expectedConfirmedRev)
-
-        // Release PUT A and sync to drain B cleanly.
-        proxy.releasePutIfHeld()
-        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-
+        #expect(editB.name == "Container v2-B")
+        #expect(editB.text == "body B")
+        #expect(editB.hasPassword == true)
+        #expect(editB.publicationState == .published)
         #expect(try await harness.database.outbox(accountID: account.id).isEmpty)
-        let finalListed = try await harness.container.listSends(accountID: account.id)
-        #expect(finalListed.count == 1)
-        #expect(finalListed[0].name == "Container v2-B")
-        #expect(finalListed[0].text == "body B")
-        #expect(finalListed[0].hasPassword == true)
-        #expect(finalListed[0].publicationState == .published)
     }
 }

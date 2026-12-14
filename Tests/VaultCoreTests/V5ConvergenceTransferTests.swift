@@ -56,8 +56,8 @@ struct V5ConvergenceTransferTests {
         defer { harness.cleanup() }
 
         let (account, password) = try await signInAccount(in: harness, email: "h1-bounded@example.test")
-        harness.server.setOffline(true)
         let folder = try await harness.container.createFolder(accountID: account.id, name: "Work")
+        harness.server.setOffline(true)
 
         // Seed 80 synthetic items (exceeds 64-row page ceiling).
         _ = try await harness.container.importVault(
@@ -223,8 +223,8 @@ struct V5ConvergenceTransferTests {
         defer { harness.cleanup() }
 
         let (account, password) = try await signInAccount(in: harness, email: "h3-pinned@example.test")
-        harness.server.setOffline(true)
         let folder = try await harness.container.createFolder(accountID: account.id, name: "OriginalFolder")
+        harness.server.setOffline(true)
 
         _ = try await harness.container.importVault(
             accountID: account.id,
@@ -281,6 +281,7 @@ struct V5ConvergenceTransferTests {
         #expect(Self.directoryFileNames(at: tempDir).isEmpty)
 
         // 2. Rename a folder between page 0 and page 1; the source revision forces a clean restart.
+        harness.server.setOffline(false)
         let folderTrigger = MutationTrigger()
         let folderRestartedExport = try await harness.container.runConsistentPagedExportToFile(
             accountID: account.id,
@@ -524,9 +525,9 @@ struct V5ConvergenceTransferTests {
 
         let (accountA, _) = try await signInAccount(in: harness, email: "h7-a@example.test")
         let (accountB, _) = try await signInAccount(in: harness, email: "h7-b@example.test")
-        harness.server.setOffline(true)
         let folderA = try await harness.container.createFolder(accountID: accountA.id, name: "DestA")
         let folderB = try await harness.container.createFolder(accountID: accountB.id, name: "DestB")
+        harness.server.setOffline(true)
 
         let csv = Self.makeSyntheticCSV(count: 15, prefix: "ReceiptRow")
 

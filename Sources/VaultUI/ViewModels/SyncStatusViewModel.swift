@@ -206,6 +206,8 @@ public final class SyncStatusViewModel {
     private let now: @Sendable () -> Date
 
     private var generation: UInt64 = 0
+    private var syncExecutionSequence: UInt64 = 0
+    private var inFlightSyncCount: Int = 0
     private var scopedAccountID: String?
     private var sampleSequence: UInt64 = 0
     private var pendingCommandsSequence: UInt64 = 0
@@ -271,6 +273,9 @@ public final class SyncStatusViewModel {
     }
 
     private func recordPullOutcome(_ outcome: SyncOutcome, at timestamp: Date) {
+        // R24: A narrow incremental push never establishes full-inventory coverage,
+        // never advances `lastSuccessfulPullAt`, and never clears a broader sync failure.
+        guard !outcome.isIncremental else { return }
         lastAttemptedSyncAt = timestamp
         lastOutcome = outcome
         lastSyncAttemptFailed = false
@@ -318,19 +323,27 @@ public final class SyncStatusViewModel {
     public func sync(accountID: String, forceFullSync: Bool = false) async throws -> SyncOutcome {
         ensureAccountScope(accountID)
         let opGeneration = generation
+        syncExecutionSequence &+= 1
+        let execID = syncExecutionSequence
+        inFlightSyncCount += 1
         isSyncing = true
+        // R20: Invalidate prior verified green synchronously before suspension so an in-flight
+        // retry can never flash "Up to Date" while a sync is still running.
+        lastOutcome = nil
         lastSyncAttemptFailed = false
         lastAttemptedSyncAt = now()
         errorMessage = nil
+        markObservationsLoadingBeforePostSyncRead()
         defer {
             if generation == opGeneration {
-                isSyncing = false
+                inFlightSyncCount = max(0, inFlightSyncCount - 1)
+                isSyncing = inFlightSyncCount > 0
             }
         }
 
         do {
             var outcome = try await syncService.sync(accountID: accountID, forceFullSync: forceFullSync)
-            guard generation == opGeneration else {
+            guard generation == opGeneration, syncExecutionSequence == execID else {
                 return outcome
             }
             // Transition observations to `.loading` before storing `lastOutcome` so there is
@@ -344,7 +357,7 @@ public final class SyncStatusViewModel {
                 isAccountLocked: false,
                 preserveExistingError: true
             )
-            guard generation == opGeneration else {
+            guard generation == opGeneration, syncExecutionSequence == execID else {
                 return outcome
             }
 
@@ -356,7 +369,7 @@ public final class SyncStatusViewModel {
                 queuedFollowUpSyncAccountID = nil
                 do {
                     let followUpOutcome = try await syncService.sync(accountID: accountID, forceFullSync: false)
-                    guard generation == opGeneration else {
+                    guard generation == opGeneration, syncExecutionSequence == execID else {
                         return followUpOutcome
                     }
                     outcome = followUpOutcome
@@ -369,7 +382,7 @@ public final class SyncStatusViewModel {
                         preserveExistingError: true
                     )
                 } catch {
-                    if generation == opGeneration {
+                    if generation == opGeneration, syncExecutionSequence == execID {
                         lastAttemptedSyncAt = now()
                         lastSyncAttemptFailed = true
                         errorMessage = error.localizedDescription
@@ -385,7 +398,7 @@ public final class SyncStatusViewModel {
 
             return outcome
         } catch {
-            if generation == opGeneration {
+            if generation == opGeneration, syncExecutionSequence == execID {
                 lastAttemptedSyncAt = now()
                 lastSyncAttemptFailed = true
                 errorMessage = error.localizedDescription
@@ -939,8 +952,10 @@ public final class SyncStatusViewModel {
             switch event {
             case .syncCompleted(let id, let outcome) where id == accountID:
                 if !isSyncing {
-                    markObservationsLoadingBeforePostSyncRead()
-                    recordPullOutcome(outcome, at: now())
+                    if !outcome.isIncremental {
+                        markObservationsLoadingBeforePostSyncRead()
+                        recordPullOutcome(outcome, at: now())
+                    }
                     await refreshStatusSample(
                         accountID: accountID,
                         includeInbox: true,
@@ -1301,6 +1316,8 @@ public final class SyncStatusViewModel {
         activeAccountID = nil
         lastSampleContext = nil
         lastSampleSequence = 0
+        syncExecutionSequence &+= 1
+        inFlightSyncCount = 0
         isSyncing = false
         lastOutcome = nil
         lastAttemptedSyncAt = nil

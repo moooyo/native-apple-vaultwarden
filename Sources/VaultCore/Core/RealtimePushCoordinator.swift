@@ -294,7 +294,8 @@ extension VaultContainer {
                 if !shouldFallbackToFullSync {
                     let outcome = SyncOutcome(
                         skippedUnchanged: false,
-                        syncedCiphers: syncedCount
+                        syncedCiphers: syncedCount,
+                        isIncremental: true
                     )
                     try await finishSync(outcome, lease: expectedLease, permit: engine.writerPermit(expectedLease))
                     return
