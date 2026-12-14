@@ -302,8 +302,9 @@ public enum BitwardenJSONTransfer {
 
         let encoder = BitwardenJSON.encoder(sortedKeys: true)
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let encoded = try encoder.encode(document)
+        var encoded = try encoder.encode(document)
         guard encoded.count <= TransferLimits.maxPayloadBytes else {
+            encoded.withUnsafeMutableBytes(SecureBytes.erase)
             throw TransferError.fileTooLarge
         }
 
@@ -359,65 +360,6 @@ public enum BitwardenJSONTransfer {
             excludedAttachmentsCount: excludedAttachmentsCount,
             excludedTrashCount: excludedTrashCount
         )
-    }
-
-    // MARK: - Streaming Export Helpers
-
-    /// Encodes the opening Bitwarden JSON document envelope and deduplicated folders array
-    /// up to and including `"items": [` so callers can stream ciphers in bounded chunks.
-    static func encodeStreamingHeader(
-        folders: [PlaintextFolder],
-        prettyPrinted: Bool
-    ) throws -> Data {
-        var seenFolderIDs: Set<String> = []
-        var exportFolders: [ExportFolder] = []
-        exportFolders.reserveCapacity(folders.count)
-        for folder in folders where seenFolderIDs.insert(folder.id).inserted {
-            exportFolders.append(ExportFolder(id: folder.id, name: folder.name))
-        }
-
-        let encoder = BitwardenJSON.encoder(sortedKeys: true)
-        encoder.outputFormatting = prettyPrinted
-            ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            : [.sortedKeys, .withoutEscapingSlashes]
-        let encodedFolders = try encoder.encode(exportFolders)
-
-        var header = Data()
-        header.reserveCapacity(encodedFolders.count + 64)
-        if prettyPrinted {
-            header.append(contentsOf: "{\n  \"encrypted\" : false,\n  \"folders\" : ".utf8)
-            header.append(encodedFolders)
-            header.append(contentsOf: ",\n  \"items\" : [".utf8)
-        } else {
-            header.append(contentsOf: "{\"encrypted\":false,\"folders\":".utf8)
-            header.append(encodedFolders)
-            header.append(contentsOf: ",\"items\":[".utf8)
-        }
-        return header
-    }
-
-    /// Encodes a single non-trashed `PlaintextCipher` as a Bitwarden JSON item object.
-    static func encodeStreamingItem(
-        _ cipher: PlaintextCipher,
-        prettyPrinted: Bool
-    ) throws -> Data {
-        let encoder = BitwardenJSON.encoder(sortedKeys: true)
-        encoder.outputFormatting = prettyPrinted
-            ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            : [.sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(mapCipherToItem(cipher))
-    }
-
-    /// Encodes the closing JSON brackets matching `encodeStreamingHeader`.
-    static func encodeStreamingFooter(hasItems: Bool, prettyPrinted: Bool) -> Data {
-        if prettyPrinted {
-            return Data((hasItems ? "\n  ]\n}" : "]\n}").utf8)
-        }
-        return Data("]}".utf8)
-    }
-
-    static func mapPasswordProtectedExportError(_ error: PasswordProtectedExportError) -> TransferError {
-        mapExportCryptoError(error)
     }
 
     // MARK: - Mapping Helpers
