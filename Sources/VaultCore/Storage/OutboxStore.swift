@@ -913,12 +913,6 @@ extension VaultDatabase {
         try deleteOutboxInCurrentTransaction(id: first.id, accountID: first.accountID)
         guard let replacement else {
             try deleteOutboxInCurrentTransaction(id: last.id, accountID: first.accountID)
-            if first.opType == .create && first.entityType == .send {
-                let remove = try prepareWrite("DELETE FROM send WHERE account_id = ? AND id = ?;")
-                try remove.bind(first.accountID, at: 1)
-                try remove.bind(first.entityID, at: 2)
-                try remove.stepDone()
-            }
             return true
         }
         try updateOutboxRowInCurrentTransaction(id: last.id, accountID: last.accountID, opType: replacement,
@@ -987,15 +981,11 @@ extension VaultDatabase {
         try deleteOutboxEntityRowsExceptInCurrentTransaction(
             accountID: accountID, entityType: entityType, entityID: entityID, keepingIDs: kept
         )
-        // A revocation may have just replaced an entire unattempted tail
-        // (e.g. edit, remove-password, delete). Retire the earlier edit only
-        // if it is now the sole predecessor and known not to have taken effect.
+        // A terminal delete may have replaced an unattempted tail. Retire the earlier
+        // edit only if it is now the sole predecessor and known not to have taken effect.
         if !linkingReceipt, prefix.count == 1, plan.count == 1, plan[0].operation == .delete {
             let reduced = try outboxStoredRows(accountID: accountID, entityType: entityType, entityID: entityID)
             if reduced.count == 2 { _ = try retireNonEffect(first, replacingWith: reduced[1]) }
-        }
-        if kept.isEmpty, first.row.opType == .create, entityType == .send {
-            try evictSend(id: entityID, accountID: accountID)
         }
     }
 

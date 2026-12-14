@@ -766,7 +766,6 @@ struct V5ConsistencyStatusTests {
             "Last known · may be out of date",
             "Unable to verify AutoFill data status on this device.",
             "Unable to verify system suggestions status.",
-            "Unable to read local search index status.",
             "Unable to verify pending file uploads.",
             "Checking pending local changes…",
             "Pending local changes have not been checked yet.",

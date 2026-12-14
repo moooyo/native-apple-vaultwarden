@@ -18,19 +18,17 @@ extension VaultContainer {
             do {
                 let cacheGeneration = try await database.sendCacheGeneration(accountID: accountID)
                 let remote = try await client.sends(accountID: accountID, lease: lease)
-                let reconciled = try await mutationCoordinator(for: accountID).run { [database] in
+                responses = try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.withSyncPermit(permit) { db in
-                        try db.reconcileRemoteSendsPreservingPending(
-                            remoteSends: remote,
+                        _ = try db.cacheSendsInCurrentTransaction(
+                            remote,
                             accountID: accountID,
+                            update: .completeListing,
                             ifUnchangedSince: cacheGeneration
                         )
+                        return try db.completeCachedSends(accountID: accountID) ?? remote
                     }
                 }
-                if reconciled.reconciledCount > 0 {
-                    emit(.vaultChanged(accountID: accountID))
-                }
-                responses = reconciled.sends
             } catch let error as NetworkingError {
                 if Self.shouldQueueOffline(error),
                    let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
@@ -398,10 +396,7 @@ extension VaultContainer {
     }
 
     private func loadOfflineSendSnapshot(accountID: String) async throws -> [SendResponse]? {
-        if let complete = try? await database.sendStateSnapshot(accountID: accountID, requireComplete: true) {
-            return complete.sends
-        }
-        return nil
+        try? await database.completeCachedSends(accountID: accountID)
     }
 
     private func decryptSendWithState(
@@ -453,8 +448,7 @@ extension VaultContainer {
             deletionDate: base.deletionDate,
             shareURL: publicationState.allowsSharing ? base.shareURL : nil,
             publicationState: publicationState,
-            pendingIssue: pendingIssue,
-            localCommitReceipt: nil
+            pendingIssue: pendingIssue
         )
     }
 
@@ -480,9 +474,10 @@ extension VaultContainer {
         do {
             found = try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.withSyncPermit(permit) { db in
-                    _ = try db.reconcileRemoteSendsPreservingPending(
-                        remoteSends: remote,
+                    _ = try db.cacheSendsInCurrentTransaction(
+                        remote,
                         accountID: accountID,
+                        update: .completeListing,
                         ifUnchangedSince: generation
                     )
                     return try db.cachedSend(id: sendID, accountID: accountID)

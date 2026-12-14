@@ -49,22 +49,6 @@
         }
       }
     },
-    "Waiting for server confirmation. A share link will be available after this Send is published.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for server confirmation. A share link will be available after this Send is published."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在等待服务器确认。发布后即可获取分享链接。"
-          }
-        }
-      }
-    },
     "Waiting for server confirmation": {
       "localizations": {
         "en": {
@@ -113,118 +97,6 @@
         }
       }
     },
-    "Publication failed and no share link was created. Review pending changes to resolve.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Publication failed and no share link was created. Review pending changes to resolve."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发布失败，未生成分享链接。请检查待同步的更改。"
-          }
-        }
-      }
-    },
-    "Update pending — waiting for server confirmation. The existing link may still work until synced.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update pending — waiting for server confirmation. The existing link may still work until synced."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新等待服务器确认。同步前，现有链接可能仍然有效。"
-          }
-        }
-      }
-    },
-    "Update pending — waiting for server confirmation. Recipients may still see the previously confirmed version.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update pending — waiting for server confirmation. Recipients may still see the previously confirmed version."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新等待服务器确认。接收者可能仍看到上个版本。"
-          }
-        }
-      }
-    },
-    "Changes could not be confirmed by the server. Recipients may still see the previously confirmed version.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Changes could not be confirmed by the server. Recipients may still see the previously confirmed version."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务器未能确认更改。接收者可能仍看到上个版本。"
-          }
-        }
-      }
-    },
-    "Revocation pending; the link may still work.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revocation pending; the link may still work."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在等待撤销，链接可能仍然有效。"
-          }
-        }
-      }
-    },
-    "Revocation could not be confirmed; the link may still work.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revocation could not be confirmed; the link may still work."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法确认撤销结果，链接可能仍然有效。"
-          }
-        }
-      }
-    },
-    "Pending Publish": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pending Publish"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待发布"
-          }
-        }
-      }
-    },
     "Unconfirmed": {
       "localizations": {
         "en": {
@@ -237,118 +109,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "未确认"
-          }
-        }
-      }
-    },
-    "Publish Failed": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Publish Failed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发布失败"
-          }
-        }
-      }
-    },
-    "Update Pending": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update Pending"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待更新"
-          }
-        }
-      }
-    },
-    "Update Failed": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update Failed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新失败"
-          }
-        }
-      }
-    },
-    "Revocation Pending": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revocation Pending"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待撤销"
-          }
-        }
-      }
-    },
-    "Revocation Failed": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revocation Failed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "撤销失败"
-          }
-        }
-      }
-    },
-    "Delete local draft \"%@\"? It has not been published to the server.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delete local draft \"%@\"? It has not been published to the server."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "删除本地草稿“%@”？该草稿尚未发布到服务器。"
-          }
-        }
-      }
-    },
-    "Queue deletion for \"%@\"? Creation is awaiting server confirmation; deletion will apply once reconciled.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Queue deletion for \"%@\"? Creation is awaiting server confirmation; deletion will apply once reconciled."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将“%@”加入删除队列？服务器尚未确认创建结果，核实后才会执行删除。"
           }
         }
       }
@@ -13635,38 +13395,6 @@
         }
       }
     },
-    "Rebuilding search index": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rebuilding search index"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在重建搜索索引"
-          }
-        }
-      }
-    },
-    "Preparing search index…": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Preparing search index…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在准备搜索索引…"
-          }
-        }
-      }
-    },
     "Showing items newest first while search is rebuilding.": {
       "localizations": {
         "en": {
@@ -13679,22 +13407,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "重建搜索期间，项目暂时按最新修改优先显示。"
-          }
-        }
-      }
-    },
-    "Search index unavailable": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search index unavailable"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索索引不可用"
           }
         }
       }
@@ -13795,22 +13507,6 @@
         }
       }
     },
-    "Search for “%@” requires the local search index. Retry rebuilding search, or clear search to browse items newest first.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search for “%@” requires the local search index. Retry rebuilding search, or clear search to browse items newest first."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "搜索“%@”需要本地搜索索引。请重试重建搜索索引，或清除搜索以按最新修改浏览项目。"
-          }
-        }
-      }
-    },
     "Clear Search to Browse": {
       "localizations": {
         "en": {
@@ -13823,22 +13519,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "清除搜索以浏览"
-          }
-        }
-      }
-    },
-    "Retry Search Index": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retry Search Index"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重试重建搜索索引"
           }
         }
       }
@@ -14179,22 +13859,6 @@
         }
       }
     },
-    "Local Repair Needed": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local Repair Needed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "需要本地修复"
-          }
-        }
-      }
-    },
     "Updating Locally": {
       "localizations": {
         "en": {
@@ -14223,54 +13887,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "服务器更改已确认，但此设备上的派生数据仍在同步更新。"
-          }
-        }
-      }
-    },
-    "Local search index is rebuilding (%lld/%lld).": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local search index is rebuilding (%lld/%lld)."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在重建本地搜索索引（%1$lld/%2$lld）。"
-          }
-        }
-      }
-    },
-    "Local search index is rebuilding on this device.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local search index is rebuilding on this device."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在此设备上重建本地搜索索引。"
-          }
-        }
-      }
-    },
-    "Local search index is unavailable and needs repair.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local search index is unavailable and needs repair."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本地搜索索引不可用，需要修复。"
           }
         }
       }
@@ -14851,22 +14467,6 @@
         }
       }
     },
-    "Local search index status": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local search index status"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本地搜索索引状态"
-          }
-        }
-      }
-    },
     "AutoFill handoff inbox": {
       "localizations": {
         "en": {
@@ -14991,22 +14591,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法验证系统建议状态。"
-          }
-        }
-      }
-    },
-    "Unable to read local search index status.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to read local search index status."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取本地搜索索引状态。"
           }
         }
       }

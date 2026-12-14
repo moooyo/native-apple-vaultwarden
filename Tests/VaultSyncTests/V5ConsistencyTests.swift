@@ -325,12 +325,10 @@ struct V5ConsistencyTests {
                                     revisionDate: a.revisionDate, deletionDate: a.revisionDate.addingTimeInterval(86400))
             if mode == "sends" {
                 _ = try await db.cacheSends([send], accountID: id, update: .completeListing)
-                _ = try await db.enqueueOutbox(OutboxDraft(accountID:id, opType:.delete, entityType:.send, entityID:"unverified", payloadJSON:"{}"))
             }
             for _ in 0..<3 {
                 let report = try await engine.syncIfNeeded(accountID:id,lease:h.lease)
                 #expect(report.partialPull && report.revisionDate == nil)
-                if mode == "sends" { #expect(report.deferredForCoverage == 1) }
             }
             let calls = await h.api.calls.filter { if case .updateCipher = $0 { true } else { false } }
             let expected = ["sends", "folders", "organizations"].contains(mode) ? 1 : 0
@@ -338,17 +336,12 @@ struct V5ConsistencyTests {
             #expect(await h.api.syncCallCount() == 3)
             #expect(try await db.pendingChangeSummaries(accountID:id).allSatisfy { $0.attemptCount == 0 })
             if mode == "sends" {
-                try await db.suspendAndClose()
-                try await db.reopen(passphrase: Data(repeating: 0x5a, count: 32))
-                try await db.activateWriter(h.lease)
-                #expect(try await engine.flushOutbox(accountID: id, lease: h.lease) == 0)
-                #expect(try await db.outbox(accountID: id).map(\.entityType) == [.send])
+                #expect(try await db.cachedSend(id: "unverified", accountID: id) != nil)
                 let verified = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
                 await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: verified, ciphers: [a], sends: [send]) }
                 let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease)
-                #expect(!result.partialPull && result.flushedOutboxOperations == 1)
-                #expect(await h.api.calls.filter { if case .deleteSend = $0 { true } else { false } }.count == 1)
-                #expect(try await db.outbox(accountID: id).isEmpty)
+                #expect(!result.partialPull)
+                #expect(try await db.cachedSend(id: "unverified", accountID: id) != nil)
             }
         }
     }

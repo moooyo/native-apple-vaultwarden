@@ -94,12 +94,6 @@ public enum SyncStatusPresentation {
                 systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
                 tone: .fair
             )
-        case .localRepairNeeded:
-            return SyncStatusBadgePresentation(
-                titleKey: "Local Repair Needed",
-                systemImage: "wrench.and.screwdriver.fill",
-                tone: .weak
-            )
         case .updatingDevice:
             return SyncStatusBadgePresentation(
                 titleKey: "Updating Device",
@@ -186,13 +180,6 @@ public enum SyncStatusPresentation {
             return SettingsSyncRowPresentation(
                 labelKey: "Waiting to Sync",
                 tone: .fair,
-                showsVerifiedRelativeTimestamp: false,
-                showsHistoricalRelativeTimestamp: false
-            )
-        case .localRepairNeeded:
-            return SettingsSyncRowPresentation(
-                labelKey: "Local Repair Needed",
-                tone: .weak,
                 showsVerifiedRelativeTimestamp: false,
                 showsHistoricalRelativeTimestamp: false
             )
@@ -298,13 +285,6 @@ public enum SyncStatusPresentation {
                 accessibilityLabelKey: "Waiting to Sync",
                 tone: .fair
             )
-        case .localRepairNeeded:
-            return SettingsToolsSyncBadgePresentation(
-                labelKey: "Local Repair Needed",
-                numericBadge: nil,
-                accessibilityLabelKey: "Local Repair Needed",
-                tone: .weak
-            )
         case .updatingDevice:
             return SettingsToolsSyncBadgePresentation(
                 labelKey: "Updating Device",
@@ -342,8 +322,6 @@ public enum SyncStatusPresentation {
             return "Refresh Required"
         case .statusUnavailable:
             return "Some sync status information is unavailable. Retry status check."
-        case .localRepairNeeded:
-            return "Local search index is unavailable and needs repair."
         case .upToDate:
             return "Up to Date"
         case .waitingToSync, .updatingDevice, .checkingStatus, .notVerified:

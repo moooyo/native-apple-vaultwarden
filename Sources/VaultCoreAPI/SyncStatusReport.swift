@@ -484,7 +484,6 @@ public enum SyncStatusHeadline: Sendable, Equatable {
     case refreshRequired
     case statusUnavailable(sources: [SyncStatusSource])
     case waitingToSync
-    case localRepairNeeded
     case updatingDevice
     case checkingStatus
     case notVerified

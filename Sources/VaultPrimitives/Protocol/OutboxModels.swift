@@ -38,143 +38,29 @@ public struct OutboxCollectionsPayload: Codable, Sendable, Equatable {
     }
 }
 
-/// Authoritative publication and remote delivery state for a `PlaintextSend`.
+/// Authoritative publication state for a `PlaintextSend`.
+/// Text Sends are online-only and are always `.published`. File Sends can briefly enter
+/// `.publishUncertain` when an uploaded binary reservation has not yet been confirmed.
 public enum SendPublicationState: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
-    /// Confirmed by the server with a usable server-issued `accessID` and no pending local mutation.
+    /// Confirmed by the server with a usable server-issued `accessID`.
     case published
-    /// Saved as a local draft; queued to publish when online. No share link exists yet.
-    case draftPendingPublish
-    /// Publication was attempted but the server outcome could not be confirmed.
-    /// Must be reconciled against a clean server listing before another creation attempt.
+    /// File Send upload outcome could not be confirmed; verify before sharing.
     case publishUncertain
-    /// Publication failed or was rejected by the server and requires user attention.
-    case publishFailed
-    /// Confirmed on the server, with local edits or password removal queued for server confirmation.
-    /// Remote recipients may still see the previously confirmed version until synced.
-    case updatePending
-    /// Confirmed on the server, but a queued modification or password removal failed or conflicted.
-    case updateFailed
-    /// Confirmed on the server, with revocation (deletion) queued for server confirmation.
-    /// The existing link may still work until the server confirms deletion.
-    case revocationPending
-    /// Confirmed on the server, but revocation failed or conflicted and requires user attention.
-    /// The existing link may still work.
-    case revocationFailed
 
-    /// Whether the Send has a server-confirmed `accessID` (it was published on the server).
     public var isServerConfirmed: Bool {
-        switch self {
-        case .published, .updatePending, .updateFailed, .revocationPending, .revocationFailed:
-            return true
-        case .draftPendingPublish, .publishUncertain, .publishFailed:
-            return false
-        }
+        self == .published
     }
 
-    /// Whether sharing / copying the link is permitted for this publication state.
-    /// Drafts, uncertain/failed creates, and Sends pending or failed revocation never expose a share link.
     public var allowsSharing: Bool {
-        switch self {
-        case .published, .updatePending, .updateFailed:
-            return true
-        case .draftPendingPublish, .publishUncertain, .publishFailed, .revocationPending, .revocationFailed:
-            return false
-        }
+        self == .published
     }
 
-    /// Whether any local delivery intent is still unresolved on the server.
     public var hasPendingDelivery: Bool {
         self != .published
     }
 
-    /// Whether this Send requires user attention due to uncertainty, conflict, or rejection.
     public var needsAttention: Bool {
-        switch self {
-        case .publishUncertain, .publishFailed, .updateFailed, .revocationFailed:
-            return true
-        case .published, .draftPendingPublish, .updatePending, .revocationPending:
-            return false
-        }
-    }
-}
-
-/// Durable receipt returned strictly after a single-transaction Send local commit succeeds.
-/// Binds the committed Send cache generation, entity ID, outbox row ID (when queued),
-/// and resulting publication state so callers can verify and reload committed state.
-public struct SendLocalCommitReceipt: Codable, Sendable, Equatable, Hashable {
-    public let accountID: String
-    public let sendID: String
-    public let cacheGeneration: Int64
-    public let outboxRowID: Int64?
-    public let publicationState: SendPublicationState
-    public let pendingIssue: OutboxIssue?
-
-    public init(
-        accountID: String,
-        sendID: String,
-        cacheGeneration: Int64,
-        outboxRowID: Int64? = nil,
-        publicationState: SendPublicationState,
-        pendingIssue: OutboxIssue? = nil
-    ) {
-        self.accountID = accountID
-        self.sendID = sendID
-        self.cacheGeneration = cacheGeneration
-        self.outboxRowID = outboxRowID
-        self.publicationState = publicationState
-        self.pendingIssue = pendingIssue
-    }
-}
-
-/// Result of uniquely matching a parked `.send` `.unconfirmedCreate` outbox row against
-/// a clean remote Send listing.
-public struct SendUnconfirmedCreateReconciliation: Sendable, Equatable {
-    public let expectedOutboxRow: OutboxRow
-    public let serverSend: SendResponse
-
-    public init(expectedOutboxRow: OutboxRow, serverSend: SendResponse) {
-        self.expectedOutboxRow = expectedOutboxRow
-        self.serverSend = serverSend
-    }
-}
-
-/// Encrypted payload stored in `outbox.payload_json` for offline text Send `.create`/`.update` commands.
-/// Carries strictly ciphertext `SendRequest` fields (never plaintext).
-public struct OutboxSendPayload: Codable, Sendable, Equatable {
-    public let request: SendRequest
-
-    public init(request: SendRequest) {
-        self.request = request
-    }
-
-    public func encodedJSON() throws -> String {
-        let data = try BitwardenJSON.encoder(sortedKeys: true).encode(self)
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    public static func decode(from json: String) throws -> OutboxSendPayload {
-        try BitwardenJSON.decoder().decode(OutboxSendPayload.self, from: Data(json.utf8))
-    }
-
-    /// Returns `true` when `candidate` is an authoritative server echo of this `.create` request
-    /// based on exact ciphertext equality and non-secret Send metadata.
-    /// Password strings are compared by presence only because servers re-hash password verifiers.
-    public func matchesForCreateReconciliation(_ candidate: SendResponse) -> Bool {
-        let trimmedAccessID = candidate.accessId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedAccessID.isEmpty else { return false }
-
-        let requestHasPassword = !(request.password?.isEmpty ?? true)
-        let candidateHasPassword = !(candidate.password?.isEmpty ?? true)
-
-        return candidate.type == request.type
-            && candidate.key == request.key
-            && candidate.name == request.name
-            && candidate.notes == request.notes
-            && candidate.text == request.text
-            && candidateHasPassword == requestHasPassword
-            && candidate.disabled == request.disabled
-            && (candidate.hideEmail ?? false) == request.hideEmail
-            && candidate.maxAccessCount == request.maxAccessCount
+        self == .publishUncertain
     }
 }
 

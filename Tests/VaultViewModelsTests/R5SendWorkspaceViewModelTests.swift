@@ -4,10 +4,10 @@ import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultUI
 
-@Suite("v5 R5 — SendWorkspaceViewModel Truthful Publication & Revocation Feedback")
+@Suite("v5 R5 — SendWorkspaceViewModel Truthful Publication Feedback")
 @MainActor
 struct R5SendWorkspaceViewModelTests {
-    @Test("PlaintextSend and SendWorkspaceViewModel never expose share URLs for unconfirmed or revoking Sends")
+    @Test("PlaintextSend and SendWorkspaceViewModel never expose share URLs for unconfirmed Sends")
     func shareURLGatedByPublicationState() throws {
         let mock = MockVaultCoreService()
         let vm = SendWorkspaceViewModel(core: mock)
@@ -15,30 +15,20 @@ struct R5SendWorkspaceViewModelTests {
         let now = Date()
         let future = now.addingTimeInterval(3600)
 
-        let blockedStates: [SendPublicationState] = [
-            .draftPendingPublish,
-            .publishUncertain,
-            .publishFailed,
-            .revocationPending,
-            .revocationFailed,
-        ]
-        for state in blockedStates {
-            let send = PlaintextSend(
-                id: "id-\(state.rawValue)",
-                accessID: "acc-\(state.rawValue)",
-                type: .text,
-                name: "Blocked \(state.rawValue)",
-                text: "secret",
-                revisionDate: now,
-                deletionDate: future,
-                shareURL: "https://vault.example.com/#/send/acc-\(state.rawValue)/abc",
-                publicationState: state
-            )
-            #expect(send.shareURL == nil)
-            #expect(send.hasConfirmedShareLink == false)
-            #expect(vm.shareURL(for: send, serverBaseURL: "https://vault.example.com", key: keyBytes) == nil)
-            #expect(vm.canShare(send, serverBaseURL: "https://vault.example.com", key: keyBytes, now: now) == false)
-        }
+        let uncertain = PlaintextSend(
+            id: "id-uncertain",
+            accessID: "acc-uncertain",
+            type: .file,
+            name: "Uncertain File Send",
+            revisionDate: now,
+            deletionDate: future,
+            shareURL: "https://vault.example.com/#/send/acc-uncertain/abc",
+            publicationState: .publishUncertain
+        )
+        #expect(uncertain.shareURL == nil)
+        #expect(uncertain.hasConfirmedShareLink == false)
+        #expect(vm.shareURL(for: uncertain, serverBaseURL: "https://vault.example.com", key: keyBytes) == nil)
+        #expect(vm.canShare(uncertain, serverBaseURL: "https://vault.example.com", key: keyBytes, now: now) == false)
 
         // Empty accessID is never shareable even if state is `.published`.
         let emptyAccess = PlaintextSend(
@@ -56,7 +46,7 @@ struct R5SendWorkspaceViewModelTests {
         #expect(emptyAccess.hasConfirmedShareLink == false)
         #expect(vm.shareURL(for: emptyAccess, serverBaseURL: "https://vault.example.com", key: keyBytes) == nil)
 
-        // Published Send with server-confirmed accessID IS shareable when active, not when disabled or expired.
+        // Published Send with server-confirmed accessID IS shareable when active, not when disabled.
         let published = PlaintextSend(
             id: "pub-1",
             accessID: "acc-confirmed",
@@ -77,89 +67,41 @@ struct R5SendWorkspaceViewModelTests {
         #expect(vm.canShare(disabledSend, serverBaseURL: "https://vault.example.com", now: now) == false)
 
         // Codable round-trip preserves publicationState and enforces shareURL stripping.
-        let draftData = try JSONEncoder().encode(PlaintextSend(
-            id: "draft-1",
-            accessID: "",
-            type: .text,
-            name: "Draft",
-            text: "body",
-            revisionDate: now,
-            deletionDate: future,
-            publicationState: .draftPendingPublish
-        ))
-        let decodedDraft = try JSONDecoder().decode(PlaintextSend.self, from: draftData)
-        #expect(decodedDraft.publicationState == .draftPendingPublish)
-        #expect(decodedDraft.shareURL == nil)
+        let encoded = try JSONEncoder().encode(uncertain)
+        let decoded = try JSONDecoder().decode(PlaintextSend.self, from: encoded)
+        #expect(decoded.publicationState == .publishUncertain)
+        #expect(decoded.shareURL == nil)
     }
 
-    @Test("SendWorkspaceViewModel keeps revocation-pending Send visible and exposes truthful status messages")
-    func viewModelSurfacesPendingPublicationUpdateAndRevocationStatus() async throws {
+    @Test("SendWorkspaceViewModel exposes truthful status notice for uncertain file Send and clears on published")
+    func viewModelSurfacesUncertainPublicationNotice() async throws {
         let mock = MockVaultCoreService()
         let vm = SendWorkspaceViewModel(core: mock)
         let now = Date()
         let future = now.addingTimeInterval(3600)
 
-        // Offline create -> draftPendingPublish status notice, no share URL.
         await mock.setCreateSendHandler { _, draft, _ in
             PlaintextSend(
-                id: "local-draft-1",
+                id: "file-send-1",
                 accessID: "",
                 type: draft.type,
                 name: draft.name,
-                text: draft.text,
                 revisionDate: now,
                 deletionDate: draft.deletionDate,
                 shareURL: nil,
-                publicationState: .draftPendingPublish
+                publicationState: .publishUncertain
             )
         }
-        let draft = try await vm.createSend(
+        let uncertain = try await vm.createSend(
             accountID: "acct-1",
             draft: SendDraftInput(
-                type: .text,
-                name: "Offline Draft",
-                text: "body",
+                type: .file,
+                name: "Pending File",
                 deletionDate: future
-            )
+            ),
+            fileURL: URL(fileURLWithPath: "/tmp/sample.bin")
         )
-        #expect(draft.shareURL == nil)
-        #expect(vm.statusMessage?.contains("Saved on this device") == true)
-
-        // Offline delete on a published Send -> core retains it as `.revocationPending`.
-        let publishedSend = PlaintextSend(
-            id: "srv-1",
-            accessID: "acc-1",
-            type: .text,
-            name: "Published Send",
-            text: "live",
-            revisionDate: now,
-            deletionDate: future,
-            shareURL: "https://vault.example.com/#/send/acc-1/key",
-            publicationState: .published
-        )
-        let revokingSend = PlaintextSend(
-            id: "srv-1",
-            accessID: "acc-1",
-            type: .text,
-            name: "Published Send",
-            text: "live",
-            revisionDate: now,
-            deletionDate: future,
-            shareURL: nil,
-            publicationState: .revocationPending
-        )
-        await mock.setSends([publishedSend])
-        await vm.load(accountID: "acct-1")
-        #expect(vm.sends.count == 1)
-        #expect(vm.sends[0].publicationState == .published)
-
-        await mock.setDeleteSendHandler { _, _ in
-            await mock.setSends([revokingSend])
-        }
-        try await vm.deleteSend(accountID: "acct-1", sendID: "srv-1")
-        #expect(vm.sends.count == 1)
-        #expect(vm.sends[0].publicationState == .revocationPending)
-        #expect(vm.sends[0].shareURL == nil)
-        #expect(vm.statusMessage == "Revocation pending; the link may still work.")
+        #expect(uncertain.shareURL == nil)
+        #expect(vm.statusMessage?.contains("Waiting for server confirmation") == true)
     }
 }
