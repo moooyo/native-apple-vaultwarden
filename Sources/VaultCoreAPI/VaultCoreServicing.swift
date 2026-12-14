@@ -149,25 +149,6 @@ public struct PendingAutoFillHandoffStatus: Sendable, Equatable {
     }
 }
 
-/// A server pull and a successful system publication are independent outcomes.
-public struct ProjectionHealth: Sendable, Equatable {
-    public let snapshotPending: Bool
-    public let suggestionsPending: Bool
-
-    /// A previous pull left no safe revision shortcut, including after restart.
-    public let requiresFullRefresh: Bool
-
-    public init(snapshotPending: Bool, suggestionsPending: Bool, requiresFullRefresh: Bool = false) {
-        self.requiresFullRefresh = requiresFullRefresh
-        self.snapshotPending = snapshotPending
-        self.suggestionsPending = suggestionsPending
-    }
-}
-
-public protocol ProjectionHealthServicing: Sendable {
-    func projectionHealth(accountID: String) async throws -> ProjectionHealth
-}
-
 /// Sync, outbox conflict resolution, and AutoFill handoff draining.
 public protocol VaultSyncServicing: Sendable {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome
@@ -175,6 +156,7 @@ public protocol VaultSyncServicing: Sendable {
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws
     func drainPasskeyHandoffs(accountID: String) async throws -> Int
     func pendingAutoFillHandoffStatus(accountID: String) async throws -> PendingAutoFillHandoffStatus
+    func requiresFullRefresh(accountID: String) async throws -> Bool
 }
 
 /// Bitwarden Send operations.
@@ -507,5 +489,10 @@ extension VaultSyncServicing {
     ) async throws -> PendingAutoFillHandoffStatus {
         _ = accountID
         return PendingAutoFillHandoffStatus()
+    }
+
+    public func requiresFullRefresh(accountID: String) async throws -> Bool {
+        _ = accountID
+        return false
     }
 }

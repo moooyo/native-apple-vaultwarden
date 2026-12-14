@@ -2,7 +2,7 @@ import SwiftUI
 import VaultCoreAPI
 import VaultPrimitives
 
-// MARK: - Centralized Sync Status Presentation (Package N)
+// MARK: - Centralized Sync Status Presentation
 
 /// Semantic visual tone shared by `SyncStatusScreen` and `SettingsScreen`.
 /// `.strong` (green) is strictly reserved for `report.isFullySynchronized == true`.
@@ -14,14 +14,10 @@ public enum SyncStatusTone: Sendable, Equatable {
 
     var color: Color {
         switch self {
-        case .strong:
-            return VaultTokens.Colors.strong
-        case .fair:
-            return VaultTokens.Colors.fair
-        case .weak:
-            return VaultTokens.Colors.weak
-        case .neutral:
-            return .secondary
+        case .strong: VaultTokens.Colors.strong
+        case .fair: VaultTokens.Colors.fair
+        case .weak: VaultTokens.Colors.weak
+        case .neutral: .secondary
         }
     }
 }
@@ -41,9 +37,7 @@ public struct SyncStatusBadgePresentation: Sendable, Equatable {
 public struct SettingsSyncRowPresentation: Sendable, Equatable {
     public let labelKey: String
     public let tone: SyncStatusTone
-    /// `true` strictly when `report.isFullySynchronized` is verified and a timestamp may be displayed as "Synced · <relative>".
     public let showsVerifiedRelativeTimestamp: Bool
-    /// `true` when status is not yet verified in this session and a historical timestamp may be shown neutrally as "Last synced · <relative>".
     public let showsHistoricalRelativeTimestamp: Bool
 
     public func localizedLabel(locale: Locale? = nil) -> String {
@@ -82,31 +76,20 @@ public enum SyncStatusPresentation {
                 systemImage: "arrow.clockwise.circle.fill",
                 tone: .fair
             )
-        case .statusUnavailable:
-            return SyncStatusBadgePresentation(
-                titleKey: "Status Unavailable",
-                systemImage: "questionmark.circle.fill",
-                tone: .weak
-            )
         case .waitingToSync:
             return SyncStatusBadgePresentation(
                 titleKey: "Waiting to Sync",
                 systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
                 tone: .fair
             )
-        case .updatingDevice:
-            return SyncStatusBadgePresentation(
-                titleKey: "Updating Device",
-                systemImage: "iphone.and.arrow.forward.inward",
-                tone: .fair
-            )
         case .checkingStatus:
-            return SyncStatusBadgePresentation(
-                titleKey: "Checking Status",
-                systemImage: "arrow.triangle.2.circlepath",
-                tone: .neutral
-            )
-        case .notVerified:
+            if report.isLoading {
+                return SyncStatusBadgePresentation(
+                    titleKey: "Checking Status",
+                    systemImage: "arrow.triangle.2.circlepath",
+                    tone: .neutral
+                )
+            }
             return SyncStatusBadgePresentation(
                 titleKey: "Not Verified",
                 systemImage: "circle.dashed",
@@ -169,13 +152,6 @@ public enum SyncStatusPresentation {
                 showsVerifiedRelativeTimestamp: false,
                 showsHistoricalRelativeTimestamp: false
             )
-        case .statusUnavailable:
-            return SettingsSyncRowPresentation(
-                labelKey: "Status unavailable · Retry check",
-                tone: .weak,
-                showsVerifiedRelativeTimestamp: false,
-                showsHistoricalRelativeTimestamp: false
-            )
         case .waitingToSync:
             return SettingsSyncRowPresentation(
                 labelKey: "Waiting to Sync",
@@ -183,24 +159,18 @@ public enum SyncStatusPresentation {
                 showsVerifiedRelativeTimestamp: false,
                 showsHistoricalRelativeTimestamp: false
             )
-        case .updatingDevice:
-            return SettingsSyncRowPresentation(
-                labelKey: "Updating Device",
-                tone: .fair,
-                showsVerifiedRelativeTimestamp: false,
-                showsHistoricalRelativeTimestamp: false
-            )
         case .checkingStatus:
-            return SettingsSyncRowPresentation(
-                labelKey: "Checking status…",
-                tone: .neutral,
-                showsVerifiedRelativeTimestamp: false,
-                showsHistoricalRelativeTimestamp: false
-            )
-        case .notVerified:
+            if report.isLoading {
+                return SettingsSyncRowPresentation(
+                    labelKey: "Checking status…",
+                    tone: .neutral,
+                    showsVerifiedRelativeTimestamp: false,
+                    showsHistoricalRelativeTimestamp: false
+                )
+            }
             if errorMessage != nil {
                 return SettingsSyncRowPresentation(
-                    labelKey: "Status unavailable · Retry check",
+                    labelKey: "Sync failed",
                     tone: .weak,
                     showsVerifiedRelativeTimestamp: false,
                     showsHistoricalRelativeTimestamp: false
@@ -260,13 +230,6 @@ public enum SyncStatusPresentation {
                 accessibilityLabelKey: "Refresh Required",
                 tone: .fair
             )
-        case .statusUnavailable:
-            return SettingsToolsSyncBadgePresentation(
-                labelKey: "Status Unavailable",
-                numericBadge: nil,
-                accessibilityLabelKey: "Status Unavailable",
-                tone: .weak
-            )
         case .waitingToSync:
             let count = report.delivery.totalPendingOutboxCount
                 + report.delivery.pendingFileUploadCount
@@ -285,47 +248,31 @@ public enum SyncStatusPresentation {
                 accessibilityLabelKey: "Waiting to Sync",
                 tone: .fair
             )
-        case .updatingDevice:
-            return SettingsToolsSyncBadgePresentation(
-                labelKey: "Updating Device",
-                numericBadge: nil,
-                accessibilityLabelKey: "Updating Device",
-                tone: .fair
-            )
-        case .checkingStatus:
-            return SettingsToolsSyncBadgePresentation(
-                labelKey: "Checking Status",
-                numericBadge: nil,
-                accessibilityLabelKey: "Checking Status",
-                tone: .neutral
-            )
-        case .notVerified, .upToDate:
+        case .checkingStatus, .upToDate:
             return nil
         }
     }
 
-    /// VoiceOver announcement localization key derived from the same centralized `headline`.
-    /// Never announces completion (`.upToDate`) unless `report.isFullySynchronized == true`.
+    /// VoiceOver announcement localization key derived from `headline`.
+    /// Never announces `.upToDate` unless `report.isFullySynchronized == true`.
     public static func announcementKey(for report: SyncStatusReport) -> String? {
         switch report.headline {
         case .accountKeyChanged:
-            return "Account encryption key changed on the server. Local changes were paused for review."
+            "Account encryption key changed on the server. Local changes were paused for review."
         case .syncFailed:
-            return "Could not refresh from the server. Saved data on this device was kept."
+            "Could not refresh from the server. Saved data on this device was kept."
         case .deliveryInterrupted:
-            return "Delivery interrupted before all local changes could be confirmed."
+            "Delivery interrupted before all local changes could be confirmed."
         case .needsReview:
-            return "Attention Needed"
+            "Attention Needed"
         case .partialSync:
-            return "Partial sync · Retry needed"
+            "Partial sync · Retry needed"
         case .refreshRequired:
-            return "Refresh Required"
-        case .statusUnavailable:
-            return "Some sync status information is unavailable. Retry status check."
+            "Refresh Required"
         case .upToDate:
-            return "Up to Date"
-        case .waitingToSync, .updatingDevice, .checkingStatus, .notVerified:
-            return nil
+            "Up to Date"
+        case .waitingToSync, .checkingStatus:
+            nil
         }
     }
 
@@ -337,62 +284,6 @@ public enum SyncStatusPresentation {
         return VaultSharedStrings.localized(key, locale: locale)
     }
 
-    /// Determines whether the error banner's Retry button should perform a targeted read-only
-    /// status retry rather than replaying a network sync/mutation.
-    public static func shouldRetryReadOnly(
-        report: SyncStatusReport,
-        lastSyncAttemptFailed: Bool
-    ) -> Bool {
-        report.hasUnavailableSources && !lastSyncAttemptFailed
-    }
-
-    public static func sourceLabelKey(_ source: SyncStatusSource) -> String {
-        switch source {
-        case .pendingCommands:
-            return "Pending changes"
-        case .fileUploads:
-            return "Pending file uploads"
-        case .rescanState:
-            return "Server refresh status"
-        case .autoFillSnapshot:
-            return "AutoFill data status"
-        case .systemSuggestions:
-            return "System suggestions status"
-        case .autoFillInbox:
-            return "AutoFill handoff inbox"
-        }
-    }
-
-    public static func unavailableReasonKey(_ reason: SyncStatusUnavailableReason) -> String {
-        switch reason {
-        case .serviceUnavailable:
-            return "Status source is unavailable in this session."
-        case .locked:
-            return "Vault is locked or session changed."
-        case .storageUnavailable:
-            return "Local storage could not be read."
-        case .sampleChanged:
-            return "Vault state changed while checking status."
-        case .readFailed:
-            return "Status could not be read."
-        }
-    }
-
-    public static func localizedSourceLabel(
-        _ source: SyncStatusSource,
-        locale: Locale? = nil
-    ) -> String {
-        VaultSharedStrings.localized(sourceLabelKey(source), locale: locale)
-    }
-
-    public static func localizedUnavailableReason(
-        _ reason: SyncStatusUnavailableReason,
-        locale: Locale? = nil
-    ) -> String {
-        VaultSharedStrings.localized(unavailableReasonKey(reason), locale: locale)
-    }
-
     /// Keyboard shortcut contract for `SyncStatusScreen` actions (macOS).
     public static let syncNowShortcutKey = "r"
-    public static let retryStatusReadShortcutKey = "r"
 }

@@ -2,15 +2,14 @@ import Foundation
 import VaultAutoFillEngine
 import VaultCoreAPI
 
-extension VaultContainer: ProjectionHealthServicing {
-    public nonisolated func projectionHealth(accountID: String) async throws -> ProjectionHealth {
+extension VaultContainer {
+    /// Returns `true` when durable sync state indicates a previous pull was incomplete
+    /// (`lastRevisionDate == nil`) and a full refresh is required.
+    public nonisolated func requiresFullRefresh(accountID: String) async throws -> Bool {
         let lease = try await activeLease(for: accountID)
-        let pending = try await database.pendingProjectionTargets(accountID: accountID)
         let state = try await database.syncState(accountID: accountID)
         try await database.requireSyncPermit(.session(lease))
-        return ProjectionHealth(snapshotPending: pending[.autofillSnapshot] != nil || pending[.autofillRecents] != nil,
-                                suggestionsPending: pending[.osCredentialStore] != nil,
-                                requiresFullRefresh: state != nil && state?.lastRevisionDate == nil)
+        return state != nil && state?.lastRevisionDate == nil
     }
 
     /// Returns non-sensitive counts of staged and quarantined AutoFill inbox files for `accountID`.
