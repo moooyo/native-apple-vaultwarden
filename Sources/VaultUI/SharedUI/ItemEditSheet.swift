@@ -35,6 +35,7 @@ public struct ItemEditSheet: View {
     @State private var isConfirmingDiscard = false
     @State private var isScanningTOTPQR = false
     @State private var qrScanErrorMessage: String?
+    @State private var qrScanTask: Task<Void, Never>?
     @State private var initialFormSignature: String = ""
     @State private var typeChangeHapticTrigger = 0
     @State private var saveSuccessHapticTrigger = 0
@@ -275,6 +276,10 @@ public struct ItemEditSheet: View {
                 )
             }
             .onChange(of: viewModel.type) { _, newType in
+                qrScanTask?.cancel()
+                qrScanTask = nil
+                isScanningTOTPQR = false
+                qrScanErrorMessage = nil
                 if !viewModel.isEditing && newType == .login {
                     if viewModel.loginPassword.isEmpty,
                        let generated = try? PasswordGenerator.generate() {
@@ -284,6 +289,20 @@ public struct ItemEditSheet: View {
                         viewModel.loginURIs.append(EditableLoginURI())
                     }
                 }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase != .active {
+                    qrScanTask?.cancel()
+                    qrScanTask = nil
+                    isScanningTOTPQR = false
+                    qrScanErrorMessage = nil
+                }
+            }
+            .onDisappear {
+                qrScanTask?.cancel()
+                qrScanTask = nil
+                isScanningTOTPQR = false
+                qrScanErrorMessage = nil
             }
         }
         .interactiveDismissDisabled(viewModel.isSaving || hasUnsavedChanges)
@@ -777,16 +796,24 @@ public struct ItemEditSheet: View {
         guard !isScanningTOTPQR else { return }
         qrScanErrorMessage = nil
         isScanningTOTPQR = true
-        Task {
-            defer { isScanningTOTPQR = false }
+        qrScanTask?.cancel()
+        qrScanTask = Task {
+            defer {
+                isScanningTOTPQR = false
+                qrScanTask = nil
+            }
             do {
-                guard let payload = try await platformBridge.scanTOTPQRCodeWithCamera() else {
+                guard let payload = try await platformBridge.scanTOTPQRCodeWithCamera(),
+                      !Task.isCancelled else {
                     return
                 }
                 try viewModel.applyScannedTOTP(payload)
                 saveSuccessHapticTrigger &+= 1
                 VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 qrScanErrorMessage = error.localizedDescription
                 saveErrorHapticTrigger &+= 1
             }
@@ -797,17 +824,28 @@ public struct ItemEditSheet: View {
         guard !isScanningTOTPQR else { return }
         qrScanErrorMessage = nil
         isScanningTOTPQR = true
-        Task {
-            defer { isScanningTOTPQR = false }
+        qrScanTask?.cancel()
+        qrScanTask = Task {
+            defer {
+                isScanningTOTPQR = false
+                qrScanTask = nil
+            }
             do {
-                guard let imageData = try await platformBridge.pickTOTPQRCodeImageData() else {
+                guard let imageData = try await platformBridge.pickTOTPQRCodeImageData(),
+                      !Task.isCancelled else {
                     return
                 }
-                let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
+                let uri = try await Task.detached(priority: .userInitiated) {
+                    try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
+                }.value
+                guard !Task.isCancelled else { return }
                 try viewModel.applyScannedTOTP(uri)
                 saveSuccessHapticTrigger &+= 1
                 VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 qrScanErrorMessage = error.localizedDescription
                 saveErrorHapticTrigger &+= 1
             }
@@ -825,14 +863,28 @@ public struct ItemEditSheet: View {
             saveErrorHapticTrigger &+= 1
             return
         }
-        do {
-            let uri = try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
-            try viewModel.applyScannedTOTP(uri)
-            saveSuccessHapticTrigger &+= 1
-            VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
-        } catch {
-            qrScanErrorMessage = error.localizedDescription
-            saveErrorHapticTrigger &+= 1
+        isScanningTOTPQR = true
+        qrScanTask?.cancel()
+        qrScanTask = Task {
+            defer {
+                isScanningTOTPQR = false
+                qrScanTask = nil
+            }
+            do {
+                let uri = try await Task.detached(priority: .userInitiated) {
+                    try TOTPQRCodeDecoder.decodeOTPURI(from: imageData)
+                }.value
+                guard !Task.isCancelled else { return }
+                try viewModel.applyScannedTOTP(uri)
+                saveSuccessHapticTrigger &+= 1
+                VaultAccessibility.announce("Authenticator key scanned", bundle: .module, locale: locale)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                qrScanErrorMessage = error.localizedDescription
+                saveErrorHapticTrigger &+= 1
+            }
         }
     }
 

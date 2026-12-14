@@ -18,6 +18,7 @@ import VaultUI
 final class IOSPlatformBridge: PlatformBridge {
     let supportsSSHAgent: Bool = false
     let supportsSystemAutoFill: Bool = true
+    var contentGenerationProvider: (() -> UUID)?
 
     private static let importAllowedContentTypes: [UTType] = [
         .json,
@@ -213,6 +214,7 @@ final class IOSPlatformBridge: PlatformBridge {
     // MARK: - TOTP QR Code Scanning (Camera, Image Picker, Clipboard)
 
     func scanTOTPQRCodeWithCamera() async throws -> String? {
+        let startGeneration = contentGenerationProvider?()
         dismissActivePicker()
         activeQRScanner?.cancelAndDismiss()
         activeQRScanner = nil
@@ -227,6 +229,9 @@ final class IOSPlatformBridge: PlatformBridge {
             break
         case .notDetermined:
             let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled, contentGenerationProvider?() == startGeneration else {
+                return nil
+            }
             guard granted else {
                 throw VaultCoreError.invalidInput(
                     "Camera access is required to scan authenticator QR codes. Enable Camera access in Settings."
@@ -240,7 +245,9 @@ final class IOSPlatformBridge: PlatformBridge {
             throw VaultCoreError.invalidInput("Camera access is unavailable.")
         }
 
-        guard let presenter = Self.topmostViewController() else {
+        guard !Task.isCancelled,
+              contentGenerationProvider?() == startGeneration,
+              let presenter = Self.topmostViewController() else {
             return nil
         }
 
@@ -265,6 +272,7 @@ final class IOSPlatformBridge: PlatformBridge {
     }
 
     func pickTOTPQRCodeImageData() async throws -> Data? {
+        let startGeneration = contentGenerationProvider?()
         dismissActivePicker()
 
         guard let presenter = Self.topmostViewController() else {
@@ -285,7 +293,9 @@ final class IOSPlatformBridge: PlatformBridge {
             presenter.present(picker, animated: true)
         }
 
-        guard let url = pickedURLs?.first else {
+        guard !Task.isCancelled,
+              contentGenerationProvider?() == startGeneration,
+              let url = pickedURLs?.first else {
             return nil
         }
 
@@ -301,22 +311,23 @@ final class IOSPlatformBridge: PlatformBridge {
             throw TOTPQRCodeError.imageTooLarge
         }
 
-        return try Data(contentsOf: url)
+        let data = try Data(contentsOf: url)
+        guard !Task.isCancelled, contentGenerationProvider?() == startGeneration else {
+            return nil
+        }
+        return data
     }
 
     func readClipboardImageData() -> Data? {
         let pasteboard = UIPasteboard.general
         for typeIdentifier in [UTType.png.identifier, UTType.jpeg.identifier, UTType.heic.identifier, UTType.tiff.identifier] {
-            if let data = pasteboard.data(forPasteboardType: typeIdentifier),
-               !data.isEmpty,
-               data.count <= TOTPQRCodeDecoder.maximumImageBytes {
+            if let data = pasteboard.data(forPasteboardType: typeIdentifier), !data.isEmpty {
                 return data
             }
         }
         if let image = pasteboard.image,
            let pngData = image.pngData(),
-           !pngData.isEmpty,
-           pngData.count <= TOTPQRCodeDecoder.maximumImageBytes {
+           !pngData.isEmpty {
             return pngData
         }
         return nil

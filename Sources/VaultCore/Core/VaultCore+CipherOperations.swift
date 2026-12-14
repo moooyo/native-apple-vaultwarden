@@ -239,9 +239,40 @@ extension VaultContainer {
 
     package func createPlaintextCipher(
         accountID: String,
-        draft: PlaintextCipher
+        draft rawDraft: PlaintextCipher
     ) async throws -> CipherSummary {
         try await requireUnlocked(accountID: accountID)
+
+        // Normalize organizationID and collectionIDs and enforce cross-organization consistency.
+        var draft = rawDraft
+        let normalizedOrgID: String? = {
+            guard let raw = rawDraft.organizationID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let normalizedCollections = Array(
+            Set(rawDraft.collectionIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+
+        if let orgID = normalizedOrgID {
+            guard !normalizedCollections.isEmpty else {
+                throw VaultCoreError.invalidInput("Select at least one collection for an organization item.")
+            }
+            let syncedCollections = (try? await database.collections(accountID: accountID)) ?? []
+            if !syncedCollections.isEmpty {
+                let validForOrg = Set(syncedCollections.filter { $0.organizationID == orgID }.map(\.id))
+                guard normalizedCollections.allSatisfy({ validForOrg.contains($0) }) else {
+                    throw VaultCoreError.invalidInput("One or more selected collections do not belong to the chosen organization.")
+                }
+            }
+        } else if !normalizedCollections.isEmpty {
+            throw VaultCoreError.invalidInput("Personal items cannot be assigned to organization collections.")
+        }
+
+        draft.organizationID = normalizedOrgID
+        draft.collectionIDs = normalizedCollections
 
         let encrypted: EncryptedCipherResult
         let blindEntries: [BlindIndexEntry]
@@ -472,7 +503,8 @@ extension VaultContainer {
     public func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String? = nil
     ) async throws -> CipherSummary {
         try await requireUnlocked(accountID: accountID)
         let normalizedIDs = Array(
@@ -486,14 +518,41 @@ extension VaultContainer {
         guard existing.edit else {
             throw VaultCoreError.invalidInput("This item cannot be edited with your organization permissions.")
         }
+        guard existing.deletedDate == nil else {
+            throw VaultCoreError.invalidInput("Restore this item from Trash before changing its collections.")
+        }
         guard let orgID = existing.organizationID, !orgID.isEmpty else {
             throw VaultCoreError.invalidInput("Collections can only be updated on organization items.")
         }
-        try await requireNoPendingCreateOutbox(
+
+        // Enforce master-password reprompt before reassigning collections on protected items.
+        try await requireRepromptVerificationIfNeeded(
             accountID: accountID,
-            cipherID: existing.id,
-            action: "updating its collections"
+            reprompt: existing.reprompt,
+            repromptPassword: repromptPassword
         )
+        try await requireUnlocked(accountID: accountID)
+
+        // Block collection updates when any offline mutation (.create/.update/.delete) is still pending
+        // so server revisionDate advances cannot trigger spurious 409/400 conflicts on outbox flush.
+        if (try? await database.hasPendingOutbox(
+            accountID: accountID,
+            entityType: .cipher,
+            entityID: existing.id
+        )) == true {
+            throw VaultCoreError.invalidInput(
+                "Sync pending offline edits for this item before changing its collections."
+            )
+        }
+
+        // Validate every target collection belongs to the cipher's owning organization.
+        let syncedCollections = (try? await database.collections(accountID: accountID)) ?? []
+        if !syncedCollections.isEmpty {
+            let validForOrg = Set(syncedCollections.filter { $0.organizationID == orgID }.map(\.id))
+            guard normalizedIDs.allSatisfy({ validForOrg.contains($0) }) else {
+                throw VaultCoreError.invalidInput("One or more selected collections do not belong to this organization.")
+            }
+        }
 
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
@@ -510,9 +569,15 @@ extension VaultContainer {
         }
 
         let updatedRow = try await mutationCoordinator.run { [database, now] () async throws -> CipherRow in
-            let latest = try await database.cipher(id: existing.id, accountID: accountID) ?? existing
-            var payload = latest.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
-                ?? CipherPayload()
+            guard let latest = try await database.cipher(id: existing.id, accountID: accountID) else {
+                throw VaultCoreError.invalidInput("This item was removed before collection changes could be saved.")
+            }
+            var payload: CipherPayload
+            if let rawBlob = latest.encBlob, !rawBlob.isEmpty {
+                payload = try CipherPayload.decode(from: rawBlob)
+            } else {
+                payload = CipherPayload()
+            }
             payload.collectionIds = normalizedIDs
             let updatedBlob = try Self.encodeCipherPayload(payload)
             let row = Self.copyingCipherRow(

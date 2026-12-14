@@ -80,7 +80,8 @@ public protocol VaultItemServicing: Sendable {
     func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String?
     ) async throws -> CipherSummary
     func trashCipher(accountID: String, cipherID: String) async throws
     func restoreCipher(accountID: String, cipherID: String) async throws
@@ -165,8 +166,7 @@ public protocol VaultToolsServicing: Sendable {
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String?
+        verificationCode: String
     ) async throws
     func disableTwoFactorProvider(
         accountID: String,
@@ -183,9 +183,10 @@ public extension VaultItemServicing {
     func updateCipherCollections(
         accountID: String,
         cipherID: String,
-        collectionIDs: [String]
+        collectionIDs: [String],
+        repromptPassword: String? = nil
     ) async throws -> CipherSummary {
-        _ = (accountID, cipherID, collectionIDs)
+        _ = (accountID, cipherID, collectionIDs, repromptPassword)
         throw VaultCoreError.invalidInput("Updating organization collections is unavailable.")
     }
 }
@@ -213,10 +214,9 @@ public extension VaultToolsServicing {
         accountID: String,
         masterPassword: String,
         secretKey: String,
-        verificationCode: String,
-        userVerificationToken: String? = nil
+        verificationCode: String
     ) async throws {
-        _ = (accountID, masterPassword, secretKey, verificationCode, userVerificationToken)
+        _ = (accountID, masterPassword, secretKey, verificationCode)
         throw VaultCoreError.invalidInput("Two-factor setup is unavailable.")
     }
 

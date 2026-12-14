@@ -459,9 +459,14 @@ struct ItemEditViewModelTests {
             type: .login,
             name: "Shared DB",
             organizationID: "org-1",
-            collectionIDs: ["col-a"]
+            collectionIDs: ["col-a"],
+            reprompt: 1
         )
-        let editVM = ItemEditViewModel(core: mock, existing: orgDraft)
+        let editVM = ItemEditViewModel(
+            core: mock,
+            existing: orgDraft,
+            repromptPassword: "MasterPassword!2026"
+        )
         #expect(editVM.organizationID == "org-1")
         #expect(editVM.selectedCollectionIDs == ["col-a"])
         editVM.selectedCollectionIDs = ["col-a", "col-c"]
@@ -470,6 +475,25 @@ struct ItemEditViewModelTests {
         #expect(recorded.count == 1)
         #expect(recorded[0].cipherID == "c-org-1")
         #expect(recorded[0].collectionIDs == ["col-a", "col-c"])
+        #expect(recorded[0].repromptPassword == "MasterPassword!2026")
+
+        // Editing an existing org item with empty collectionIDs remains valid if collections are untouched.
+        let unassignedOrgDraft = CipherEditDraft(
+            cipherID: "c-org-unassigned",
+            type: .login,
+            name: "Unassigned Org Item",
+            organizationID: "org-1",
+            collectionIDs: []
+        )
+        let unassignedEditVM = ItemEditViewModel(core: mock, existing: unassignedOrgDraft)
+        unassignedEditVM.name = "Renamed Unassigned Org Item"
+        #expect(unassignedEditVM.isValid)
+
+        // Applying a scanned TOTP payload to a non-login item is rejected.
+        let cardVM = ItemEditViewModel(core: mock, type: .card)
+        #expect(throws: VaultCoreError.self) {
+            try cardVM.applyScannedTOTP("otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP")
+        }
 
         // 3. VaultListViewModel filters summaries by organizationFilter and collectionFilter.
         let sPersonal = CipherSummary(
@@ -512,6 +536,14 @@ struct ItemEditViewModelTests {
 
         listVM.applyFilters(typeFilter: nil, folderFilter: nil, collectionFilter: "col-2")
         #expect(listVM.summaries.map(\.id) == ["s-3"])
+
+        // Regression test: loading while filtered by a collection and then widening back to All Items
+        // must reload from Core and restore all 3 summaries instead of getting stuck with only s-3.
+        await listVM.load(accountID: "acct-1")
+        #expect(listVM.summaries.map(\.id) == ["s-3"])
+        listVM.applyFilters(typeFilter: nil, folderFilter: nil, organizationFilter: nil, collectionFilter: nil)
+        await listVM.restoreCachedSnapshotIfAvailable(accountID: "acct-1")
+        #expect(Set(listVM.summaries.map(\.id)) == ["s-1", "s-2", "s-3"])
 
         listVM.clear()
         #expect(listVM.organizationFilter == nil)

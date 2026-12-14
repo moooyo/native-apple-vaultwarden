@@ -185,12 +185,16 @@ struct IOSTypeFilterStrip: View {
                         && !vaultListModel.codesOnly
                         && vaultListModel.folderFilter == nil
                         && !vaultListModel.unfiledOnly
+                        && vaultListModel.organizationFilter == nil
+                        && vaultListModel.collectionFilter == nil
                 ) {
                     vaultListModel.typeFilter = nil
                     vaultListModel.favoritesOnly = false
                     vaultListModel.codesOnly = false
                     vaultListModel.folderFilter = nil
                     vaultListModel.unfiledOnly = false
+                    vaultListModel.organizationFilter = nil
+                    vaultListModel.collectionFilter = nil
                     onChipChanged()
                 }
 

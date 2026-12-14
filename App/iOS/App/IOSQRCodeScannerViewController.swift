@@ -19,7 +19,10 @@ final class IOSQRCodeScannerViewController: UIViewController,
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var completion: ((Result<String?, Error>) -> Void)?
     private var hasCapturedValidCode = false
+    private var isSessionConfigured = false
+    private var pendingSetupFailure: Error?
     private var isTorchOn = false
+    private var notificationObservers: [any NSObjectProtocol] = []
 
     private let statusPillLabel: UILabel = {
         let label = UILabel()
@@ -71,6 +74,16 @@ final class IOSQRCodeScannerViewController: UIViewController,
         fatalError("init(coder:) has not been implemented")
     }
 
+    isolated deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let pending = completion {
+            completion = nil
+            pending(.success(nil))
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
@@ -87,6 +100,27 @@ final class IOSQRCodeScannerViewController: UIViewController,
             navigationItem.rightBarButtonItem = torchButton
         }
 
+        notificationObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resetTorchVisualState()
+                }
+            },
+            NotificationCenter.default.addObserver(
+                forName: AVCaptureSession.wasInterruptedNotification,
+                object: captureSession,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.resetTorchVisualState()
+                }
+            },
+        ]
+
         configureCaptureSession()
         configureOverlay()
     }
@@ -94,16 +128,39 @@ final class IOSQRCodeScannerViewController: UIViewController,
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewRotationAngle()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        startSession()
+        if isSessionConfigured {
+            startSession()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let failure = pendingSetupFailure {
+            pendingSetupFailure = nil
+            let pendingCompletion = completion
+            completion = nil
+            let dismissTarget = navigationController ?? self
+            dismissTarget.dismiss(animated: true) {
+                pendingCompletion?(.failure(failure))
+            }
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopSession()
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            finish(.success(nil))
+        }
     }
 
     /// Immediately stops the camera and dismisses the scanner (called on lock, background, or cancellation).
@@ -126,21 +183,21 @@ final class IOSQRCodeScannerViewController: UIViewController,
 
     private func configureCaptureSession() {
         guard let videoDevice = AVCaptureDevice.default(for: .video) else {
-            finish(.failure(TOTPQRCodeError.invalidImage))
+            pendingSetupFailure = TOTPQRCodeError.invalidImage
             return
         }
 
         do {
             let input = try AVCaptureDeviceInput(device: videoDevice)
             guard captureSession.canAddInput(input) else {
-                finish(.failure(TOTPQRCodeError.invalidImage))
+                pendingSetupFailure = TOTPQRCodeError.invalidImage
                 return
             }
             captureSession.addInput(input)
 
             let metadataOutput = AVCaptureMetadataOutput()
             guard captureSession.canAddOutput(metadataOutput) else {
-                finish(.failure(TOTPQRCodeError.invalidImage))
+                pendingSetupFailure = TOTPQRCodeError.invalidImage
                 return
             }
             captureSession.addOutput(metadataOutput)
@@ -154,9 +211,39 @@ final class IOSQRCodeScannerViewController: UIViewController,
             preview.frame = view.bounds
             view.layer.addSublayer(preview)
             self.previewLayer = preview
+            self.isSessionConfigured = true
+            updatePreviewRotationAngle()
         } catch {
-            finish(.failure(error))
+            pendingSetupFailure = error
         }
+    }
+
+    private func updatePreviewRotationAngle() {
+        guard let connection = previewLayer?.connection,
+              let orientation = view.window?.windowScene?.effectiveGeometry.interfaceOrientation else {
+            return
+        }
+        let angle: CGFloat
+        switch orientation {
+        case .portrait:
+            angle = 90
+        case .portraitUpsideDown:
+            angle = 270
+        case .landscapeLeft:
+            angle = 180
+        case .landscapeRight:
+            angle = 0
+        default:
+            angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+    }
+
+    private func resetTorchVisualState() {
+        isTorchOn = false
+        torchButton.image = UIImage(systemName: "flashlight.off.fill")
     }
 
     private func configureOverlay() {
@@ -207,9 +294,11 @@ final class IOSQRCodeScannerViewController: UIViewController,
 
     @objc private func handleCancel() {
         stopSession()
+        let pendingCompletion = completion
+        completion = nil
         let dismissTarget = navigationController ?? self
-        dismissTarget.dismiss(animated: true) { [weak self] in
-            self?.finish(.success(nil))
+        dismissTarget.dismiss(animated: true) {
+            pendingCompletion?(.success(nil))
         }
     }
 
@@ -267,9 +356,11 @@ final class IOSQRCodeScannerViewController: UIViewController,
                 let feedback = UINotificationFeedbackGenerator()
                 feedback.notificationOccurred(.success)
                 stopSession()
+                let pendingCompletion = completion
+                completion = nil
                 let dismissTarget = navigationController ?? self
-                dismissTarget.dismiss(animated: true) { [weak self] in
-                    self?.finish(.success(uri))
+                dismissTarget.dismiss(animated: true) {
+                    pendingCompletion?(.success(uri))
                 }
                 return
             } catch {

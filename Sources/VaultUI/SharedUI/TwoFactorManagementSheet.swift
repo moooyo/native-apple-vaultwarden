@@ -34,10 +34,15 @@ struct TwoFactorManagementSheet: View {
     /// Ephemeral verified master password retained strictly while confirming the active TOTP setup card.
     @State private var verifiedSetupPassword: String?
     @State private var verificationCode: String = ""
+    @State private var sheetLifecycleGeneration: UInt64 = 0
+    @State private var cachedQRURI: String?
+    @State private var cachedQRImage: Image?
     @State private var copiedSecretBadge = false
     @State private var copiedSecretTrigger = 0
     @State private var copiedRecoveryBadge = false
     @State private var copiedRecoveryTrigger = 0
+
+    private static let sharedCIContext = CIContext()
 
     var body: some View {
         NavigationStack {
@@ -93,6 +98,19 @@ struct TwoFactorManagementSheet: View {
             }
             .task(id: account.id) {
                 await settingsModel.loadTwoFactorProviders(accountID: account.id)
+            }
+            .onChange(of: settingsModel.activeAuthenticatorSetup?.otpauthURI) { _, newURI in
+                if let newURI {
+                    if cachedQRURI != newURI {
+                        cachedQRURI = newURI
+                        cachedQRImage = Self.renderQRCodeImage(for: newURI)
+                    }
+                } else {
+                    cachedQRURI = nil
+                    cachedQRImage = nil
+                    verifiedSetupPassword = nil
+                    verificationCode = ""
+                }
             }
             .onDisappear {
                 clearEphemeralState()
@@ -185,7 +203,7 @@ struct TwoFactorManagementSheet: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
-                if let qrImage = Self.renderQRCodeImage(for: setup.otpauthURI) {
+                if let qrImage = cachedQRImage ?? Self.renderQRCodeImage(for: setup.otpauthURI) {
                     qrImage
                         .interpolation(.none)
                         .resizable()
@@ -307,7 +325,7 @@ struct TwoFactorManagementSheet: View {
                     }
 
                     Button {
-                        settingsModel.clearTwoFactorSecrets()
+                        settingsModel.clearRecoveryCode()
                     } label: {
                         Text("Hide Recovery Code", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
@@ -348,12 +366,19 @@ struct TwoFactorManagementSheet: View {
         _ action: PendingPasswordAction,
         password: String
     ) async throws {
+        let capturedLifecycle = sheetLifecycleGeneration
         switch action {
         case .beginAuthenticatorSetup:
-            _ = try await settingsModel.beginAuthenticatorTwoFactorSetup(
+            let setup = try await settingsModel.beginAuthenticatorTwoFactorSetup(
                 accountID: account.id,
                 masterPassword: password
             )
+            guard sheetLifecycleGeneration == capturedLifecycle,
+                  settingsModel.activeAuthenticatorSetup?.otpauthURI == setup.otpauthURI else {
+                return
+            }
+            cachedQRURI = setup.otpauthURI
+            cachedQRImage = Self.renderQRCodeImage(for: setup.otpauthURI)
             verifiedSetupPassword = password
             verificationCode = ""
             pendingPasswordAction = nil
@@ -363,12 +388,14 @@ struct TwoFactorManagementSheet: View {
                 provider: provider,
                 masterPassword: password
             )
+            guard sheetLifecycleGeneration == capturedLifecycle else { return }
             pendingPasswordAction = nil
         case .viewRecoveryCode:
             _ = try await settingsModel.loadTwoFactorRecoveryCode(
                 accountID: account.id,
                 masterPassword: password
             )
+            guard sheetLifecycleGeneration == capturedLifecycle else { return }
             pendingPasswordAction = nil
         }
     }
@@ -376,6 +403,7 @@ struct TwoFactorManagementSheet: View {
     private func confirmEnableAuthenticator() {
         guard let password = verifiedSetupPassword else { return }
         let code = verificationCode
+        let capturedLifecycle = sheetLifecycleGeneration
         Task {
             do {
                 try await settingsModel.enableAuthenticatorTwoFactor(
@@ -383,6 +411,7 @@ struct TwoFactorManagementSheet: View {
                     masterPassword: password,
                     verificationCode: code
                 )
+                guard sheetLifecycleGeneration == capturedLifecycle else { return }
                 verifiedSetupPassword = nil
                 verificationCode = ""
             } catch {
@@ -392,9 +421,12 @@ struct TwoFactorManagementSheet: View {
     }
 
     private func clearEphemeralState() {
+        sheetLifecycleGeneration &+= 1
         pendingPasswordAction = nil
         verifiedSetupPassword = nil
         verificationCode = ""
+        cachedQRURI = nil
+        cachedQRImage = nil
         settingsModel.clearTwoFactorSecrets()
     }
 
@@ -415,8 +447,7 @@ struct TwoFactorManagementSheet: View {
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = sharedCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return Image(decorative: cgImage, scale: 1.0)
     }
 }

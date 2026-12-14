@@ -389,9 +389,6 @@ extension SettingsScreen {
 
                 Button {
                     showTwoFactorSheet = true
-                    Task {
-                        await settingsModel.loadTwoFactorProviders(accountID: account.id)
-                    }
                 } label: {
                     HStack {
                         Text("Two-Step Verification", bundle: .module)

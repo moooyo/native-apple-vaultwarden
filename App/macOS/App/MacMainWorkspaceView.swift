@@ -458,7 +458,7 @@ private struct MacSidebarColumnView: View {
                 }
 
                 let enabledOrganizations = appState.vaultListModel.organizations.filter(\.enabled)
-                if !enabledOrganizations.isEmpty || !appState.vaultListModel.collections.isEmpty {
+                if !enabledOrganizations.isEmpty {
                     Section("Collections") {
                         ForEach(enabledOrganizations) { org in
                             Label(org.name, systemImage: "building.2")

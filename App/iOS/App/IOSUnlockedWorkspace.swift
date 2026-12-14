@@ -84,7 +84,7 @@ struct IOSUnlockedWorkspace: View {
         self._sendModel = State(initialValue: SendWorkspaceViewModel(core: core))
     }
 
-    var body: some View {
+    private var workspaceTabView: some View {
         TabView(selection: $selectedTab) {
             Tab("Vault", systemImage: "lock.fill", value: IOSDestination.vault) {
                 IOSVaultTab(
@@ -239,41 +239,23 @@ struct IOSUnlockedWorkspace: View {
             .defaultVisibility(.hidden, for: .tabBar)
 
             let enabledOrgs = vaultListModel.organizations.filter(\.enabled)
-            if !enabledOrgs.isEmpty || !vaultListModel.collections.isEmpty {
+            if !enabledOrgs.isEmpty {
                 TabSection("Collections") {
                     ForEach(enabledOrgs) { org in
                         Tab(org.name, systemImage: "building.2", value: IOSDestination.organization(org.id)) {
-                            IOSVaultTab(
-                                core: core,
-                                account: account,
-                                sessionModel: sessionModel,
-                                settingsModel: settingsModel,
-                                vaultListModel: vaultListModel,
-                                syncModel: syncModel,
-                                forcedVerbatimTitle: org.name,
-                                editCommandTrigger: selectedTab == .organization(org.id) ? editCommandTrigger : 0,
-                                onOpenSettings: { isShowingSettings = true },
-                                onActivity: { root.recordUserActivity() }
+                            scopedVaultTab(
+                                verbatimTitle: org.name,
+                                destination: .organization(org.id)
                             )
-                            .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .organization(org.id))
                         }
                         .tabPlacement(.sidebarOnly)
 
                         ForEach(vaultListModel.collections(for: org.id)) { collection in
                             Tab(collection.name, systemImage: "rectangle.stack", value: IOSDestination.collection(collection.id)) {
-                                IOSVaultTab(
-                                    core: core,
-                                    account: account,
-                                    sessionModel: sessionModel,
-                                    settingsModel: settingsModel,
-                                    vaultListModel: vaultListModel,
-                                    syncModel: syncModel,
-                                    forcedVerbatimTitle: collection.name,
-                                    editCommandTrigger: selectedTab == .collection(collection.id) ? editCommandTrigger : 0,
-                                    onOpenSettings: { isShowingSettings = true },
-                                    onActivity: { root.recordUserActivity() }
+                                scopedVaultTab(
+                                    verbatimTitle: collection.name,
+                                    destination: .collection(collection.id)
                                 )
-                                .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == .collection(collection.id))
                             }
                             .tabPlacement(.sidebarOnly)
                         }
@@ -352,6 +334,10 @@ struct IOSUnlockedWorkspace: View {
         .tabViewStyle(.sidebarAdaptable)
         .defaultAdaptableTabBarPlacement(.tabBar)
         .tabBarMinimizeBehavior(.onScrollDown)
+    }
+
+    var body: some View {
+        workspaceTabView
         .task(id: "\(account.id)|\(sessionModel.vaultChangeRevision)") {
             await refreshSidebarHiddenCounts(forceFetch: true)
         }
@@ -363,6 +349,12 @@ struct IOSUnlockedWorkspace: View {
             if case .folder(let activeFolderID) = selectedTab, !folderIDs.contains(activeFolderID) {
                 selectedTab = .vault
             }
+        }
+        .onChange(of: vaultListModel.organizations) { _, _ in
+            reconcileSelectedTabAfterMetadataChange()
+        }
+        .onChange(of: vaultListModel.collections.map(\.id)) { _, _ in
+            reconcileSelectedTabAfterMetadataChange()
         }
         .onChange(of: horizontalSizeClass) { oldSize, newSize in
             // When resizing an iPad window into compact Split View, sidebar-only destinations
@@ -554,7 +546,26 @@ struct IOSUnlockedWorkspace: View {
             canCopyTOTP: selected?.hasTOTP == true,
             newItem: {
                 root.recordUserActivity()
-                codesEditPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
+                if let collectionID = vaultListModel.collectionFilter,
+                   let collection = vaultListModel.collections.first(where: { $0.id == collectionID }),
+                   !collection.readOnly {
+                    codesEditPresentation = .create(
+                        type: .login,
+                        folderID: nil,
+                        organizationID: collection.organizationID,
+                        collectionIDs: [collection.id]
+                    )
+                } else if let orgID = vaultListModel.organizationFilter,
+                          let defaultCollection = vaultListModel.collections(for: orgID).first(where: { !$0.readOnly }) {
+                    codesEditPresentation = .create(
+                        type: .login,
+                        folderID: nil,
+                        organizationID: orgID,
+                        collectionIDs: [defaultCollection.id]
+                    )
+                } else {
+                    codesEditPresentation = .create(type: .login, folderID: vaultListModel.folderFilter)
+                }
             },
             newFolder: {
                 root.recordUserActivity()
@@ -646,6 +657,42 @@ struct IOSUnlockedWorkspace: View {
                 }
             }
         )
+    }
+
+    private func scopedVaultTab(
+        verbatimTitle: String,
+        destination: IOSDestination
+    ) -> some View {
+        IOSVaultTab(
+            core: core,
+            account: account,
+            sessionModel: sessionModel,
+            settingsModel: settingsModel,
+            vaultListModel: vaultListModel,
+            syncModel: syncModel,
+            forcedVerbatimTitle: verbatimTitle,
+            editCommandTrigger: selectedTab == destination ? editCommandTrigger : 0,
+            onOpenSettings: { isShowingSettings = true },
+            onActivity: { root.recordUserActivity() }
+        )
+        .vaultToastHost(coordinator: toastCoordinator, isActive: selectedTab == destination)
+    }
+
+    private func reconcileSelectedTabAfterMetadataChange() {
+        let enabledOrgIDs = Set(vaultListModel.organizations.filter(\.enabled).map(\.id))
+        switch selectedTab {
+        case .organization(let activeOrgID) where !enabledOrgIDs.contains(activeOrgID):
+            selectedTab = .vault
+        case .collection(let activeColID):
+            let stillValid = vaultListModel.collections.contains {
+                $0.id == activeColID && enabledOrgIDs.contains($0.organizationID)
+            }
+            if !stillValid {
+                selectedTab = .vault
+            }
+        default:
+            break
+        }
     }
 
     private func showCommandToast(_ message: String) {

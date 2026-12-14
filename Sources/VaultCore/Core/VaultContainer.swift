@@ -733,15 +733,25 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     func activeLease(for accountID: String) async throws -> AccountSessionLease {
-        if let existing = accountRuntimes[accountID]?.sessionLease {
+        // Strictly refuse to issue or reuse a session lease for a locked account so actor
+        // reentrancy across slow KDF or network awaits can never resurrect a revoked lease.
+        guard let generation = await keyring.generation(for: accountID) else {
+            throw VaultCoreError.locked
+        }
+        if let existing = accountRuntimes[accountID]?.sessionLease,
+           existing.generation == generation {
             return existing
         }
         let session = try await requireSessionRow(accountID: accountID)
-        let generation = await keyring.generation(for: accountID) ?? 0
+        // Re-verify unlock generation after database await before registering the lease.
+        guard let postGeneration = await keyring.generation(for: accountID),
+              postGeneration == generation else {
+            throw VaultCoreError.locked
+        }
         let lease = AccountSessionLease(
             accountID: accountID,
             sessionID: session.sessionID,
-            generation: generation,
+            generation: postGeneration,
             issuedAt: now()
         )
         withRuntime(accountID) { $0.sessionLease = lease }

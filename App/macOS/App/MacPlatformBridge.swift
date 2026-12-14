@@ -215,16 +215,13 @@ final class MacPlatformBridge: PlatformBridge {
     func readClipboardImageData() -> Data? {
         let pasteboard = NSPasteboard.general
         for type: NSPasteboard.PasteboardType in [.png, .tiff] {
-            if let data = pasteboard.data(forType: type),
-               !data.isEmpty,
-               data.count <= TOTPQRCodeDecoder.maximumImageBytes {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
                 return data
             }
         }
         if let image = NSImage(pasteboard: pasteboard),
            let tiffData = image.tiffRepresentation,
-           !tiffData.isEmpty,
-           tiffData.count <= TOTPQRCodeDecoder.maximumImageBytes {
+           !tiffData.isEmpty {
             return tiffData
         }
         return nil

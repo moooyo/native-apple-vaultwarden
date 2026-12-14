@@ -267,7 +267,9 @@ public final class SettingsViewModel {
     private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     private var isHydratingCorePolicy: Bool = false
     private var deviceApprovalGeneration: UInt64 = 0
-    private var twoFactorGeneration: UInt64 = 0
+    private var twoFactorSessionGeneration: UInt64 = 0
+    private var twoFactorLoadGeneration: UInt64 = 0
+    private var twoFactorSecretGeneration: UInt64 = 0
     public var onShowWebsiteIconsChanged: ((Bool) -> Void)?
 
     public init(
@@ -519,7 +521,9 @@ public final class SettingsViewModel {
     /// account switch so Account A's secrets never leak into Account B's Settings sheet.
     public func clearTransientSessionState() {
         deviceApprovalGeneration &+= 1
-        twoFactorGeneration &+= 1
+        twoFactorSessionGeneration &+= 1
+        twoFactorLoadGeneration &+= 1
+        twoFactorSecretGeneration &+= 1
         pendingDeviceApprovals = []
         isLoadingDeviceApprovals = false
         respondingDeviceApprovalID = nil
@@ -539,30 +543,39 @@ public final class SettingsViewModel {
         twoFactorProviders.contains { $0.enabled }
     }
 
-    /// Wipes ephemeral 2FA setup secrets (TOTP Base32 key / otpauth URI) and recovery code from memory.
+    /// Wipes ephemeral 2FA setup secrets (TOTP Base32 key / otpauth URI) and recovery code from memory,
+    /// fencing any in-flight setup/recovery responses so backgrounding or dismissal cannot backfill them.
     public func clearTwoFactorSecrets() {
+        twoFactorSecretGeneration &+= 1
         activeAuthenticatorSetup = nil
         revealedRecoveryCode = nil
         twoFactorErrorMessage = nil
     }
 
+    /// Hides only the revealed recovery code without disturbing an active Authenticator setup card.
+    public func clearRecoveryCode() {
+        twoFactorSecretGeneration &+= 1
+        revealedRecoveryCode = nil
+    }
+
     /// Refreshes configured two-factor provider statuses from Core (`GET /api/two-factor`).
     public func loadTwoFactorProviders(accountID: String) async {
-        twoFactorGeneration &+= 1
-        let capturedGeneration = twoFactorGeneration
+        twoFactorLoadGeneration &+= 1
+        let capturedSession = twoFactorSessionGeneration
+        let capturedLoad = twoFactorLoadGeneration
         isLoadingTwoFactorProviders = true
         twoFactorErrorMessage = nil
         defer {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad {
                 isLoadingTwoFactorProviders = false
             }
         }
         do {
             let statuses = try await core.twoFactorProviderStatuses(accountID: accountID)
-            guard twoFactorGeneration == capturedGeneration else { return }
+            guard twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad else { return }
             twoFactorProviders = statuses
         } catch {
-            guard twoFactorGeneration == capturedGeneration else { return }
+            guard twoFactorSessionGeneration == capturedSession && twoFactorLoadGeneration == capturedLoad else { return }
             twoFactorErrorMessage = error.localizedDescription
         }
     }
@@ -573,11 +586,12 @@ public final class SettingsViewModel {
         accountID: String,
         masterPassword: String
     ) async throws -> AuthenticatorTwoFactorSetup {
-        let capturedGeneration = twoFactorGeneration
+        let capturedSession = twoFactorSessionGeneration
+        let capturedSecret = twoFactorSecretGeneration
         isMutatingTwoFactor = true
         twoFactorErrorMessage = nil
         defer {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 isMutatingTwoFactor = false
             }
         }
@@ -586,13 +600,14 @@ public final class SettingsViewModel {
                 accountID: accountID,
                 masterPassword: masterPassword
             )
-            guard twoFactorGeneration == capturedGeneration else {
+            guard twoFactorSessionGeneration == capturedSession,
+                  twoFactorSecretGeneration == capturedSecret else {
                 throw VaultCoreError.locked
             }
             activeAuthenticatorSetup = setup
             return setup
         } catch {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession && twoFactorSecretGeneration == capturedSecret {
                 twoFactorErrorMessage = error.localizedDescription
             }
             throw error
@@ -608,11 +623,11 @@ public final class SettingsViewModel {
         guard let setup = activeAuthenticatorSetup else {
             throw VaultCoreError.invalidInput("Start authenticator setup before verifying a code.")
         }
-        let capturedGeneration = twoFactorGeneration
+        let capturedSession = twoFactorSessionGeneration
         isMutatingTwoFactor = true
         twoFactorErrorMessage = nil
         defer {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 isMutatingTwoFactor = false
             }
         }
@@ -621,14 +636,13 @@ public final class SettingsViewModel {
                 accountID: accountID,
                 masterPassword: masterPassword,
                 secretKey: setup.secretKey,
-                verificationCode: verificationCode,
-                userVerificationToken: setup.userVerificationToken
+                verificationCode: verificationCode
             )
-            guard twoFactorGeneration == capturedGeneration else { return }
+            guard twoFactorSessionGeneration == capturedSession else { return }
             activeAuthenticatorSetup = nil
             await loadTwoFactorProviders(accountID: accountID)
         } catch {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 twoFactorErrorMessage = error.localizedDescription
             }
             throw error
@@ -641,11 +655,11 @@ public final class SettingsViewModel {
         provider: TwoFactorProvider,
         masterPassword: String
     ) async throws {
-        let capturedGeneration = twoFactorGeneration
+        let capturedSession = twoFactorSessionGeneration
         isMutatingTwoFactor = true
         twoFactorErrorMessage = nil
         defer {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 isMutatingTwoFactor = false
             }
         }
@@ -655,13 +669,13 @@ public final class SettingsViewModel {
                 provider: provider,
                 masterPassword: masterPassword
             )
-            guard twoFactorGeneration == capturedGeneration else { return }
+            guard twoFactorSessionGeneration == capturedSession else { return }
             if provider == .authenticator {
                 activeAuthenticatorSetup = nil
             }
             await loadTwoFactorProviders(accountID: accountID)
         } catch {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 twoFactorErrorMessage = error.localizedDescription
             }
             throw error
@@ -674,11 +688,12 @@ public final class SettingsViewModel {
         accountID: String,
         masterPassword: String
     ) async throws -> String {
-        let capturedGeneration = twoFactorGeneration
+        let capturedSession = twoFactorSessionGeneration
+        let capturedSecret = twoFactorSecretGeneration
         isMutatingTwoFactor = true
         twoFactorErrorMessage = nil
         defer {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession {
                 isMutatingTwoFactor = false
             }
         }
@@ -687,13 +702,14 @@ public final class SettingsViewModel {
                 accountID: accountID,
                 masterPassword: masterPassword
             )
-            guard twoFactorGeneration == capturedGeneration else {
+            guard twoFactorSessionGeneration == capturedSession,
+                  twoFactorSecretGeneration == capturedSecret else {
                 throw VaultCoreError.locked
             }
             revealedRecoveryCode = result.code
             return result.code
         } catch {
-            if twoFactorGeneration == capturedGeneration {
+            if twoFactorSessionGeneration == capturedSession && twoFactorSecretGeneration == capturedSecret {
                 twoFactorErrorMessage = error.localizedDescription
             }
             throw error

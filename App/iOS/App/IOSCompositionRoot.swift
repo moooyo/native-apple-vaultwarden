@@ -103,7 +103,11 @@ final class IOSCompositionRoot {
     /// file importers and exporters present only in the window that initiated them, while
     /// sharing `clipboard` ownership tracking across all scenes for lock-time cleanup.
     func makeScenePlatformBridge() -> IOSPlatformBridge {
-        IOSPlatformBridge(clipboard: clipboard)
+        let bridge = IOSPlatformBridge(clipboard: clipboard)
+        bridge.contentGenerationProvider = { [weak self] in
+            self?.sessionModel?.contentGeneration ?? UUID()
+        }
+        return bridge
     }
 
     private var hasActiveScene: Bool {

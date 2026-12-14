@@ -282,6 +282,7 @@ final class MacAppState {
             self.vaultChangeTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.vaultListModel.load(accountID: account.id)
+                self.reconcileSidebarSelectionAfterVaultReload()
                 await self.refreshRecentActiveSummaries(accountID: account.id)
                 if self.sidebarSelection == .codes {
                     await self.codesModel.load(accountID: account.id)
@@ -310,6 +311,25 @@ final class MacAppState {
                     await self.drainAutoFillHandoffsOnForeground()
                 }
             }
+        }
+    }
+
+    private func reconcileSidebarSelectionAfterVaultReload() {
+        let enabledOrgIDs = Set(vaultListModel.organizations.filter(\.enabled).map(\.id))
+        switch sidebarSelection {
+        case .organization(let orgID) where !enabledOrgIDs.contains(orgID):
+            sidebarSelection = .allItems
+        case .collection(let colID):
+            let stillValid = vaultListModel.collections.contains {
+                $0.id == colID && enabledOrgIDs.contains($0.organizationID)
+            }
+            if !stillValid {
+                sidebarSelection = .allItems
+            }
+        case .folder(let folderID) where !vaultListModel.folders.contains(where: { $0.id == folderID }):
+            sidebarSelection = .allItems
+        default:
+            break
         }
     }
 
@@ -600,9 +620,11 @@ final class MacAppState {
 
         case .organization(let organizationID):
             await syncList(scope: .active, organizationFilter: organizationID)
+            reconcileSidebarSelectionAfterVaultReload()
 
         case .collection(let collectionID):
             await syncList(scope: .active, collectionFilter: collectionID)
+            reconcileSidebarSelectionAfterVaultReload()
 
         case .archive:
             await syncList(scope: .archived)

@@ -526,6 +526,8 @@ struct LoginViewModelTests {
         )
         #expect(vm.activeAuthenticatorSetup == nil)
         #expect(vm.hasEnabledTwoFactorProvider)
+        // Regression test: inner loadTwoFactorProviders must NOT leave isMutatingTwoFactor stuck true.
+        #expect(!vm.isMutatingTwoFactor)
 
         let code = try await vm.loadTwoFactorRecoveryCode(
             accountID: "acct-2fa",
@@ -533,12 +535,24 @@ struct LoginViewModelTests {
         )
         #expect(code == "MOCK-RECOVER-1234")
         #expect(vm.revealedRecoveryCode == "MOCK-RECOVER-1234")
+        #expect(!vm.isMutatingTwoFactor)
+
+        // Hiding recovery code clears only revealedRecoveryCode without disturbing an active setup card.
+        _ = try await vm.beginAuthenticatorTwoFactorSetup(
+            accountID: "acct-2fa",
+            masterPassword: "MasterPassword!2026"
+        )
+        #expect(vm.activeAuthenticatorSetup != nil)
+        vm.clearRecoveryCode()
+        #expect(vm.revealedRecoveryCode == nil)
+        #expect(vm.activeAuthenticatorSetup != nil)
 
         // Lock / account switch MUST purge both provider state and revealed recovery code.
         vm.clearTransientSessionState()
         #expect(vm.revealedRecoveryCode == nil)
         #expect(vm.activeAuthenticatorSetup == nil)
         #expect(vm.twoFactorProviders.isEmpty)
+        #expect(!vm.isMutatingTwoFactor)
 
         // Disable flow
         await vm.loadTwoFactorProviders(accountID: "acct-2fa")
@@ -549,6 +563,7 @@ struct LoginViewModelTests {
             masterPassword: "MasterPassword!2026"
         )
         #expect(!vm.hasEnabledTwoFactorProvider)
+        #expect(!vm.isMutatingTwoFactor)
     }
 
     @Test("LoginViewModel uses custom server endpoints configured in SettingsViewModel and reflects clearing")

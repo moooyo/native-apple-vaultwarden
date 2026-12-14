@@ -906,8 +906,7 @@ struct LiveVaultwardenIntegrationTests {
             accountID: account.id,
             masterPassword: masterPassword,
             secretKey: setup.secretKey,
-            verificationCode: enrollCode,
-            userVerificationToken: setup.userVerificationToken
+            verificationCode: enrollCode
         )
 
         let afterEnable = try await harness.container.twoFactorProviderStatuses(accountID: account.id)

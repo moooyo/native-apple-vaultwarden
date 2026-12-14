@@ -142,7 +142,8 @@ public final class ItemEditViewModel {
 
     private let core: any VaultCoreServicing
     private let originalLoginTOTP: String?
-    private let originalCollectionIDs: Set<String>
+    private var originalCollectionIDs: Set<String>
+    private var patchAlreadyCommittedForCurrentEdit: Bool = false
     private let preservedViewPassword: Bool
     private let existingReprompt: Int
     private var repromptPassword: String?
@@ -157,6 +158,9 @@ public final class ItemEditViewModel {
     /// auto-populating `name` and `loginUsername` only when those fields are currently empty.
     @discardableResult
     public func applyScannedTOTP(_ rawPayload: String) throws -> TOTPConfiguration {
+        guard type == .login else {
+            throw VaultCoreError.invalidInput("Authenticator keys can only be added to login items.")
+        }
         guard !isTOTPRedacted, canViewPassword else {
             throw VaultCoreError.invalidInput("Authenticator key cannot be modified due to organization policy.")
         }
@@ -326,7 +330,10 @@ public final class ItemEditViewModel {
             throw ValidationError.emptyName
         }
 
-        if let orgID = nonEmptyTrimmed(organizationID), !orgID.isEmpty, selectedCollectionIDs.isEmpty {
+        if let orgID = nonEmptyTrimmed(organizationID),
+           !orgID.isEmpty,
+           (!isEditing || selectedCollectionIDs != originalCollectionIDs),
+           selectedCollectionIDs.isEmpty {
             throw ValidationError.missingOrganizationCollection
         }
 
@@ -568,18 +575,49 @@ public final class ItemEditViewModel {
         do {
             var summary: CipherSummary
             if isEditing, let cipherID = existingCipherID {
-                let patch = try buildPatch()
-                summary = try await core.patchCipher(accountID: accountID, patch: patch)
-                if let orgID = nonEmptyTrimmed(organizationID),
-                   !orgID.isEmpty,
-                   selectedCollectionIDs != originalCollectionIDs,
-                   !selectedCollectionIDs.isEmpty {
+                let needsCollectionUpdate = nonEmptyTrimmed(organizationID) != nil
+                    && selectedCollectionIDs != originalCollectionIDs
+                    && !selectedCollectionIDs.isEmpty
+
+                if !patchAlreadyCommittedForCurrentEdit {
+                    let patch = try buildPatch()
+                    summary = try await core.patchCipher(accountID: accountID, patch: patch)
+                    guard generation == opGeneration else {
+                        throw VaultCoreError.locked
+                    }
+                    patchAlreadyCommittedForCurrentEdit = true
+                } else {
+                    // Retry path after a prior `patchCipher` succeeded and only collection reassignment failed.
+                    let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
+                    summary = CipherSummary(
+                        id: detail.id,
+                        accountID: accountID,
+                        type: detail.type,
+                        name: detail.name,
+                        subtitle: detail.login?.username,
+                        folderID: detail.folderID,
+                        organizationID: detail.organizationID,
+                        collectionIDs: detail.collectionIDs,
+                        favorite: detail.favorite,
+                        hasTOTP: detail.login?.hasTOTP ?? false,
+                        revisionDate: detail.revisionDate ?? Date()
+                    )
+                }
+
+                if needsCollectionUpdate {
+                    let sortedIDs = Array(selectedCollectionIDs).sorted()
                     summary = try await core.updateCipherCollections(
                         accountID: accountID,
                         cipherID: cipherID,
-                        collectionIDs: Array(selectedCollectionIDs).sorted()
+                        collectionIDs: sortedIDs,
+                        repromptPassword: repromptPassword
                     )
+                    guard generation == opGeneration else {
+                        throw VaultCoreError.locked
+                    }
+                    originalCollectionIDs = Set(sortedIDs)
                 }
+                patchAlreadyCommittedForCurrentEdit = false
             } else {
                 let draft = try buildCreateInput()
                 summary = try await core.createCipher(accountID: accountID, draft: draft)
@@ -606,6 +644,8 @@ public final class ItemEditViewModel {
         folderID = nil
         organizationID = nil
         selectedCollectionIDs = []
+        originalCollectionIDs = []
+        patchAlreadyCommittedForCurrentEdit = false
         favorite = false
         reprompt = false
         fields = []
