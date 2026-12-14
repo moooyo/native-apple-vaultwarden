@@ -7,21 +7,22 @@ extension VaultContainer {
     /// Uses `AuthMiddleware` to obtain a fresh bearer token, connects over WebSocket using
     /// SignalR MessagePack framing, feeds incoming notifications into `SyncEngine`, and
     /// reconnects with exponential backoff until the account locks, signs out, or suspends.
-    func startRealtimePushIfEnabled(accountID: String, lease: AccountSessionLease) {
+    nonisolated func startRealtimePushIfEnabled(accountID: String, lease: AccountSessionLease) async {
         guard configuration.enableRealtimePush else { return }
 
-        stopRealtimePush(accountID: accountID)
+        await stopRealtimePush(accountID: accountID)
 
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
             await self.runRealtimePushLoop(accountID: accountID, lease: lease)
         }
-        withRuntime(accountID) { $0.pushTask = task }
+        await accountEngine(for: accountID).setPushTask(task)
     }
 
     /// Stops and disconnects the active SignalR push listener for `accountID`.
-    func stopRealtimePush(accountID: String) {
-        guard let (task, client) = accountRuntimes[accountID]?.detachRealtimePush() else { return }
+    nonisolated func stopRealtimePush(accountID: String) async {
+        guard let engine = existingAccountEngine(for: accountID) else { return }
+        let (task, client) = await engine.detachRealtimePush()
         task?.cancel()
         if let client {
             Task {
@@ -31,14 +32,13 @@ extension VaultContainer {
     }
 
     /// Stops and disconnects all active SignalR push listeners.
-    func stopAllRealtimePush() {
+    nonisolated func stopAllRealtimePush() async {
         var clients: [SignalRClient] = []
-        for accountID in Array(accountRuntimes.keys) {
-            if let (task, client) = accountRuntimes[accountID]?.detachRealtimePush() {
-                task?.cancel()
-                if let client {
-                    clients.append(client)
-                }
+        for engine in allAccountEngines() {
+            let (task, client) = await engine.detachRealtimePush()
+            task?.cancel()
+            if let client {
+                clients.append(client)
             }
         }
         for client in clients {
@@ -48,10 +48,11 @@ extension VaultContainer {
         }
     }
 
-    private func runRealtimePushLoop(accountID: String, lease: AccountSessionLease) async {
+    private nonisolated func runRealtimePushLoop(accountID: String, lease: AccountSessionLease) async {
+        let engine = accountEngine(for: accountID)
         defer {
             if !Task.isCancelled {
-                accountRuntimes[accountID]?.pushTask = nil
+                Task { await engine.setPushTask(nil) }
             }
         }
 
@@ -62,7 +63,7 @@ extension VaultContainer {
 
         while !Task.isCancelled {
             guard !circuitBreaker.isTripped,
-                  let activeLease = accountRuntimes[accountID]?.sessionLease,
+                  let activeLease = await engine.currentSessionLease(),
                   activeLease.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
                 return
@@ -101,21 +102,19 @@ extension VaultContainer {
             }
 
             guard !Task.isCancelled,
-                  let postAuthLease = accountRuntimes[accountID]?.sessionLease,
+                  let postAuthLease = await engine.currentSessionLease(),
                   postAuthLease.matches(lease) else {
                 return
             }
 
             let client = SignalRClient(environment: environment, protocolMode: .messagePack)
-            withRuntime(accountID) { $0.signalRClient = client }
+            await engine.setSignalRClient(client)
 
             let stream: AsyncStream<PushNotification>
             do {
                 stream = try await client.connect(accessToken: bearer)
             } catch {
-                if accountRuntimes[accountID]?.signalRClient === client {
-                    accountRuntimes[accountID]?.signalRClient = nil
-                }
+                await engine.clearSignalRClientIfMatching(client)
                 await client.disconnect()
 
                 if PushAuthCircuitBreaker.isPermanentAuthError(error) {
@@ -157,7 +156,7 @@ extension VaultContainer {
                 backoffSeconds = 1
                 circuitBreaker.recordHealthyActivity()
 
-                guard let currentLease = accountRuntimes[accountID]?.sessionLease,
+                guard let currentLease = await engine.currentSessionLease(),
                       currentLease.matches(lease),
                       await keyring.isUnlocked(accountID: accountID) else {
                     break
@@ -201,9 +200,7 @@ extension VaultContainer {
 
             let wasUnauthorizedDisconnect = await client.lastDisconnectWasUnauthorized
 
-            if accountRuntimes[accountID]?.signalRClient === client {
-                accountRuntimes[accountID]?.signalRClient = nil
-            }
+            await engine.clearSignalRClientIfMatching(client)
             await client.disconnect()
 
             if Task.isCancelled || loggedOut { return }
@@ -215,7 +212,7 @@ extension VaultContainer {
                 continue
             }
 
-            guard let stillActive = accountRuntimes[accountID]?.sessionLease,
+            guard let stillActive = await engine.currentSessionLease(),
                   stillActive.matches(lease),
                   await keyring.isUnlocked(accountID: accountID) else {
                 return
@@ -245,13 +242,13 @@ extension VaultContainer {
         return baseMS + UInt64.random(in: 0...jitterCap)
     }
 
-    private func executeCoalescedPushAction(
+    private nonisolated func executeCoalescedPushAction(
         _ action: CoalescedPushAction,
         accountID: String,
         expectedLease: AccountSessionLease
     ) async {
         guard !Task.isCancelled,
-              let currentLease = accountRuntimes[accountID]?.sessionLease,
+              let currentLease = await accountEngine(for: accountID).currentSessionLease(),
               currentLease.matches(expectedLease),
               await keyring.isUnlocked(accountID: accountID) else {
             return
@@ -315,7 +312,7 @@ extension VaultContainer {
     }
 
     private func finalizeRealtimeSyncOutcome(_ outcome: SyncOutcome, accountID: String) async {
-        invalidateSummaryCache(accountID: accountID)
+        await invalidateSummaryCache(accountID: accountID)
         if outcome.accountKeyChanged {
             await keychain.disableBiometricUnlock(accountID: accountID)
             _ = await lock(accountID: accountID)

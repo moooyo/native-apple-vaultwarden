@@ -132,7 +132,7 @@ extension VaultContainer {
     ) async throws -> AccountCredentialChangeResult {
         // Pause SignalR push before mutating credentials so the server's `PushType::LogOut`
         // broadcast on security-stamp rotation cannot lock the vault mid-commit.
-        stopRealtimePush(accountID: accountID)
+        await stopRealtimePush(accountID: accountID)
 
         do {
             try await client.changeMasterPassword(
@@ -147,8 +147,8 @@ extension VaultContainer {
             )
         } catch {
             if await keyring.isUnlocked(accountID: accountID),
-               accountRuntimes[accountID]?.sessionLease?.matches(lease) == true {
-                startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+               await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true {
+                await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
             }
             throw VaultCoreError.map(error)
         }
@@ -157,7 +157,7 @@ extension VaultContainer {
         // (unless the account was deleted by sign-out) so server and local state never split-brain.
         let kdfTypeRaw = accountRow.kdfType ?? KdfType.pbkdf2.rawValue
         let kdfIterations = accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations
-        let updatedRow: AccountRow? = try await mutationCoordinator.run { [database] in
+        let updatedRow: AccountRow? = try await mutationCoordinator(for: accountID).run { [database] in
             try await database.updateAccountCredentials(
                 id: accountRow.id,
                 kdfType: kdfTypeRaw,
@@ -324,7 +324,7 @@ extension VaultContainer {
     ) async throws -> AccountCredentialChangeResult {
         // Pause SignalR push before mutating KDF so the server's `PushType::LogOut`
         // broadcast on security-stamp rotation cannot lock the vault mid-commit.
-        stopRealtimePush(accountID: accountID)
+        await stopRealtimePush(accountID: accountID)
 
         do {
             try await client.changeKDF(
@@ -346,15 +346,15 @@ extension VaultContainer {
             )
         } catch {
             if await keyring.isUnlocked(accountID: accountID),
-               accountRuntimes[accountID]?.sessionLease?.matches(lease) == true {
-                startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+               await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true {
+                await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
             }
             throw VaultCoreError.map(error)
         }
 
         // Server has committed the new KDF and wrapped key: unconditionally persist both
         // (clearing nullable kdf_memory/kdf_parallelism on PBKDF2 switch) unless deleted by sign-out.
-        let updatedRow: AccountRow? = try await mutationCoordinator.run { [database] in
+        let updatedRow: AccountRow? = try await mutationCoordinator(for: accountID).run { [database] in
             try await database.updateAccountCredentials(
                 id: accountRowID,
                 kdfType: kdfTypeRaw,
@@ -448,7 +448,7 @@ extension VaultContainer {
 
             // Guard against concurrent lock or sign-out while `passwordToken` was in flight.
             guard await keyring.isUnlocked(accountID: accountID),
-                  accountRuntimes[accountID]?.sessionLease?.matches(lease) == true,
+                  await accountEngine(for: accountID).currentSessionLease()?.matches(lease) == true,
                   let liveSession = try? await database.session(accountID: accountID),
                   liveSession.sessionID == lease.sessionID else {
                 return true
@@ -477,12 +477,12 @@ extension VaultContainer {
                 lease: lease,
                 grant: grant
             )
-            startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+            await startRealtimePushIfEnabled(accountID: accountID, lease: lease)
             return false
         } catch {
             await authMiddleware.revoke(accountID: accountID)
             try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
-            stopRealtimePush(accountID: accountID)
+            await stopRealtimePush(accountID: accountID)
             return true
         }
     }

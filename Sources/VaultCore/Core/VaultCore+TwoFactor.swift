@@ -83,11 +83,11 @@ extension VaultContainer {
         let issuedAt = now()
         if let uvt = setup.userVerificationToken?.trimmingCharacters(in: .whitespacesAndNewlines),
            !uvt.isEmpty {
-            withRuntime(accountID) {
-                $0.pendingAuthenticatorUVT = (secretKey: rawKey, token: uvt, issuedAt: issuedAt)
-            }
+            await accountEngine(for: accountID).setPendingAuthenticatorUVT(
+                (secretKey: rawKey, token: uvt, issuedAt: issuedAt)
+            )
         } else {
-            withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
+            await accountEngine(for: accountID).setPendingAuthenticatorUVT(nil)
         }
 
         let email = (accountRow.email ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -136,7 +136,7 @@ extension VaultContainer {
         let client = try await apiClient(for: accountID)
 
         let cachedUVT: String?
-        if let entry = accountRuntimes[accountID]?.pendingAuthenticatorUVT,
+        if let entry = await accountEngine(for: accountID).currentPendingAuthenticatorUVT(),
            entry.secretKey == normalizedKey,
            now().timeIntervalSince(entry.issuedAt) <= Self.authenticatorUVTLifetime {
             cachedUVT = entry.token
@@ -158,7 +158,7 @@ extension VaultContainer {
             guard response.enabled else {
                 throw VaultCoreError.invalidInput("Server did not confirm authenticator activation.")
             }
-            withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
+            await accountEngine(for: accountID).setPendingAuthenticatorUVT(nil)
         } catch let error as VaultCoreError {
             throw error
         } catch {
@@ -224,7 +224,7 @@ extension VaultContainer {
                 lease: lease
             )
             if provider == .authenticator {
-                withRuntime(accountID) { $0.pendingAuthenticatorUVT = nil }
+                await accountEngine(for: accountID).setPendingAuthenticatorUVT(nil)
             }
         } catch {
             throw VaultCoreError.map(error)

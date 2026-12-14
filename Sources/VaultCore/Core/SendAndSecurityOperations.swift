@@ -102,6 +102,36 @@ extension VaultContainer {
                     accountID: accountID,
                     lease: lease
                 )
+            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
+                let localID = UUID().uuidString.lowercased()
+                let optimistic = SendResponse(
+                    id: localID,
+                    accessId: localID,
+                    type: .text,
+                    key: encrypted.request.key,
+                    name: encrypted.request.name,
+                    notes: encrypted.request.notes,
+                    text: encrypted.request.text,
+                    file: nil,
+                    password: encrypted.request.password,
+                    maxAccessCount: encrypted.request.maxAccessCount,
+                    accessCount: 0,
+                    disabled: encrypted.request.disabled,
+                    hideEmail: encrypted.request.hideEmail,
+                    revisionDate: now(),
+                    expirationDate: encrypted.request.expirationDate,
+                    deletionDate: encrypted.request.deletionDate
+                )
+                let outboxDraft = OutboxDraft(
+                    accountID: accountID,
+                    opType: .create,
+                    entityType: .send,
+                    entityID: localID,
+                    payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
+                )
+                try await database.enqueueAndCoalesceOutbox(outboxDraft)
+                _ = try? await database.cacheSends([optimistic], accountID: accountID, update: .mutation)
+                response = optimistic
             } catch {
                 throw VaultCoreError.map(error)
             }
@@ -307,15 +337,60 @@ extension VaultContainer {
         defer { encrypted.contentKey.erase() }
 
         let updated: SendResponse
-        do {
-            updated = try await client.updateSend(
-                id: sendID,
-                request: encrypted.request,
-                accountID: accountID,
-                lease: lease
+        let hasPendingCreate = ((try? await database.outbox(accountID: accountID)) ?? []).contains {
+            $0.entityType == .send && $0.entityID == sendID && $0.opType == .create
+        }
+        let makeOptimisticSend: () -> SendResponse = {
+            SendResponse(
+                id: existing.id,
+                accessId: existing.accessId,
+                type: existing.type,
+                key: encrypted.request.key,
+                name: encrypted.request.name,
+                notes: encrypted.request.notes,
+                text: encrypted.request.text,
+                file: existing.file,
+                password: encrypted.request.password ?? existing.password,
+                maxAccessCount: encrypted.request.maxAccessCount,
+                accessCount: existing.accessCount,
+                disabled: encrypted.request.disabled,
+                hideEmail: encrypted.request.hideEmail,
+                revisionDate: self.now(),
+                expirationDate: encrypted.request.expirationDate,
+                deletionDate: encrypted.request.deletionDate
             )
-        } catch {
-            throw VaultCoreError.map(error)
+        }
+        if hasPendingCreate {
+            let outboxDraft = OutboxDraft(
+                accountID: accountID,
+                opType: .update,
+                entityType: .send,
+                entityID: sendID,
+                payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
+            )
+            try await database.enqueueAndCoalesceOutbox(outboxDraft)
+            updated = makeOptimisticSend()
+        } else {
+            do {
+                updated = try await client.updateSend(
+                    id: sendID,
+                    request: encrypted.request,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
+                let outboxDraft = OutboxDraft(
+                    accountID: accountID,
+                    opType: .update,
+                    entityType: .send,
+                    entityID: sendID,
+                    payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
+                )
+                try await database.enqueueAndCoalesceOutbox(outboxDraft)
+                updated = makeOptimisticSend()
+            } catch {
+                throw VaultCoreError.map(error)
+            }
         }
 
         _ = try? await database.cacheSends([updated], accountID: accountID, update: .mutation)
@@ -347,6 +422,34 @@ extension VaultContainer {
                 accountID: accountID,
                 lease: lease
             )
+        } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
+            let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
+            let outboxDraft = OutboxDraft(
+                accountID: accountID,
+                opType: .removePassword,
+                entityType: .send,
+                entityID: sendID,
+                payloadJSON: "{}"
+            )
+            try await database.enqueueAndCoalesceOutbox(outboxDraft)
+            updated = SendResponse(
+                id: existing.id,
+                accessId: existing.accessId,
+                type: existing.type,
+                key: existing.key,
+                name: existing.name,
+                notes: existing.notes,
+                text: existing.text,
+                file: existing.file,
+                password: nil,
+                maxAccessCount: existing.maxAccessCount,
+                accessCount: existing.accessCount,
+                disabled: existing.disabled,
+                hideEmail: existing.hideEmail,
+                revisionDate: now(),
+                expirationDate: existing.expirationDate,
+                deletionDate: existing.deletionDate
+            )
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -368,10 +471,33 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        do {
-            try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
-        } catch {
-            throw VaultCoreError.map(error)
+        let hasPendingCreate = ((try? await database.outbox(accountID: accountID)) ?? []).contains {
+            $0.entityType == .send && $0.entityID == sendID && $0.opType == .create
+        }
+        if hasPendingCreate {
+            let outboxDraft = OutboxDraft(
+                accountID: accountID,
+                opType: .delete,
+                entityType: .send,
+                entityID: sendID,
+                payloadJSON: "{}"
+            )
+            try await database.enqueueAndCoalesceOutbox(outboxDraft)
+        } else {
+            do {
+                try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
+            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
+                let outboxDraft = OutboxDraft(
+                    accountID: accountID,
+                    opType: .delete,
+                    entityType: .send,
+                    entityID: sendID,
+                    payloadJSON: "{}"
+                )
+                try await database.enqueueAndCoalesceOutbox(outboxDraft)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
         }
 
         try? await database.evictSend(id: sendID, accountID: accountID)
@@ -405,7 +531,25 @@ extension VaultContainer {
 
     // MARK: - Transfer (Import & Export)
 
-    public func importVault(
+    public nonisolated func importVault(
+        accountID: String,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?
+    ) async throws -> TransferImportSummary {
+        try await accountEngine(for: accountID).run { _ in
+            try await self.performImportVault(
+                accountID: accountID,
+                data: data,
+                format: format,
+                password: password,
+                destinationFolderID: destinationFolderID
+            )
+        }
+    }
+
+    private nonisolated func performImportVault(
         accountID: String,
         data: Data,
         format: TransferImportFormat,
@@ -539,16 +683,18 @@ extension VaultContainer {
 
     // MARK: - Audit & Health Report
 
-    public func healthReport(accountID: String) async throws -> VaultHealthReport {
-        try await requireUnlocked(accountID: accountID)
-        do {
-            return try await VaultHealthAnalyzer.analyze(
-                accountID: accountID,
-                database: database,
-                keyring: keyring
-            )
-        } catch {
-            throw VaultCoreError.map(error)
+    public nonisolated func healthReport(accountID: String) async throws -> VaultHealthReport {
+        try await accountEngine(for: accountID).run { _ in
+            try await self.requireUnlocked(accountID: accountID)
+            do {
+                return try await VaultHealthAnalyzer.analyze(
+                    accountID: accountID,
+                    database: self.database,
+                    keyring: self.keyring
+                )
+            } catch {
+                throw VaultCoreError.map(error)
+            }
         }
     }
 

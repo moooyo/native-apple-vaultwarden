@@ -373,7 +373,7 @@ extension VaultContainer {
 
             let didRotateExistingAccountKey: Bool
             do {
-                didRotateExistingAccountKey = try await mutationCoordinator.run { [database, profile] in
+                didRotateExistingAccountKey = try await mutationCoordinator(for: accountID).run { [database, profile] in
                     var rotated = false
                     if let existingAccount = try await database.account(id: accountID),
                        let priorEncKey = existingAccount.encUserKey,
@@ -447,7 +447,8 @@ extension VaultContainer {
                 generation: generation,
                 issuedAt: now()
             )
-            withRuntime(accountID) { $0.sessionLease = finalLease }
+            let acctEngine = accountEngine(for: accountID)
+            await acctEngine.setSessionLease(finalLease)
             await authMiddleware.installGrant(
                 accountID: accountID,
                 lease: finalLease,
@@ -457,15 +458,12 @@ extension VaultContainer {
             guard await sessionActor.isCurrent(epoch: epoch) else {
                 await keyring.lock(accountID: accountID)
                 await authMiddleware.revoke(accountID: accountID)
-                accountRuntimes[accountID]?.sessionLease = nil
+                await acctEngine.setSessionLease(nil)
                 throw VaultCoreError.locked
             }
 
-            withRuntime(accountID) { runtime in
-                runtime.apiClient = (environment, client)
-                runtime.syncEngine = nil
-                runtime.invalidateSearchIndex()
-            }
+            await acctEngine.installAPIClient(client, environment: environment)
+            await acctEngine.invalidateSearchIndex()
 
             _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
 
@@ -492,7 +490,7 @@ extension VaultContainer {
                 throw VaultCoreError.locked
             }
 
-            startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
+            await startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
             emit(.signedIn(info))
             emit(.unlocked(accountID: accountID))
             emit(.activeAccountChanged(accountID: accountID))
@@ -663,7 +661,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            withRuntime(accountID) { $0.masterPasswordUnlockGeneration &+= 1 }
+            await accountEngine(for: accountID).bumpMasterPasswordUnlockGeneration()
             return try await finishUnlock(
                 accountRow: accountRow,
                 session: session,
@@ -1071,11 +1069,11 @@ extension VaultContainer {
 
     // MARK: - AuthMiddleware Token Refresh Handler
 
-    func refreshAccessGrant(
+    nonisolated func refreshAccessGrant(
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> AccessGrant {
-        guard let currentLease = accountRuntimes[accountID]?.sessionLease,
+        guard let currentLease = await accountEngine(for: accountID).currentSessionLease(),
               currentLease.matches(lease) else {
             throw NetworkingError.accessTokenUnavailable
         }
@@ -1248,14 +1246,14 @@ extension VaultContainer {
             generation: generation,
             issuedAt: now()
         )
-        withRuntime(accountRow.id) { $0.sessionLease = lease }
+        await accountEngine(for: accountRow.id).setSessionLease(lease)
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
         guard await sessionActor.isCurrent(epoch: epoch) else {
             throw VaultCoreError.locked
         }
 
-        invalidateSummaryCache(accountID: accountRow.id)
+        await invalidateSummaryCache(accountID: accountRow.id)
         _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountRow.id, keyring: keyring)
 
         guard await sessionActor.isCurrent(epoch: epoch) else {
@@ -1304,7 +1302,7 @@ extension VaultContainer {
             throw VaultCoreError.locked
         }
 
-        startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
+        await startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
     }

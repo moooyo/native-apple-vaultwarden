@@ -439,7 +439,7 @@ extension VaultContainer {
         let updatedRow = try Self.makeCipherRow(from: serverCipher, accountID: accountID)
         let attachmentRows = SyncEngine.makeAttachmentRows(from: serverCipher, accountID: accountID)
         do {
-            try await mutationCoordinator.run { [database] in
+            try await mutationCoordinator(for: accountID).run { [database] in
                 try await database.upsertCiphers([updatedRow])
                 try await database.replaceAttachments(
                     accountID: accountID,
@@ -459,7 +459,7 @@ extension VaultContainer {
         accountID: String
     ) async throws {
         do {
-            try await mutationCoordinator.run { [database, now] in
+            try await mutationCoordinator(for: accountID).run { [database, now] in
                 // Re-read the live row inside the mutation lock so concurrent edits or push syncs
                 // that ran during the upload are never clobbered by a pre-upload snapshot.
                 let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
@@ -490,7 +490,7 @@ extension VaultContainer {
         accountID: String
     ) async throws {
         do {
-            try await mutationCoordinator.run { [database, now] in
+            try await mutationCoordinator(for: accountID).run { [database, now] in
                 let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
                 var payload = latestRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
                     ?? CipherPayload()
@@ -539,6 +539,32 @@ extension VaultContainer {
             encName: existing.encName,
             encNotes: existing.encNotes,
             encBlob: encBlob,
+            encCipherKey: existing.encCipherKey
+        )
+    }
+
+    static func copyingCipherRow(
+        _ existing: CipherRow,
+        deletedDate: String?? = nil,
+        archivedDate: String?? = nil
+    ) -> CipherRow {
+        CipherRow(
+            id: existing.id,
+            accountID: existing.accountID,
+            type: existing.type,
+            folderID: existing.folderID,
+            organizationID: existing.organizationID,
+            favorite: existing.favorite,
+            reprompt: existing.reprompt,
+            edit: existing.edit,
+            viewPassword: existing.viewPassword,
+            revisionDate: existing.revisionDate,
+            creationDate: existing.creationDate,
+            deletedDate: deletedDate ?? existing.deletedDate,
+            archivedDate: archivedDate ?? existing.archivedDate,
+            encName: existing.encName,
+            encNotes: existing.encNotes,
+            encBlob: existing.encBlob,
             encCipherKey: existing.encCipherKey
         )
     }
