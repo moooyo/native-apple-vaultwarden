@@ -159,6 +159,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         }
     }
 
+    var relocationTickets: [String: RelocationTicket] = [:]
+    var relocationAttempts: Set<UUID> = []
     var activeFileUploads: Set<UUID> = []
     var removalAssessments: [String: (assessment: RemovalAssessment, lease: AccountSessionLease, revision: UInt64)] = [:]
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
@@ -610,6 +612,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Background Lifecycle
 
     public func suspendForBackground() async throws {
+        relocationTickets.removeAll()
         for runtime in allAccountEngines() { await runtime.cancelDelivery() }
         await stopAllRealtimePush()
         await closeAllSearchIndexDatabases()
@@ -639,7 +642,7 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     // MARK: - Homelab Per-Account Networking Configuration
 
-    private struct StoredHomelabPublicConfig: Codable, Sendable, Equatable {
+    struct StoredHomelabPublicConfig: Codable, Sendable, Equatable {
         var version: UUID?
         var alternateSlot = false
         var requiresSecrets = false
@@ -678,15 +681,19 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         accountID: String,
         patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
-        try await networkConfigGate.run { [self] in
-            try await applyNetworkPatch(accountID: accountID, patch: patch)
+        // A patch queued behind a relocation must not inherit the new session.
+        let session = try await requireSessionRow(accountID: accountID)
+        return try await networkConfigGate.run { [self] in
+            try await applyNetworkPatch(accountID: accountID, session: session, patch: patch)
         }
     }
 
     private nonisolated func applyNetworkPatch(
-        accountID: String, patch: HomelabNetworkConfigPatch
+        accountID: String, session: AccountSessionRow, patch: HomelabNetworkConfigPatch
     ) async throws -> HomelabNetworkConfig {
-        guard let session = try await database.session(accountID: accountID) else { throw VaultCoreError.notAuthenticated }
+        guard try await database.session(accountID: accountID)?.sessionID == session.sessionID else {
+            throw VaultCoreError.notAuthenticated
+        }
         let accountRow = try await requireAccountRow(accountID: accountID)
         guard let serverURL = accountRow.serverURL, !serverURL.isEmpty else {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
@@ -928,6 +935,9 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             throw VaultCoreError.invalidInput("Account is missing a server URL.")
         }
         let (publicConfig, secrets) = try await activeNetworkConfig(accountID: accountRow.id)
+        guard let current = try await database.account(id: accountRow.id),
+              current.serverURL == accountRow.serverURL, current.identityURL == accountRow.identityURL,
+              current.apiURL == accountRow.apiURL else { throw VaultCoreError.notAuthenticated }
         return try makeServerEnvironment(
             serverURL: serverURL,
             identityURL: accountRow.identityURL,
@@ -943,9 +953,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     nonisolated func apiClient(for accountID: String) async throws -> BitwardenAPIClient {
+        // Capture the runtime before any suspension. A delayed route lookup
+        // cannot install a client into a replacement runtime after relocation.
+        let engine = accountEngine(for: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
         let environment = try await serverEnvironment(for: accountRow)
-        let engine = accountEngine(for: accountID)
 
         if let cached = await engine.currentAPIClient(for: environment) {
             return cached
@@ -957,9 +969,11 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     }
 
     nonisolated func syncEngine(for accountID: String) async throws -> SyncEngine {
+        // Capture the runtime before any suspension. A delayed route lookup
+        // cannot install a client into a replacement runtime after relocation.
+        let acctEngine = accountEngine(for: accountID)
         let accountRow = try await requireAccountRow(accountID: accountID)
         let environment = try await serverEnvironment(for: accountRow)
-        let acctEngine = accountEngine(for: accountID)
 
         if let cached = await acctEngine.currentSyncEngine(for: environment) {
             return cached

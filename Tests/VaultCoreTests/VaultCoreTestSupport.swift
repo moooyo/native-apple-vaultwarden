@@ -14,8 +14,10 @@ final class InMemoryKeychainItemStore: KeychainItemStore, Sendable {
     }
 
     private let storage = OSAllocatedUnfairLock<[Key: Data]>(initialState: [:])
+    let failingWriteAccount = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     func set(_ data: Data, account: String, accessGroup: String, biometryGated: Bool) throws {
+        guard !failingWriteAccount.withLock({ $0 == account }) else { throw SecurityBridgeError.storageUnavailable }
         _ = biometryGated
         storage.withLock { $0[Key(account: account, accessGroup: accessGroup)] = data }
     }
@@ -199,6 +201,8 @@ final class MockBitwardenServer: Sendable {
 
     private struct State: Sendable {
         var isOffline: Bool = false
+        var requestCount = 0
+        var sawSourceHeader = false
         var accountsByEmail: [String: AccountFixture] = [:]
         var accountEmailByToken: [String: String] = [:]
         var accountEmailByRefreshToken: [String: String] = [:]
@@ -234,6 +238,24 @@ final class MockBitwardenServer: Sendable {
 
     deinit {
         VaultCoreStubURLProtocol.unregister(host: host)
+    }
+
+    var requestCount: Int { state.withLock { $0.requestCount } }
+    var sawSourceHeader: Bool { state.withLock { $0.sawSourceHeader } }
+
+    /// Model a restored server with the same encrypted vault and fresh server grants.
+    func restoreFixture(from source: MockBitwardenServer, email: String, includeItems: Bool = true,
+                        twoFactorCode: String? = nil) throws {
+        guard var restored = source.state.withLock({ $0.accountsByEmail[email] }) else { throw VaultStorageError.notFound }
+        restored.accessToken = UUID().uuidString
+        restored.refreshToken = UUID().uuidString
+        restored.requireTwoFactorCode = twoFactorCode
+        if !includeItems { restored.ciphers.removeAll() }
+        state.withLock { [restored] state in
+            state.accountsByEmail[email] = restored
+            state.accountEmailByToken[restored.accessToken] = email
+            state.accountEmailByRefreshToken[restored.refreshToken] = email
+        }
     }
 
     func setOffline(_ offline: Bool) {
@@ -544,7 +566,11 @@ final class MockBitwardenServer: Sendable {
     // MARK: - HTTP Routing
 
     private func handle(request: URLRequest, body: Data?) -> Result<(Int, Data), Error> {
-        let isOffline = state.withLock { $0.isOffline }
+        let isOffline = state.withLock { s in
+            s.requestCount += 1
+            if request.value(forHTTPHeaderField: "X-Source-Only") != nil { s.sawSourceHeader = true }
+            return s.isOffline
+        }
         if isOffline {
             return .failure(URLError(.notConnectedToInternet))
         }
@@ -1649,6 +1675,7 @@ struct VaultCoreTestHarness {
     let databasePassphrase: Data
     let database: VaultDatabase
     let keyring: VaultKeyring
+    let itemStore = InMemoryKeychainItemStore()
     let keychain: KeychainBridge
     let autoFillLease: LockFreeAutoFillLease
     let snapshotStore: AutoFillSnapshotStore
@@ -1670,7 +1697,6 @@ struct VaultCoreTestHarness {
         let passphrase = Data("test-sqlcipher-passphrase-32bytes!".utf8)
         let db = try VaultDatabase(databaseURL: dbURL, passphrase: passphrase, mode: .readWrite)
 
-        let itemStore = InMemoryKeychainItemStore()
         let seStore = InMemorySecureEnclaveKeyStore()
         let keychainBridge = KeychainBridge(
             configuration: .dataProtection(

@@ -7,7 +7,8 @@ import VaultUI
 
 /// Lightweight proxy around `MockVaultCoreService` that also captures the `homelabConfig`
 /// parameter passed to `requestDeviceLogin`, `sendTwoFactorEmailCode`, and `requestPasswordHint`.
-private actor HomelabRecordingCoreProxy: VaultCoreServicing {
+/// Intentionally does not conform to `ServerRelocationServicing`.
+actor HomelabRecordingCoreProxy: VaultCoreServicing {
     struct DeviceLoginCall: Sendable, Equatable {
         let serverURL: String
         let identityURL: String?

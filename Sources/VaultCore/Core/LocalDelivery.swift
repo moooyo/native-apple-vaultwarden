@@ -39,14 +39,26 @@ extension VaultContainer {
         guard let runtime = existingAccountEngine(for: accountID) else { return }
         await runtime.scheduleRetry(for: lease) { [weak self] in
             guard let self else { return true }
-            let pending = try await self.database.pendingChangeSummaries(accountID: accountID)
-                .filter { $0.issue == nil || $0.status == .uncertain }
-            guard !pending.isEmpty else { return true }
-            let now = self.now()
-            guard pending.contains(where: { ($0.retryAt ?? .distantPast) <= now }) else { return false }
-            _ = try await self.sync(accountID: accountID, forceFullSync: false)
-            return try await !self.database.pendingChangeSummaries(accountID: accountID).contains { $0.issue == nil }
+            return try await self.retryPendingDelivery(lease: lease)
         }
+    }
+
+    nonisolated func retryPendingDelivery(lease: AccountSessionLease) async throws -> Bool {
+        let id = lease.accountID
+        guard let runtime = existingAccountEngine(for: id),
+              await runtime.currentSessionLease()?.matches(lease) == true else { return true }
+        // A long foreground drain still has a nonempty outbox. Don't enqueue
+        // another pull behind it based on that intermediate queue snapshot.
+        guard await !runtime.importGate.isBusy else { return false }
+        let pending = try await database.pendingChangeSummaries(accountID: id)
+            .filter { $0.issue == nil || $0.status == .uncertain }
+        guard !pending.isEmpty else { return true }
+        let timestamp = now()
+        guard pending.contains(where: { ($0.retryAt ?? .distantPast) <= timestamp }) else { return false }
+        let engine = try await syncEngine(for: id)
+        guard await !engine.syncCoordinator(for: id).isBusy else { return false }
+        _ = try await sync(lease: lease, forceFullSync: false)
+        return try await !database.pendingChangeSummaries(accountID: id).contains { $0.issue == nil }
     }
 
     /// Let a fast acknowledgement join the local refresh, but never tie a save to

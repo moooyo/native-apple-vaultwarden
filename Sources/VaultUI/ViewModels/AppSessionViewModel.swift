@@ -160,6 +160,19 @@ public final class AppSessionViewModel {
 
     var canRemoveFromDevice: Bool { core is any AccountRemovalServicing }
 
+    /// `true` when the underlying core supports per-account server relocation.
+    public var canRelocateServer: Bool { core is any ServerRelocationServicing }
+
+    /// Creates a fresh pre-login `LoginViewModel` bound strictly to relocating `account`
+    /// (`defaults: nil`, `initialServerURL: ""`, no old credentials, headers, or defaults).
+    public func makeServerRelocationLoginViewModel(for account: AccountInfo) -> LoginViewModel {
+        LoginViewModel.forServerRelocation(
+            core: core,
+            accountID: account.id,
+            email: account.email
+        )
+    }
+
     func assessRemoval(accountID: String) async -> RemovalAssessment? {
         guard let service = core as? any AccountRemovalServicing else { return nil }
         lastError = nil

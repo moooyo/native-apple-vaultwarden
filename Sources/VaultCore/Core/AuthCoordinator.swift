@@ -55,6 +55,7 @@ extension VaultContainer {
 
         do {
             try await database.setActiveAccount(accountID: accountID)
+            relocationTickets.removeAll()
         } catch VaultStorageError.notFound {
             throw VaultCoreError.accountNotFound
         } catch {
@@ -120,6 +121,10 @@ extension VaultContainer {
     }
 
     public func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
+        try await passwordSignIn(request, relocation: nil)
+    }
+
+    func passwordSignIn(_ request: LoginRequest, relocation: RelocationTicket?) async throws -> LoginOutcome {
         let normalizedEmail = request.email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedEmail.isEmpty else {
             throw VaultCoreError.invalidInput("Email address is required.")
@@ -181,6 +186,7 @@ extension VaultContainer {
             twoFactorRequest = nil
         }
 
+        if let relocation { try await validateRelocation(relocation) }
         let tokenResponse: TokenResponse
         do {
             tokenResponse = try await client.passwordToken(
@@ -231,10 +237,27 @@ extension VaultContainer {
 
         let profile: ProfileResponse?
         do {
-            profile = try await client.profile(accountID: provisionalAuthKey, lease: provisionalLease)
+            if let relocation { try await validateRelocation(relocation) }
+            let candidate = try await client.profile(accountID: provisionalAuthKey, lease: provisionalLease)
+            if let relocation {
+                try await validateRelocation(relocation)
+                let profile = candidate
+                guard profile.id == relocation.source.subject,
+                      jwtSubject == nil || jwtSubject == profile.id,
+                      profile.email.lowercased() == normalizedEmail.lowercased(),
+                      let key = tokenResponse.key ?? profile.key,
+                      key.stringValue == relocation.source.account.encUserKey,
+                      profile.key == nil || profile.key == key else {
+                    throw VaultCoreError.conflict("The destination account does not match the original vault.")
+                }
+                let inventory = try await client.sync(accountID: provisionalAuthKey, lease: provisionalLease, excludeDomains: true)
+                guard inventory.profile.key == key else { throw VaultCoreError.keyChanged }
+                try await database.checkRelocationInventory(inventory, source: relocation.source)
+            }
+            profile = candidate
         } catch let error as NetworkingError {
             await authMiddleware.revoke(accountID: provisionalAuthKey)
-            if case .httpStatus(404, _, _) = error {
+            if relocation == nil, case .httpStatus(404, _, _) = error {
                 profile = nil
             } else {
                 throw VaultCoreError.mapNetworkingError(error)
@@ -248,9 +271,14 @@ extension VaultContainer {
         guard let subject = profile?.id ?? jwtSubject, !subject.isEmpty else {
             throw VaultCoreError.invalidCredentials
         }
-        let accountID = try await database.resolveAccount(
-            environment: environment, subject: RemoteUserID(rawValue: subject)
-        ).rawValue
+        let accountID: String
+        if let relocation {
+            accountID = relocation.lease.accountID
+        } else {
+            accountID = try await database.resolveAccount(
+                environment: environment, subject: RemoteUserID(rawValue: subject)
+            ).rawValue
+        }
 
         guard let protectedUserKey = tokenResponse.key ?? profile?.key else {
             throw VaultCoreError.crypto("Server did not return a protected user key.")
@@ -279,7 +307,7 @@ extension VaultContainer {
         let immutableOrgKeys = protectedOrgKeys
 
         let actor = sessionActor(for: accountID)
-        return try await actor.runSerializedTransition { [self] _ in
+        let install: @Sendable (RelocationActivation?, SymmetricCryptoKey?) async throws -> LoginOutcome = { [self] activation, verifiedKey in
             try await self.performSignInCommit(
                 accountID: accountID,
                 request: request,
@@ -297,8 +325,27 @@ extension VaultContainer {
                 effectiveMemory: effectiveMemory,
                 effectiveParallelism: effectiveParallelism,
                 effectiveKdfParameters: effectiveKdfParameters,
-                sessionActor: actor
+                sessionActor: actor,
+                preUnwrappedUserKey: verifiedKey,
+                relocation: activation
             )
+        }
+        guard let relocation else {
+            return try await actor.runSerializedTransition { _ in try await install(nil, nil) }
+        }
+        let candidateKey = try await computePool.run(accountID: accountID) {
+            try Self.deriveAndUnwrapUserKey(password: password, email: normalizedEmail,
+                                           parameters: effectiveKdfParameters, protectedUserKey: protectedUserKey)
+        }
+        defer { candidateKey.erase() }
+        return try await actor.runSerializedTransition { [self] _ in
+            try await self.validateRelocation(relocation)
+            let local = try await keyring.exportUserKeyForWrapping(accountID: accountID)
+            defer { local.erase() }
+            guard local == candidateKey else { throw VaultCoreError.keyChanged }
+            return try await self.cutOverServer(relocation, environment: environment) { activation in
+                try await install(activation, candidateKey)
+            }
         }
     }
 
@@ -320,8 +367,14 @@ extension VaultContainer {
         effectiveParallelism: Int?,
         effectiveKdfParameters: KdfParameters,
         sessionActor: AccountSessionActor,
-        preUnwrappedUserKey: SymmetricCryptoKey? = nil
+        preUnwrappedUserKey: SymmetricCryptoKey? = nil,
+        relocation: RelocationActivation? = nil
     ) async throws -> LoginOutcome {
+        let route = ServerRoute(environment)
+        if relocation == nil {
+            try await database.requireBinding(accountID: accountID, route: route)
+            try await recoverServerMoveIfNeeded(accountID)
+        }
         let epoch = await sessionActor.setState(.unlocking)
         do {
             let effectiveEmail = profile?.email ?? normalizedEmail
@@ -370,12 +423,15 @@ extension VaultContainer {
             }
 
             let sessionID = UUID()
+            // The relocation form confirms canonical URLs, including derived defaults.
+            // Persist only genuine overrides so a split-host move can also be undone.
+            let defaults = try relocation.map { try loginEnvironment(serverURL: $0.ticket.destination.base, identityURL: nil, apiURL: nil, homelab: nil) }
             let accountRow = AccountRow(
                 id: accountID,
                 email: effectiveEmail,
                 serverURL: environment.baseURL.absoluteString,
-                identityURL: request.identityURL,
-                apiURL: request.apiURL,
+                identityURL: defaults?.identityBaseURL == environment.identityBaseURL ? nil : request.identityURL,
+                apiURL: defaults?.apiBaseURL == environment.apiBaseURL ? nil : request.apiURL,
                 kdfType: effectiveKdfType,
                 kdfIterations: effectiveIterations,
                 kdfMemory: effectiveMemory,
@@ -397,7 +453,8 @@ extension VaultContainer {
                 didRotateExistingAccountKey = try await mutationCoordinator(for: accountID).run { [database, profile] in
                     try await database.inTransaction { db in
                         // A removal may retire a binding after prelogin reserved it.
-                        _ = try db.remoteUserID(for: accountID)
+                        if let relocation { try db.activateRelocation(relocation) }
+                        try db.requireBinding(accountID: accountID, route: route)
                         var rotated = false
                         if let existingAccount = try db.account(id: accountID),
                            let priorEncKey = existingAccount.encUserKey,
@@ -459,7 +516,7 @@ extension VaultContainer {
                request.rememberTwoFactor {
                 try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
             }
-            if let homelabPatch = request.homelabConfig {
+            if relocation == nil, let homelabPatch = request.homelabConfig {
                 do {
                     _ = try await updateHomelabNetworkConfig(accountID: accountID, patch: homelabPatch)
                 } catch {
@@ -666,6 +723,7 @@ extension VaultContainer {
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
             let session = try await requireSessionRow(accountID: accountID)
+            try await recoverServerMoveIfNeeded(accountID)
             let (kdfParameters, email, protectedUserKey, protectedPrivateKey, protectedOrgKeys) =
                 try await loadUnlockMaterials(for: accountRow)
 
@@ -740,6 +798,7 @@ extension VaultContainer {
         do {
             let accountRow = try await requireAccountRow(accountID: accountID)
             let session = try await requireSessionRow(accountID: accountID)
+            try await recoverServerMoveIfNeeded(accountID)
             let (_, _, _, protectedPrivateKey, protectedOrgKeys) =
                 try await loadUnlockMaterials(for: accountRow)
 
@@ -928,6 +987,7 @@ extension VaultContainer {
         sessionActor: AccountSessionActor
     ) async -> LockResult {
         _ = await sessionActor.setState(.locking)
+        relocationTickets[accountID] = nil
         await database.fenceWriter(accountID: accountID)
         await teardownRuntimeForLock(accountID: accountID)
         await keyring.lock(accountID: accountID)
@@ -983,6 +1043,7 @@ extension VaultContainer {
             _ = await actor.setState(.locking)
         }
         let unlockedIDs = await keyring.unlockedAccountIDs()
+        relocationTickets.removeAll()
         await database.fenceAllWriters()
         await teardownAllRuntimesForLock()
         await keyring.lockAll()
@@ -1042,6 +1103,7 @@ extension VaultContainer {
     ) async throws {
         _ = await sessionActor.setState(.locking)
         await database.fenceWriter(accountID: accountID)
+        relocationTickets[accountID] = nil
         removalAssessments.removeValue(forKey: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
@@ -1066,6 +1128,7 @@ extension VaultContainer {
             await sessionTokenStore.clearAccount(accountID: accountID)
             try await sessionTokenStore.setHomelabSecrets(nil, accountID: accountID + ":network-alt")
             await clearHomelabPublicConfigOnSignOut(accountID: accountID)
+            try? await database.clearRelocationCleanupMarker(accountID: accountID)
         }
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
         await resetAutoFillAccessModeOnSignOut(for: accountID)
@@ -1151,6 +1214,7 @@ extension VaultContainer {
             throw NetworkingError.accessTokenUnavailable
         }
 
+        guard (try? await database.accepts(lease)) == true else { throw NetworkingError.accessTokenUnavailable }
         let tokenResponse = try await client.refreshToken(
             activeRefreshToken,
             device: configuration.deviceMetadata
