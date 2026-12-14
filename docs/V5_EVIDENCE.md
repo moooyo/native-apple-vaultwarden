@@ -403,3 +403,81 @@ The current page SELECT used `idx_cipher_scope` to constrain the account and lif
 With the candidate index the page SELECT reported zero sorts and 1,132 / 1,266 / 1,276 VM steps at first / second / 90% for both mixed tiers. The existing cursor predicate already produced an index range search. The explicit seek variant did not consistently improve P95. The separate exact total is still evaluated on every read; do not interpret bounded page SELECT steps as constant cost for the whole operation.
 
 **Decision and limits.** Require indexed ordering in the [host 12 design](V5_STORAGE_DECISION.md#revision-identity-is-not-a-deadline). This is a local active-only experiment, not a production index, multi-device qualification or evidence about normal indexed text search. Both scale methods passed separately in Release. With opt-ins unset, the standard suite reported 826 tests across 17 products (812 executed, 14 skipped including these two, no issues). Static repository boundaries passed. No runtime or installed schema changed.
+
+## Host ordering index trade-offs — 2026-12-15
+
+**Scope.** Baseline `16392fa`, Apple M5 Pro (48 GiB), macOS 27.3, Swift 6.4.2, Release, synthetic SQLCipher files. [Tests](../Tests/VaultStorageTests/RevisionOrderCostTests.swift) use the [same active login distribution](#host-revision-ordering-scale--2026-12-15) and application writer. No production schema changes. Here **stored** means SQLite `TEXT GENERATED ALWAYS AS (revision_order(revision_date)) STORED NOT NULL` plus an index, not an application-maintained column or a trigger. **Expression** stores the same key only in an index. Neither replaces the raw revision used for dispatch.
+
+**Reproduce.** Unset integration and relocation opt-ins. Run `OPENVAULT_SCALE=1 swift test --disable-automatic-resolution -c release --test-product VaultStorageTests --no-parallel --filter RevisionOrderCostTests` alone. For individual measurements filter `revisionOrderTradeoffs`, `revisionOrderConsolidated` or `revisionOrderScopes`. The first two rotate baseline → expression → stored, expression → stored → baseline, then stored → baseline → expression, at each scale. Every cell below is the median of three runs on separate fresh files, not a pooled percentile. Compare each candidate with its own run group's current schema 11 baseline. The 100k tier is stress only.
+
+- **Seed:** sum of storage calls inserting batches of 250 rows with indexes already present. No network, field encryption, transport, presentation or row construction in timing. File size is logical page count times page size after seeding, not WAL peak. Row size and page packing affect the result.
+- **Read:** first and 90%-deep pages of 50 after reopen, five warm-ups then 100 measurements per class and run. Same count, lease, revision, cursor and lookahead. Expression uses the host method; the stored test query substitutes the column in both cursor and ordering. Compare every page against integer ticks and ID, and require an indexed deep plan without a temporary sort. Baseline latencies are [measured separately](#isolated-page-results), not repeated in this matrix.
+- **Write:** 500 distinct existing-item edits with an expected-revision check, transactional outbox acceptance and two synthetic blind entries, then 500 favorite changes and 250 archive/restore pairs (two commits per pair). Append 1,000 new items in four transactions with import receipts, queued creates and blind entries. These are storage workloads, not end-to-end saves or full imports. P50/P95 include commits and automatic checkpoints; no write samples were discarded. Append and seed are totals, not four-sample tail claims.
+- **Writes** in the second table count SQLite page-cache writes per workload (`SQLITE_DBSTATUS_CACHE_WRITE`), not filesystem bytes, checkpoint copies or flash wear. **REINDEX** and **stored refresh** are individual maintenance operations after the append, so 21k or 101k items. Refresh rewrites the revision input to itself with the index present; raw tokens do not change. The refresh measurement is not a minimum-cost migration algorithm. After maintenance, reopen and verify foreign keys, integrity, exact stored keys, row count and latest IDs.
+
+### Additional active-only index
+
+Both candidates retain `idx_cipher_scope` and add an active-only index on account, ordering key descending and ID ascending. The STORED column is introduced on an empty test table only.
+
+| Rows | Layout | Seed (ms) | First / deep P95 (ms) | Save P50 / P95 (ms) | Save P95 change | Classify / hide + restore P95 (ms) | Append 1k (ms) | File (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | baseline | 305.40 | — | 0.2692 / 0.3476 | — | 0.1243 / 0.3049 | 62.27 | 18.53 |
+| 20,000 | expression | 524.92 | 0.3415 / 0.3547 | 0.3200 / 0.4608 | +32.6% | 0.1510 / 0.3432 | 70.19 | 19.71 |
+| 20,000 | stored | 565.81 | 0.3433 / 0.3537 | 0.3172 / 0.4348 | +25.1% | 0.1447 / 0.3344 | 68.54 | 23.63 |
+| 100,000 | baseline | 2,900.81 | — | 0.2706 / 0.3703 | — | 0.1295 / 0.3136 | 63.91 | 91.84 |
+| 100,000 | expression | 5,952.68 | 6.8895 / 6.9249 | 0.2904 / 0.3945 | +6.5% | 0.1230 / 0.3411 | 66.86 | 97.83 |
+| 100,000 | stored | 6,208.67 | 6.3954 / 6.4489 | 0.2846 / 0.3655 | -1.3% | 0.1118 / 0.2766 | 69.00 | 117.41 |
+
+| Rows | Layout | Seed writes | Save writes | Classification writes | Hide + restore writes | Append writes | REINDEX (ms) | Stored refresh (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | baseline | 15,888 | 10,356 | 3,004 | 3,688 | 791 | — | — |
+| 20,000 | expression | 27,390 | 11,845 | 3,004 | 4,194 | 828 | 42.01 | — |
+| 20,000 | stored | 28,455 | 11,845 | 3,004 | 4,013 | 827 | 33.12 | 112.93 |
+| 100,000 | baseline | 130,556 | 10,339 | 3,004 | 3,682 | 797 | — | — |
+| 100,000 | expression | 239,279 | 11,828 | 3,004 | 4,185 | 836 | 227.85 | — |
+| 100,000 | stored | 244,580 | 11,825 | 3,004 | 4,007 | 842 | 198.90 | 2,504.57 |
+
+At 20k, the additional indexes increased median run-level save P95 by 32.6% and 25.1% respectively, above the [20% investigation threshold](V5_DELIVERY.md#target-workloads) when using the matched local control. The absolute differences were 0.1132 and 0.0872 ms. The stored 20k save P95 ranged from 0.3938 to 1.2841 ms; retain the outlier, do not infer a reliable save-speed win from a small difference in medians. Both candidates wrote 11,845 pages for the 500 saves versus 10,356 in the control. Both maintained the raw lifecycle index as well as the new chronological one. Test that cost directly rather than treating the regression as inherent to either representation.
+
+### Consolidated lifecycle index
+
+In the second experiment only, replace the original scope index in **fresh empty candidate files** with one index on account, deletion time, archive time, normalized order key descending and permanent ID ascending. Keep all other indexes. Both leading lifecycle values are null for active items. This is not an instruction to drop an existing index on an installed store. Run new matched controls because timing can vary between series.
+
+| Rows | Layout | Seed (ms) | First / deep P95 (ms) | Save P50 / P95 (ms) | Save P95 change | Classify / hide + restore P95 (ms) | Append 1k (ms) | File (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | baseline | 315.93 | — | 0.2843 / 0.3643 | — | 0.1345 / 0.3181 | 66.06 | 18.53 |
+| 20,000 | expression | 373.84 | 0.3417 / 0.3565 | 0.2866 / 0.3718 | +2.1% | 0.1468 / 0.3362 | 65.25 | 18.80 |
+| 20,000 | stored | 385.59 | 0.3487 / 0.3514 | 0.2844 / 0.3645 | +0.1% | 0.1350 / 0.2844 | 67.27 | 22.72 |
+| 100,000 | baseline | 3,034.59 | — | 0.2870 / 0.3664 | — | 0.1377 / 0.3236 | 66.28 | 91.84 |
+| 100,000 | expression | 3,336.18 | 8.6675 / 8.6257 | 0.2637 / 0.3446 | -5.9% | 0.1103 / 0.2933 | 67.84 | 93.25 |
+| 100,000 | stored | 3,467.06 | 8.7082 / 8.8592 | 0.2646 / 0.3397 | -7.3% | 0.1180 / 0.2584 | 67.61 | 112.83 |
+
+| Rows | Layout | Seed writes | Save writes | Classification writes | Hide + restore writes | Append writes | REINDEX (ms) | Stored refresh (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,000 | baseline | 15,888 | 10,352 | 3,004 | 3,688 | 791 | — | — |
+| 20,000 | expression | 18,098 | 10,429 | 3,004 | 3,686 | 802 | 51.34 | — |
+| 20,000 | stored | 19,163 | 10,429 | 3,004 | 3,505 | 801 | 33.72 | 91.68 |
+| 100,000 | baseline | 130,556 | 10,339 | 3,004 | 3,682 | 797 | — | — |
+| 100,000 | expression | 142,051 | 10,429 | 3,004 | 3,687 | 801 | 248.32 | — |
+| 100,000 | stored | 147,352 | 10,429 | 3,004 | 3,509 | 807 | 207.08 | 685.87 |
+
+At 20k the consolidated designs brought saves close to their matched baseline. Run-level P95 values were 0.3643 / 0.3595 / 0.3816 ms for baseline, 0.3700 / 0.3733 / 0.3718 for expression and 0.3593 / 0.3645 / 0.3735 for stored. Neither candidate reached a 20% slowdown in any consolidated save run. Seed writes rose 13.9% and 20.6% respectively, not zero. At 100k, the consolidated index was slower for active reads than the narrower additional index, but avoided most of the write and space overhead. Treat small timing differences as local variation; the page counts and size differences are more stable. Do not extrapolate the byte ratio to other payload sizes.
+
+**Rule changes differ from ordinary rebuilds.** A separate 1k adversarial fixture generated keys with an intentionally obsolete raw-text function and reopened with the production function. `REINDEX` alone corrected expression order. It did not refresh stored values; recomputing the input restored the expected order. Both passed integrity and reference checks after repair. Maintenance timings above measure unchanged normalization, not a live algorithm upgrade. A rule change needs exclusive admission, a versioned rebuild and verification before reads; the stored alternative also needs a row refresh. These are different operations, not times to add together by default.
+
+### Filtered reads and equal timestamps
+
+Separate 20k mixed fixture for each layout: 16k active, 2k archived, 2k trashed, 1k active favorites. The first four columns are the page SELECT only (51 materialized, ordered first 50 checked), without the total query or lease and cursor work. The final column is a full 90%-deep active page after making all 20k items active with the same revision. Each is one series of 100 measured reads after five warm-ups. P95 in ms. Do not pool these with the three-run results above.
+
+| Design | Layout | Favorites | Archived | Trash | All | Deep tie |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Additional | expression | 0.1539 | 13.3025 | 12.4743 | 32.1225 | 1.2087 |
+| Additional | stored | 0.1628 | 11.2126 | 11.5500 | 23.7376 | 1.2390 |
+| Consolidated | expression | 0.1598 | 11.1340 | 11.6868 | 34.9337 | 1.4566 |
+| Consolidated | stored | 0.1712 | 11.6156 | 12.3986 | 23.4365 | 1.2654 |
+
+All favorite cases used the candidate index without a temporary sort. All archived, trash and all-item plans still used a temporary B-tree: the timestamp prefix of the lifecycle index is not fixed in these queries. The stored alternative reduced all-item P95 here, but the advantage did not extend to every filtered case. A separate preliminary additional-only run also favored stored on the all-item scan (23.09 vs 41.34 ms). Large tie groups preserve correctness but add work inside the tie.
+
+**Recommendation.** Prefer the [consolidated expression design](V5_STORAGE_DECISION.md#revision-identity-is-not-a-deadline) for host 12. It has almost the same active-page latency as consolidated STORED, a smaller file and simpler rule-change recovery. At 100k the narrower additional expression index was faster on the active path (6.89 vs 8.67 ms first-page P95), at the cost of 239,279 vs 142,051 seed page writes. The consolidated expression still adds initial load work relative to baseline. No scope here establishes that every real query uses the same plan. These single-writer Mac results do not qualify end-to-end latency, cross-account interference, signed hardware, concurrent rebuilds or release readiness. No installed data, search schema, production query or runtime index was changed.
+
+**Checks.** Both Release cost matrices passed (36 isolated files, 300 aggregate records cross-checked). The four-layout scope run passed all 20 measured distributions. Two default runs, the second after extending scope coverage to the consolidated layout, each reported 831 tests across 17 products, 814 executed and 17 opt-in skips with no issues. Both small correctness tests run by default. Static repository boundaries passed. The earlier full raw/seek scale suite was not repeated; its prior results remain separate.

@@ -12,7 +12,7 @@ struct RevisionOrderScaleTests {
     private static let filter = "account_id = ?1 AND \(VaultDatabase.scopePredicate(for: .active))"
     private enum Mode: String { case raw, current, indexed, seek }
 
-    private struct Record {
+    struct Record {
         let id: String
         let token: String
         let tick: Int
@@ -20,7 +20,7 @@ struct RevisionOrderScaleTests {
 
     // A permutation of every tier, four identical instants per group. The oracle
     // uses integer ticks, never Date, the revision comparator or a SQL order key.
-    private static func records(_ count: Int, mixed: Bool) -> [Record] {
+    static func records(_ count: Int, mixed: Bool) -> [Record] {
         (0..<count).map { i in
             let rank = (i * 7919 + 17) % count
             let tick = rank / 4
@@ -133,7 +133,7 @@ struct RevisionOrderScaleTests {
                         let result: DirectBrowsePage
                         switch variant {
                         case .current, .indexed: result = try db.directBrowse(lease: lease, request: request)
-                        case .raw, .seek: result = try control(db, lease, request, raw: variant == .raw)
+                        case .raw, .seek: result = try control(db, lease, request, mode: variant == .raw ? .raw : .seek)
                         }
                         let duration = ms(begin.duration(to: clock.now))
                         guard result.total == size, !result.restarted, result.rows.map(\.id) == expected,
@@ -151,7 +151,7 @@ struct RevisionOrderScaleTests {
                 }
             }
             if !indexed && mixed {
-                let raw = try control(db, lease, first, raw: true)
+                let raw = try control(db, lease, first, mode: .raw)
                 let errors = zip(raw.rows, oracle).filter { $0.id != $1.id }.count
                 print("OrderRaw \(label) firstPageMismatches=\(errors)")
             }
@@ -191,8 +191,10 @@ struct RevisionOrderScaleTests {
     // Match the production active/unfiltered path including count, lookahead and
     // materialization. Raw is valid only for fixed-width UTC. Seek adds an inclusive
     // range bound so the planner can enter the index near a deep cursor.
-    private static func control(_ db: isolated VaultDatabase, _ lease: AccountSessionLease,
-                                _ request: SummaryQueryRequest, raw: Bool) throws -> DirectBrowsePage {
+    enum Control { case raw, seek, stored }
+
+    static func control(_ db: isolated VaultDatabase, _ lease: AccountSessionLease,
+                        _ request: SummaryQueryRequest, mode: Control) throws -> DirectBrowsePage {
         guard try db.accepts(lease) else { throw VaultCoreError.locked }
         let id = lease.accountID
         let revision = try db.vaultRevisionState(accountID: id).revision
@@ -200,14 +202,18 @@ struct RevisionOrderScaleTests {
         let count = try db.prepare("SELECT count(*) FROM cipher WHERE \(filter);")
         try count.bind(id, at: 1)
         guard try count.step() == .row, let total = count.int(at: 0) else { throw VaultStorageError.notFound }
-        let order = raw ? "revision_date" : "revision_order(revision_date)"
+        let order = switch mode {
+        case .raw: "revision_date"
+        case .seek: "revision_order(revision_date)"
+        case .stored: "revision_key"
+        }
         var values = [id]
         var after = ""
         if case let .bound(owner, fingerprint, version, .direct(token, last)) = request.cursor {
             guard owner == id, fingerprint == key, version == Int64(bitPattern: revision) else { throw VaultStorageError.notFound }
-            values += [raw ? token : RevisionTimestamp.orderingKey(token), last]
-            after = raw ? " AND (revision_date < ?2 OR (revision_date = ?2 AND id > ?3))"
-                        : " AND \(order) <= ?2 AND (\(order) < ?2 OR id > ?3)"
+            values += [mode == .raw ? token : RevisionTimestamp.orderingKey(token), last]
+            after = mode == .seek ? " AND \(order) <= ?2 AND (\(order) < ?2 OR id > ?3)"
+                                  : " AND (\(order) < ?2 OR (\(order) = ?2 AND id > ?3))"
         }
         let stmt = try db.prepare("""
             \(VaultDatabase.cipherSelectColumns) WHERE \(filter)\(after)
