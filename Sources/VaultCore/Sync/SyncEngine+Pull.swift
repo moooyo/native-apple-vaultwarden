@@ -466,9 +466,8 @@ extension SyncEngine {
                     EquivalentDomainMatcher(domainsResponse: domains).groups.map { Array($0).sorted() }
                 }
 
-                let hasPendingSendOutbox = liveOutbox.contains { $0.entityType == .send }
                 let cacheUnchanged = try db.sendCacheGeneration(accountID: accountID) == sendGeneration
-                let effectiveSendsToCache = hasPendingSendOutbox || !cacheUnchanged ? nil : sendsToCache
+                let effectiveSendsToCache = cacheUnchanged ? sendsToCache : nil
 
                 let batch = SyncBatch(
                     accountID: accountID,
@@ -498,6 +497,19 @@ extension SyncEngine {
                     try db.finalizeFolderOutboxWrite(expected: command, serverFolder: folder)
                 }
                 try db.applySyncBatch(batch, permit: permit, coverage: coverage)
+
+                if cleanCipherListing {
+                    for row in liveOutbox where row.entityType == .cipher
+                        && row.opType == .create
+                        && row.issue == .unconfirmedCreate
+                        && !reconciledLocalIDs.contains(row.entityID) {
+                        try db.recordUnconfirmedCreateVerificationMiss(
+                            commandID: row.id,
+                            now: self.nowProvider(),
+                            jitterFraction: DeliveryBackoffPolicy.currentJitterFraction()
+                        )
+                    }
+                }
 
                 if !partial, let grantsForSends, !liveOutbox.isEmpty {
                     try db.checkMetadataHeads(liveOutbox, folders: folderRowsByID, sends: grantsForSends)
@@ -529,6 +541,7 @@ extension SyncEngine {
                         let localRow = try db.cipher(id: row.entityID, accountID: accountID)
                         let mustFailClosed = Self.mustFailClosedOnRemoteState(
                             localRow: localRow,
+                            expectedBasePayloadJSON: row.basePayloadJSON,
                             remoteResponse: remote.response
                         )
 

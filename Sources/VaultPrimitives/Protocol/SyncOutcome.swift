@@ -33,6 +33,10 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
     public let accountKeyChanged: Bool
     /// Canonical ISO-8601 revision timestamp recorded in `sync_state.lastRevisionDate`, if known.
     public let revisionDate: String?
+    /// `true` when this outcome represents a narrow incremental push (single-item refresh)
+    /// rather than a full inventory sync. Incremental outcomes must never advance
+    /// `lastSuccessfulPullAt` or clear a broader pull failure (R24).
+    public let isIncremental: Bool
 
     public init(
         skippedUnchanged: Bool = false,
@@ -48,7 +52,8 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         deferredForCoverage: Int = 0,
         droppedMessages: [String] = [],
         accountKeyChanged: Bool = false,
-        revisionDate: String? = nil
+        revisionDate: String? = nil,
+        isIncremental: Bool = false
     ) {
         self.skippedUnchanged = skippedUnchanged
         self.syncedCiphers = syncedCiphers
@@ -64,5 +69,6 @@ public struct SyncOutcome: Codable, Sendable, Equatable {
         self.droppedMessages = droppedMessages
         self.accountKeyChanged = accountKeyChanged
         self.revisionDate = revisionDate
+        self.isIncremental = isIncremental
     }
 }

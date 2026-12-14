@@ -272,6 +272,10 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
     public var reprompt: Int
     public var key: EncString?
     public var payload: CipherPayload
+    /// Lifecycle axes captured on the pre-head ancestor (`base_payload_json`) so later local
+    /// trash/archive commands do not trigger false conflicts against the remote item (R17).
+    public var deletedDate: String?
+    public var archivedDate: String?
 
     public init(
         type: CipherType,
@@ -282,7 +286,9 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
         favorite: Bool = false,
         reprompt: Int = 0,
         key: EncString? = nil,
-        payload: CipherPayload = CipherPayload()
+        payload: CipherPayload = CipherPayload(),
+        deletedDate: String? = nil,
+        archivedDate: String? = nil
     ) {
         self.type = type
         self.name = name
@@ -293,6 +299,8 @@ public struct OutboxCipherPayload: Codable, Sendable, Equatable {
         self.reprompt = reprompt
         self.key = key
         self.payload = payload
+        self.deletedDate = deletedDate
+        self.archivedDate = archivedDate
     }
 
     /// Encodes the outbox cipher payload as deterministic canonical JSON.

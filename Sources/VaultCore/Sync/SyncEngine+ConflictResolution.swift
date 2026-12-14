@@ -47,6 +47,7 @@ extension SyncEngine {
                 let localRow = try? await database.cipher(id: liveRow.entityID, accountID: accountID)
                 let mustFailClosed = Self.mustFailClosedOnRemoteState(
                     localRow: localRow,
+                    expectedBasePayloadJSON: liveRow.basePayloadJSON,
                     remoteResponse: remoteResponse
                 )
                 let liveFolderID = try? await database.outboxFolderID(

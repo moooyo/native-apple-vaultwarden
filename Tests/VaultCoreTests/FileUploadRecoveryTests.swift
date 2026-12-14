@@ -237,8 +237,8 @@ struct FileUploadRecoveryTests {
     func offlineParentReservedAndAmbiguousRecovery() async throws {
         try await withUploadHarness { h in
             let id = try await login(h)
-            h.server.setOffline(true)
             let folder = try await h.container.createFolder(accountID: id, name: "Recovery Folder")
+            h.server.setOffline(true)
             let owner = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(
                 type: .secureNote, name: "Offline Recovery Owner", folderID: folder.id))
             try await h.advancePastRetries()

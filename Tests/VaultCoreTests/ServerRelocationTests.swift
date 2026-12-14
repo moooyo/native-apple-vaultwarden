@@ -216,15 +216,12 @@ struct ServerRelocationTests {
             await #expect(throws: FileUploadPendingError.self) {
                 _ = try await h.container.createSend(accountID: id, draft: draft, fileURL: file)
             }
-            _ = try await h.container.createSend(accountID: id, draft: SendDraftInput(
-                type: .text, name: "Draft", text: "Sample", deletionDate: Date().addingTimeInterval(3600)
-            ), fileURL: nil)
             try await h.eventInbox.append(.passwordSaved(StagedPasswordSave(
                 accountID: id, sessionID: UUID().uuidString, state: .confirmed, title: "Staged",
                 serviceIdentifier: "example.test", username: "fixture", password: "fixture"
             )))
             let review = try await preview(h, id: id, target: target)
-            #expect(!review.canRelocate && review.blockedChanges == 1 && review.queuedChanges == 0)
+            #expect(!review.canRelocate && review.queuedChanges == 0)
             #expect(review.stagedEvents == 1 && review.unfinishedImports == 1 && review.pendingUploads == 1)
             await #expect(throws: VaultCoreError.self) {
                 _ = try await h.container.confirmServerRelocation(review, request: request(target))
@@ -281,7 +278,10 @@ struct ServerRelocationTests {
     func inFlight() async throws {
         try await fixture { h, id, target in
             h.server.setOffline(true)
-            _ = try await h.container.createFolder(accountID: id, name: "Offline")
+            _ = try await h.container.createCipher(
+                accountID: id,
+                draft: CipherCreateInput(type: .login, name: "Offline")
+            )
             // Review a known offline draft, not an outstanding dispatch.
             let engine = try await h.container.syncEngine(for: id)
             try await engine.runExclusiveWithSync(accountID: id) {}

@@ -1138,13 +1138,9 @@ final class IOSCompositionRoot {
 
     private func loadDatabasePassphraseForResume(
         provider: DatabaseKeyProvider,
-        databaseURL: URL
+        databaseURL _: URL
     ) async throws -> Data {
-        do {
-            return try await provider.loadExisting()
-        } catch SecurityBridgeError.notFound {
-            return try await provider.loadOrCreate(for: databaseURL)
-        }
+        try await provider.loadExisting()
     }
 
     private func shouldExpireUnlockedSession(

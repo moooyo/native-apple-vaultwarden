@@ -4,6 +4,8 @@ import VaultAutoFillEngine
 import VaultCoreAPI
 
 extension VaultContainer {
+    /// Lists Sends for `accountID`. Fetches fresh remote Sends when online and updates
+    /// the read-only local cache; falls back to the cached snapshot when offline.
     public func listSends(accountID: String) async throws -> [PlaintextSend] {
         let lease = try await activeLease(for: accountID)
         let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
@@ -11,7 +13,6 @@ extension VaultContainer {
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         let responses: [SendResponse]
-        let outboxBySendID: [String: [OutboxRow]]
 
         if let client = try? await apiClient(for: accountID) {
             do {
@@ -19,8 +20,10 @@ extension VaultContainer {
                 let remote = try await client.sends(accountID: accountID, lease: lease)
                 let reconciled = try await mutationCoordinator(for: accountID).run { [database] in
                     try await database.withSyncPermit(permit) { db in
-                        return try db.reconcileRemoteSendsPreservingPending(
-                            remoteSends: remote, accountID: accountID, ifUnchangedSince: cacheGeneration
+                        try db.reconcileRemoteSendsPreservingPending(
+                            remoteSends: remote,
+                            accountID: accountID,
+                            ifUnchangedSince: cacheGeneration
                         )
                     }
                 }
@@ -28,12 +31,10 @@ extension VaultContainer {
                     emit(.vaultChanged(accountID: accountID))
                 }
                 responses = reconciled.sends
-                outboxBySendID = reconciled.outboxBySendID
             } catch let error as NetworkingError {
                 if Self.shouldQueueOffline(error),
                    let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
-                    responses = snapshot.sends
-                    outboxBySendID = snapshot.outboxBySendID
+                    responses = snapshot
                 } else {
                     throw VaultCoreError.mapNetworkingError(error)
                 }
@@ -41,8 +42,7 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
         } else if let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
-            responses = snapshot.sends
-            outboxBySendID = snapshot.outboxBySendID
+            responses = snapshot
         } else {
             throw VaultCoreError.notAuthenticated
         }
@@ -50,13 +50,10 @@ extension VaultContainer {
         var decrypted: [PlaintextSend] = []
         decrypted.reserveCapacity(responses.count)
         for response in responses {
-            let pendingRows = outboxBySendID[response.id] ?? []
             if let plaintext = try? await decryptSendWithState(
                 accountID: accountID,
                 send: response,
-                outboxRows: pendingRows,
-                vaultBaseURL: vaultBaseURL,
-                receipt: nil
+                vaultBaseURL: vaultBaseURL
             ) {
                 decrypted.append(plaintext)
             }
@@ -66,6 +63,8 @@ extension VaultContainer {
         return decrypted
     }
 
+    /// Creates a Send online against Vaultwarden and caches the server-confirmed result.
+    /// Text Sends require an active network connection (online-only; never enqueued offline).
     public func createSend(
         accountID: String,
         draft: SendDraftInput,
@@ -79,8 +78,11 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
+
         switch draft.type {
         case .text:
+            let client = try await apiClient(for: accountID)
+            let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
             let sendDraft = SendDraft(
                 type: .text,
                 name: draft.name,
@@ -104,31 +106,34 @@ extension VaultContainer {
             }
             defer { encrypted.contentKey.erase() }
 
-            let localID = UUID().uuidString.lowercased()
-            // Never fabricate a provisional `accessId`: drafts have no usable share link until confirmed.
-            let optimistic = SendResponse(
-                id: localID,
-                accessId: "",
-                type: .text,
-                key: encrypted.request.key,
-                name: encrypted.request.name,
-                notes: encrypted.request.notes,
-                text: encrypted.request.text,
-                file: nil,
-                password: encrypted.request.password,
-                maxAccessCount: encrypted.request.maxAccessCount,
-                accessCount: 0,
-                disabled: encrypted.request.disabled,
-                hideEmail: encrypted.request.hideEmail,
-                revisionDate: now(),
-                expirationDate: encrypted.request.expirationDate,
-                deletionDate: encrypted.request.deletionDate
+            let created: SendResponse
+            do {
+                created = try await client.createTextSend(
+                    encrypted.request,
+                    accountID: accountID,
+                    lease: lease
+                )
+            } catch let error as NetworkingError {
+                throw VaultCoreError.mapNetworkingError(error)
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+
+            try await mutationCoordinator(for: accountID).run { [database] in
+                try await database.withSyncPermit(permit) { db in
+                    _ = try db.cacheSendsInCurrentTransaction(
+                        [created],
+                        accountID: accountID,
+                        update: .mutation
+                    )
+                }
+            }
+            emit(.vaultChanged(accountID: accountID))
+            return try await decryptSendWithState(
+                accountID: accountID,
+                send: created,
+                vaultBaseURL: vaultBaseURL
             )
-            let payloadJSON = try OutboxSendPayload(request: encrypted.request).encodedJSON()
-            let command = OutboxDraft(accountID: accountID, opType: .create, entityType: .send,
-                                      entityID: localID, payloadJSON: payloadJSON)
-            return try await saveTextSend(command, optimistic: optimistic, expected: nil, lease: lease,
-                                          vaultBaseURL: vaultBaseURL)
 
         case .file:
             guard let sourceURL = fileURL else {
@@ -192,17 +197,25 @@ extension VaultContainer {
             var fileRequest = encrypted.request
             fileRequest.fileLength = encryptedByteCount
 
-            guard let send = try await stageAndDeliverFile(.fileSend(fileRequest), encryptedURL: encryptedTempURL,
-                                                           byteCount: encryptedByteCount, lease: lease) else {
+            guard let send = try await stageAndDeliverFile(
+                .fileSend(fileRequest),
+                encryptedURL: encryptedTempURL,
+                byteCount: encryptedByteCount,
+                lease: lease
+            ) else {
                 throw VaultCoreError.storage("Missing file Send confirmation.")
             }
             let localID = try await database.localSendID(send.id, accountID: accountID)
             let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? send
-            return try await decryptSendWithState(accountID: accountID, send: localized, outboxRows: [],
-                                                  vaultBaseURL: vaultBaseURL, receipt: nil)
+            return try await decryptSendWithState(
+                accountID: accountID,
+                send: localized,
+                vaultBaseURL: vaultBaseURL
+            )
         }
     }
 
+    /// Updates a Send directly on Vaultwarden (online-only) and refreshes the local cache.
     public func updateSend(
         accountID: String,
         sendID: String,
@@ -216,16 +229,8 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
-
-        let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
-        if existingOutbox.contains(where: { $0.opType == .delete }) {
-            throw VaultCoreError.invalidInput("Cannot edit a Send while revocation is pending.")
-        }
-        if existingOutbox.contains(where: {
-            $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
-        }) {
-            throw VaultCoreError.conflict("Resolve the pending Send issue before editing.")
-        }
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
+        let client = try await apiClient(for: accountID)
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
         if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
@@ -276,44 +281,43 @@ extension VaultContainer {
         }
         defer { encrypted.contentKey.erase() }
 
-        let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
-        let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
-            ? existing.revision.rawValue
-            : nil
-        let makeOptimisticSend: () -> SendResponse = {
-            SendResponse(
-                id: existing.id,
-                accessId: hasPendingCreate ? "" : existing.accessId,
-                type: existing.type,
-                key: encrypted.request.key,
-                name: encrypted.request.name,
-                notes: encrypted.request.notes,
-                text: encrypted.request.text,
-                file: existing.file,
-                password: encrypted.request.password ?? existing.password,
-                maxAccessCount: encrypted.request.maxAccessCount,
-                accessCount: existing.accessCount,
-                disabled: encrypted.request.disabled,
-                hideEmail: encrypted.request.hideEmail,
-                revision: existing.revision,
-                expirationDate: encrypted.request.expirationDate,
-                deletionDate: encrypted.request.deletionDate
+        let remoteID = (try? await database.wire(
+            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
+        ).id.rawValue) ?? sendID
+        let updated: SendResponse
+        do {
+            updated = try await client.updateSend(
+                id: remoteID,
+                request: encrypted.request,
+                accountID: accountID,
+                lease: lease
             )
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
         }
-        let payloadJSON = try OutboxSendPayload(request: encrypted.request).encodedJSON()
-        let updateOutboxDraft = OutboxDraft(
-            accountID: accountID,
-            opType: .update,
-            entityType: .send,
-            entityID: sendID,
-            payloadJSON: payloadJSON,
-            lastKnownRevisionDate: confirmedRevisionDate
-        )
 
-        return try await saveTextSend(updateOutboxDraft, optimistic: makeOptimisticSend(), expected: existing,
-                                      lease: lease, vaultBaseURL: vaultBaseURL)
+        try await mutationCoordinator(for: accountID).run { [database] in
+            try await database.withSyncPermit(permit) { db in
+                _ = try db.cacheSendsInCurrentTransaction(
+                    [updated],
+                    accountID: accountID,
+                    update: .mutation
+                )
+            }
+        }
+        emit(.vaultChanged(accountID: accountID))
+        let localID = try await database.localSendID(updated.id, accountID: accountID)
+        let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? updated
+        return try await decryptSendWithState(
+            accountID: accountID,
+            send: localized,
+            vaultBaseURL: vaultBaseURL
+        )
     }
 
+    /// Removes the password from a Send directly on Vaultwarden (online-only).
     public func removeSendPassword(
         accountID: String,
         sendID: String
@@ -322,148 +326,80 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
+        let client = try await apiClient(for: accountID)
 
-        let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
-        if existingOutbox.contains(where: { $0.opType == .delete }) {
-            throw VaultCoreError.invalidInput("Cannot modify a Send while revocation is pending.")
-        }
-        if existingOutbox.contains(where: {
-            $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
-        }) {
-            throw VaultCoreError.conflict("Resolve the pending Send issue before modifying.")
-        }
-
-        let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, lease: lease)
         if existing.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: existing.key) {
             throw VaultCoreError.conflict("Check this file upload in Sync Status before editing the Send.")
         }
-        let confirmedRevisionDate: String? = (!hasPendingCreate && !existing.accessId.isEmpty)
-            ? existing.revision.rawValue
-            : nil
-        let removePasswordDraft = OutboxDraft(
-            accountID: accountID,
-            opType: .removePassword,
-            entityType: .send,
-            entityID: sendID,
-            payloadJSON: "{}",
-            lastKnownRevisionDate: confirmedRevisionDate
-        )
 
-        let makeOptimisticWithoutPassword: (SendResponse) -> SendResponse = { existing in
-            SendResponse(
-                id: existing.id,
-                accessId: hasPendingCreate ? "" : existing.accessId,
-                type: existing.type,
-                key: existing.key,
-                name: existing.name,
-                notes: existing.notes,
-                text: existing.text,
-                file: existing.file,
-                password: nil,
-                maxAccessCount: existing.maxAccessCount,
-                accessCount: existing.accessCount,
-                disabled: existing.disabled,
-                hideEmail: existing.hideEmail,
-                revision: existing.revision,
-                expirationDate: existing.expirationDate,
-                deletionDate: existing.deletionDate
+        let remoteID = (try? await database.wire(
+            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
+        ).id.rawValue) ?? sendID
+        let updated: SendResponse
+        do {
+            updated = try await client.removeSendPassword(
+                id: remoteID,
+                accountID: accountID,
+                lease: lease
             )
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
         }
-        return try await saveTextSend(removePasswordDraft, optimistic: makeOptimisticWithoutPassword(existing),
-                                      expected: existing, lease: lease, vaultBaseURL: vaultBaseURL)
-    }
 
-    private func saveTextSend(_ command: OutboxDraft, optimistic: SendResponse, expected: SendResponse?,
-                              lease: AccountSessionLease, vaultBaseURL: URL?) async throws -> PlaintextSend {
-        let id = lease.accountID
-        let local: (SendResponse, [OutboxRow], SendLocalCommitReceipt) = try await mutationCoordinator(for: id).run { [database] in
-            try await database.inTransaction { db in
-                guard try db.accepts(lease) else { throw VaultCoreError.notAuthenticated }
-                let acceptanceReceipt: SendLocalCommitReceipt
-                if let expected {
-                    let pending = try db.outboxRowsForEntity(accountID: id, entityType: .send, entityID: command.entityID)
-                    if pending.contains(where: { $0.opType == .delete }) {
-                        throw VaultCoreError.invalidInput("Cannot modify a Send while revocation is pending.")
-                    }
-                    if pending.contains(where: {
-                        $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
-                    }) {
-                        throw VaultCoreError.conflict("Resolve the pending Send issue before editing.")
-                    }
-                    guard try db.cachedSend(id: command.entityID, accountID: id) == expected else {
-                        throw VaultCoreError.conflict("Send changed while editing.")
-                    }
-                    acceptanceReceipt = try db.enqueueSendMutation(accountID: id, draft: command, optimisticSend: optimistic)
-                } else {
-                    acceptanceReceipt = try db.stageSendCreate(accountID: id, draft: command, optimisticSend: optimistic).receipt
-                }
-                let committed = try db.committedSendState(id: command.entityID, accountID: id)
-                return (committed.0, committed.1, acceptanceReceipt)
+        try await mutationCoordinator(for: accountID).run { [database] in
+            try await database.withSyncPermit(permit) { db in
+                _ = try db.cacheSendsInCurrentTransaction(
+                    [updated],
+                    accountID: accountID,
+                    update: .mutation
+                )
             }
         }
-        emit(.vaultChanged(accountID: id))
-        let finished = await startDelivery(lease: lease, kind: .send, entityID: command.entityID)
-        // A pre-POST safety marker is not evidence that a live request has failed.
-        // If the bounded wait ended or delivery skipped a multi-command batch, keep the
-        // original acceptance receipt so callers observe the accepted successor row ID.
-        let result: (SendResponse, [OutboxRow], SendLocalCommitReceipt)
-        if finished,
-           let latest = try? await database.committedSendState(id: command.entityID, accountID: id),
-           latest.0 != local.0 || latest.1 != local.1 {
-            result = latest
-        } else {
-            result = local
-        }
-        return try await decryptSendWithState(accountID: id, send: result.0, outboxRows: result.1,
-                                              vaultBaseURL: vaultBaseURL, receipt: result.2)
+        emit(.vaultChanged(accountID: accountID))
+        let localID = try await database.localSendID(updated.id, accountID: accountID)
+        let localized = try await database.cachedSend(id: localID, accountID: accountID) ?? updated
+        return try await decryptSendWithState(
+            accountID: accountID,
+            send: localized,
+            vaultBaseURL: vaultBaseURL
+        )
     }
 
+    /// Deletes (revokes) a Send directly on Vaultwarden (online-only) and removes it from the cache.
     public func deleteSend(accountID: String, sendID: String) async throws {
         let lease = try await activeLease(for: accountID)
+        let permit = SyncWritePermit.host(lease, try await database.syncRoute(accountID: accountID))
+        let client = try await apiClient(for: accountID)
+        let remoteID = (try? await database.wire(
+            EntityKey<SendKind, LocalEntityID>(account: LocalAccountID(rawValue: accountID), id: LocalEntityID(rawValue: sendID))
+        ).id.rawValue) ?? sendID
+
+        do {
+            try await client.deleteSend(id: remoteID, accountID: accountID, lease: lease)
+        } catch let error as NetworkingError {
+            throw VaultCoreError.mapNetworkingError(error)
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
         try await mutationCoordinator(for: accountID).run { [database] in
-            try await database.inTransaction { db in
-                guard try db.accepts(lease) else {
-                    throw VaultCoreError.notAuthenticated
+            try await database.withSyncPermit(permit) { db in
+                try db.evictSend(id: sendID, accountID: accountID)
+                if remoteID != sendID {
+                    try db.evictSend(id: remoteID, accountID: accountID)
                 }
-                let pending = try db.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
-                if pending.contains(where: {
-                    $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
-                }) {
-                    throw VaultCoreError.conflict("Resolve the pending Send issue before deleting.")
-                }
-                let confirmedRevisionDate: String?
-                if !pending.contains(where: { $0.opType == .create }),
-                   let cached = try db.cachedSend(id: sendID, accountID: accountID),
-                   !cached.accessId.isEmpty {
-                    confirmedRevisionDate = cached.revision.rawValue
-                } else {
-                    confirmedRevisionDate = nil
-                }
-                let command = OutboxDraft(
-                    accountID: accountID,
-                    opType: .delete,
-                    entityType: .send,
-                    entityID: sendID,
-                    payloadJSON: "{}",
-                    lastKnownRevisionDate: confirmedRevisionDate
-                )
-                _ = try db.enqueueSendMutation(accountID: accountID, draft: command, optimisticSend: nil)
             }
         }
-        await startDelivery(lease: lease, kind: .send, entityID: sendID)
         emit(.vaultChanged(accountID: accountID))
     }
 
-    private func loadOfflineSendSnapshot(
-        accountID: String
-    ) async throws -> (sends: [SendResponse], outboxBySendID: [String: [OutboxRow]])? {
+    private func loadOfflineSendSnapshot(accountID: String) async throws -> [SendResponse]? {
         if let complete = try? await database.sendStateSnapshot(accountID: accountID, requireComplete: true) {
-            return (complete.sends, complete.outboxBySendID)
-        }
-        if let partial = try? await database.sendStateSnapshot(accountID: accountID, requireComplete: false),
-           !partial.outboxBySendID.isEmpty {
-            return (partial.sends, partial.outboxBySendID)
+            return complete.sends
         }
         return nil
     }
@@ -471,16 +407,15 @@ extension VaultContainer {
     private func decryptSendWithState(
         accountID: String,
         send: SendResponse,
-        outboxRows: [OutboxRow],
-        vaultBaseURL: URL?,
-        receipt: SendLocalCommitReceipt?
+        vaultBaseURL: URL?
     ) async throws -> PlaintextSend {
-        var derived = VaultDatabase.deriveSendPublicationState(send: send, outboxRows: outboxRows)
-        if send.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: send.key),
-           !outboxRows.contains(where: { $0.opType == .delete }) {
-            derived = (.publishUncertain, .unconfirmedCreate)
+        var publicationState: SendPublicationState = .published
+        var pendingIssue: OutboxIssue? = nil
+        if send.type == .file, try await database.isUnverifiedFileSend(accountID: accountID, key: send.key) {
+            publicationState = .publishUncertain
+            pendingIssue = .unconfirmedCreate
         }
-        let effectiveBaseURL: URL? = (derived.state.allowsSharing
+        let effectiveBaseURL: URL? = (publicationState.allowsSharing
             && !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             ? vaultBaseURL
             : nil
@@ -516,10 +451,10 @@ extension VaultContainer {
             revisionDate: base.revisionDate,
             expirationDate: base.expirationDate,
             deletionDate: base.deletionDate,
-            shareURL: derived.state.allowsSharing ? base.shareURL : nil,
-            publicationState: derived.state,
-            pendingIssue: derived.issue,
-            localCommitReceipt: receipt
+            shareURL: publicationState.allowsSharing ? base.shareURL : nil,
+            publicationState: publicationState,
+            pendingIssue: pendingIssue,
+            localCommitReceipt: nil
         )
     }
 
@@ -547,7 +482,8 @@ extension VaultContainer {
                 try await database.withSyncPermit(permit) { db in
                     _ = try db.reconcileRemoteSendsPreservingPending(
                         remoteSends: remote,
-                        accountID: accountID, ifUnchangedSince: generation
+                        accountID: accountID,
+                        ifUnchangedSince: generation
                     )
                     return try db.cachedSend(id: sendID, accountID: accountID)
                 }

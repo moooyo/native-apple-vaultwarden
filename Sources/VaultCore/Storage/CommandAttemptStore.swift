@@ -10,6 +10,10 @@ enum DeliveryBackoffPolicy {
     static let maxBackoffSeconds: TimeInterval = 300
     static let maxWakeupSleepSeconds: TimeInterval = 3600
     static let maxJitterFraction: Double = 0.25
+    /// Maximum automatic verification checks for an `.unconfirmedCreate` command before parking (R21).
+    static let maxUnconfirmedCreateVerificationRounds: Int = 8
+    /// Sentinel value stored in `command_attempt.next_attempt_at` when automatic verification is parked.
+    static let parkedVerificationSentinel: TimeInterval = -1
 
     static func currentJitterFraction() -> Double {
         if let override = jitterFraction {
@@ -373,13 +377,65 @@ extension VaultDatabase {
         try stmt.stepDone()
     }
 
+    /// Records an inconclusive verification pull for an `.unconfirmedCreate` outbox row (R21).
+    /// Backs off exponentially (2, 4, 8, 16, 32, 64, 128s) and parks after 8 unchanged rounds.
+    func recordUnconfirmedCreateVerificationMiss(
+        commandID: Int64,
+        now: Date,
+        jitterFraction: Double = 0
+    ) throws {
+        let lookup = try prepare("SELECT attempt_count FROM command_attempt WHERE command_id = ?;")
+        try lookup.bind(commandID, at: 1)
+        let existingCount: Int?
+        if try lookup.step() == .row {
+            existingCount = lookup.int(at: 0) ?? 0
+        } else {
+            existingCount = nil
+        }
+        try lookup.reset()
+
+        let nextCount = (existingCount ?? 0) + 1
+        let nextAttemptAt: TimeInterval
+        if nextCount >= DeliveryBackoffPolicy.maxUnconfirmedCreateVerificationRounds {
+            nextAttemptAt = DeliveryBackoffPolicy.parkedVerificationSentinel
+        } else {
+            let delay = DeliveryBackoffPolicy.computeRetryDelay(
+                attemptCount: nextCount,
+                jitterFraction: jitterFraction
+            )
+            nextAttemptAt = now.timeIntervalSince1970 + delay
+        }
+
+        if existingCount != nil {
+            let update = try prepareWrite("""
+                UPDATE command_attempt
+                   SET state = 'uncertain', attempt_count = ?1, next_attempt_at = ?2
+                 WHERE command_id = ?3;
+                """)
+            try update.bind(nextCount, at: 1)
+            try update.bind(nextAttemptAt, at: 2)
+            try update.bind(commandID, at: 3)
+            try update.stepDone()
+        } else {
+            let insert = try prepareWrite("""
+                INSERT INTO command_attempt (command_id, attempt_id, attempt_count, state, next_attempt_at)
+                VALUES (?1, ?2, ?3, 'uncertain', ?4);
+                """)
+            try insert.bind(commandID, at: 1)
+            try insert.bind(UUID().uuidString, at: 2)
+            try insert.bind(nextCount, at: 3)
+            try insert.bind(nextAttemptAt, at: 4)
+            try insert.stepDone()
+        }
+    }
+
     /// Computes the next meaningful delivery wake-up from persisted outbox and attempt rows.
     ///
     /// User-blocked items (and any successors or dependent cipher writes blocked behind them)
     /// return `.idle` so the scheduler never arms hot retry timers for user-blocked work.
     func deliveryWakeupPlan(accountID: String, now: Date) throws -> DeliveryWakeupPlan {
         let stmt = try prepare("""
-            SELECT o.issue, a.state, a.next_attempt_at
+            SELECT o.issue, a.state, a.next_attempt_at, a.attempt_count
               FROM outbox o
               LEFT JOIN command_attempt a ON a.command_id = o.id
              WHERE o.account_id = ?1
@@ -413,11 +469,18 @@ extension VaultDatabase {
             let issue = stmt.text(at: 0)
             let state = stmt.text(at: 1)
             let nextAttemptAt = stmt.double(at: 2)
+            let attemptCount = stmt.int(at: 3) ?? 0
 
             if state == "inFlight" {
                 continue
             }
             if issue == nil && state == "uncertain" {
+                continue
+            }
+            if issue == OutboxIssue.unconfirmedCreate.rawValue,
+               state == "uncertain",
+               (attemptCount >= DeliveryBackoffPolicy.maxUnconfirmedCreateVerificationRounds
+                   || (nextAttemptAt ?? 0) < 0) {
                 continue
             }
             if let nextAttemptAt, nextAttemptAt > nowEpoch {
@@ -487,10 +550,12 @@ extension VaultDatabase {
             }
             let issue = stmt.text(at: 4).flatMap(OutboxIssue.init(rawValue:))
             guard stmt.isNull(at: 4) || issue != nil else { throw VaultStorageError.stepFailed("Invalid command status") }
+            let rawRetryAt = stmt.double(at: 8)
+            let retryDate: Date? = (rawRetryAt != nil && rawRetryAt! > 0) ? Date(timeIntervalSince1970: rawRetryAt!) : nil
             result.append(PendingChangeSummary(
                 id: id, opType: op, entityType: kind, entityID: entity, issue: issue, createdAt: stmt.date(at: 5),
                 attemptState: stmt.text(at: 6).flatMap(DeliveryStatus.init(rawValue:)),
-                attemptCount: stmt.int(at: 7) ?? 0, retryAt: stmt.date(at: 8)
+                attemptCount: stmt.int(at: 7) ?? 0, retryAt: retryDate
             ))
         }
         return result

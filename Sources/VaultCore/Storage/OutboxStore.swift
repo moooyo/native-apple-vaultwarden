@@ -970,7 +970,7 @@ extension VaultDatabase {
               prefix.isEmpty || (prefix.last?.row.opType != .delete && suffix.first?.row.opType != .create) else {
             throw VaultStorageError.stepFailed("Resolve the pending outbox issue before editing")
         }
-        let plan = try OutboxSuffix.reduce(suffix.map(\.row))
+        let plan = try Self.coalesceUnattemptedTail(suffix.map(\.row))
         let kept = Set(prefix.map(\.row.id) + plan.map(\.original.id))
         guard kept.count != rows.count else { return }
         let parents = Dictionary(uniqueKeysWithValues: suffix.map { ($0.row.id, $0.folderID) })
@@ -997,6 +997,46 @@ extension VaultDatabase {
         if kept.isEmpty, first.row.opType == .create, entityType == .send {
             try evictSend(id: entityID, accountID: accountID)
         }
+    }
+
+    private struct CoalescedTailSlot {
+        let original: OutboxRow
+        var body: OutboxRow
+        var operation: OutboxOpType
+    }
+
+    /// Minimal lossless tail coalescing for unattempted Cipher mutations.
+    /// Sends and interactive Folders are online-only; general multi-operation folding is removed.
+    private static func coalesceUnattemptedTail(_ commands: [OutboxRow]) throws -> [CoalescedTailSlot] {
+        var stack: [CoalescedTailSlot] = []
+        for row in commands {
+            guard let previous = stack.last else {
+                stack.append(CoalescedTailSlot(original: row, body: row, operation: row.opType))
+                continue
+            }
+            guard row.opType != .create, previous.operation != .delete else {
+                throw VaultStorageError.constraintViolation("Invalid command after a terminal decision")
+            }
+            if row.opType == .delete {
+                let first = stack[0]
+                stack = first.operation == .create
+                    ? []
+                    : [CoalescedTailSlot(original: first.original, body: row, operation: .delete)]
+                continue
+            }
+            switch (previous.operation, row.opType) {
+            case (.trash, .restore), (.restore, .trash), (.archive, .unarchive), (.unarchive, .archive):
+                stack.removeLast()
+            case (.create, .update), (.update, .update),
+                 (.trash, .trash), (.restore, .restore),
+                 (.archive, .archive), (.unarchive, .unarchive),
+                 (.updateCollections, .updateCollections):
+                stack[stack.count - 1].body = row
+            default:
+                stack.append(CoalescedTailSlot(original: row, body: row, operation: row.opType))
+            }
+        }
+        return stack
     }
 
     private func deleteOutboxEntityRowsExceptInCurrentTransaction(

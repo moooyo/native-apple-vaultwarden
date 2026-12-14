@@ -512,6 +512,7 @@ public actor SyncEngine {
                         )
                         let mustFailClosed = Self.mustFailClosedOnRemoteState(
                             localRow: localRow,
+                            expectedBasePayloadJSON: outboxRow.basePayloadJSON,
                             remoteResponse: cipher
                         )
                         if mustFailClosed {
@@ -591,22 +592,32 @@ public actor SyncEngine {
 
     /// Returns `true` when a remote cipher state cannot be safely merged automatically:
     /// revoked edit permission (`remote.edit == false`) or any forward/reverse trash or archive
-    /// lifecycle divergence between local and remote states.
+    /// lifecycle divergence between the pre-head ancestor (falling back to `localRow` when no
+    /// ancestor was captured) and the remote state.
     static func mustFailClosedOnRemoteState(
         localRow: CipherRow?,
+        expectedBasePayloadJSON: String? = nil,
         remoteResponse: CipherResponse
     ) -> Bool {
         if remoteResponse.edit == false {
             return true
         }
-        let localDeleted = (localRow?.deletedDate != nil)
+        let expectedDeleted: Bool
+        let expectedArchived: Bool
+        if let rawBase = expectedBasePayloadJSON,
+           let base = try? OutboxCipherPayload.decode(from: rawBase) {
+            expectedDeleted = (base.deletedDate != nil)
+            expectedArchived = (base.archivedDate != nil)
+        } else {
+            expectedDeleted = (localRow?.deletedDate != nil)
+            expectedArchived = (localRow?.archivedDate != nil)
+        }
         let remoteDeleted = (remoteResponse.deletedDate != nil)
-        if localDeleted != remoteDeleted {
+        if expectedDeleted != remoteDeleted {
             return true
         }
-        let localArchived = (localRow?.archivedDate != nil)
         let remoteArchived = (remoteResponse.archivedDate != nil)
-        if localArchived != remoteArchived {
+        if expectedArchived != remoteArchived {
             return true
         }
         return false

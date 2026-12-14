@@ -230,8 +230,8 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect(serverLogin3.archivedDate != nil)
     }
 
-    @Test("Offline text Send create, update, removePassword, and delete coalesce and replay cleanly on reconnect")
-    func offlineSendMutationsCoalesceAndReplay() async throws {
+    @Test("Text Sends are online-only: offline calls fail closed with zero outbox rows; online CRUD preserves password and updates cache")
+    func onlineOnlySendMutationsAndCacheRefresh() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -241,87 +241,61 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
             password: "OutboxSendPassword!2026"
         )
 
-        // Cancellation is safe only after the transport proves non-delivery.
-        let engine = try await harness.container.syncEngine(for: account.id)
+        // Offline createSend must fail closed without creating an outbox row.
         harness.server.setOffline(true)
-        let tempSend = try await harness.container.createSend(
-            accountID: account.id,
-            draft: SendDraftInput(
-                type: .text,
-                name: "Temp Offline Send",
-                text: "Secret text",
-                deletionDate: Date().addingTimeInterval(3600)
-            ),
-            fileURL: nil
-        )
-        let listedOffline = try await harness.container.listSends(accountID: account.id)
-        #expect(listedOffline.map(\.id).contains(tempSend.id))
-
-        try await harness.container.deleteSend(accountID: account.id, sendID: tempSend.id)
-        try await engine.runExclusiveWithSync(accountID: account.id) {}
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await harness.container.createSend(
+                accountID: account.id,
+                draft: SendDraftInput(
+                    type: .text,
+                    name: "Offline Send",
+                    text: "Secret text",
+                    deletionDate: Date().addingTimeInterval(3600)
+                ),
+                fileURL: nil
+            )
+        }
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
-        // Create a real offline text Send with password, update it offline, then reconnect and sync!
-        let persistedOffline = try await harness.container.createSend(
+        // Online create + update preserves password and updates cache directly.
+        harness.server.setOffline(false)
+        let created = try await harness.container.createSend(
             accountID: account.id,
             draft: SendDraftInput(
                 type: .text,
-                name: "Offline Send v1",
+                name: "Online Send v1",
                 text: "Hello v1",
                 deletionDate: Date().addingTimeInterval(7200),
                 password: "SendPass!1"
             ),
             fileURL: nil
         )
-        _ = try await harness.container.updateSend(
+        #expect(created.publicationState == .published)
+        #expect(created.hasPassword == true)
+        #expect(created.shareURL != nil)
+
+        let updated = try await harness.container.updateSend(
             accountID: account.id,
-            sendID: persistedOffline.id,
+            sendID: created.id,
             draft: SendDraftInput(
                 type: .text,
-                name: "Offline Send v2",
+                name: "Online Send v2",
                 text: "Hello v2",
-                deletionDate: Date().addingTimeInterval(7200),
-                password: "SendPass!1"
+                deletionDate: Date().addingTimeInterval(7200)
             )
         )
-        // A bounded save can return with the POST still claimed. Wait for
-        // definite non-delivery before checking the single unposted draft.
-        try await engine.runExclusiveWithSync(accountID: account.id) {}
-        let sendOutbox = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(sendOutbox.count == 1)
-        #expect(sendOutbox[0].entityType == .send)
-        #expect(sendOutbox[0].opType == .create)
-
-        // Reconnect and sync -> flushes createTextSend to MockBitwardenServer!
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        let syncOutcome = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        #expect(syncOutcome.flushedOutboxOperations == 1)
+        #expect(updated.name == "Online Send v2")
+        #expect(updated.text == "Hello v2")
+        #expect(updated.hasPassword == true)
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
-        let serverSends = try await harness.container.listSends(accountID: account.id)
-        #expect(serverSends.count == 1)
-        #expect(serverSends[0].name == "Offline Send v2")
-        #expect(serverSends[0].text == "Hello v2")
-        #expect(serverSends[0].hasPassword == true)
+        // Online removeSendPassword + deleteSend update cache directly.
+        let noPass = try await harness.container.removeSendPassword(accountID: account.id, sendID: created.id)
+        #expect(noPass.hasPassword == false)
 
-        // Go offline again -> removeSendPassword -> reconnect & replay!
-        harness.server.setOffline(true)
-        let noPassLocal = try await harness.container.removeSendPassword(
-            accountID: account.id,
-            sendID: serverSends[0].id
-        )
-        #expect(noPassLocal.hasPassword == false)
-        let removePassOutbox = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(removePassOutbox.count == 1)
-        #expect(removePassOutbox[0].opType == .removePassword)
-
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+        try await harness.container.deleteSend(accountID: account.id, sendID: created.id)
+        #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
-        let afterRemove = try await harness.container.listSends(accountID: account.id)
-        #expect(afterRemove.first?.hasPassword == false)
     }
 
     @Test("OutboxStore coalesces duplicate updateCollections and retains orthogonal update + lifecycle commands")
