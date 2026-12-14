@@ -338,3 +338,68 @@ The first three review methods recorded eight issues across two methods, includi
 ### Regression and builds
 
 Use `swift test --disable-automatic-resolution` with scale, integration and relocation opt-ins unset. Select `--filter 'RevisionFidelityTests|RevisionOrderingTests|V5ConsistencyTests|V5ConsistencySendTests|R5SendPublicationAndRecoveryTests|ServerRelocationTests|V5StorageGate'` for the joint paths. During development 58 selected methods passed before the last two candidate tests were added. Both final standard runs reported 824 methods across 17 products and 139 suites each, 812 executed, the same 12 opt-in skips and no issues. Release passed 17/17 across three products with `-c release --filter 'Phase2SQLCipherFTS5Tests|RevisionFidelityTests|RevisionOrderingTests|revisionFidelityAcrossCipherReceiptAndReopen|publishedSendOfflineModificationAndRevocationAreTruthful|vaultContainerConcurrentUpdateSendWhileInFlight|sendUpdateDuringInFlightPutPreservesLatestAndDrainsFIFO'`. Static repository boundaries passed. Unsigned Debug builds succeeded for macOS and the generic iOS Simulator. No live interoperability, UI, physical device, distribution or scale qualification is claimed.
+
+## Host revision ordering scale — 2026-12-15
+
+**Question.** Does lossless revision ordering make the [direct fallback](../Sources/VaultCore/Core/SearchRecovery.swift) expensive while the derived search index is unavailable? Measure [host reads](../Sources/VaultCore/Storage/DirectBrowseStore.swift), not search schema 5, decryption, UI rendering or unlock. The R7 warm text-search budget is not an acceptance threshold for this path.
+
+**Method.** Production sources at `c8c1e63`, Apple M5 Pro (Mac17,12, 48 GiB), macOS 27.3, Swift 6.4.2, Release, SQLCipher. Run the [opt-in test](../Tests/VaultStorageTests/RevisionOrderScaleTests.swift) alone with `OPENVAULT_SCALE=1 swift test --disable-automatic-resolution -c release --test-product VaultStorageTests --no-parallel --filter RevisionOrderScaleTests`. No live account, installed database or application migration is involved.
+
+- Fresh encrypted host files, one account, active login rows with synthetic encoded names and same-size placeholder payloads, 250 rows per write. Each tier permutes revision rank by `(row * 7919 + 17) % size`. Four rows share each instant. Mixed wire dates use six or seven digits and one `+01:00` offset per 64 rows; the 20k control uses fixed-width UTC milliseconds. The oracle orders integer ticks descending then ID ascending, independently of the product comparator.
+- Each page includes lease and revision checks, query fingerprint, exact count, 50 rows and at most one lookahead. Check total, restart state, ordered IDs and cursor presence outside timing. Use the first page's actual cursor for page two. For depth 90%, reuse its account, fingerprint and revision with the oracle's preceding boundary; this is one keyset read, **not** a SQL offset or elapsed time to scroll all prior pages.
+- Report one first read after connection reopen separately from five warm-ups and 100 measured reads per class (nearest-rank P50/P95). Reopen excludes connection setup and does not flush the OS file cache. Each class runs serially on the isolated writer, without competing reads or writes. Plans and statement counters describe the page SELECT, not its separate count.
+- **Current** runs the application path. **Indexed** runs the same path after creating an active-only expression index on account, normalized revision descending and ID ascending in the disposable file. **Seek** adds an inclusive revision bound while retaining strict exclusion of the last returned tuple. **Raw** orders by timestamp text and is timed only for the fixed-width control. Raw and seek are test-only SQL equivalents for the unfiltered active workload, not separate application builds.
+
+### Isolated page results
+
+Milliseconds, P50 / P95. Reopen is one first-page observation in ms. All tiers use mixed data unless labeled UTC. The second page of the 100-row tier is the final page. 100k is a stress case, not a support promise.
+
+| Rows | Path | Reopen | First 50 | Next 50 | At 90% |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100 | current | 0.775 | 0.152 / 0.161 | 0.211 / 0.217 | — |
+| 100 | indexed | 0.231 | 0.059 / 0.061 | 0.064 / 0.066 | — |
+| 1,000 | current | 1.836 | 0.802 / 0.836 | 1.396 / 1.436 | 1.291 / 1.332 |
+| 1,000 | indexed | 0.417 | 0.070 / 0.076 | 0.076 / 0.080 | 0.075 / 0.080 |
+| 10,000 | current | 49.952 | 47.886 / 49.994 | 52.207 / 55.009 | 16.351 / 17.061 |
+| 10,000 | indexed | 1.069 | 0.193 / 0.203 | 0.206 / 0.217 | 0.205 / 0.219 |
+| 20,000 UTC | current | 104.490 | 92.791 / 100.255 | 104.562 / 118.269 | 30.452 / 31.760 |
+| 20,000 UTC | indexed | 1.780 | 0.325 / 0.340 | 0.328 / 0.354 | 0.352 / 0.367 |
+| 20,000 UTC | raw | — | 0.404 / 0.429 | 0.392 / 0.426 | 0.390 / 0.415 |
+| 20,000 UTC | seek | — | — | 0.346 / 0.357 | 0.338 / 0.362 |
+| 20,000 | current | 102.428 | 98.247 / 120.039 | 106.612 / 115.159 | 34.208 / 35.554 |
+| 20,000 | indexed | 1.750 | 0.348 / 0.372 | 0.343 / 0.356 | 0.340 / 0.357 |
+| 20,000 | seek | — | — | 0.336 / 0.378 | 0.342 / 0.369 |
+| 100,000 | current | 558.787 | 492.739 / 536.122 | 553.437 / 622.226 | 181.562 / 235.456 |
+| 100,000 | indexed | 7.527 | 6.868 / 7.439 | 6.699 / 7.201 | 6.819 / 7.091 |
+| 100,000 | seek | — | — | 6.519 / 6.946 | 6.797 / 7.139 |
+
+The 43 distributions cover 4,300 timed page reads plus warm-ups. On mixed input, raw text displaced 41 of the first 50 positions at 100 rows and all 50 positions at every larger tier. This is a positional comparison, not the number of missing members. The raw timing is meaningful only for the fixed-width UTC control.
+
+| Mixed rows | Index build (ms) | Logical database growth (bytes) |
+| ---: | ---: | ---: |
+| 100 | 0.39 | 12,288 |
+| 1,000 | 1.33 | 61,440 |
+| 10,000 | 17.63 | 569,344 |
+| 20,000 | 35.60 | 1,130,496 |
+| 100,000 | 204.35 | 5,701,632 |
+
+Growth is the change in `page_count × page_size`, not peak disk use or WAL size. Each build time is one observation with the original scope index retained. It does not measure write amplification.
+
+### Consecutive pages
+
+A separate `--filter revisionOrderScroll` run followed actual cursors from the first page to exhaustion in a new 20k mixed file. Both paths returned all 400 pages of 50 in exact order, no duplicates, omissions or pagination restarts. The sum covers database calls only; these are distributions across different page positions, not repeated reads of a single page. The count-only probe used five warm-ups and 100 measurements before each traversal.
+
+| Path | Sum of reads (ms) | Page P50 (ms) | Page P95 (ms) | Separate count P95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Current | 29,532.99 | 72.940 | 119.193 | 0.432 |
+| Indexed | 245.08 | 0.597 | 0.724 | 0.291 |
+
+The second index build took 37.87 ms and again added 1,130,496 logical bytes. Do not subtract independently sampled percentiles. The indexed traversal is slower per page than repeatedly reading the same few pages; report both.
+
+### Why the difference matters
+
+The current page SELECT used `idx_cipher_scope` to constrain the account and lifecycle, then `USE TEMP B-TREE FOR ORDER BY`. At 20k mixed rows, the first page took 202,749 SQLite VM steps; page two took 262,565. At 100k the corresponding counts were 1,002,749 and 1,302,584. A 50-row result limit did not bound the work. The fixed-width 20k UTC control still regressed from 0.429 ms raw to 100.255 ms current first-page P95. Offset parsing alone cannot explain the cost.
+
+With the candidate index the page SELECT reported zero sorts and 1,132 / 1,266 / 1,276 VM steps at first / second / 90% for both mixed tiers. The existing cursor predicate already produced an index range search. The explicit seek variant did not consistently improve P95. The separate exact total is still evaluated on every read; do not interpret bounded page SELECT steps as constant cost for the whole operation.
+
+**Decision and limits.** Require indexed ordering in the [host 12 design](V5_STORAGE_DECISION.md#revision-identity-is-not-a-deadline). This is a local active-only experiment, not a production index, multi-device qualification or evidence about normal indexed text search. Both scale methods passed separately in Release. With opt-ins unset, the standard suite reported 826 tests across 17 products (812 executed, 14 skipped including these two, no issues). Static repository boundaries passed. No runtime or installed schema changed.
