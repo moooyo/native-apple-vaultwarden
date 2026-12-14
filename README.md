@@ -2,6 +2,8 @@
 
 OpenVault is a native Swift 6.2 client for self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) and Bitwarden-compatible servers across **macOS 26.0**, **iOS 26.0**, and **iPadOS 26.0**. It implements the Bitwarden client protocol directly without embedding the Bitwarden SDK and is independent of Bitwarden, Inc.
 
+**Development database boundary:** schema 11 keeps permanent local item, folder and text Send IDs. Use a fresh isolated development store. If an earlier build already remapped IDs, this build refuses to upgrade that store rather than guessing how to rewrite pending work. Keep the original store and matching build; do not reset it or open a schema 11 store with an older app.
+
 ## Architecture and current capabilities
 
 - **Native host and AutoFill provider.** The sandboxed host runs VaultCore in process. The provider reads encrypted snapshots and stages events without linking SQLCipher or the host networking layer. The macOS host also contains an optional SSH agent.

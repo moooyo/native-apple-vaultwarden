@@ -58,8 +58,8 @@ xcodebuild -project OpenVault.xcodeproj -scheme OpenVault-iOS -configuration Deb
 ## Remaining implementation boundaries
 
 - Normal sign-in selects a profile by endpoint tuple. Explicit relocation uses a provisional login and a read-only sync before activation. It requires an unlocked source and the same protected user key, so a signed-out account or even a legitimate rewrap needs separate recovery. There is no generic live probe for every settings edit, historical configuration browser or multi-account bulk move.
-- The UI uses stable local IDs. Wire-keyed tables and outbox rows are still remapped at acknowledgement. The single-command path has a 40 ms join window; local confirmation does not imply a successful network effect. Unresolved effects may require review. The implementation does not provide general server idempotency.
-- Explicit account removal is conservative: resolve pending work before removal. There is no force-discard of unreviewed work. The schema update is additive, not a separately verified cutover of an existing installed vault.
+- Schema 11 extends stable local IDs to working rows and queued commands. Remotely discovered records may use their existing wire ID as an implicit local key. No automatic conversion of a previously remapped development store is provided. The single-command path has a 40 ms join window; local confirmation does not imply a successful network effect. Unresolved effects may require review. The implementation does not provide general server idempotency.
+- Explicit account removal is conservative: resolve pending work before removal. There is no force-discard of unreviewed work. The schema 11 development boundary is not a separately verified cutover of an existing installed vault.
 - Search uses a separate derived generation and source revision rather than the full external projection journal. The foreground vault list can browse direct pages during recovery. Full-text search is deferred, not approximated; operations that require indexed results still use the strict API. Some business operations remain on the container rather than dedicated account services.
 - Imports rely on the user reselecting the same source. After cancellation already committed rows remain. Checkpoints are not an undo log. Bitwarden JSON, encrypted JSON and CSV have import and export paths; browser CSV, Apple Passwords CSV, 1PUX and credential exchange JSON are import-only. KDBX is not implemented.
 
@@ -112,4 +112,19 @@ swift test --disable-automatic-resolution --filter 'SearchRecovery|interruptedMa
 swift test -c release --disable-automatic-resolution --test-product VaultStorageTests --filter 'Phase6SearchR7Tests|Phase2SQLCipherFTS5Tests'
 OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultStorageTests --filter v5IndexScaleTiers
 OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultCoreTests --filter v5AccountInterference
+```
+
+## Permanent local entity IDs — 2026-12-14
+
+Implementation `45358bc` changes the main SQLCipher schema to 11. An immutable account/kind binding replaces the three alias tables. Items, folders, cached text Sends and their commands keep their working keys. File Send upload jobs have their own UUID; the first Send record uses the server reservation ID. The mapping is not an idempotency key or proof that the server retained a file.
+
+- On synthetic stores, `StableEntityBindingTests` verifies namespace collisions, rejection of wire command targets, successor rebasing across reopen, a macOS child exiting during acknowledgement, and a failed schema 11 upgrade that leaves the version, legacy binding and pending command intact. If any prior remap exists, upgrade stops. Do not deploy over a previously remapped store. An explicitly scoped conversion is separate work, not tested or authorized by the development results here.
+- Full pulls and single-item push tests verify local folder references, blind indexes, attachments and suggestion publication. Duplicate creation echoes remain unresolved until a clean unique match. Simulations compare local pages directly to local rows and compare the translated inventory to the server. Attachment recovery covers offline parents, uncertain replies and late leases. Send tests check that clear/refetch, later edits and revocation preserve the same local target.
+- Three consecutive final SwiftPM runs passed across 17 targets, each with 703 reported cases including eight live and two scale skips. An earlier run during concurrent builds exceeded the existing 15 ms budget for the 2,200-item FTS benchmark. The unchanged benchmark and nine storage/attempt tests passed together on three isolated repeats. The Release two-account workload passed with 10,000 imported rows and 2,504 concurrent samples (B warm-page P95 0.030 ms alone, 0.157 ms under load). The separate five-tier search benchmark was not rerun.
+- The final disposable Vaultwarden run passed all eight cases in 14.956 seconds, including distinct local and wire IDs, two client instances, relocation via loopback alias, conflict resolution and attachment round trips. This is not an independent third-party client matrix. Unsigned macOS and iOS app/provider builds and static repository boundaries passed. No UI was changed; the separate screenshot suite and physical device checks were not run. Release gates remain open.
+
+```sh
+swift test --disable-automatic-resolution --filter 'StableEntityBindingTests|V5CommandAttemptTests|OutboxAndIdentityTests|Phase2IncrementalSyncAndOutboxTests|V5AccountTests|R5Send|AttachmentEndToEndTests|FileUploadRecoveryTests'
+OPENVAULT_SCALE=1 swift test -c release --disable-automatic-resolution --test-product VaultCoreTests --filter 'v5AccountInterference|localEntityIdentity'
+env -u OPENVAULT_INTEGRATION_URL OPENVAULT_TEST_RELOCATION=1 ./Scripts/test-integration.sh --ssh-host test-env --port 18357
 ```
