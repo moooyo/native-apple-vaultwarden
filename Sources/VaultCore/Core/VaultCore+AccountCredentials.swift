@@ -67,7 +67,7 @@ extension VaultContainer {
 
         let (newHash, newStretchedKey): (String, SymmetricCryptoKey)
         do {
-            (newHash, newStretchedKey) = try await computePool.run {
+            (newHash, newStretchedKey) = try await computePool.run(accountID: accountID) {
                 let newMasterKey = try KDF.deriveMasterKey(
                     password: newPassword,
                     email: email,
@@ -228,7 +228,7 @@ extension VaultContainer {
 
         let (newHash, newStretchedKey): (String, SymmetricCryptoKey)
         do {
-            (newHash, newStretchedKey) = try await computePool.run {
+            (newHash, newStretchedKey) = try await computePool.run(accountID: accountID) {
                 let newMasterKey = try KDF.deriveMasterKey(
                     password: masterPassword,
                     email: email,

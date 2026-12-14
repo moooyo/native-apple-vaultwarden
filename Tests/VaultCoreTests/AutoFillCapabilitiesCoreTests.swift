@@ -210,7 +210,7 @@ struct AutoFillCapabilitiesCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: account.id)
         #expect(drained >= 3)
 
-        let updatedRow = try #require(try await harness.database.cipher(id: createdSummary.id, accountID: account.id))
+        let updatedRow = try #require(try await harness.database.resolvedCipher(createdSummary.id, accountID: account.id))
         let updatedRecord = CipherRecordInput(
             id: updatedRow.id,
             accountID: updatedRow.accountID,

@@ -388,7 +388,10 @@ struct DeterministicSimulationTests {
 
             let uniqueIDs = Set(collectedIDs)
             #expect(uniqueIDs.count == collectedIDs.count, "\(context): duplicate items in paginated \(scope)")
-            #expect(uniqueIDs == Set(expectedRows.map(\.id)), "\(context): paginated \(scope) IDs mismatch SQLCipher")
+            let bindings = try await harness.database.allCipherIDAliases(accountID: accountID)
+            let storageIDs = Set(uniqueIDs.map { bindings[$0] ?? $0 })
+            #expect(storageIDs.count == uniqueIDs.count)
+            #expect(storageIDs == Set(expectedRows.map(\.id)), "\(context): paginated \(scope) IDs mismatch SQLCipher")
         }
     }
 

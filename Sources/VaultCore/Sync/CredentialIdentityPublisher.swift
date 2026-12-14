@@ -102,19 +102,20 @@ public struct NoopCredentialIdentityPublisher: CredentialIdentityPublishing {
 /// another signed-in account's published identities, and never wipes existing OS AutoFill
 /// identities during cold-launch incremental edits before the first full sync completes.
 public actor MultiAccountIdentityCoordinator {
+    private let publicationGate = VaultMutationCoordinator()
     private let underlying: any CredentialIdentityPublishing
-    private let coldLaunchSeedProvider: (@Sendable () async -> [String: Set<PublishedCredentialIdentity>])?
-    private let onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async -> Void)?
-    private let onAccountIdentitiesCleared: (@Sendable (String) async -> Void)?
+    private let coldLaunchSeedProvider: (@Sendable () async throws -> [String: Set<PublishedCredentialIdentity>])?
+    private let onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async throws -> Void)?
+    private let onAccountIdentitiesCleared: (@Sendable (String) async throws -> Void)?
     private var identitiesByAccount: [String: Set<PublishedCredentialIdentity>] = [:]
     private var hasInitializedStore: Bool = false
     private var hasHydratedColdLaunchSeed: Bool = false
 
     public init(
         underlying: any CredentialIdentityPublishing,
-        coldLaunchSeedProvider: (@Sendable () async -> [String: Set<PublishedCredentialIdentity>])? = nil,
-        onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async -> Void)? = nil,
-        onAccountIdentitiesCleared: (@Sendable (String) async -> Void)? = nil
+        coldLaunchSeedProvider: (@Sendable () async throws -> [String: Set<PublishedCredentialIdentity>])? = nil,
+        onAccountIdentitiesCommitted: (@Sendable (String, Set<PublishedCredentialIdentity>) async throws -> Void)? = nil,
+        onAccountIdentitiesCleared: (@Sendable (String) async throws -> Void)? = nil
     ) {
         self.underlying = underlying
         self.coldLaunchSeedProvider = coldLaunchSeedProvider
@@ -122,12 +123,12 @@ public actor MultiAccountIdentityCoordinator {
         self.onAccountIdentitiesCleared = onAccountIdentitiesCleared
     }
 
-    private func hydrateColdLaunchSeedIfNeeded() async {
+    private func hydrateColdLaunchSeedIfNeeded() async throws {
         guard !hasHydratedColdLaunchSeed, let provider = coldLaunchSeedProvider else {
             return
         }
+        let persisted = try await provider()
         hasHydratedColdLaunchSeed = true
-        let persisted = await provider()
         for (accountID, items) in persisted where identitiesByAccount[accountID] == nil {
             identitiesByAccount[accountID] = items
         }
@@ -148,7 +149,13 @@ public actor MultiAccountIdentityCoordinator {
 
     @discardableResult
     func replaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async -> Bool {
-        await hydrateColdLaunchSeedIfNeeded()
+        (try? await publicationGate.run { [self] in
+            try await performReplaceAccount(accountID, with: identities)
+        }) ?? false
+    }
+
+    private func performReplaceAccount(_ accountID: String, with identities: [PublishedCredentialIdentity]) async throws -> Bool {
+        try await hydrateColdLaunchSeedIfNeeded()
         let newSet = Set(identities)
         let oldSet = identitiesByAccount[accountID] ?? []
 
@@ -160,7 +167,7 @@ public actor MultiAccountIdentityCoordinator {
             guard succeeded else { return false }
             identitiesByAccount[accountID] = newSet
             hasInitializedStore = true
-            await onAccountIdentitiesCommitted?(accountID, newSet)
+            try await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
 
@@ -169,7 +176,7 @@ public actor MultiAccountIdentityCoordinator {
         let removed = oldSet.subtracting(newSet).subtracting(otherUnion)
         if added.isEmpty && removed.isEmpty {
             identitiesByAccount[accountID] = newSet
-            await onAccountIdentitiesCommitted?(accountID, newSet)
+            try await onAccountIdentitiesCommitted?(accountID, newSet)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -178,7 +185,7 @@ public actor MultiAccountIdentityCoordinator {
         )
         guard succeeded else { return false }
         identitiesByAccount[accountID] = newSet
-        await onAccountIdentitiesCommitted?(accountID, newSet)
+        try await onAccountIdentitiesCommitted?(accountID, newSet)
         return true
     }
 
@@ -188,8 +195,18 @@ public actor MultiAccountIdentityCoordinator {
         add: [PublishedCredentialIdentity],
         remove: [PublishedCredentialIdentity]
     ) async -> Bool {
+        (try? await publicationGate.run { [self] in
+            try await performApplyAccountIncremental(accountID, add: add, remove: remove)
+        }) ?? false
+    }
+
+    private func performApplyAccountIncremental(
+        _ accountID: String,
+        add: [PublishedCredentialIdentity],
+        remove: [PublishedCredentialIdentity]
+    ) async throws -> Bool {
         guard !add.isEmpty || !remove.isEmpty else { return true }
-        await hydrateColdLaunchSeedIfNeeded()
+        try await hydrateColdLaunchSeedIfNeeded()
 
         // On cold launch before the first full sync (`!hasInitializedStore`), NEVER call
         // `replaceAll` with just a single mutated cipher — apply the incremental diff directly
@@ -208,7 +225,7 @@ public actor MultiAccountIdentityCoordinator {
             updated.subtract(remove)
             updated.formUnion(add)
             identitiesByAccount[accountID] = updated
-            await onAccountIdentitiesCommitted?(accountID, updated)
+            try await onAccountIdentitiesCommitted?(accountID, updated)
             return true
         }
 
@@ -222,7 +239,7 @@ public actor MultiAccountIdentityCoordinator {
         let effectiveRemoved = oldSet.subtracting(nextSet).subtracting(otherUnion)
         if effectiveAdded.isEmpty && effectiveRemoved.isEmpty {
             identitiesByAccount[accountID] = nextSet
-            await onAccountIdentitiesCommitted?(accountID, nextSet)
+            try await onAccountIdentitiesCommitted?(accountID, nextSet)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -234,7 +251,7 @@ public actor MultiAccountIdentityCoordinator {
         updated.subtract(remove)
         updated.formUnion(add)
         identitiesByAccount[accountID] = updated
-        await onAccountIdentitiesCommitted?(accountID, updated)
+        try await onAccountIdentitiesCommitted?(accountID, updated)
         return true
     }
 
@@ -246,7 +263,13 @@ public actor MultiAccountIdentityCoordinator {
 
     @discardableResult
     func clearAccountReturningSuccess(_ accountID: String) async -> Bool {
-        await hydrateColdLaunchSeedIfNeeded()
+        (try? await publicationGate.run { [self] in
+            try await performClearAccountReturningSuccess(accountID)
+        }) ?? false
+    }
+
+    private func performClearAccountReturningSuccess(_ accountID: String) async throws -> Bool {
+        try await hydrateColdLaunchSeedIfNeeded()
         let removedForAccount = identitiesByAccount[accountID] ?? []
         let hasOtherAccounts = identitiesByAccount.keys.contains { $0 != accountID }
 
@@ -255,7 +278,7 @@ public actor MultiAccountIdentityCoordinator {
             guard succeeded else { return false }
             identitiesByAccount.removeValue(forKey: accountID)
             hasInitializedStore = false
-            await onAccountIdentitiesCleared?(accountID)
+            try await onAccountIdentitiesCleared?(accountID)
             return true
         }
 
@@ -263,7 +286,7 @@ public actor MultiAccountIdentityCoordinator {
         let effectiveRemoved = removedForAccount.subtracting(remainingUnion)
         if effectiveRemoved.isEmpty {
             identitiesByAccount.removeValue(forKey: accountID)
-            await onAccountIdentitiesCleared?(accountID)
+            try await onAccountIdentitiesCleared?(accountID)
             return true
         }
         let succeeded = await underlying.applyIncrementalReturningSuccess(
@@ -272,7 +295,7 @@ public actor MultiAccountIdentityCoordinator {
         )
         guard succeeded else { return false }
         identitiesByAccount.removeValue(forKey: accountID)
-        await onAccountIdentitiesCleared?(accountID)
+        try await onAccountIdentitiesCleared?(accountID)
         return true
     }
 
@@ -431,6 +454,7 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
 
         do {
             let publishedCount = try await storeClient.replaceCredentialIdentities(identities)
+            guard publishedCount == identities.count else { return false }
             cachedIdentities.withLock { cached in
                 cached = Set(identities)
             }
@@ -473,6 +497,7 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
             if state.supportsIncrementalUpdates {
                 let removedCount = try await storeClient.removeCredentialIdentities(remove)
                 let addedCount = try await storeClient.saveCredentialIdentities(add)
+                guard addedCount == add.count, removedCount == remove.count else { return false }
                 cachedIdentities.withLock { current in
                     current.subtract(remove)
                     current.formUnion(add)
@@ -480,6 +505,7 @@ public final class ASCredentialIdentityPublisher: CredentialIdentityPublishing, 
                 logger.notice("Applied incremental AutoFill update (+\(addedCount, privacy: .public), -\(removedCount, privacy: .public)).")
             } else {
                 let publishedCount = try await storeClient.replaceCredentialIdentities(Array(candidateSnapshot))
+                guard publishedCount == candidateSnapshot.count else { return false }
                 cachedIdentities.withLock { current in
                     current = candidateSnapshot
                 }

@@ -12,30 +12,42 @@ extension VaultContainer {
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
 
         let responses: [SendResponse]
+        let outboxBySendID: [String: [OutboxRow]]
+
         if let lease = try? await activeLease(for: accountID),
            let client = try? await apiClient(for: accountID) {
             do {
-                let cacheGeneration = try? await database.sendCacheGeneration(accountID: accountID)
+                let cacheGeneration = try await database.sendCacheGeneration(accountID: accountID)
                 let remote = try await client.sends(accountID: accountID, lease: lease)
-                _ = try? await database.cacheSends(
-                    remote,
-                    accountID: accountID,
-                    update: .completeListing,
-                    ifUnchangedSince: cacheGeneration
-                )
-                responses = remote
+                let reconciled = try await mutationCoordinator(for: accountID).run { [database] in
+                    try await database.inTransaction { db in
+                        guard try db.accepts(lease) else {
+                            throw VaultCoreError.notAuthenticated
+                        }
+                        return try db.reconcileRemoteSendsPreservingPending(
+                            remoteSends: remote, accountID: accountID, ifUnchangedSince: cacheGeneration
+                        )
+                    }
+                }
+                if reconciled.reconciledCount > 0 {
+                    emit(.vaultChanged(accountID: accountID))
+                }
+                responses = reconciled.sends
+                outboxBySendID = reconciled.outboxBySendID
             } catch let error as NetworkingError {
                 if Self.shouldQueueOffline(error),
-                   let cached = try? await database.completeCachedSends(accountID: accountID) {
-                    responses = cached
+                   let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
+                    responses = snapshot.sends
+                    outboxBySendID = snapshot.outboxBySendID
                 } else {
                     throw VaultCoreError.mapNetworkingError(error)
                 }
             } catch {
                 throw VaultCoreError.map(error)
             }
-        } else if let cached = try? await database.completeCachedSends(accountID: accountID) {
-            responses = cached
+        } else if let snapshot = try await loadOfflineSendSnapshot(accountID: accountID) {
+            responses = snapshot.sends
+            outboxBySendID = snapshot.outboxBySendID
         } else {
             throw VaultCoreError.notAuthenticated
         }
@@ -43,10 +55,13 @@ extension VaultContainer {
         var decrypted: [PlaintextSend] = []
         decrypted.reserveCapacity(responses.count)
         for response in responses {
-            if let plaintext = try? await keyring.decryptSend(
+            let pendingRows = outboxBySendID[response.id] ?? []
+            if let plaintext = try? await decryptSendWithState(
                 accountID: accountID,
                 send: response,
-                vaultBaseURL: vaultBaseURL
+                outboxRows: pendingRows,
+                vaultBaseURL: vaultBaseURL,
+                receipt: nil
             ) {
                 decrypted.append(plaintext)
             }
@@ -68,8 +83,6 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
         switch draft.type {
         case .text:
             let sendDraft = SendDraft(
@@ -95,59 +108,34 @@ extension VaultContainer {
             }
             defer { encrypted.contentKey.erase() }
 
-            let response: SendResponse
-            do {
-                response = try await client.createTextSend(
-                    encrypted.request,
-                    accountID: accountID,
-                    lease: lease
-                )
-            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
-                let localID = UUID().uuidString.lowercased()
-                let optimistic = SendResponse(
-                    id: localID,
-                    accessId: localID,
-                    type: .text,
-                    key: encrypted.request.key,
-                    name: encrypted.request.name,
-                    notes: encrypted.request.notes,
-                    text: encrypted.request.text,
-                    file: nil,
-                    password: encrypted.request.password,
-                    maxAccessCount: encrypted.request.maxAccessCount,
-                    accessCount: 0,
-                    disabled: encrypted.request.disabled,
-                    hideEmail: encrypted.request.hideEmail,
-                    revisionDate: now(),
-                    expirationDate: encrypted.request.expirationDate,
-                    deletionDate: encrypted.request.deletionDate
-                )
-                let outboxDraft = OutboxDraft(
-                    accountID: accountID,
-                    opType: .create,
-                    entityType: .send,
-                    entityID: localID,
-                    payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
-                )
-                try await database.enqueueAndCoalesceOutbox(outboxDraft)
-                _ = try? await database.cacheSends([optimistic], accountID: accountID, update: .mutation)
-                response = optimistic
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-
-            _ = try? await database.cacheSends([response], accountID: accountID, update: .mutation)
-            do {
-                return try await keyring.decryptSend(
-                    accountID: accountID,
-                    send: response,
-                    vaultBaseURL: vaultBaseURL
-                )
-            } catch {
-                throw VaultCoreError.map(error)
-            }
+            let localID = UUID().uuidString.lowercased()
+            // Never fabricate a provisional `accessId`: drafts have no usable share link until confirmed.
+            let optimistic = SendResponse(
+                id: localID,
+                accessId: "",
+                type: .text,
+                key: encrypted.request.key,
+                name: encrypted.request.name,
+                notes: encrypted.request.notes,
+                text: encrypted.request.text,
+                file: nil,
+                password: encrypted.request.password,
+                maxAccessCount: encrypted.request.maxAccessCount,
+                accessCount: 0,
+                disabled: encrypted.request.disabled,
+                hideEmail: encrypted.request.hideEmail,
+                revisionDate: now(),
+                expirationDate: encrypted.request.expirationDate,
+                deletionDate: encrypted.request.deletionDate
+            )
+            let payloadJSON = try OutboxSendPayload(request: encrypted.request).encodedJSON()
+            let command = OutboxDraft(accountID: accountID, opType: .create, entityType: .send,
+                                      entityID: localID, payloadJSON: payloadJSON)
+            return try await saveTextSend(command, optimistic: optimistic, expected: nil, lease: lease,
+                                          vaultBaseURL: vaultBaseURL)
 
         case .file:
+            let client = try await apiClient(for: accountID)
             guard let sourceURL = fileURL else {
                 throw VaultCoreError.invalidInput("A file URL is required to create a file Send.")
             }
@@ -205,7 +193,7 @@ extension VaultContainer {
             let contentKey = encrypted.contentKey
             let maximumSendFileBytes = configuration.maximumSendFileBytes
             do {
-                encryptedByteCount = try await computePool.run {
+                encryptedByteCount = try await computePool.run(budget: .fileIO, accountID: accountID) {
                     let inputHandle = try FileHandle(forReadingFrom: sourceURL)
                     defer { try? inputHandle.close() }
                     let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
@@ -261,21 +249,30 @@ extension VaultContainer {
                 throw VaultCoreError.map(error)
             }
 
-            _ = try? await database.cacheSends(
-                [uploadResponse.sendResponse],
-                accountID: accountID,
-                update: .mutation
-            )
-
+            let receipt: SendLocalCommitReceipt
             do {
-                return try await keyring.decryptSend(
-                    accountID: accountID,
-                    send: uploadResponse.sendResponse,
-                    vaultBaseURL: vaultBaseURL
-                )
+                receipt = try await mutationCoordinator(for: accountID).run { [database] in
+                    try await database.inTransaction { db in
+                        guard try db.accepts(lease) else {
+                            throw VaultCoreError.notAuthenticated
+                        }
+                        return try db.commitConfirmedSendUpdate(
+                            accountID: accountID, serverSend: uploadResponse.sendResponse, clearOpTypes: []
+                        )
+                    }
+                }
             } catch {
                 throw VaultCoreError.map(error)
             }
+
+            emit(.vaultChanged(accountID: accountID))
+            return try await decryptSendWithState(
+                accountID: accountID,
+                send: uploadResponse.sendResponse,
+                outboxRows: [],
+                vaultBaseURL: vaultBaseURL,
+                receipt: receipt
+            )
         }
     }
 
@@ -285,10 +282,25 @@ extension VaultContainer {
         draft: SendDraftInput
     ) async throws -> PlaintextSend {
         try await requireUnlocked(accountID: accountID)
+        guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VaultCoreError.invalidInput("Send name is required.")
+        }
+
         let accountRow = try await requireAccountRow(accountID: accountID)
         let vaultBaseURL = accountRow.serverURL.flatMap(URL.init(string:))
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
+
+        let sendID = try await database.resolveSendID(sendID, accountID: accountID)
+        let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
+        if existingOutbox.contains(where: { $0.opType == .delete }) {
+            throw VaultCoreError.invalidInput("Cannot edit a Send while revocation is pending.")
+        }
+        if existingOutbox.contains(where: {
+            $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
+        }) {
+            throw VaultCoreError.conflict("Resolve the pending Send issue before editing.")
+        }
 
         let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
 
@@ -301,7 +313,7 @@ extension VaultContainer {
                 resolvedFileName = try? await keyring.decryptSend(
                     accountID: accountID,
                     send: existing,
-                    vaultBaseURL: vaultBaseURL
+                    vaultBaseURL: nil
                 ).fileName
             }
         } else {
@@ -336,14 +348,11 @@ extension VaultContainer {
         }
         defer { encrypted.contentKey.erase() }
 
-        let updated: SendResponse
-        let hasPendingCreate = ((try? await database.outbox(accountID: accountID)) ?? []).contains {
-            $0.entityType == .send && $0.entityID == sendID && $0.opType == .create
-        }
+        let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
         let makeOptimisticSend: () -> SendResponse = {
             SendResponse(
                 id: existing.id,
-                accessId: existing.accessId,
+                accessId: hasPendingCreate ? "" : existing.accessId,
                 type: existing.type,
                 key: encrypted.request.key,
                 name: encrypted.request.name,
@@ -360,49 +369,17 @@ extension VaultContainer {
                 deletionDate: encrypted.request.deletionDate
             )
         }
-        if hasPendingCreate {
-            let outboxDraft = OutboxDraft(
-                accountID: accountID,
-                opType: .update,
-                entityType: .send,
-                entityID: sendID,
-                payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
-            )
-            try await database.enqueueAndCoalesceOutbox(outboxDraft)
-            updated = makeOptimisticSend()
-        } else {
-            do {
-                updated = try await client.updateSend(
-                    id: sendID,
-                    request: encrypted.request,
-                    accountID: accountID,
-                    lease: lease
-                )
-            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
-                let outboxDraft = OutboxDraft(
-                    accountID: accountID,
-                    opType: .update,
-                    entityType: .send,
-                    entityID: sendID,
-                    payloadJSON: try OutboxSendPayload(request: encrypted.request).encodedJSON()
-                )
-                try await database.enqueueAndCoalesceOutbox(outboxDraft)
-                updated = makeOptimisticSend()
-            } catch {
-                throw VaultCoreError.map(error)
-            }
-        }
+        let payloadJSON = try OutboxSendPayload(request: encrypted.request).encodedJSON()
+        let updateOutboxDraft = OutboxDraft(
+            accountID: accountID,
+            opType: .update,
+            entityType: .send,
+            entityID: sendID,
+            payloadJSON: payloadJSON
+        )
 
-        _ = try? await database.cacheSends([updated], accountID: accountID, update: .mutation)
-        do {
-            return try await keyring.decryptSend(
-                accountID: accountID,
-                send: updated,
-                vaultBaseURL: vaultBaseURL
-            )
-        } catch {
-            throw VaultCoreError.map(error)
-        }
+        return try await saveTextSend(updateOutboxDraft, optimistic: makeOptimisticSend(), expected: existing,
+                                      lease: lease, vaultBaseURL: vaultBaseURL)
     }
 
     public func removeSendPassword(
@@ -415,26 +392,30 @@ extension VaultContainer {
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
 
-        let updated: SendResponse
-        do {
-            updated = try await client.removeSendPassword(
-                id: sendID,
-                accountID: accountID,
-                lease: lease
-            )
-        } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
-            let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
-            let outboxDraft = OutboxDraft(
-                accountID: accountID,
-                opType: .removePassword,
-                entityType: .send,
-                entityID: sendID,
-                payloadJSON: "{}"
-            )
-            try await database.enqueueAndCoalesceOutbox(outboxDraft)
-            updated = SendResponse(
+        let sendID = try await database.resolveSendID(sendID, accountID: accountID)
+        let existingOutbox = try await database.outboxRowsForEntity(accountID: accountID, entityType: .send, entityID: sendID)
+        if existingOutbox.contains(where: { $0.opType == .delete }) {
+            throw VaultCoreError.invalidInput("Cannot modify a Send while revocation is pending.")
+        }
+        if existingOutbox.contains(where: {
+            $0.issue != nil && !($0.opType == .create && $0.issue == .unconfirmedCreate)
+        }) {
+            throw VaultCoreError.conflict("Resolve the pending Send issue before modifying.")
+        }
+
+        let hasPendingCreate = existingOutbox.contains { $0.opType == .create }
+        let removePasswordDraft = OutboxDraft(
+            accountID: accountID,
+            opType: .removePassword,
+            entityType: .send,
+            entityID: sendID,
+            payloadJSON: "{}"
+        )
+
+        let makeOptimisticWithoutPassword: (SendResponse) -> SendResponse = { existing in
+            SendResponse(
                 id: existing.id,
-                accessId: existing.accessId,
+                accessId: hasPendingCreate ? "" : existing.accessId,
                 type: existing.type,
                 key: existing.key,
                 name: existing.name,
@@ -446,61 +427,123 @@ extension VaultContainer {
                 accessCount: existing.accessCount,
                 disabled: existing.disabled,
                 hideEmail: existing.hideEmail,
-                revisionDate: now(),
+                revisionDate: self.now(),
                 expirationDate: existing.expirationDate,
                 deletionDate: existing.deletionDate
             )
-        } catch {
-            throw VaultCoreError.map(error)
         }
 
-        _ = try? await database.cacheSends([updated], accountID: accountID, update: .mutation)
-        do {
-            return try await keyring.decryptSend(
-                accountID: accountID,
-                send: updated,
-                vaultBaseURL: vaultBaseURL
-            )
-        } catch {
-            throw VaultCoreError.map(error)
+        let existing = try await resolveExistingSend(accountID: accountID, sendID: sendID, client: client, lease: lease)
+        return try await saveTextSend(removePasswordDraft, optimistic: makeOptimisticWithoutPassword(existing),
+                                      expected: existing, lease: lease, vaultBaseURL: vaultBaseURL)
+    }
+
+    private func saveTextSend(_ command: OutboxDraft, optimistic: SendResponse, expected: SendResponse?,
+                              lease: AccountSessionLease, vaultBaseURL: URL?) async throws -> PlaintextSend {
+        let id = lease.accountID
+        let local = try await mutationCoordinator(for: id).run { [database] in
+            try await database.inTransaction { db in
+                guard try db.accepts(lease) else { throw VaultCoreError.notAuthenticated }
+                if let expected {
+                    guard try db.cachedSend(id: command.entityID, accountID: id) == expected else {
+                        throw VaultCoreError.conflict("Send changed while editing.")
+                    }
+                    _ = try db.enqueueSendMutation(accountID: id, draft: command, optimisticSend: optimistic)
+                } else {
+                    _ = try db.stageSendCreate(accountID: id, draft: command, optimisticSend: optimistic)
+                }
+                return try db.committedSendState(id: command.entityID, accountID: id)
+            }
         }
+        emit(.vaultChanged(accountID: id))
+        let finished = await startDelivery(lease: lease, kind: .send, entityID: command.entityID)
+        // A pre-POST safety marker is not evidence that a live request has failed.
+        // If the bounded wait ended, return the original acceptance receipt.
+        let result = finished ? (try? await database.committedSendState(id: command.entityID, accountID: id)) ?? local : local
+        return try await decryptSendWithState(accountID: id, send: result.0, outboxRows: result.1,
+                                              vaultBaseURL: vaultBaseURL, receipt: result.2)
     }
 
     public func deleteSend(accountID: String, sendID: String) async throws {
-        try await requireUnlocked(accountID: accountID)
         let lease = try await activeLease(for: accountID)
-        let client = try await apiClient(for: accountID)
-
-        let hasPendingCreate = ((try? await database.outbox(accountID: accountID)) ?? []).contains {
-            $0.entityType == .send && $0.entityID == sendID && $0.opType == .create
-        }
-        if hasPendingCreate {
-            let outboxDraft = OutboxDraft(
-                accountID: accountID,
-                opType: .delete,
-                entityType: .send,
-                entityID: sendID,
-                payloadJSON: "{}"
-            )
-            try await database.enqueueAndCoalesceOutbox(outboxDraft)
-        } else {
-            do {
-                try await client.deleteSend(id: sendID, accountID: accountID, lease: lease)
-            } catch let error as NetworkingError where Self.shouldQueueOffline(error) {
-                let outboxDraft = OutboxDraft(
-                    accountID: accountID,
-                    opType: .delete,
-                    entityType: .send,
-                    entityID: sendID,
-                    payloadJSON: "{}"
-                )
-                try await database.enqueueAndCoalesceOutbox(outboxDraft)
-            } catch {
-                throw VaultCoreError.map(error)
+        let target = try await mutationCoordinator(for: accountID).run { [database] in
+            try await database.inTransaction { db in
+                guard try db.accepts(lease) else {
+                    throw VaultCoreError.notAuthenticated
+                }
+                let id = try db.resolveSendID(sendID, accountID: accountID)
+                let command = OutboxDraft(accountID: accountID, opType: .delete, entityType: .send,
+                                          entityID: id, payloadJSON: "{}")
+                _ = try db.enqueueSendMutation(accountID: accountID, draft: command, optimisticSend: nil)
+                return id
             }
         }
+        await startDelivery(lease: lease, kind: .send, entityID: target)
+        emit(.vaultChanged(accountID: accountID))
+    }
 
-        try? await database.evictSend(id: sendID, accountID: accountID)
+    private func loadOfflineSendSnapshot(
+        accountID: String
+    ) async throws -> (sends: [SendResponse], outboxBySendID: [String: [OutboxRow]])? {
+        if let complete = try? await database.sendStateSnapshot(accountID: accountID, requireComplete: true) {
+            return (complete.sends, complete.outboxBySendID)
+        }
+        if let partial = try? await database.sendStateSnapshot(accountID: accountID, requireComplete: false),
+           !partial.outboxBySendID.isEmpty {
+            return (partial.sends, partial.outboxBySendID)
+        }
+        return nil
+    }
+
+    private func decryptSendWithState(
+        accountID: String,
+        send: SendResponse,
+        outboxRows: [OutboxRow],
+        vaultBaseURL: URL?,
+        receipt: SendLocalCommitReceipt?
+    ) async throws -> PlaintextSend {
+        let derived = VaultDatabase.deriveSendPublicationState(send: send, outboxRows: outboxRows)
+        let effectiveBaseURL: URL? = (derived.state.allowsSharing
+            && !send.accessId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ? vaultBaseURL
+            : nil
+
+        let base: PlaintextSend
+        do {
+            base = try await keyring.decryptSend(
+                accountID: accountID,
+                send: send,
+                vaultBaseURL: effectiveBaseURL
+            )
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+
+        return PlaintextSend(
+            id: try await database.localSendID(base.id, accountID: accountID),
+            accessID: base.accessID,
+            type: base.type,
+            name: base.name,
+            notes: base.notes,
+            text: base.text,
+            textHidden: base.textHidden,
+            fileID: base.fileID,
+            fileName: base.fileName,
+            fileSize: base.fileSize,
+            fileSizeName: base.fileSizeName,
+            hasPassword: base.hasPassword,
+            maxAccessCount: base.maxAccessCount,
+            accessCount: base.accessCount,
+            disabled: base.disabled,
+            hideEmail: base.hideEmail,
+            revisionDate: base.revisionDate,
+            expirationDate: base.expirationDate,
+            deletionDate: base.deletionDate,
+            shareURL: derived.state.allowsSharing ? base.shareURL : nil,
+            publicationState: derived.state,
+            pendingIssue: derived.issue,
+            localCommitReceipt: receipt
+        )
     }
 
     private func resolveExistingSend(
@@ -509,11 +552,8 @@ extension VaultContainer {
         client: BitwardenAPIClient,
         lease: AccountSessionLease
     ) async throws -> SendResponse {
-        let rows = (try? await database.sendRows(accountID: accountID)) ?? []
-        let decoder = BitwardenJSON.decoder()
-        if let match = rows.first(where: { $0.id == sendID }),
-           let decoded = try? decoder.decode(SendResponse.self, from: Data(match.encBlob.utf8)) {
-            return decoded
+        if let cached = try? await database.cachedSend(id: sendID, accountID: accountID) {
+            return cached
         }
 
         let remote: [SendResponse]
@@ -522,7 +562,12 @@ extension VaultContainer {
         } catch {
             throw VaultCoreError.map(error)
         }
-        _ = try? await database.cacheSends(remote, accountID: accountID, update: .completeListing)
+        _ = try? await mutationCoordinator(for: accountID).run { [database] in
+            try await database.reconcileRemoteSendsPreservingPending(
+                remoteSends: remote,
+                accountID: accountID
+            )
+        }
         guard let found = remote.first(where: { $0.id == sendID }) else {
             throw VaultCoreError.invalidInput("Send \(sendID) was not found.")
         }
@@ -538,98 +583,222 @@ extension VaultContainer {
         password: String?,
         destinationFolderID: String?
     ) async throws -> TransferImportSummary {
-        try await accountEngine(for: accountID).run { _ in
-            try await self.performImportVault(
-                accountID: accountID,
-                data: data,
-                format: format,
-                password: password,
-                destinationFolderID: destinationFolderID
-            )
-        }
+        let report = try await importVaultWithReport(
+            accountID: accountID,
+            data: data,
+            format: format,
+            password: password,
+            destinationFolderID: destinationFolderID
+        )
+        return report.toImportSummary()
     }
 
-    private nonisolated func performImportVault(
+    /// Executes a resumable, bounded-batch local-first vault import (at most 250 ciphers per
+    /// atomic local transaction) and returns a detailed job report.
+    public nonisolated func importVaultWithReport(
         accountID: String,
         data: Data,
         format: TransferImportFormat,
         password: String?,
-        destinationFolderID: String?
-    ) async throws -> TransferImportSummary {
-        try await requireUnlocked(accountID: accountID)
-
-        let accountKey: SymmetricCryptoKey?
-        if format == .bitwardenEncryptedJSON {
-            accountKey = try? await keyring.exportUserKeyForWrapping(accountID: accountID)
-        } else {
-            accountKey = nil
+        destinationFolderID: String?,
+        batchSize: Int = TransferImportLimits.defaultBatchSize,
+        resumeIfAvailable: Bool = true,
+        onProgress: (@Sendable (TransferImportProgress) async -> Void)? = nil
+    ) async throws -> TransferImportJobReport {
+        let lease = try await activeLease(for: accountID)
+        return try await accountEngine(for: accountID).importGate.run {
+            try await self.performImportVault(
+                accountID: accountID, lease: lease,
+                data: data,
+                format: format,
+                password: password,
+                destinationFolderID: destinationFolderID,
+                batchSize: batchSize,
+                resumeIfAvailable: resumeIfAvailable,
+                onProgress: onProgress
+            )
         }
-        defer { accountKey?.erase() }
+    }
 
-        let parsed: TransferImportResult
-        do {
-            parsed = try await computePool.run {
-                try TransferEngine.importData(
-                    data,
-                    format: format,
-                    password: password,
-                    accountKey: accountKey,
-                    destinationFolderID: destinationFolderID
-                )
-            }
-        } catch {
-            throw VaultCoreError.map(error)
-        }
+    /// Returns any unfinished import checkpoints persisted for `accountID`.
+    public nonisolated func incompleteImportCheckpoints(
+        accountID: String
+    ) -> [TransferImportCheckpoint] {
+        transferCheckpointStore()?.listIncomplete(accountID: accountID) ?? []
+    }
 
-        var folderIDMap: [String: String] = [:]
-        var importedFolderCount = 0
-
-        for folder in parsed.folders {
-            let summary = try await createFolder(accountID: accountID, name: folder.name)
-            folderIDMap[folder.id] = summary.id
-            importedFolderCount += 1
-        }
-
-        var importedCipherCount = 0
-        for var cipher in parsed.ciphers {
-            cipher.id = nil
-            // Strip foreign organization/collection bindings on personal vault import so imports
-            // never fail mid-loop with missing organization keys or HTTP 400/403 collection errors.
-            cipher.organizationID = nil
-            cipher.collectionIDs = []
-            if let oldFolderID = cipher.folderID, let mappedFolderID = folderIDMap[oldFolderID] {
-                cipher.folderID = mappedFolderID
-            } else if let destinationFolderID, !destinationFolderID.isEmpty {
-                cipher.folderID = destinationFolderID
-            } else {
-                cipher.folderID = nil
-            }
-            _ = try await createPlaintextCipher(accountID: accountID, draft: cipher)
-            importedCipherCount += 1
-        }
-
-        return TransferImportSummary(
-            importedFolderCount: importedFolderCount,
-            importedCipherCount: importedCipherCount,
-            skippedCount: parsed.skippedCount,
-            warnings: parsed.warnings
+    /// Explicitly discards an unfinished import checkpoint for `accountID`.
+    public nonisolated func discardImportCheckpoint(
+        accountID: String,
+        sourceFingerprint: String
+    ) {
+        transferCheckpointStore()?.remove(
+            accountID: accountID,
+            sourceFingerprint: sourceFingerprint
         )
     }
 
-    public func exportVault(
+    /// Removes all persisted import checkpoints for `accountID` (for confirmed account removal cleanup).
+    public nonisolated func removeAllImportCheckpoints(accountID: String) {
+        transferCheckpointStore()?.removeAll(accountID: accountID)
+    }
+
+    nonisolated func transferCheckpointStore() -> TransferImportCheckpointStore? {
+        let dbURL = database.databaseURL
+        guard dbURL.isFileURL,
+              !dbURL.path.isEmpty,
+              dbURL.path != ":memory:" else {
+            return nil
+        }
+        let dir = dbURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("transfer-checkpoints", isDirectory: true)
+        return TransferImportCheckpointStore(directoryURL: dir)
+    }
+
+    private nonisolated func performImportVault(
+        accountID: String, lease: AccountSessionLease,
+        data: Data,
+        format: TransferImportFormat,
+        password: String?,
+        destinationFolderID: String?,
+        batchSize: Int,
+        resumeIfAvailable: Bool,
+        onProgress: (@Sendable (TransferImportProgress) async -> Void)?
+    ) async throws -> TransferImportJobReport {
+        try Task.checkCancellation()
+        try await requireUnlocked(accountID: accountID)
+
+        let plan = try await prepareImportPlan(
+            accountID: accountID, data: data, format: format, password: password,
+            destinationFolderID: destinationFolderID, batchSize: batchSize
+        )
+        guard try await database.accepts(lease) else { throw VaultCoreError.locked }
+        do {
+            return try await TransferImportRunner.execute(
+                accountID: accountID,
+                plan: plan,
+                checkpointStore: transferCheckpointStore(),
+                resumeIfAvailable: resumeIfAvailable,
+                now: now,
+                createFolder: { [self] folder, receipt in
+                    try Task.checkCancellation()
+                    try await self.requireUnlocked(accountID: accountID)
+                    let summary = try await self.saveFolder(accountID: accountID, folderID: nil, name: folder.name, receipt: receipt, expectedLease: lease)
+                    return summary.id
+                },
+                commitCipherBatch: { [self] drafts, rowReceiptIDs in
+                    try Task.checkCancellation()
+                    try await self.requireUnlocked(accountID: accountID)
+                    try await self.commitImportedCiphers(
+                        accountID: accountID,
+                        drafts: drafts,
+                        rowReceiptIDs: rowReceiptIDs, expectedLease: lease
+                    )
+                },
+                onProgress: onProgress
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as VaultCoreError {
+            throw error
+        } catch {
+            throw VaultCoreError.map(error)
+        }
+    }
+
+    public nonisolated func exportVault(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?
     ) async throws -> TransferExportPayload {
+        try await accountEngine(for: accountID).run { _ in
+            try await self.performExportVault(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                format: format,
+                exportPassword: exportPassword,
+                chunkSize: TransferExportLimits.defaultChunkSize
+            )
+        }
+    }
+
+    /// Streams a personal vault export into a private `0600` temporary file using bounded
+    /// chunk decryption, removing partial output automatically on error, lock, or cancellation.
+    package nonisolated func exportVaultToTemporaryFile(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?,
+        chunkSize: Int = TransferExportLimits.defaultChunkSize,
+        temporaryDirectory: URL? = nil
+    ) async throws -> StagedTransferExportFile {
+        try await accountEngine(for: accountID).run { _ in
+            let prepared = try await self.preparePersonalExportView(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                format: format,
+                exportPassword: exportPassword
+            )
+            do {
+                return try await TransferStreamingExporter.exportToTemporaryFile(
+                    rows: prepared.personalRows,
+                    folders: prepared.folders,
+                    format: format,
+                    password: exportPassword,
+                    chunkSize: chunkSize,
+                    temporaryDirectory: temporaryDirectory,
+                    classifyRow: { row in
+                        Self.classifyPersonalExportRow(row, format: format)
+                    },
+                    checkActive: { [self] in
+                        try Task.checkCancellation()
+                        try await self.requireUnlocked(accountID: accountID)
+                    },
+                    decryptChunk: { [self] chunkRows in
+                        try await self.decryptExportChunk(accountID: accountID, rows: chunkRows)
+                    },
+                    runCrypto: { [computePool] work in
+                        try await computePool.run(priority: .maintenance, accountID: accountID, work)
+                    }
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as VaultCoreError {
+                throw error
+            } catch {
+                throw VaultCoreError.map(error)
+            }
+        }
+    }
+
+    private struct PreparedPersonalExportView: Sendable {
+        let personalRows: [CipherRow]
+        let folders: [PlaintextFolder]
+    }
+
+    private nonisolated func preparePersonalExportView(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?
+    ) async throws -> PreparedPersonalExportView {
+        try Task.checkCancellation()
         try await requireUnlocked(accountID: accountID)
         try await verifyMasterPassword(accountID: accountID, password: masterPassword)
+
+        if format == .bitwardenEncryptedJSON {
+            guard let exportPassword,
+                  !exportPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw VaultCoreError.map(TransferError.passwordRequired)
+            }
+        }
 
         let allRows: [CipherRow]
         let folderRows: [FolderRow]
         do {
-            allRows = try await database.ciphers(accountID: accountID, scope: .all)
-            folderRows = try await database.folders(accountID: accountID)
+            (allRows, folderRows) = try await database.exportSourceRows(accountID: accountID)
         } catch {
             throw VaultCoreError.map(error)
         }
@@ -637,12 +806,6 @@ extension VaultContainer {
         // Personal vault exports exclude organization-owned ciphers and fail loudly on any
         // undecryptable personal cipher instead of silently dropping backup entries.
         let personalRows = allRows.filter { $0.organizationID == nil || $0.organizationID?.isEmpty == true }
-        var decryptedCiphers: [PlaintextCipher] = []
-        decryptedCiphers.reserveCapacity(personalRows.count)
-        for row in personalRows {
-            let detail = try await decryptSingleRow(accountID: accountID, row: row)
-            decryptedCiphers.append(detail)
-        }
 
         let folderInputs: [(id: String, encName: EncString?, revisionDate: Date)] = folderRows.map { row in
             (
@@ -665,20 +828,91 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        let exportCiphers = decryptedCiphers
-        let exportFolders = decryptedFolders
+        return PreparedPersonalExportView(
+            personalRows: personalRows,
+            folders: decryptedFolders
+        )
+    }
+
+    private nonisolated func performExportVault(
+        accountID: String,
+        masterPassword: String,
+        format: TransferExportFormat,
+        exportPassword: String?,
+        chunkSize: Int
+    ) async throws -> TransferExportPayload {
+        let prepared = try await preparePersonalExportView(
+            accountID: accountID,
+            masterPassword: masterPassword,
+            format: format,
+            exportPassword: exportPassword
+        )
+
         do {
-            return try await computePool.run {
-                try TransferEngine.exportVault(
-                    ciphers: exportCiphers,
-                    folders: exportFolders,
-                    format: format,
-                    password: exportPassword
-                )
-            }
+            return try await TransferStreamingExporter.exportChunked(
+                rows: prepared.personalRows,
+                folders: prepared.folders,
+                format: format,
+                password: exportPassword,
+                chunkSize: chunkSize,
+                classifyRow: { row in
+                    Self.classifyPersonalExportRow(row, format: format)
+                },
+                checkActive: { [self] in
+                    try Task.checkCancellation()
+                    try await self.requireUnlocked(accountID: accountID)
+                },
+                decryptChunk: { [self] chunkRows in
+                    try await self.decryptExportChunk(accountID: accountID, rows: chunkRows)
+                },
+                runCrypto: { [computePool] work in
+                    try await computePool.run(priority: .maintenance, accountID: accountID, work)
+                }
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as VaultCoreError {
+            throw error
         } catch {
             throw VaultCoreError.map(error)
         }
+    }
+
+    private nonisolated func decryptExportChunk(
+        accountID: String,
+        rows: [CipherRow]
+    ) async throws -> [PlaintextCipher] {
+        var decrypted: [PlaintextCipher] = []
+        decrypted.reserveCapacity(rows.count)
+        for row in rows {
+            try Task.checkCancellation()
+            let detail = try await decryptSingleRow(accountID: accountID, row: row)
+            decrypted.append(detail)
+        }
+        return decrypted
+    }
+
+    private static func classifyPersonalExportRow(
+        _ row: CipherRow,
+        format: TransferExportFormat
+    ) -> TransferExportRowClassification {
+        if row.deletedDate != nil {
+            return .excludedTrash
+        }
+        if format == .bitwardenCSV,
+           row.type != CipherType.login.rawValue,
+           row.type != CipherType.secureNote.rawValue {
+            if let rawBlob = row.encBlob, !rawBlob.isEmpty {
+                // Count encrypted attachment metadata without decrypting card/identity/SSH secrets;
+                // fall back to `.include` if the blob is malformed so export fails loudly.
+                if let payload = try? CipherPayload.decode(from: rawBlob) {
+                    return .excludedUnsupportedType(attachmentCount: payload.attachments?.count ?? 0)
+                }
+                return .include
+            }
+            return .excludedUnsupportedType(attachmentCount: 0)
+        }
+        return .include
     }
 
     // MARK: - Audit & Health Report
@@ -823,7 +1057,7 @@ extension VaultContainer {
             suffixesByPrefix[prefix, default: []].insert(suffix)
             candidates.append(
                 CandidateItem(
-                    cipherID: row.id,
+                    cipherID: try await database.localCipherID(row.id, accountID: accountID),
                     cipherName: cipherName,
                     username: username,
                     fullSHA1: fullSHA1
@@ -1115,10 +1349,12 @@ extension VaultContainer {
 
     public func corePolicyPreferences() async throws -> CorePolicySnapshot {
         do {
-            if let raw = try await database.preferenceJSON(forKey: Self.corePolicyPreferenceKey),
-               let data = raw.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(CorePolicySnapshot.self, from: data) {
-                return decoded
+            if let raw = try await database.preferenceJSON(forKey: Self.corePolicyPreferenceKey) {
+                var policy = try JSONDecoder().decode(CorePolicySnapshot.self, from: Data(raw.utf8))
+                if let id = try await database.activeSession()?.accountID {
+                    policy.autoFillIndependentBiometric = await autoFillAccessMode(for: id) == .independentBiometric
+                }
+                return policy
             }
             let activeMode: AutoFillAccessMode
             if let activeID = try? await database.activeSession()?.accountID {
@@ -1150,7 +1386,15 @@ extension VaultContainer {
     }
 
     func applyCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
+        try await policyGate.run { [self] in try await self.commitCorePolicyPatch(patch) }
+    }
+
+    private func commitCorePolicyPatch(_ patch: CorePolicyPatch) async throws -> CorePolicySnapshot {
         var current = try await corePolicyPreferences()
+        if let expected = patch.expectedVersion, expected != current.version {
+            throw VaultCoreError.conflict("Settings changed in another window. Review the current settings.")
+        }
+        current.version += 1
         if let value = patch.autoFillIndependentBiometric {
             current.autoFillIndependentBiometric = value
         }
@@ -1170,9 +1414,20 @@ extension VaultContainer {
             current.sshApprovalPolicy = value
         }
         if let value = patch.autoLockPolicyJSON {
+            let policy = try JSONDecoder().decode(AutoLockPolicy.self, from: Data(value.utf8))
+            switch policy {
+            case .minutes(let minutes), .onSystemIdle(let minutes):
+                guard (1...525_600).contains(minutes) else { throw VaultCoreError.invalidInput("Invalid lock interval.") }
+            default: break
+            }
             current.autoLockPolicyJSON = value
         }
 
+        // Fail closed while the authority changes; interrupted writes are repaired on unlock.
+        if patch.conditionalPasskeyUpgradeEnabled == false || patch.copyCodeAfterFill == false {
+            try publishProviderPolicy(current, suspended: true)
+        }
+        if patch.conditionalPasskeyUpgradeEnabled == false { await conditionalTicketStore.clear() }
         try await persistCorePolicySnapshot(current)
         return current
     }
@@ -1188,22 +1443,27 @@ extension VaultContainer {
             throw VaultCoreError.map(error)
         }
 
-        // Mirror AutoFill-relevant preferences into the shared App Group UserDefaults for
-        // `OpenVaultAutoFill.appex`.
-        if let groupID = OpenVaultConstants.configuredAppGroupID,
-           let sharedDefaults = UserDefaults(suiteName: groupID) {
-            sharedDefaults.set(snapshot.copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
-            sharedDefaults.set(
-                snapshot.conditionalPasskeyUpgradeEnabled,
-                forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
-            )
-            sharedDefaults.set(
-                snapshot.autoFillIndependentBiometric,
-                forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric
-            )
-            if let autoLockPolicyJSON = snapshot.autoLockPolicyJSON,
-               let data = autoLockPolicyJSON.data(using: .utf8) {
-                sharedDefaults.set(data, forKey: OpenVaultConstants.Preference.autoLockPolicy)
+        try publishProviderPolicy(snapshot)
+    }
+
+    private func publishProviderPolicy(_ policy: CorePolicySnapshot, suspended: Bool = false) throws {
+        guard let group = OpenVaultConstants.configuredAppGroupID else { return }
+        guard let defaults = UserDefaults(suiteName: group) else {
+            throw VaultCoreError.storage("AutoFill settings could not be updated.")
+        }
+        try OpenVaultConstants.Preference.publishProviderPolicy(
+            revision: policy.version, copyCode: !suspended && policy.copyCodeAfterFill,
+            conditionalUpgrade: !suspended && policy.conditionalPasskeyUpgradeEnabled, in: defaults
+        )
+    }
+
+    func refreshProviderPolicy() async {
+        try? await policyGate.run { [self] in
+            do {
+                let policy = try await corePolicyPreferences()
+                try await publishProviderPolicy(policy)
+            } catch {
+                try await publishProviderPolicy(CorePolicySnapshot(), suspended: true)
             }
         }
     }
@@ -1348,10 +1608,12 @@ extension VaultContainer {
 
     /// Indexes ONLY public key strings and item names (never private keys) for active eligible
     /// SSH key ciphers into `ssh_agent_public_identity`.
-    func refreshSSHPublicIdentitiesBestEffort(accountID: String) async {
-        guard await keyring.isUnlocked(accountID: accountID) else { return }
-        guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
-            return
+    @discardableResult
+    func refreshSSHPublicIdentitiesBestEffort(accountID: String) async -> Bool {
+        guard let lease = await existingAccountEngine(for: accountID)?.currentSessionLease(),
+              await keyring.isUnlocked(accountID: accountID),
+              let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else {
+            return false
         }
 
         var entries: [SSHPublicIdentityRow] = []
@@ -1409,6 +1671,12 @@ extension VaultContainer {
             )
         }
 
-        try? await database.replaceSSHPublicIdentities(entries, accountID: accountID)
+        do {
+            return try await database.inTransaction { [entries] db in
+                guard try db.accepts(lease) else { return false }
+                try db.replaceSSHPublicIdentities(entries, accountID: accountID)
+                return true
+            }
+        } catch { return false }
     }
 }

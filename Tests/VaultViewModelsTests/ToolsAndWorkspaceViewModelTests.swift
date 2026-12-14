@@ -596,8 +596,11 @@ struct TransferAuditSyncSettingsViewModelTests {
 
         #expect(OpenVaultConstants.Preference.clipboardLifetime(in: defaults) == 30)
 
-        // Re-instantiate against same UserDefaults to verify persistence
+        // Operational policies come from Core, not the UI's preference suite.
+        await vm.waitForPolicyWrites()
+        #expect(defaults.data(forKey: OpenVaultConstants.Preference.autoLockPolicy) == nil)
         let reloaded = SettingsViewModel(core: mock, defaults: defaults)
+        await reloaded.loadStatus(for: nil)
         #expect(reloaded.autoLockPolicy == .minutes(5))
         #expect(reloaded.timeoutAction == .signOut)
         #expect(reloaded.clipboardLifetime == .thirtySeconds)
@@ -711,7 +714,9 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(calls[0].enabled == true)
         #expect(calls[0].accountID == "acct-1")
 
+        await vm.waitForPolicyWrites()
         let autoFillReloaded = SettingsViewModel(core: mock, defaults: defaults)
+        await autoFillReloaded.loadStatus(for: account)
         #expect(autoFillReloaded.autoFillIndependentBiometric == true)
         #expect(autoFillReloaded.autoFillConditionalPasskeyUpgrade == false)
 

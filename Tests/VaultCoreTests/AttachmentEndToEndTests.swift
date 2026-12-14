@@ -56,8 +56,9 @@ struct AttachmentEndToEndTests {
         #expect(attachment.hasEncryptionKey == true)
 
         // Verify server only received encrypted ciphertext (zero plaintext leakage).
+        let remoteID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
         let serverCiphertext = try #require(
-            harness.server.uploadedAttachmentBytes(cipherID: created.id, attachmentID: attachment.id)
+            harness.server.uploadedAttachmentBytes(cipherID: remoteID, attachmentID: attachment.id)
         )
         #expect(serverCiphertext.first == 0x02)
         #expect(serverCiphertext.range(of: Data("RECOVERY-CODES".utf8)) == nil)
@@ -135,11 +136,12 @@ struct AttachmentEndToEndTests {
         let attachmentID = try #require(detail.attachments.first?.id)
 
         // Flip a byte inside the encrypted ciphertext body on the mock server.
+        let remoteID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
         var tampered = try #require(
-            harness.server.uploadedAttachmentBytes(cipherID: created.id, attachmentID: attachmentID)
+            harness.server.uploadedAttachmentBytes(cipherID: remoteID, attachmentID: attachmentID)
         )
         tampered[tampered.count - 5] ^= 0xFF
-        harness.server.setUploadedAttachmentBytes(tampered, cipherID: created.id, attachmentID: attachmentID)
+        harness.server.setUploadedAttachmentBytes(tampered, cipherID: remoteID, attachmentID: attachmentID)
 
         await #expect(throws: VaultCoreError.self) {
             _ = try await harness.container.downloadAttachment(
@@ -155,7 +157,7 @@ struct AttachmentEndToEndTests {
         var downgradedType0 = Data([0x00])
         downgradedType0.append(Data(repeating: 0xAA, count: 16))
         downgradedType0.append(Data(repeating: 0xBB, count: 32))
-        harness.server.setUploadedAttachmentBytes(downgradedType0, cipherID: created.id, attachmentID: attachmentID)
+        harness.server.setUploadedAttachmentBytes(downgradedType0, cipherID: remoteID, attachmentID: attachmentID)
         await #expect(throws: VaultCoreError.self) {
             _ = try await harness.container.downloadAttachment(
                 accountID: account.id,

@@ -17,17 +17,16 @@ extension VaultContainer {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws -> PendingDeviceLoginRequest {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalizedEmail.isEmpty, normalizedEmail.contains("@") else {
             throw VaultCoreError.invalidInput("A valid email address is required.")
         }
 
-        let environment = try makeServerEnvironment(
-            serverURL: serverURL,
-            identityURL: identityURL,
-            apiURL: apiURL
+        let environment = try loginEnvironment(
+            serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, homelab: homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
         await wireRefreshHandler(on: client)
@@ -80,6 +79,7 @@ extension VaultContainer {
             identityURL: identityURL,
             apiURL: apiURL,
             email: normalizedEmail,
+            homelabConfig: homelabConfig,
             accessCode: accessCode,
             privateKeyPKCS8: privateKeyBuffer,
             createdAt: createdAt
@@ -111,10 +111,9 @@ extension VaultContainer {
         inFlightDeviceLoginPolls.insert(requestID)
         defer { inFlightDeviceLoginPolls.remove(requestID) }
 
-        let environment = try makeServerEnvironment(
-            serverURL: session.serverURL,
-            identityURL: session.identityURL,
-            apiURL: session.apiURL
+        let environment = try loginEnvironment(
+            serverURL: session.serverURL, identityURL: session.identityURL,
+            apiURL: session.apiURL, homelab: session.homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
         await wireRefreshHandler(on: client)
@@ -211,7 +210,6 @@ extension VaultContainer {
         }
 
         let jwtSubject = Self.extractJWTSubject(from: tokenResponse.accessToken)
-            ?? UUID().uuidString.lowercased()
         let provisionalAuthKey = "__devicelogin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
             accountID: provisionalAuthKey,
@@ -245,7 +243,12 @@ extension VaultContainer {
         }
         await authMiddleware.revoke(accountID: provisionalAuthKey)
 
-        let accountID = profile?.id ?? jwtSubject
+        guard let subject = profile?.id ?? jwtSubject, !subject.isEmpty else {
+            throw VaultCoreError.invalidCredentials
+        }
+        let accountID = try await database.resolveAccount(
+            environment: environment, subject: RemoteUserID(rawValue: subject)
+        ).rawValue
         guard let protectedUserKey = tokenResponse.key ?? profile?.key else {
             throw VaultCoreError.crypto("Server did not return a protected user key.")
         }
@@ -324,7 +327,8 @@ extension VaultContainer {
             password: "",
             twoFactorProvider: twoFactorProvider,
             twoFactorToken: twoFactorToken,
-            rememberTwoFactor: rememberTwoFactor
+            rememberTwoFactor: rememberTwoFactor,
+            homelabConfig: session.homelabConfig
         )
         let actor = sessionActor(for: accountID)
         let outcome = try await actor.runSerializedTransition { [self] _ in

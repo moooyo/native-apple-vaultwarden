@@ -78,7 +78,6 @@ public final class SettingsViewModel {
     private static let showUsernamesInListKey = "openvault.privacy.showUsernamesInList"
     private static let showInMenuBarKey = "openvault.macos.showInMenuBar"
     private static let lockOnSleepOrScreenLockKey = "openvault.security.lockOnSleepOrScreenLock"
-    private static let sshApprovalPolicyKey = "openvault.ssh.approvalPolicy"
     private static let languageKey = "openvault.appearance.language"
     private static let appearanceKey = "openvault.appearance.mode"
 
@@ -122,7 +121,6 @@ public final class SettingsViewModel {
     public var copyCodeAfterFill: Bool {
         didSet {
             if oldValue != copyCodeAfterFill {
-                defaults.set(copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
                 syncCorePolicyIfNeeded(CorePolicyPatch(copyCodeAfterFill: copyCodeAfterFill))
             }
         }
@@ -131,10 +129,6 @@ public final class SettingsViewModel {
     public var autoFillConditionalPasskeyUpgrade: Bool {
         didSet {
             if oldValue != autoFillConditionalPasskeyUpgrade {
-                defaults.set(
-                    autoFillConditionalPasskeyUpgrade,
-                    forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
-                )
                 syncCorePolicyIfNeeded(
                     CorePolicyPatch(conditionalPasskeyUpgradeEnabled: autoFillConditionalPasskeyUpgrade)
                 )
@@ -181,7 +175,6 @@ public final class SettingsViewModel {
     public var sshApprovalPolicy: SSHApprovalPolicy {
         didSet {
             if oldValue != sshApprovalPolicy {
-                defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
                 syncCorePolicyIfNeeded(CorePolicyPatch(sshApprovalPolicy: sshApprovalPolicy.corePreference))
             }
         }
@@ -271,6 +264,9 @@ public final class SettingsViewModel {
     private let defaults: UserDefaults
     private var timeoutDeadlines: [String: ContinuousClock.Instant] = [:]
     private var isHydratingCorePolicy: Bool = false
+    @ObservationIgnored private var policyWrite: Task<Void, Never>?
+    @ObservationIgnored private var committedPolicyVersion: UInt64?
+    @ObservationIgnored private var policyGeneration: UInt64 = 0
     private var deviceApprovalGeneration: UInt64 = 0
     private var twoFactorSessionGeneration: UInt64 = 0
     private var twoFactorLoadGeneration: UInt64 = 0
@@ -284,12 +280,7 @@ public final class SettingsViewModel {
         self.core = core
         self.defaults = defaults
 
-        if let data = defaults.data(forKey: OpenVaultConstants.Preference.autoLockPolicy),
-           let decoded = try? JSONDecoder().decode(AutoLockPolicy.self, from: data) {
-            self.autoLockPolicy = decoded
-        } else {
-            self.autoLockPolicy = .minutes(15)
-        }
+        self.autoLockPolicy = .minutes(15)
 
         if let rawAction = defaults.string(forKey: OpenVaultConstants.Preference.timeoutAction),
            let parsedAction = TimeoutAction(rawValue: rawAction) {
@@ -304,16 +295,8 @@ public final class SettingsViewModel {
             self.clipboardLifetime = .oneMinute
         }
 
-        if defaults.object(forKey: OpenVaultConstants.Preference.copyCodeAfterFill) != nil {
-            self.copyCodeAfterFill = defaults.bool(forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
-        } else {
-            self.copyCodeAfterFill = true
-        }
-
-        self.autoFillConditionalPasskeyUpgrade =
-            OpenVaultConstants.Preference.isConditionalPasskeyUpgradeEnabled(in: defaults)
-        self.autoFillIndependentBiometric =
-            OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled(in: defaults)
+        self.copyCodeAfterFill = true
+        self.autoFillConditionalPasskeyUpgrade = true
 
         if defaults.object(forKey: Self.showWebsiteIconsKey) != nil {
             self.showWebsiteIcons = defaults.bool(forKey: Self.showWebsiteIconsKey)
@@ -339,12 +322,7 @@ public final class SettingsViewModel {
             self.lockOnSleepOrScreenLock = true
         }
 
-        if let rawSSHPolicy = defaults.string(forKey: Self.sshApprovalPolicyKey),
-           let parsedSSHPolicy = SSHApprovalPolicy(rawValue: rawSSHPolicy) {
-            self.sshApprovalPolicy = parsedSSHPolicy
-        } else {
-            self.sshApprovalPolicy = .askEveryTime
-        }
+        self.sshApprovalPolicy = .askEveryTime
 
         if let rawLang = defaults.string(forKey: Self.languageKey),
            let parsedLang = AppLanguage(rawValue: rawLang) {
@@ -376,37 +354,55 @@ public final class SettingsViewModel {
             homelabConfig = HomelabNetworkConfig()
             homelabConfigErrorMessage = nil
         }
-        if let policy = try? await core.corePolicyPreferences() {
-            isHydratingCorePolicy = true
-            defer { isHydratingCorePolicy = false }
-            copyCodeAfterFill = policy.copyCodeAfterFill
-            autoFillConditionalPasskeyUpgrade = policy.conditionalPasskeyUpgradeEnabled
-            autoFillIndependentBiometric = policy.autoFillIndependentBiometric
-            sshApprovalPolicy = SSHApprovalPolicy(corePreference: policy.sshApprovalPolicy)
-            defaults.set(policy.copyCodeAfterFill, forKey: OpenVaultConstants.Preference.copyCodeAfterFill)
-            defaults.set(
-                policy.conditionalPasskeyUpgradeEnabled,
-                forKey: OpenVaultConstants.Preference.autoFillConditionalPasskeyUpgrade
-            )
-            defaults.set(
-                policy.autoFillIndependentBiometric,
-                forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric
-            )
-            defaults.set(sshApprovalPolicy.rawValue, forKey: Self.sshApprovalPolicyKey)
-            if let rawAutoLock = policy.autoLockPolicyJSON,
-               let data = rawAutoLock.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode(AutoLockPolicy.self, from: data) {
-                autoLockPolicy = decoded
-                defaults.set(data, forKey: OpenVaultConstants.Preference.autoLockPolicy)
-            }
+        await waitForPolicyWrites()
+        let version = policyGeneration
+        do {
+            let snapshot = try await core.corePolicyPreferences()
+            if version == policyGeneration { applyPolicy(snapshot) }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func applyPolicy(_ policy: CorePolicySnapshot) {
+        committedPolicyVersion = policy.version
+        isHydratingCorePolicy = true
+        defer { isHydratingCorePolicy = false }
+        copyCodeAfterFill = policy.copyCodeAfterFill
+        autoFillConditionalPasskeyUpgrade = policy.conditionalPasskeyUpgradeEnabled
+        autoFillIndependentBiometric = policy.autoFillIndependentBiometric
+        sshApprovalPolicy = SSHApprovalPolicy(corePreference: policy.sshApprovalPolicy)
+        if let raw = policy.autoLockPolicyJSON {
+            autoLockPolicy = (try? JSONDecoder().decode(AutoLockPolicy.self, from: Data(raw.utf8))) ?? .immediately
+        } else {
+            autoLockPolicy = .minutes(15)
         }
+    }
+
+    package func waitForPolicyWrites() async {
+        await policyWrite?.value
     }
 
     private func syncCorePolicyIfNeeded(_ patch: CorePolicyPatch) {
         guard !isHydratingCorePolicy else { return }
+        policyGeneration &+= 1
+        let version = policyGeneration
+        let previous = policyWrite
         let service = core
-        Task {
-            _ = try? await service.updateCorePolicyPreferences(patch)
+        policyWrite = Task { [weak self] in
+            await previous?.value
+            do {
+                guard let self else { return }
+                var patch = patch
+                patch.expectedVersion = self.committedPolicyVersion
+                let snapshot = try await service.updateCorePolicyPreferences(patch)
+                self.committedPolicyVersion = snapshot.version
+                guard version == self.policyGeneration else { return }
+                self.applyPolicy(snapshot)
+            } catch {
+                let snapshot = try? await service.corePolicyPreferences()
+                guard let self, version == self.policyGeneration else { return }
+                self.applyPolicy(snapshot ?? CorePolicySnapshot(conditionalPasskeyUpgradeEnabled: false, copyCodeAfterFill: false))
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -425,7 +421,6 @@ public final class SettingsViewModel {
             biometricEnabled = enabled
             if !enabled, autoFillIndependentBiometric {
                 autoFillIndependentBiometric = false
-                defaults.set(false, forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric)
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -443,7 +438,7 @@ public final class SettingsViewModel {
         do {
             try await core.setAutoFillIndependentBiometric(enabled, accountID: accountID)
             autoFillIndependentBiometric = enabled
-            defaults.set(enabled, forKey: OpenVaultConstants.Preference.autoFillIndependentBiometric)
+            committedPolicyVersion = try await core.corePolicyPreferences().version
         } catch {
             errorMessage = error.localizedDescription
             throw error
@@ -467,6 +462,7 @@ public final class SettingsViewModel {
                 useBitwardenCompatPath: compatPath
             )
             sshAgentStatus = status
+            committedPolicyVersion = try await core.corePolicyPreferences().version
             return status
         } catch {
             errorMessage = error.localizedDescription
@@ -949,7 +945,6 @@ public final class SettingsViewModel {
 
     private func persistAutoLockPolicy() {
         if let data = try? JSONEncoder().encode(autoLockPolicy) {
-            defaults.set(data, forKey: OpenVaultConstants.Preference.autoLockPolicy)
             if let json = String(data: data, encoding: .utf8) {
                 syncCorePolicyIfNeeded(CorePolicyPatch(autoLockPolicyJSON: json))
             }

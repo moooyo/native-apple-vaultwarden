@@ -396,6 +396,14 @@ private struct MacRootSceneView: View {
                         }
                     }
                 )
+                .safeAreaInset(edge: .bottom) {
+                    if let message = appState.pendingAutoFillPromptMessage {
+                        Label(message, systemImage: "tray.and.arrow.down")
+                            .font(.callout)
+                            .multilineTextAlignment(.center)
+                            .padding()
+                    }
+                }
                 .frame(minWidth: 720, minHeight: 540)
                 .zIndex(2)
                 .transition(VaultMotion.macLockOverlayTransition(reduceMotion: reduceMotion))

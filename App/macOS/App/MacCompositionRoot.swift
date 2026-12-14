@@ -85,16 +85,11 @@ final class MacCompositionRoot: Sendable {
         )
         let identityPublisher = ASCredentialIdentityPublisher()
 
-        let initialAutoFillMode: AutoFillAccessMode =
-            OpenVaultConstants.Preference.isIndependentBiometricAutoFillEnabled()
-            ? .independentBiometric
-            : .activeAppSession
-
         let configuration = VaultContainerConfiguration(
             deviceMetadata: persistentDeviceMetadata(),
             sshAgentSocketPath: sshSocketURL.path,
             sshAgentCompatSocketPath: nil,
-            autoFillAccessMode: initialAutoFillMode
+            autoFillAccessMode: .activeAppSession
         )
 
         let container = VaultContainer(

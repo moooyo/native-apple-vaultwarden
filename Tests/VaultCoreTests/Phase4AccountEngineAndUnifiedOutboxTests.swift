@@ -171,22 +171,24 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
             )
         )
 
+        let remote1 = try await harness.database.resolveCipherID(login1.id, accountID: account.id)
+        let remote2 = try await harness.database.resolveCipherID(login2.id, accountID: account.id)
         // Go offline.
         harness.server.setOffline(true)
 
         // 1. Offline trash + restore on login1 -> cancels out cleanly to 0 outbox entries!
         try await harness.container.trashCipher(accountID: account.id, cipherID: login1.id)
-        #expect(try await harness.database.cipher(id: login1.id, accountID: account.id)?.deletedDate != nil)
+        #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.deletedDate != nil)
         try await harness.container.restoreCipher(accountID: account.id, cipherID: login1.id)
-        #expect(try await harness.database.cipher(id: login1.id, accountID: account.id)?.deletedDate == nil)
+        #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.deletedDate == nil)
         let outboxAfterCancel = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(outboxAfterCancel.filter { $0.entityID == login1.id }.isEmpty)
+        #expect(outboxAfterCancel.filter { $0.entityID == remote1 }.isEmpty)
 
         // 2. Offline archive + unarchive on login1 -> also cancels out cleanly!
         try await harness.container.archiveCipher(accountID: account.id, cipherID: login1.id)
-        #expect(try await harness.database.cipher(id: login1.id, accountID: account.id)?.archivedDate != nil)
+        #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.archivedDate != nil)
         try await harness.container.unarchiveCipher(accountID: account.id, cipherID: login1.id)
-        #expect(try await harness.database.cipher(id: login1.id, accountID: account.id)?.archivedDate == nil)
+        #expect(try await harness.database.resolvedCipher(login1.id, accountID: account.id)?.archivedDate == nil)
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
         // 3. Offline trash on login2 + offline create-then-archive on a new login3 -> both queue and replay on reconnect!
@@ -202,7 +204,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         try await harness.container.archiveCipher(accountID: account.id, cipherID: login3.id)
 
         let queued = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(queued.contains { $0.entityID == login2.id && $0.opType == .trash })
+        #expect(queued.contains { $0.entityID == remote2 && $0.opType == .trash })
         #expect(queued.contains { $0.entityID == login3.id && $0.opType == .create })
         #expect(queued.contains { $0.entityID == login3.id && $0.opType == .archive })
 
@@ -213,7 +215,7 @@ struct Phase4AccountEngineAndUnifiedOutboxTests {
         #expect((try await harness.container.pendingOutbox(accountID: account.id)).isEmpty)
 
         let serverCiphers = harness.server.ciphers(forEmail: "outbox-lifecycle@example.com")
-        let serverLogin2 = try #require(serverCiphers.first { $0.id == login2.id })
+        let serverLogin2 = try #require(serverCiphers.first { $0.id == remote2 })
         #expect(serverLogin2.deletedDate != nil)
 
         let resolvedLogin3ID = try await harness.database.resolveCipherID(login3.id, accountID: account.id)

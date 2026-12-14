@@ -61,7 +61,7 @@ struct VaultCoreTests {
             Issue.record("Expected authenticated outcome")
             return
         }
-        #expect(info.id == accountFixture.accountID)
+        #expect(info.id != accountFixture.accountID)
         #expect(info.kdfType == .pbkdf2)
         #expect(info.kdfIterations == 5_000)
         #expect(info.isKdfBelowRecommendation == true)
@@ -428,7 +428,7 @@ struct VaultCoreTests {
         #expect(detailB.login?.hasPassword == true)
         #expect(try await harness.container.revealSecret(accountID: infoB.id, cipherID: "beta-item", field: .password) == "beta-password")
 
-        // Signing out A promotes B to active and deletes A's data.
+        // Signing out A promotes B to active and retains A's encrypted data.
         try await harness.container.signOut(accountID: infoA.id)
         #expect(try await harness.container.accounts().map(\.id) == [infoB.id])
         #expect(try await harness.container.activeAccount()?.id == infoB.id)
@@ -504,11 +504,14 @@ struct VaultCoreTests {
         #expect(flushSync.flushedOutboxOperations == 1)
         #expect(try await harness.container.pendingOutbox(accountID: info.id).isEmpty)
 
-        // Alias resolution allows looking up via old local placeholder ID!
+        // The UI keeps the local identity; protocol-facing reads resolve to the server key.
         let resolvedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
         #expect(resolvedDetail.name == "Offline Draft v2")
         #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: createdSummary.id, field: .password) == "p2")
-        #expect(resolvedDetail.id != createdSummary.id)
+        #expect(resolvedDetail.id == createdSummary.id)
+        let remoteID = try await harness.database.resolveCipherID(createdSummary.id, accountID: info.id)
+        #expect(remoteID != createdSummary.id)
+        #expect(harness.server.ciphers(forEmail: account.email).contains { $0.id == remoteID })
 
         // 3) Conflict resolution: go offline, edit existing cipher, inject server 409 conflict.
         harness.server.setOffline(true)
@@ -638,7 +641,7 @@ struct VaultCoreTests {
         #expect(detail.login?.passkeys.count == 1)
         #expect(detail.login?.passkeys.first?.rpID == "passkeys.example.com")
         // Verify the private key was persisted in SQLCipher while remaining absent from CipherDetailView.
-        let storedPasskeyRow = try #require(try await harness.database.cipher(id: detail.id, accountID: info.id))
+        let storedPasskeyRow = try #require(try await harness.database.resolvedCipher(detail.id, accountID: info.id))
         let storedPasskeyRecord = CipherRecordInput(
             id: storedPasskeyRow.id,
             accountID: storedPasskeyRow.accountID,
@@ -784,7 +787,7 @@ struct VaultCoreTests {
 
         // Create text Send, update it, remove password, and list Sends.
         let deletionDate = Date().addingTimeInterval(3600)
-        let textSend = try await harness.container.createSend(
+        let acceptedSend = try await harness.container.createSend(
             accountID: info.id,
             draft: SendDraftInput(
                 type: .text,
@@ -795,6 +798,9 @@ struct VaultCoreTests {
             ),
             fileURL: nil
         )
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        let textSend = try #require(try await harness.container.listSends(accountID: info.id).first { $0.id == acceptedSend.id })
+        #expect(textSend.publicationState == .published)
         #expect(textSend.name == "Secret Note")
         #expect(textSend.text == "Hello Send World")
         #expect(textSend.hasPassword == true)
@@ -842,6 +848,8 @@ struct VaultCoreTests {
         #expect(allSends.count == 2)
 
         try await harness.container.deleteSend(accountID: info.id, sendID: textSend.id)
+        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
+        #expect(try await harness.container.pendingChanges(accountID: info.id).isEmpty)
         #expect(try await harness.container.listSends(accountID: info.id).count == 1)
 
         // Generator history is encrypted in SQLCipher and round-trips cleanly.
@@ -945,6 +953,13 @@ struct VaultCoreTests {
 
         let reloadedPolicy = try await harness.container.corePolicyPreferences()
         #expect(reloadedPolicy == updatedPolicy)
+        #expect(reloadedPolicy.version > 0)
+        await #expect(throws: VaultCoreError.self) {
+            var stale = CorePolicyPatch(copyCodeAfterFill: true)
+            stale.expectedVersion = reloadedPolicy.version - 1
+            _ = try await harness.container.updateCorePolicyPreferences(stale)
+        }
+        #expect(try await harness.container.corePolicyPreferences() == reloadedPolicy)
     }
 
     @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")
@@ -1163,7 +1178,7 @@ struct VaultCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
         #expect(drained == 1)
 
-        let updatedRow = try #require(try await harness.database.cipher(id: createdSummary.id, accountID: info.id))
+        let updatedRow = try #require(try await harness.database.resolvedCipher(createdSummary.id, accountID: info.id))
         let updatedRecord = CipherRecordInput(
             id: updatedRow.id,
             accountID: updatedRow.accountID,
@@ -1226,7 +1241,7 @@ struct VaultCoreTests {
 
         // Simulate server-enforced organization permission `viewPassword == false` in SQLCipher.
         let storedRow = try #require(
-            try await harness.database.cipher(id: created.id, accountID: info.id)
+            try await harness.database.resolvedCipher(created.id, accountID: info.id)
         )
         let restrictedRow = CipherRow(
             id: storedRow.id,
@@ -1382,7 +1397,7 @@ struct VaultCoreTests {
         #expect(updated.reprompt == 0)
 
         // Read-only cipher (edit == false) rejects patch and all lifecycle mutations.
-        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
+        let storedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: info.id))
         let readOnlyRow = CipherRow(
             id: storedRow.id,
             accountID: storedRow.accountID,
@@ -1516,7 +1531,7 @@ struct VaultCoreTests {
             )
         )
 
-        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
+        let storedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: info.id))
         let restrictedRow = CipherRow(
             id: storedRow.id,
             accountID: storedRow.accountID,
@@ -1633,7 +1648,7 @@ struct VaultCoreTests {
             )
         )
 
-        let storedRestricted = try #require(try await harness.database.cipher(id: restricted.id, accountID: info.id))
+        let storedRestricted = try #require(try await harness.database.resolvedCipher(restricted.id, accountID: info.id))
         try await harness.database.upsertCiphers([
             CipherRow(
                 id: storedRestricted.id,

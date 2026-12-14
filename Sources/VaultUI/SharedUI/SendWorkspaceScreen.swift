@@ -289,7 +289,14 @@ public struct SendWorkspaceScreen: View {
             }
         } message: {
             if let send = pendingDeleteSend {
-                Text("Permanently delete \"\(send.name)\"? Anyone with the link will immediately lose access.", bundle: .module)
+                switch send.publicationState {
+                case .draftPendingPublish, .publishFailed:
+                    Text("Delete local draft \"\(send.name)\"? It has not been published to the server.", bundle: .module)
+                case .publishUncertain:
+                    Text("Queue deletion for \"\(send.name)\"? Creation is awaiting server confirmation; deletion will apply once reconciled.", bundle: .module)
+                case .published, .updatePending, .updateFailed, .revocationPending, .revocationFailed:
+                    Text("Permanently delete \"\(send.name)\"? Once confirmed by the server, anyone with the link will lose access.", bundle: .module)
+                }
             }
         }
     }
@@ -461,7 +468,7 @@ public struct SendWorkspaceScreen: View {
     private func iosSendRow(_ send: PlaintextSend, viewModel: SendWorkspaceViewModel) -> some View {
         let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled
+        let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
 
         return sendRow(send)
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -481,13 +488,15 @@ public struct SendWorkspaceScreen: View {
                 }
             }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                Button(role: .destructive) {
-                    pendingDeleteSend = send
-                } label: {
-                    Label {
-                        Text("Delete", bundle: .module)
-                    } icon: {
-                        Image(systemName: "trash")
+                if send.publicationState != .revocationPending {
+                    Button(role: .destructive) {
+                        pendingDeleteSend = send
+                    } label: {
+                        Label {
+                            Text("Delete", bundle: .module)
+                        } icon: {
+                            Image(systemName: "trash")
+                        }
                     }
                 }
             }
@@ -557,9 +566,10 @@ public struct SendWorkspaceScreen: View {
     private func sendRow(_ send: PlaintextSend) -> some View {
         let shareLink = viewModel.shareURL(for: send, serverBaseURL: serverBaseURL)
         let isExpired = send.expirationDate.map { $0 <= Date() } ?? false
-        let isUnavailable = isExpired || send.disabled
+        let isUnavailable = isExpired || send.disabled || !send.publicationState.allowsSharing
+        let isRevoking = send.publicationState == .revocationPending || send.publicationState == .revocationFailed
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
-        let hasPills = send.hasPassword || send.disabled || isExpired
+        let hasPills = send.hasPassword || send.disabled || isExpired || send.publicationState != .published
         #if os(macOS)
         let isSelectedAccentRow = usesSplitLayout && activeSplitSendID == send.id && controlActiveState == .key
         #else
@@ -638,6 +648,13 @@ public struct SendWorkspaceScreen: View {
                             text: Text("Expired", bundle: .module),
                             systemImage: "clock.badge.exclamationmark",
                             tint: expiredPillTint
+                        )
+                    }
+                    if let badge = Self.publicationPill(for: send.publicationState) {
+                        StatusPillBadge(
+                            text: Text(badge.title, bundle: .module),
+                            systemImage: badge.symbol,
+                            tint: isSelectedAccentRow ? onAccent : badge.tint
                         )
                     }
                 }
@@ -753,41 +770,68 @@ public struct SendWorkspaceScreen: View {
                 }
             }
 
-            Button {
-                editingSend = send
-            } label: {
-                Label {
-                    Text("Edit", bundle: .module)
-                } icon: {
-                    Image(systemName: "pencil")
-                }
-            }
-
-            if send.hasPassword {
+            if !isRevoking {
                 Button {
-                    Task {
-                        _ = try? await viewModel.removePassword(accountID: accountID, sendID: send.id)
-                    }
+                    editingSend = send
                 } label: {
                     Label {
-                        Text("Remove Password", bundle: .module)
+                        Text("Edit", bundle: .module)
                     } icon: {
-                        Image(systemName: "lock.open")
+                        Image(systemName: "pencil")
+                    }
+                }
+
+                if send.hasPassword {
+                    Button {
+                        Task {
+                            _ = try? await viewModel.removePassword(accountID: accountID, sendID: send.id)
+                        }
+                    } label: {
+                        Label {
+                            Text("Remove Password", bundle: .module)
+                        } icon: {
+                            Image(systemName: "lock.open")
+                        }
                     }
                 }
             }
 
-            Divider()
+            if send.publicationState != .revocationPending {
+                Divider()
 
-            Button(role: .destructive) {
-                pendingDeleteSend = send
-            } label: {
-                Label {
-                    Text("Delete", bundle: .module)
-                } icon: {
-                    Image(systemName: "trash")
+                Button(role: .destructive) {
+                    pendingDeleteSend = send
+                } label: {
+                    Label {
+                        Text("Delete", bundle: .module)
+                    } icon: {
+                        Image(systemName: "trash")
+                    }
                 }
             }
+        }
+    }
+
+    private static func publicationPill(
+        for state: SendPublicationState
+    ) -> (title: LocalizedStringKey, symbol: String, tint: Color)? {
+        switch state {
+        case .published:
+            return nil
+        case .draftPendingPublish:
+            return ("Pending Publish", "icloud.and.arrow.up", .blue)
+        case .publishUncertain:
+            return ("Unconfirmed", "exclamationmark.icloud", VaultTokens.Colors.fair)
+        case .publishFailed:
+            return ("Publish Failed", "exclamationmark.triangle", VaultTokens.Colors.weak)
+        case .updatePending:
+            return ("Update Pending", "clock.arrow.circlepath", VaultTokens.Colors.fair)
+        case .updateFailed:
+            return ("Update Failed", "exclamationmark.triangle", VaultTokens.Colors.weak)
+        case .revocationPending:
+            return ("Revocation Pending", "clock.badge.exclamationmark", VaultTokens.Colors.fair)
+        case .revocationFailed:
+            return ("Revocation Failed", "exclamationmark.triangle", VaultTokens.Colors.weak)
         }
     }
 }

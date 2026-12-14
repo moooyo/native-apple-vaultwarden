@@ -61,7 +61,7 @@ struct VaultStorageLifecycleTests {
         do {
             let db = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)
             #expect(try await db.schemaVersion() == SchemaMigrations.currentVersion)
-            #expect(SchemaMigrations.currentVersion == 8)
+            #expect(SchemaMigrations.currentVersion == 9)
             try await db.upsertAccount(TestDBFactory.makeAccount(id: "acct-mig"))
             try await db.suspendAndClose()
         }
@@ -99,17 +99,14 @@ struct VaultStorageLifecycleTests {
         }
 
         // Bump user_version ahead of currentVersion using raw SQLCipher and verify open rejects it.
-        var rawHandle: OpaquePointer?
-        #expect(sqlite3_open_v2(dbURL.path, &rawHandle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
-        guard let handle = rawHandle else {
-            Issue.record("Failed to open raw SQLCipher handle")
-            return
+        do {
+            var rawHandle: OpaquePointer?
+            #expect(sqlite3_open_v2(dbURL.path, &rawHandle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            let handle = try #require(rawHandle)
+            defer { sqlite3_close_v2(handle) }
+            try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
+            #expect(sqlite3_exec(handle, "PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
         }
-        defer { sqlite3_close_v2(handle) }
-        try VaultDatabase.applySQLCipherKey(db: handle, passphrase: key)
-        #expect(sqlite3_exec(handle, "PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
-        sqlite3_close_v2(handle)
-        rawHandle = nil
 
         do {
             _ = try VaultDatabase(databaseURL: dbURL, passphrase: key, mode: .readWrite)

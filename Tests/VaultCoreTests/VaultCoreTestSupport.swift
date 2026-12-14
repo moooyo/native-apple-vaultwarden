@@ -101,6 +101,14 @@ final class VaultCoreStubURLProtocol: URLProtocol, @unchecked Sendable {
         _ = handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
     }
 
+    /// Synchronous fixture forwarding avoids re-entering URLProtocol's loading queue.
+    static func forwardToStub(_ request: URLRequest, body: Data?) -> Result<(Int, Data), Error> {
+        guard let host = request.url?.host?.lowercased(), let handler = handlers.withLock({ $0[host] }) else {
+            return .failure(URLError(.cannotFindHost))
+        }
+        return handler(request, body)
+    }
+
     override class func canInit(with request: URLRequest) -> Bool {
         guard let host = request.url?.host?.lowercased() else { return false }
         return handlers.withLock { $0[host] != nil }

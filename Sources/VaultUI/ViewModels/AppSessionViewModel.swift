@@ -158,6 +158,24 @@ public final class AppSessionViewModel {
         }
     }
 
+    var canRemoveFromDevice: Bool { core is any AccountRemovalServicing }
+
+    func assessRemoval(accountID: String) async -> RemovalAssessment? {
+        guard let service = core as? any AccountRemovalServicing else { return nil }
+        lastError = nil
+        do { return try await service.assessRemoval(accountID: accountID) }
+        catch { lastError = error.localizedDescription; return nil }
+    }
+
+    func removeFromDevice(_ assessment: RemovalAssessment) async {
+        guard let service = core as? any AccountRemovalServicing,
+              activeAccount?.id == assessment.accountID else { return }
+        do {
+            try await service.removeFromDevice(assessment)
+            await refreshAccounts()
+        } catch { lastError = error.localizedDescription }
+    }
+
     // MARK: - Event Handling
 
     private func handleEvent(_ event: VaultSessionEvent) async {

@@ -6,12 +6,12 @@ import Foundation
 /// By architectural invariant, `CipherSummary` NEVER holds secret material
 /// (passwords, notes, CVVs, SSNs, TOTP seeds, passkey private keys, or SSH private keys).
 public struct CipherSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
-    public let id: String
+    public package(set) var id: String
     public let accountID: String
     public let type: CipherType
     public let name: String
     public let subtitle: String?
-    public let folderID: String?
+    public package(set) var folderID: String?
     public let organizationID: String?
     public let collectionIDs: [String]
     public let favorite: Bool

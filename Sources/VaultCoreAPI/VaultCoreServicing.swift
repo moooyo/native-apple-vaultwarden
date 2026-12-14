@@ -13,7 +13,8 @@ public protocol VaultSessionServicing: Sendable {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch?
     ) async throws -> PendingDeviceLoginRequest
     func pollDeviceLogin(
         requestID: String,
@@ -34,13 +35,15 @@ public protocol VaultSessionServicing: Sendable {
         identityURL: String?,
         apiURL: String?,
         email: String,
-        password: String
+        password: String,
+        homelabConfig: HomelabNetworkConfigPatch?
     ) async throws
     func requestPasswordHint(
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch?
     ) async throws
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo
     func unlockWithBiometrics(accountID: String, reason: String) async throws -> AccountInfo
@@ -127,12 +130,47 @@ public protocol VaultItemServicing: Sendable {
     func deleteFolder(accountID: String, folderID: String) async throws
 }
 
+/// Non-sensitive account-level counts of staged AutoFill inbox files awaiting host import.
+/// Safe to query while an account is locked; never exposes item names, domains, or secrets.
+public struct PendingAutoFillHandoffStatus: Sendable, Equatable {
+    public let pendingEventCount: Int
+    public let quarantinedEventCount: Int
+
+    public var hasPendingEvents: Bool { pendingEventCount > 0 }
+    public var hasQuarantinedEvents: Bool { quarantinedEventCount > 0 }
+    public var hasAnyPendingWork: Bool { pendingEventCount > 0 || quarantinedEventCount > 0 }
+
+    public init(
+        pendingEventCount: Int = 0,
+        quarantinedEventCount: Int = 0
+    ) {
+        self.pendingEventCount = max(0, pendingEventCount)
+        self.quarantinedEventCount = max(0, quarantinedEventCount)
+    }
+}
+
+/// A server pull and a successful system publication are independent outcomes.
+public struct ProjectionHealth: Sendable, Equatable {
+    public let snapshotPending: Bool
+    public let suggestionsPending: Bool
+
+    public init(snapshotPending: Bool, suggestionsPending: Bool) {
+        self.snapshotPending = snapshotPending
+        self.suggestionsPending = suggestionsPending
+    }
+}
+
+public protocol ProjectionHealthServicing: Sendable {
+    func projectionHealth(accountID: String) async throws -> ProjectionHealth
+}
+
 /// Sync, outbox conflict resolution, and AutoFill handoff draining.
 public protocol VaultSyncServicing: Sendable {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome
-    func pendingOutbox(accountID: String) async throws -> [OutboxRow]
+    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary]
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws
     func drainPasskeyHandoffs(accountID: String) async throws -> Int
+    func pendingAutoFillHandoffStatus(accountID: String) async throws -> PendingAutoFillHandoffStatus
 }
 
 /// Bitwarden Send operations.
@@ -365,6 +403,7 @@ extension VaultItemServicing {
     public func vaultSnapshot(accountID: String, scope: VaultScope = .active) async throws -> VaultSnapshot {
         let overview = try await vaultOverview(accountID: accountID)
         var allItems: [CipherSummary] = []
+        var restarts = 0
         var cursor: SummaryPageCursor?
         repeat {
             let page = try await querySummaries(
@@ -376,6 +415,11 @@ extension VaultItemServicing {
                     limit: SummaryQueryRequest.maximumPageSize
                 )
             )
+            if page.didRestartPagination {
+                restarts += 1
+                guard restarts <= 2 else { throw VaultCoreError.conflict("Vault changed during pagination.") }
+                allItems.removeAll(keepingCapacity: true)
+            }
             allItems.append(contentsOf: page.items)
             cursor = page.nextCursor
         } while cursor != nil
@@ -448,5 +492,12 @@ extension VaultItemServicing {
 extension VaultSyncServicing {
     public func sync(accountID: String) async throws -> SyncOutcome {
         try await sync(accountID: accountID, forceFullSync: false)
+    }
+
+    public func pendingAutoFillHandoffStatus(
+        accountID: String
+    ) async throws -> PendingAutoFillHandoffStatus {
+        _ = accountID
+        return PendingAutoFillHandoffStatus()
     }
 }

@@ -980,6 +980,37 @@ extension SettingsScreen {
                     Image(systemName: "rectangle.portrait.and.arrow.forward")
                 }
             }
+            if sessionModel.canRemoveFromDevice {
+                Button(role: .destructive) {
+                    Task {
+                        let assessment = await sessionModel.assessRemoval(accountID: account.id)
+                        if sessionModel.activeAccount?.id == account.id { removalAssessment = assessment }
+                    }
+                } label: {
+                    Label {
+                        Text("Remove from This Device", bundle: .module)
+                    } icon: {
+                        Image(systemName: "trash")
+                    }
+                }
+                .alert(item: $removalAssessment) { assessment in
+                    if assessment.hasPendingWork {
+                        return Alert(
+                            title: Text("Finish Pending Work First", bundle: .module),
+                            message: Text("Queued changes: \(assessment.queued). AutoFill events: \(assessment.staged). Unfinished imports: \(assessment.unfinishedImports).", bundle: .module),
+                            dismissButton: .cancel(Text("Cancel", bundle: .module))
+                        )
+                    }
+                    return Alert(
+                        title: Text("Remove from This Device", bundle: .module),
+                        message: Text("Remove this local vault and its settings? The server account will not be deleted.", bundle: .module),
+                        primaryButton: .destructive(Text("Remove", bundle: .module)) {
+                            Task { await sessionModel.removeFromDevice(assessment) }
+                        },
+                        secondaryButton: .cancel(Text("Cancel", bundle: .module))
+                    )
+                }
+            }
         } header: {
             Text("Session", bundle: .module)
         }

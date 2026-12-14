@@ -693,7 +693,7 @@ struct Phase2FTS5SearchAndRelevanceTests {
         try await container.recordUse(accountID: info.id, cipherID: created.id, context: "test")
         let readerAfterUse = try await snapshotStore.openSnapshot(accountID: info.id, snapshotKey: snapKey1)
         #expect(readerAfterUse.generation == genBeforeUse)
-        #expect(readerAfterUse.metadata.recentCipherIDs == [created.id])
+        #expect(readerAfterUse.metadata.recentCipherIDs == [readerAfterUse.resolveCipherID(created.id)])
         readerAfterUse.close()
         #expect(try await db.pendingProjectionTargets(accountID: info.id)[.autofillRecents] == nil)
 

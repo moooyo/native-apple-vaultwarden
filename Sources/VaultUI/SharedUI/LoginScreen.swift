@@ -13,6 +13,7 @@ public struct LoginScreen: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.locale) private var locale
     #if os(macOS)
     @Environment(\.controlActiveState) private var controlActiveState
     #endif
@@ -23,6 +24,7 @@ public struct LoginScreen: View {
     @State private var showPassword = false
     @State private var isPresentingOtherServerAlert = false
     @State private var otherServerDraft = ""
+    @State private var isPresentingHomelabSheet = false
     @State private var isPresentingPasswordHintAlert = false
     @State private var passwordHintEmailDraft = ""
     @State private var showHelpPopover = false
@@ -61,6 +63,7 @@ public struct LoginScreen: View {
         .vaultHaptic(.success, trigger: authSuccessCount)
         .onChange(of: viewModel.twoFactorChallenge != nil) { _, isTwoFactor in
             if isTwoFactor {
+                isPresentingHomelabSheet = false
                 emailResentBanner = false
                 Task { @MainActor in
                     focusedField = .twoFactorCode
@@ -88,7 +91,7 @@ public struct LoginScreen: View {
             .onSubmit {
                 let trimmed = otherServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    viewModel.serverURL = trimmed
+                    viewModel.selectRecentServer(trimmed)
                     otherServerDraft = ""
                     isPresentingOtherServerAlert = false
                 }
@@ -97,7 +100,7 @@ public struct LoginScreen: View {
             Button {
                 let trimmed = otherServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    viewModel.serverURL = trimmed
+                    viewModel.selectRecentServer(trimmed)
                 }
                 otherServerDraft = ""
             } label: {
@@ -145,6 +148,12 @@ public struct LoginScreen: View {
         } message: {
             Text("Enter your account email to receive your master password hint from the server.", bundle: .module)
         }
+        .sheet(isPresented: $isPresentingHomelabSheet) {
+            HomelabNetworkSheet(
+                loginViewModel: viewModel,
+                onDismiss: { isPresentingHomelabSheet = false }
+            )
+        }
         .sheet(
             isPresented: Binding(
                 get: { viewModel.pendingDeviceLogin != nil && viewModel.twoFactorChallenge == nil },
@@ -181,9 +190,25 @@ public struct LoginScreen: View {
                                 .multilineTextAlignment(.center)
                                 .accessibilityAddTraits(.isHeader)
 
-                            // Server capsule selector below title (§5.1)
+                            // Server capsule selector + Homelab network settings below title (§5.1)
                             if viewModel.twoFactorChallenge == nil {
-                                serverCapsuleMenu(viewModel: viewModel)
+                                VStack(spacing: VaultTokens.Spacing.xs) {
+                                    if dynamicTypeSize.isAccessibilitySize {
+                                        VStack(spacing: VaultTokens.Spacing.xs) {
+                                            serverCapsuleMenu(viewModel: viewModel)
+                                            homelabNetworkCapsuleButton(viewModel: viewModel)
+                                        }
+                                    } else {
+                                        HStack(spacing: VaultTokens.Spacing.xs) {
+                                            serverCapsuleMenu(viewModel: viewModel)
+                                            homelabNetworkCapsuleButton(viewModel: viewModel)
+                                        }
+                                    }
+
+                                    if viewModel.hasCustomNetworkConfiguration {
+                                        homelabSummaryButton(viewModel: viewModel)
+                                    }
+                                }
                             }
                         }
 
@@ -265,6 +290,16 @@ public struct LoginScreen: View {
                     Image(systemName: "server.rack")
                 }
             }
+
+            Button {
+                isPresentingHomelabSheet = true
+            } label: {
+                Label {
+                    Text("Homelab Networking", bundle: .module)
+                } icon: {
+                    Image(systemName: "network.badge.shield.half.filled")
+                }
+            }
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "globe")
@@ -299,6 +334,51 @@ public struct LoginScreen: View {
         .buttonStyle(.plain)
         .accessibilityLabel(Text("Server URL", bundle: .module))
         .accessibilityValue(Text(displayHost.isEmpty ? "vault.example.com" : displayHost))
+    }
+
+    private func homelabNetworkCapsuleButton(viewModel: LoginViewModel) -> some View {
+        let isConfigured = viewModel.hasCustomNetworkConfiguration
+        let summary = homelabSummaryText(for: viewModel)
+        return Button {
+            isPresentingHomelabSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: isConfigured ? "network.badge.shield.half.filled" : "network")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isConfigured ? VaultTokens.Colors.strong : .primary)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                if dynamicTypeSize.isAccessibilitySize {
+                    Text("Homelab Networking", bundle: .module)
+                        .font(VaultTokens.Typography.footnote.weight(.medium))
+                }
+                if isConfigured {
+                    Circle()
+                        .fill(VaultTokens.Colors.strong)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(minWidth: VaultTokens.Spacing.minTouchTarget, minHeight: VaultTokens.Spacing.minTouchTarget)
+            .background(VaultTokens.Colors.cardBackground, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isConfigured
+                            ? VaultTokens.Colors.strong.opacity(colorSchemeContrast == .increased ? 1 : 0.6)
+                            : (colorSchemeContrast == .increased
+                                ? VaultTokens.Colors.highContrastBorder
+                                : VaultTokens.Colors.separator.opacity(0.6)),
+                        lineWidth: (isConfigured || colorSchemeContrast == .increased) ? 1 : 0.5
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isSubmitting || viewModel.isRequestingDeviceLogin)
+        .accessibilityIdentifier("login-homelab-network-button")
+        .accessibilityLabel(Text("Homelab Networking", bundle: .module))
+        .accessibilityValue(Text(summary))
     }
     #endif
 
@@ -407,6 +487,33 @@ public struct LoginScreen: View {
                     .padding(14)
                     .frame(width: 280)
                     .macScreenCaptureProtected()
+                }
+
+                if !isTwoFactor {
+                    let isConfigured = viewModel.hasCustomNetworkConfiguration
+                    Button {
+                        isPresentingHomelabSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: isConfigured ? "network.badge.shield.half.filled" : "network")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isConfigured ? VaultTokens.Colors.strong : .secondary)
+                            Text("Network…", bundle: .module)
+                                .font(.system(size: 12, weight: .medium))
+                            if isConfigured {
+                                Circle()
+                                    .fill(VaultTokens.Colors.strong)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(viewModel.isSubmitting || viewModel.isRequestingDeviceLogin)
+                    .accessibilityIdentifier("login-homelab-network-button")
+                    .accessibilityLabel(Text("Homelab Networking", bundle: .module))
+                    .accessibilityValue(Text(homelabSummaryText(for: viewModel)))
                 }
 
                 Spacer()
@@ -522,6 +629,16 @@ public struct LoginScreen: View {
                     } label: {
                         Text("Use Other Server…", bundle: .module)
                     }
+                    Divider()
+                    Button {
+                        isPresentingHomelabSheet = true
+                    } label: {
+                        Label {
+                            Text("Homelab Networking", bundle: .module)
+                        } icon: {
+                            Image(systemName: "network.badge.shield.half.filled")
+                        }
+                    }
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 11, weight: .semibold))
@@ -545,6 +662,10 @@ public struct LoginScreen: View {
                             : (colorSchemeContrast == .increased ? VaultTokens.Colors.highContrastBorder : VaultTokens.Colors.separator),
                         lineWidth: focusedField == .server ? 1.5 : (colorSchemeContrast == .increased ? 1 : 0.5)
                     )
+            }
+
+            if viewModel.hasCustomNetworkConfiguration {
+                homelabSummaryButton(viewModel: viewModel)
             }
 
             // Email & Master Password paired together (§0)
@@ -1172,6 +1293,48 @@ public struct LoginScreen: View {
     }
 
     // MARK: - Actions & Helpers
+
+    private func homelabSummaryText(for viewModel: LoginViewModel) -> String {
+        HomelabNetworkSummary.summaryText(
+            identityURL: viewModel.identityURL,
+            apiURL: viewModel.apiURL,
+            config: viewModel.homelabNetworkConfig,
+            locale: locale
+        )
+    }
+
+    private func homelabSummaryButton(viewModel: LoginViewModel) -> some View {
+        let summary = homelabSummaryText(for: viewModel)
+        return Button {
+            isPresentingHomelabSheet = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "network.badge.shield.half.filled")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
+                Text(summary)
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                #if os(macOS)
+                Spacer(minLength: 0)
+                #endif
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                VaultTokens.Colors.strong.opacity(0.10),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(viewModel.isSubmitting || viewModel.isRequestingDeviceLogin)
+        .accessibilityIdentifier("login-homelab-summary-button")
+        .accessibilityLabel(Text("Homelab Networking", bundle: .module))
+        .accessibilityValue(Text(summary))
+    }
 
     private var isPasswordHintDraftValid: Bool {
         let trimmed = passwordHintEmailDraft.trimmingCharacters(in: .whitespacesAndNewlines)

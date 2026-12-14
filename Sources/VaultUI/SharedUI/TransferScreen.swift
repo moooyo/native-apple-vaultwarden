@@ -27,6 +27,8 @@ public struct TransferScreen: View {
     @State private var lastExportSummary: (excludedAttachments: Int, excludedTrash: Int)?
     @State private var lastPickedFileName: String?
     @State private var fileOperationError: String?
+    @State private var discardJob: UnfinishedImport?
+    @State private var showReview = false
 
     public init(
         viewModel: TransferViewModel,
@@ -105,6 +107,23 @@ public struct TransferScreen: View {
         }
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .navigationTitle(navigationTitleText)
+        .task(id: accountID) { await viewModel.refreshJobs(accountID: accountID) }
+        .alert(Text("Review Import", bundle: .module), isPresented: $showReview, presenting: viewModel.review) { _ in
+            Button(role: .cancel) { viewModel.cancelReview() } label: { Text("Cancel", bundle: .module) }
+            Button { Task { await viewModel.confirmReview(accountID: accountID) } } label: { Text("Import", bundle: .module) }
+        } message: { review in
+            Text("Items: \(review.items). Folders: \(review.folders). Skipped: \(review.skipped). Previously imported: \(review.previouslyCommitted). Organization bindings removed: \(review.organizationBindingsRemoved).", bundle: .module)
+        }
+        .alert(item: $discardJob) { job in
+            Alert(
+                title: Text("Forget Import Progress?", bundle: .module),
+                message: Text("Already imported items will remain. Importing the file again may create duplicates.", bundle: .module),
+                primaryButton: .destructive(Text("Forget Progress", bundle: .module)) {
+                    Task { await viewModel.forgetJob(accountID: accountID, jobID: job.id) }
+                },
+                secondaryButton: .cancel(Text("Cancel", bundle: .module))
+            )
+        }
         .onChange(of: selectedMode) { _, _ in
             fileOperationError = nil
             viewModel.errorMessage = nil
@@ -112,9 +131,7 @@ public struct TransferScreen: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 confirmExportPassword = ""
-                viewModel.importPassword = ""
-                viewModel.exportMasterPassword = ""
-                viewModel.exportEncryptionPassword = ""
+                viewModel.handleSceneDeactivation()
             }
         }
         .onDisappear {
@@ -141,6 +158,20 @@ public struct TransferScreen: View {
     private func importSection(viewModel: TransferViewModel) -> some View {
         @Bindable var viewModel = viewModel
 
+        if !viewModel.unfinished.isEmpty {
+            Section {
+                ForEach(viewModel.unfinished) { job in
+                    VStack(alignment: .leading) {
+                        job.format.labelText
+                        Text(job.updatedAt, style: .date).font(.caption)
+                        Text("\(job.remaining) items remaining", bundle: .module)
+                        Button(role: .destructive) { discardJob = job } label: { Text("Forget Progress", bundle: .module) }
+                            .disabled(viewModel.isImporting)
+                    }
+                }
+            } header: { Text("Unfinished Imports", bundle: .module) }
+            footer: { Text("Select the same file, format, and destination to resume.", bundle: .module) }
+        }
         Section {
             Picker(selection: $viewModel.selectedImportFormat) {
                 ForEach(TransferImportFormat.allCases, id: \.self) { format in
@@ -186,6 +217,17 @@ public struct TransferScreen: View {
                     || (viewModel.selectedImportFormat == .bitwardenEncryptedJSON
                         && viewModel.importPassword.isEmpty)
             )
+
+            if viewModel.isImporting {
+                if let progress = viewModel.progress {
+                    Text("Imported \(progress.completed) of \(progress.total) items", bundle: .module)
+                }
+                Button(role: .cancel) {
+                    viewModel.cancelImport()
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+            }
 
             if let result = viewModel.lastImportResult {
                 importResultCard(result: result)
@@ -326,6 +368,15 @@ public struct TransferScreen: View {
             }
             .disabled(!canExport(viewModel: viewModel))
 
+            if viewModel.isExporting {
+                Button(role: .cancel) {
+                    confirmExportPassword = ""
+                    viewModel.cancelExport()
+                } label: {
+                    Text("Cancel", bundle: .module)
+                }
+            }
+
             if let summary = lastExportSummary, lastExportSaved == true {
                 VStack(alignment: .leading, spacing: VaultTokens.Spacing.xxs) {
                     Label {
@@ -384,7 +435,10 @@ public struct TransferScreen: View {
                     return
                 }
                 lastPickedFileName = picked.fileName
-                _ = try await viewModel.importVault(accountID: accountID, data: picked.data)
+                try await viewModel.prepareReview(accountID: accountID, data: picked.data)
+                showReview = true
+            } catch is CancellationError {
+                // Cooperative cancellation leaves already-committed batches persisted and resumable.
             } catch {
                 if viewModel.errorMessage == nil {
                     fileOperationError = error.localizedDescription
@@ -404,6 +458,9 @@ public struct TransferScreen: View {
             }
             do {
                 let payload = try await viewModel.exportVault(accountID: accountID)
+                // Release the ViewModel's reference immediately so export bytes exist only
+                // in this local scope while the OS save sheet is presented.
+                viewModel.clearExportPayload()
                 let suggestedName = "openvault-export.\(payload.suggestedFileExtension)"
                 let saved = try await platformBridge.saveExportFile(
                     payload.data,
@@ -416,6 +473,8 @@ public struct TransferScreen: View {
                         excludedTrash: payload.excludedTrashCount
                     )
                 }
+            } catch is CancellationError {
+                // Export cancelled before completion; no partial file is published.
             } catch {
                 if viewModel.errorMessage == nil {
                     fileOperationError = error.localizedDescription

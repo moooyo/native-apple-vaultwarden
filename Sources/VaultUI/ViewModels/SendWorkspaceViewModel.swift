@@ -21,6 +21,7 @@ public final class SendWorkspaceViewModel {
     public private(set) var isLoading: Bool = false
     public private(set) var isSubmitting: Bool = false
     public var errorMessage: String?
+    public var statusMessage: String?
 
     public var filteredSends: [PlaintextSend] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -60,6 +61,7 @@ public final class SendWorkspaceViewModel {
             let loaded = try await core.listSends(accountID: accountID)
             guard currentRequestID == requestID else { return }
             sends = loaded.sorted { $0.revisionDate > $1.revisionDate }
+            statusMessage = nil
             isLoading = false
         } catch {
             guard currentRequestID == requestID else { return }
@@ -104,6 +106,7 @@ public final class SendWorkspaceViewModel {
             )
             guard currentRequestID == requestID else { return created }
             upsertSend(created)
+            statusMessage = Self.statusNotice(for: created)
             return created
         } catch {
             if currentRequestID == requestID {
@@ -144,6 +147,7 @@ public final class SendWorkspaceViewModel {
             )
             guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
+            statusMessage = Self.statusNotice(for: updated)
             return updated
         } catch {
             if currentRequestID == requestID {
@@ -170,6 +174,7 @@ public final class SendWorkspaceViewModel {
             let updated = try await core.removeSendPassword(accountID: accountID, sendID: sendID)
             guard currentRequestID == requestID else { return updated }
             upsertSend(updated)
+            statusMessage = Self.statusNotice(for: updated)
             return updated
         } catch {
             if currentRequestID == requestID {
@@ -194,7 +199,18 @@ public final class SendWorkspaceViewModel {
         do {
             try await core.deleteSend(accountID: accountID, sendID: sendID)
             guard currentRequestID == requestID else { return }
-            sends.removeAll { $0.id == sendID }
+            if let refreshed = try? await core.listSends(accountID: accountID) {
+                guard currentRequestID == requestID else { return }
+                sends = refreshed.sorted { $0.revisionDate > $1.revisionDate }
+                if let surviving = sends.first(where: { $0.id == sendID }) {
+                    statusMessage = Self.statusNotice(for: surviving)
+                } else {
+                    statusMessage = nil
+                }
+            } else {
+                sends.removeAll { $0.id == sendID }
+                statusMessage = nil
+            }
         } catch {
             if currentRequestID == requestID {
                 errorMessage = error.localizedDescription
@@ -210,6 +226,7 @@ public final class SendWorkspaceViewModel {
         isLoading = false
         isSubmitting = false
         errorMessage = nil
+        statusMessage = nil
     }
 
     // MARK: - Share URL Construction
@@ -247,17 +264,65 @@ public final class SendWorkspaceViewModel {
 
     /// Resolves the share URL for `send`, falling back to explicit construction when
     /// `send.shareURL` is absent and `serverBaseURL` + `key` are provided.
+    ///
+    /// Strictly returns `nil` when `send.publicationState` does not permit sharing (e.g. local
+    /// draft, unconfirmed create, failed publish, or pending/failed revocation) or when `accessID`
+    /// is empty.
     public func shareURL(
         for send: PlaintextSend,
         serverBaseURL: String? = nil,
         key: Data? = nil
     ) -> String? {
+        guard send.publicationState.allowsSharing else { return nil }
+        let trimmedAccessID = send.accessID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAccessID.isEmpty else { return nil }
         if let existing = send.shareURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !existing.isEmpty {
             return existing
         }
         guard let serverBaseURL, let key else { return nil }
-        return Self.shareURL(serverBaseURL: serverBaseURL, accessID: send.accessID, key: key)
+        return Self.shareURL(serverBaseURL: serverBaseURL, accessID: trimmedAccessID, key: key)
+    }
+
+    /// Returns `true` strictly when `send` has a confirmed, active share link that may be copied
+    /// or shared with recipients.
+    public func canShare(
+        _ send: PlaintextSend,
+        serverBaseURL: String? = nil,
+        key: Data? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        guard send.publicationState.allowsSharing, !send.disabled else { return false }
+        if let expiration = send.expirationDate, expiration <= now {
+            return false
+        }
+        return shareURL(for: send, serverBaseURL: serverBaseURL, key: key) != nil
+    }
+
+    /// Returns a truthful user-facing status notice for non-confirmed Send states, or `nil` when
+    /// the Send is fully synced with the server.
+    public static func statusNotice(for send: PlaintextSend) -> String? {
+        switch send.publicationState {
+        case .published:
+            return nil
+        case .draftPendingPublish:
+            return "Saved on this device. Waiting for server confirmation before a share link is available."
+        case .publishUncertain:
+            return "Waiting for server confirmation. Sync to verify publication status before sharing."
+        case .publishFailed:
+            return "Publication failed and no share link was created. Review pending changes."
+        case .updatePending:
+            if send.disabled {
+                return "Saved on this device. Waiting for server confirmation; the existing link may still work."
+            }
+            return "Saved on this device. Waiting for server confirmation; recipients may still see the previous version."
+        case .updateFailed:
+            return "Changes could not be confirmed by the server. Review pending changes."
+        case .revocationPending:
+            return "Revocation pending; the link may still work."
+        case .revocationFailed:
+            return "Revocation could not be confirmed; the link may still work."
+        }
     }
 
     // MARK: - Private Helpers

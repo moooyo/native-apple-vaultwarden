@@ -43,7 +43,10 @@ public enum VaultHealthAnalyzer {
         var expiringCardItems: [ExpiringCardFinding] = []
         var passwordDigestGroups: [Data: [ReusedCipherEntry]] = [:]
 
+        let aliases = try await database.allCipherIDAliases(accountID: accountID)
+        let localIDs = Dictionary(uniqueKeysWithValues: aliases.map { ($0.value, $0.key) })
         for row in activeRows {
+            let localID = localIDs[row.id] ?? row.id
             let isPersonal = (row.organizationID == nil || row.organizationID?.isEmpty == true)
             let hasPerItemKey = (row.encCipherKey != nil && row.encCipherKey?.isEmpty == false)
             if isPersonal && !hasPerItemKey {
@@ -142,7 +145,7 @@ public enum VaultHealthAnalyzer {
 
                 expiringCardItems.append(
                     ExpiringCardFinding(
-                        cipherID: row.id,
+                        cipherID: localID,
                         cipherName: cipherName,
                         brand: brand,
                         expMonth: expMonth,
@@ -210,7 +213,7 @@ public enum VaultHealthAnalyzer {
             if !insecureHTTPURLs.isEmpty {
                 insecureURLFindings.append(
                     UnprotectedLoginFinding(
-                        cipherID: row.id,
+                        cipherID: localID,
                         cipherName: cipherName,
                         missingTOTP: missingTOTP,
                         insecureHTTPURLs: insecureHTTPURLs
@@ -221,7 +224,7 @@ public enum VaultHealthAnalyzer {
             if missingTOTP && !hasPasskeys && !httpsURLs.isEmpty {
                 missingTwoFactorItems.append(
                     MissingTwoFactorFinding(
-                        cipherID: row.id,
+                        cipherID: localID,
                         cipherName: cipherName,
                         username: username,
                         httpsURLs: httpsURLs
@@ -262,7 +265,7 @@ public enum VaultHealthAnalyzer {
 
                 let digest = saltedPasswordDigest(salt: runSalt, passwordBytes: passwordBytes)
                 passwordDigestGroups[digest, default: []].append(
-                    ReusedCipherEntry(cipherID: row.id, cipherName: cipherName)
+                    ReusedCipherEntry(cipherID: localID, cipherName: cipherName)
                 )
 
                 if let evaluation = PasswordStrengthEvaluator.evaluate(
@@ -271,7 +274,7 @@ public enum VaultHealthAnalyzer {
                 ), evaluation.isWeak {
                     weakFindings.append(
                         WeakPasswordFinding(
-                            cipherID: row.id,
+                            cipherID: localID,
                             cipherName: cipherName,
                             username: username,
                             score: evaluation.score,

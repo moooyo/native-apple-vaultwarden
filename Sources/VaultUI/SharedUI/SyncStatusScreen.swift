@@ -18,6 +18,7 @@ public struct SyncStatusScreen: View {
     private let showsNavigationTitle: Bool
 
     @State private var syncHapticTrigger = 0
+    @State private var pendingDiscard: PendingChangeSummary?
 
     public init(
         viewModel: SyncStatusViewModel,
@@ -29,8 +30,8 @@ public struct SyncStatusScreen: View {
         self.showsNavigationTitle = showsNavigationTitle
     }
 
-    private var queuedOutboxRows: [OutboxRow] {
-        viewModel.pendingOutbox.filter { $0.issue == nil }
+    private var queuedOutboxRows: [PendingChangeSummary] {
+        viewModel.queuedOutbox
     }
 
     public var body: some View {
@@ -66,8 +67,20 @@ public struct SyncStatusScreen: View {
         .background(VaultTokens.Colors.groupedBackground.ignoresSafeArea())
         .modifier(SyncOptionalNavigationTitle(showsTitle: showsNavigationTitle))
         .vaultHaptic(.lightImpact, trigger: syncHapticTrigger)
+        .alert(Text("Discard this local change?", bundle: .module), isPresented: Binding(
+            get: { pendingDiscard != nil }, set: { if !$0 { pendingDiscard = nil } }
+        ), presenting: pendingDiscard) { row in
+            Button(role: .destructive) { resolve(row: row, action: .useServer) } label: {
+                Text("Use Server", bundle: .module)
+            }
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+        } message: { _ in
+            Text("This discards the local change. An earlier request may already have reached the server.", bundle: .module)
+        }
         .task(id: accountID) {
+            pendingDiscard = nil
             await viewModel.loadOutbox(accountID: accountID)
+            await viewModel.refreshPendingAutoFillHandoffs(accountID: accountID)
         }
     }
 
@@ -108,12 +121,31 @@ public struct SyncStatusScreen: View {
                         Spacer()
                     }
 
-                    if viewModel.hasOutboxIssues {
+                    if viewModel.hasOutboxIssues
+                        || viewModel.isAutoFillStatusIndeterminate
+                        || viewModel.pendingAutoFillStatus.hasQuarantinedEvents {
                         StatusPillBadge(
                             text: Text("Attention Needed", bundle: .module),
                             systemImage: "exclamationmark.triangle.fill",
                             tint: VaultTokens.Colors.weak
                         )
+                    } else if viewModel.hasPendingServerDelivery || viewModel.pendingAutoFillStatus.hasPendingEvents {
+                        StatusPillBadge(
+                            text: Text("Waiting to Sync", bundle: .module),
+                            systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90",
+                            tint: VaultTokens.Colors.fair
+                        )
+                    }
+                }
+
+                if let health = viewModel.projectionHealth {
+                    if health.snapshotPending {
+                        Text("AutoFill data on this device is waiting to refresh.", bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.fair)
+                    }
+                    if health.suggestionsPending {
+                        Text("System suggestions are not up to date. Sync again to retry.", bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.fair)
                     }
                 }
 
@@ -163,6 +195,20 @@ public struct SyncStatusScreen: View {
                 )
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(VaultTokens.Colors.weak)
+            } else if viewModel.hasOutboxIssues {
+                Text(
+                    "Review conflict before all local changes can be confirmed on the server.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(VaultTokens.Colors.weak)
+            } else if viewModel.hasPendingServerDelivery {
+                Text(
+                    "Saved on this device. Waiting for server confirmation (\(viewModel.queuedOutbox.count) pending).",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.footnote)
+                .foregroundStyle(VaultTokens.Colors.fair)
             } else if outcome.skippedUnchanged {
                 Text("Vault is already up to date.", bundle: .module)
                     .font(VaultTokens.Typography.footnote)
@@ -234,7 +280,7 @@ public struct SyncStatusScreen: View {
                         conflictActionsLayout {
                             Button {
                                 syncHapticTrigger &+= 1
-                                resolve(row: row, action: .useServer)
+                                pendingDiscard = row
                             } label: {
                                 Text("Use Server", bundle: .module)
                                     .frame(maxWidth: .infinity)
@@ -248,48 +294,50 @@ public struct SyncStatusScreen: View {
                             #endif
                             .disabled(viewModel.isResolvingOutbox)
 
-                            #if os(macOS)
-                            let useDarkHighContrast = controlActiveState == .key
-                                && colorScheme == .dark
-                                && contrast == .increased
-                                && !viewModel.isResolvingOutbox
-                            Button {
-                                syncHapticTrigger &+= 1
-                                resolve(row: row, action: .keepLocalCopy)
-                            } label: {
-                                Group {
-                                    if useDarkHighContrast {
-                                        Text("Keep Local Copy", bundle: .module)
-                                            .foregroundStyle(Color.black)
-                                    } else {
-                                        Text("Keep Local Copy", bundle: .module)
+                            if row.issue != .unconfirmedCreate && row.issue != .accountKeyChanged {
+                                #if os(macOS)
+                                let useDarkHighContrast = controlActiveState == .key
+                                    && colorScheme == .dark
+                                    && contrast == .increased
+                                    && !viewModel.isResolvingOutbox
+                                Button {
+                                    syncHapticTrigger &+= 1
+                                    resolve(row: row, action: .keepLocalCopy)
+                                } label: {
+                                    Group {
+                                        if useDarkHighContrast {
+                                            Text("Keep Local Copy", bundle: .module)
+                                                .foregroundStyle(Color.black)
+                                        } else {
+                                            Text("Keep Local Copy", bundle: .module)
+                                        }
                                     }
-                                }
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isResolvingOutbox)
-                            #else
-                            Button {
-                                syncHapticTrigger &+= 1
-                                resolve(row: row, action: .keepLocalCopy)
-                            } label: {
-                                Text("Keep Local Copy", bundle: .module)
-                                    .foregroundStyle(
-                                        viewModel.isResolvingOutbox
-                                            ? Color.secondary
-                                            : VaultTokens.Colors.onAccentForeground(
-                                                colorScheme: colorScheme,
-                                                contrast: contrast
-                                            )
-                                    )
                                     .frame(maxWidth: .infinity)
-                                    .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(viewModel.isResolvingOutbox)
+                                #else
+                                Button {
+                                    syncHapticTrigger &+= 1
+                                    resolve(row: row, action: .keepLocalCopy)
+                                } label: {
+                                    Text("Keep Local Copy", bundle: .module)
+                                        .foregroundStyle(
+                                            viewModel.isResolvingOutbox
+                                                ? Color.secondary
+                                                : VaultTokens.Colors.onAccentForeground(
+                                                    colorScheme: colorScheme,
+                                                    contrast: contrast
+                                                )
+                                        )
+                                        .frame(maxWidth: .infinity)
+                                        .frame(minHeight: VaultTokens.Spacing.minTouchTarget - 12)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .disabled(viewModel.isResolvingOutbox)
+                                #endif
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .disabled(viewModel.isResolvingOutbox)
-                            #endif
                         }
                     }
                 }
@@ -314,6 +362,13 @@ public struct SyncStatusScreen: View {
                         .font(VaultTokens.Typography.footnote)
                         .foregroundStyle(.secondary)
                 } else {
+                    Text(
+                        "Saved on this device. Waiting for server confirmation.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+
                     ForEach(Array(queuedOutboxRows.enumerated()), id: \.element.id) { index, row in
                         if index > 0 {
                             Divider()
@@ -327,12 +382,21 @@ public struct SyncStatusScreen: View {
                                         .font(VaultTokens.Typography.subheadline)
                                         .foregroundStyle(.secondary)
                                 }
-                                Text(row.entityID)
-                                    .font(VaultTokens.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .monospaced()
+                                Group {
+                                    switch row.status {
+                                    case .inFlight: Text("Sending to server", bundle: .module)
+                                    case .retryScheduled: Text("Waiting to retry", bundle: .module)
+                                    case .uncertain: Text("Waiting for server confirmation", bundle: .module)
+                                    case .blocked, .conflict: Text("Needs attention", bundle: .module)
+                                    case .queued: Text("Queued for sync", bundle: .module)
+                                    }
+                                    if row.attemptCount > 0 {
+                                        Text("Attempts: \(row.attemptCount)", bundle: .module)
+                                    }
+                                    if let retryAt = row.retryAt { Text(retryAt, style: .relative) }
+                                }
+                                .font(VaultTokens.Typography.caption)
+                                .foregroundStyle(.secondary)
                             }
 
                             Spacer()
@@ -355,9 +419,26 @@ public struct SyncStatusScreen: View {
     private var passkeyHandoffCard: some View {
         ConcentricRectangleCard {
             VStack(alignment: .leading, spacing: VaultTokens.Spacing.md) {
-                Text("Passkey Handoff", bundle: .module)
-                    .font(VaultTokens.Typography.headline)
-                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Text("Passkey Handoff", bundle: .module)
+                        .font(VaultTokens.Typography.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if viewModel.pendingAutoFillStatus.hasPendingEvents {
+                        StatusPillBadge(
+                            text: Text("\(viewModel.pendingAutoFillStatus.pendingEventCount) Staged", bundle: .module),
+                            systemImage: "tray.and.arrow.down.fill",
+                            tint: VaultTokens.Colors.fair
+                        )
+                    } else if viewModel.isAutoFillStatusIndeterminate
+                        || viewModel.pendingAutoFillStatus.hasQuarantinedEvents {
+                        StatusPillBadge(
+                            text: Text("Attention Needed", bundle: .module),
+                            systemImage: "exclamationmark.triangle.fill",
+                            tint: VaultTokens.Colors.weak
+                        )
+                    }
+                }
 
                 Text(
                     "Import passkeys registered through the system AutoFill extension into your encrypted vault.",
@@ -366,9 +447,37 @@ public struct SyncStatusScreen: View {
                 .font(VaultTokens.Typography.footnote)
                 .foregroundStyle(.secondary)
 
+                if viewModel.isAutoFillStatusIndeterminate {
+                    Text(
+                        "Unable to read staged AutoFill saves. Verify storage availability and try importing again.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                } else if viewModel.pendingAutoFillStatus.hasPendingEvents {
+                    Text(
+                        "Saved by AutoFill on this device (\(viewModel.pendingAutoFillStatus.pendingEventCount) pending). Import now to save into your vault and queue sync.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                }
+
+                if viewModel.pendingAutoFillStatus.hasQuarantinedEvents {
+                    Text(
+                        "\(viewModel.pendingAutoFillStatus.quarantinedEventCount) unreadable AutoFill item(s) were quarantined and need attention.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                }
+
                 Button {
                     Task {
-                        _ = try? await viewModel.drainPasskeyHandoffs(accountID: accountID)
+                        _ = try? await viewModel.drainPasskeyHandoffs(
+                            accountID: accountID,
+                            queueSyncAfterImport: true
+                        )
                     }
                 } label: {
                     HStack(spacing: VaultTokens.Spacing.xs) {
@@ -385,21 +494,102 @@ public struct SyncStatusScreen: View {
                 .buttonStyle(.bordered)
                 .disabled(viewModel.isDrainingPasskeys)
 
-                if viewModel.lastDrainedPasskeyCount > 0 {
+                handoffFeedbackView
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var handoffFeedbackView: some View {
+        if let feedback = viewModel.lastHandoffOutcome {
+            switch feedback {
+            case .waitingForUnlock(let pendingCount):
+                Text(
+                    "Open and unlock to finish saving (\(pendingCount) pending).",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.caption)
+                .foregroundStyle(VaultTokens.Colors.fair)
+
+            case .importedAndSynced(let importedCount):
+                Text(
+                    "Imported \(importedCount) AutoFill item(s) and synced to server.",
+                    bundle: .module
+                )
+                .font(VaultTokens.Typography.caption)
+                .foregroundStyle(VaultTokens.Colors.strong)
+
+            case .importedPendingSync(let importedCount, let queuedOutboxCount):
+                if queuedOutboxCount > 0 {
                     Text(
-                        "Imported \(viewModel.lastDrainedPasskeyCount) passkeys.",
+                        "Saved on this device (\(importedCount) imported). Waiting for server confirmation (\(queuedOutboxCount) pending).",
                         bundle: .module
                     )
                     .font(VaultTokens.Typography.caption)
-                    .foregroundStyle(VaultTokens.Colors.strong)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                } else {
+                    Text(
+                        "Saved on this device (\(importedCount) imported). Waiting for server confirmation.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                }
+
+            case .stagedRemaining(let importedCount, let pendingCount, let quarantinedCount):
+                if importedCount > 0 {
+                    Text(
+                        "Imported \(importedCount) item(s) on this device. \(pendingCount) staged item(s) still waiting to import.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                } else if quarantinedCount > 0 {
+                    Text(
+                        "\(pendingCount) staged item(s) still waiting to import (\(quarantinedCount) quarantined).",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                } else {
+                    Text(
+                        "\(pendingCount) staged AutoFill item(s) are still waiting to import.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.fair)
+                }
+
+            case .needsAttention(let quarantinedCount, let isIndeterminate):
+                if isIndeterminate {
+                    Text(
+                        "AutoFill handoff status is unavailable and needs attention.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                } else if quarantinedCount > 0 {
+                    Text(
+                        "\(quarantinedCount) unreadable AutoFill item(s) need attention.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.caption)
+                    .foregroundStyle(VaultTokens.Colors.weak)
                 }
             }
+        } else if viewModel.lastDrainedPasskeyCount > 0 {
+            Text(
+                "Imported \(viewModel.lastDrainedPasskeyCount) passkeys.",
+                bundle: .module
+            )
+            .font(VaultTokens.Typography.caption)
+            .foregroundStyle(VaultTokens.Colors.strong)
         }
     }
 
     // MARK: - Actions
 
-    private func resolve(row: OutboxRow, action: OutboxResolutionAction) {
+    private func resolve(row: PendingChangeSummary, action: OutboxResolutionAction) {
         Task {
             _ = try? await viewModel.resolveOutboxIssue(
                 accountID: accountID,

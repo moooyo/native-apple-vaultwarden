@@ -129,14 +129,15 @@ struct LoginWithDeviceEndToEndTests {
             Issue.record("Expected .authenticated after device approval, got \(afterPoll)")
             return
         }
-        #expect(requesterAccount.id == approverAccount.id)
+        #expect(requesterAccount.id != approverAccount.id)
+        #expect(requesterAccount.email == approverAccount.email)
         #expect(requesterAccount.isUnlocked == true)
 
         // 6. Device B syncs and decrypts Device A's secret password without ever receiving the master password!
         _ = try await requesterContainer.sync(accountID: requesterAccount.id, forceFullSync: true)
         let revealed = try await requesterContainer.revealSecret(
             accountID: requesterAccount.id,
-            cipherID: createdItem.id,
+            cipherID: try await approverHarness.database.resolveCipherID(createdItem.id, accountID: approverAccount.id),
             field: .password,
             repromptPassword: nil
         )

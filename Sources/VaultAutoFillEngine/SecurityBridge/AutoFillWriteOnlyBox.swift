@@ -55,6 +55,7 @@ public actor AutoFillWriteOnlyBox {
     private struct StoredPrivateKeyRing: Codable, Sendable {
         let version: Int
         let activeKeyID: String
+        let activePublicRecord: StoredPublicKeyRecord?
         let entries: [StoredPrivateKeyEntry]
     }
 
@@ -91,16 +92,25 @@ public actor AutoFillWriteOnlyBox {
         let existingPublic = try await loadPublicKeyRecord(accountID: accountID)
         let existingRing = try await loadPrivateKeyRing(accountID: accountID)
 
-        if let existingPublic,
+        if let active = existingPublic ?? existingRing?.activePublicRecord,
            let existingRing,
-           let activePrivate = existingRing.entries.first(where: { $0.keyID == existingPublic.keyID }),
+           let activePrivate = existingRing.entries.first(where: { $0.keyID == active.keyID }),
            try await isValidPair(
-               publicRecord: existingPublic,
+               publicRecord: active,
                privateEntry: activePrivate,
                accountID: accountID,
                keyring: keyring
            ) {
-            return existingPublic.keyID
+            if existingPublic == nil {
+                // Reopening a retained account must not rotate old inbox entries out
+                // of the bounded ring merely because the user signed out repeatedly.
+                try await keychain.setSecret(
+                    JSONEncoder().encode(active),
+                    account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID),
+                    biometryGated: false
+                )
+            }
+            return active.keyID
         }
 
         return try await generateAndStoreKeyPair(
@@ -129,7 +139,14 @@ public actor AutoFillWriteOnlyBox {
         )
     }
 
-    /// Removes both the public and sealed private key records for `accountID` (called on sign-out).
+    /// End write admission without destroying the material for already staged events.
+    public func retirePublicKey(accountID: String) async {
+        try? await keychain.removeSecret(
+            account: OpenVaultConstants.KeychainAccount.autoFillWriteOnlyPublicKey(accountID: accountID)
+        )
+    }
+
+    /// Removes both records on explicit account removal.
     public func deleteKeyPair(accountID: String) async {
         guard !accountID.isEmpty else { return }
         try? await keychain.removeSecret(
@@ -361,17 +378,18 @@ public actor AutoFillWriteOnlyBox {
             }
         }
 
-        let privateRing = StoredPrivateKeyRing(
-            version: Self.privateRingVersion,
-            activeKeyID: keyID,
-            entries: ringEntries
-        )
         let publicRecord = StoredPublicKeyRecord(
             version: Self.publicRecordVersion,
             keyID: keyID,
             x963PublicKey: publicKeyData
         )
 
+        let privateRing = StoredPrivateKeyRing(
+            version: Self.privateRingVersion,
+            activeKeyID: keyID,
+            activePublicRecord: publicRecord,
+            entries: ringEntries
+        )
         let encoder = JSONEncoder()
         let privateData = try encoder.encode(privateRing)
         let publicData = try encoder.encode(publicRecord)
@@ -470,6 +488,7 @@ public actor AutoFillWriteOnlyBox {
         return StoredPrivateKeyRing(
             version: ring.version,
             activeKeyID: ring.activeKeyID,
+            activePublicRecord: ring.activePublicRecord,
             entries: Array(validEntries.prefix(Self.maximumRetainedPrivateKeys))
         )
     }

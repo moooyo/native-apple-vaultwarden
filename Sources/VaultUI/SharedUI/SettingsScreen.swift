@@ -32,6 +32,7 @@ public struct SettingsScreen: View {
     let onLockVault: (() -> Void)?
 
     @State var showSignOutConfirmation = false
+    @State var removalAssessment: RemovalAssessment?
     @State var showDeviceApprovalsSheet = false
     @State var showTwoFactorSheet = false
     @State var showChangeMasterPasswordSheet = false
@@ -145,6 +146,7 @@ public struct SettingsScreen: View {
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
+            removalAssessment = nil
             showDeviceApprovalsSheet = false
             showTwoFactorSheet = false
             showChangeMasterPasswordSheet = false
@@ -210,7 +212,7 @@ public struct SettingsScreen: View {
             }
         } message: {
             Text(
-                "Signing out removes the locally cached vault and encryption keys for \(account.email) from this device.",
+                "Signing out ends access to \(account.email) on this device. Encrypted data and pending changes are kept until you sign in again.",
                 bundle: .module
             )
         }

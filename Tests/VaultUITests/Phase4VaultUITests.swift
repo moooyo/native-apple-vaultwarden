@@ -105,7 +105,8 @@ private actor UIStubCoreService: VaultCoreServicing {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws -> PendingDeviceLoginRequest {
         throw VaultCoreError.invalidCredentials
     }
@@ -128,13 +129,15 @@ private actor UIStubCoreService: VaultCoreServicing {
         identityURL: String?,
         apiURL: String?,
         email: String,
-        password: String
+        password: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {}
     func requestPasswordHint(
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {}
     func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
         throw VaultCoreError.invalidCredentials
@@ -263,7 +266,7 @@ private actor UIStubCoreService: VaultCoreServicing {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
         SyncOutcome(syncedCiphers: 0, syncedFolders: 0)
     }
-    func pendingOutbox(accountID: String) async throws -> [OutboxRow] { [] }
+    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] { [] }
     func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {}
     func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
 

@@ -326,6 +326,24 @@ public struct AutoFillInboxSnapshot: Sendable, Equatable {
     }
 }
 
+/// Non-sensitive filesystem-only counts of staged files in `AutoFillEventInbox` for one account.
+/// Safe to query while `VaultKeyring` is locked; never reads or decrypts envelope contents.
+public struct AutoFillInboxPendingCounts: Sendable, Equatable {
+    public let pendingEventCount: Int
+    public let quarantinedEventCount: Int
+
+    public var hasPendingEvents: Bool { pendingEventCount > 0 }
+    public var hasQuarantinedEvents: Bool { quarantinedEventCount > 0 }
+
+    public init(
+        pendingEventCount: Int = 0,
+        quarantinedEventCount: Int = 0
+    ) {
+        self.pendingEventCount = max(0, pendingEventCount)
+        self.quarantinedEventCount = max(0, quarantinedEventCount)
+    }
+}
+
 // MARK: - Unified Lock-Free ECIES Event Inbox
 
 /// Single lock-free, ECIES-encrypted append-only event inbox unifying all AutoFill -> Core
@@ -334,7 +352,7 @@ public struct AutoFillInboxSnapshot: Sendable, Equatable {
 ///
 /// Security & reliability invariants:
 /// - **Single directory**: `<directoryURL>/<accountTag>/<eventID>.ovevt` with `.quarantine/`.
-/// - **Zero `flock` / zero `0xdead10cc`**: atomic `O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` + `rename`.
+/// - **Bounded admission**: non-waiting gate at final commit with atomic `O_CREAT | O_EXCL | O_NOFOLLOW` + `fsync` + `rename`.
 /// - **Unified ECIES protocol**: every event (background non-UI and interactive unlocked) is sealed
 ///   with `AutoFillWriteOnlyBox` (P-256 ECDH + HKDF-SHA256 + AES-256-GCM) with AAD binding
 ///   `(version, accountTag, eventKind, eventID, keyID)`.
@@ -491,7 +509,13 @@ public actor AutoFillEventInbox {
                 throw SecurityBridgeError.storageUnavailable
             }
         }
-        try writeAtomically(wireBytes, to: targetURL, in: accountDir)
+        try withAdmissionGate(accountID: event.accountID) { retired in
+            var info = stat()
+            guard lstat(retired.path, &info) != 0, errno == ENOENT else {
+                throw SecurityBridgeError.storageUnavailable
+            }
+            try writeAtomically(wireBytes, to: targetURL, in: accountDir)
+        }
     }
 
     // MARK: - Read & Merge Snapshot
@@ -716,6 +740,89 @@ public actor AutoFillEventInbox {
         return snapshot.passkeySignCounts[key]
     }
 
+    // MARK: - Non-Sensitive Pending File Counts (Lock-Safe)
+
+    /// Returns the number of staged `.ovevt` files currently waiting in `accountID`'s inbox
+    /// directory without reading or decrypting any payload and without requiring an unlocked
+    /// `VaultKeyring`.
+    ///
+    /// Throws `SecurityBridgeError.storageUnavailable` if the inbox or account directory is
+    /// a symlink or cannot be enumerated (unreadable is never misreported as zero).
+    public func pendingEventFileCount(accountID: String) throws -> Int {
+        try pendingFileCounts(accountID: accountID).pendingEventCount
+    }
+
+    /// Returns non-sensitive counts of active `.ovevt` files and `.quarantine` files for
+    /// `accountID` without reading or decrypting envelopes and without requiring an unlocked
+    /// `VaultKeyring`.
+    ///
+    /// Throws `SecurityBridgeError.storageUnavailable` if the inbox, account directory, or
+    /// quarantine directory is a symlink or cannot be enumerated.
+    public func pendingFileCounts(accountID: String) throws -> AutoFillInboxPendingCounts {
+        guard !accountID.isEmpty else {
+            return AutoFillInboxPendingCounts()
+        }
+        let fm = FileManager.default
+        if Self.isSymlink(directoryURL) {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        guard fm.fileExists(atPath: directoryURL.path) else {
+            return AutoFillInboxPendingCounts()
+        }
+
+        let tag = Self.accountTag(for: accountID)
+        let accountDir = directoryURL.appendingPathComponent(tag, isDirectory: true)
+        if Self.isSymlink(accountDir) {
+            throw SecurityBridgeError.storageUnavailable
+        }
+        guard fm.fileExists(atPath: accountDir.path) else {
+            return AutoFillInboxPendingCounts()
+        }
+
+        let activeEntries: [URL]
+        do {
+            activeEntries = try fm.contentsOfDirectory(
+                at: accountDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )
+        } catch {
+            throw SecurityBridgeError.storageUnavailable
+        }
+
+        let pendingCount = activeEntries.filter { url in
+            let name = url.lastPathComponent
+            return !name.hasPrefix(".") && url.pathExtension == Self.fileExtension
+        }.count
+
+        let quarantineDir = accountDir.appendingPathComponent(
+            Self.quarantineDirectoryName,
+            isDirectory: true
+        )
+        let quarantinedCount: Int
+        if Self.isSymlink(quarantineDir) {
+            throw SecurityBridgeError.storageUnavailable
+        } else if fm.fileExists(atPath: quarantineDir.path) {
+            do {
+                let quarantineEntries = try fm.contentsOfDirectory(
+                    at: quarantineDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsSubdirectoryDescendants]
+                )
+                quarantinedCount = quarantineEntries.filter { !$0.lastPathComponent.hasPrefix(".") }.count
+            } catch {
+                throw SecurityBridgeError.storageUnavailable
+            }
+        } else {
+            quarantinedCount = 0
+        }
+
+        return AutoFillInboxPendingCounts(
+            pendingEventCount: pendingCount,
+            quarantinedEventCount: quarantinedCount
+        )
+    }
+
     // MARK: - Acknowledge & Account Cleanup
 
     /// Idempotently removes a single drained event file for `accountID`.
@@ -739,7 +846,7 @@ public actor AutoFillEventInbox {
         }
     }
 
-    /// Deletes all pending and quarantined inbox entries for `accountID` (called on sign-out).
+    /// Deletes all pending and quarantined inbox entries for `accountID` (explicit removal only).
     public func clearAccount(accountID: String) {
         guard !accountID.isEmpty else { return }
         let tag = Self.accountTag(for: accountID)
@@ -814,7 +921,7 @@ public actor AutoFillEventInbox {
         #endif
     }
 
-    private func prepareAccountDirectory(accountTag: String) throws -> URL {
+    func prepareAccountDirectory(accountTag: String) throws -> URL {
         let fm = FileManager.default
         if fm.fileExists(atPath: directoryURL.path), Self.isSymlink(directoryURL) {
             throw SecurityBridgeError.storageUnavailable
@@ -866,7 +973,7 @@ public actor AutoFillEventInbox {
                     written += count
                 }
             }
-            _ = Darwin.fsync(fd)
+            guard Darwin.fsync(fd) == 0 else { throw SecurityBridgeError.storageUnavailable }
             _ = Darwin.close(fd)
         } catch {
             _ = Darwin.close(fd)

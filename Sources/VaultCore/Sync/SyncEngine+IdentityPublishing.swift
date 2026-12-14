@@ -19,6 +19,9 @@ extension SyncEngine {
         guard !uniqueIDs.isEmpty else { return true }
         guard await keyring.isUnlocked(accountID: accountID) else { return false }
 
+        if managedProjections && !initializedIdentityAccounts.contains(accountID) {
+            return await publishAllIdentities(accountID: accountID)
+        }
         let capturedEpoch = accountIdentityEpochs[accountID] ?? 0
         _ = bumpIdentityWriteGeneration(for: accountID)
 
@@ -36,7 +39,10 @@ extension SyncEngine {
         computedByCipher.reserveCapacity(uniqueIDs.count)
 
         for cipherID in uniqueIDs {
-            guard let row = try? await database.cipher(id: cipherID, accountID: accountID) else {
+            let candidate: CipherRow?
+            do { candidate = try await database.cipher(id: cipherID, accountID: accountID) }
+            catch { return false }
+            guard let row = candidate else {
                 computedByCipher[cipherID] = []
                 continue
             }
@@ -107,7 +113,7 @@ extension SyncEngine {
         _ = bumpIdentityWriteGeneration(for: accountID)
         cipherIdentityGenerations[accountID] = [:]
 
-        let activeCiphers = (try? await database.ciphers(accountID: accountID, scope: .active)) ?? []
+        guard let activeCiphers = try? await database.ciphers(accountID: accountID, scope: .active) else { return false }
         var newByCipher: [String: Set<PublishedCredentialIdentity>] = [:]
 
         for row in activeCiphers where row.type == CipherType.login.rawValue {
@@ -160,7 +166,8 @@ extension SyncEngine {
         capturedCipherGens: [String: UInt64],
         computedByCipher: [String: Set<PublishedCredentialIdentity>]
     ) async -> Bool {
-        guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
+        guard await keyring.isUnlocked(accountID: accountID),
+              (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
             return false
         }
 
@@ -207,7 +214,8 @@ extension SyncEngine {
         capturedEpoch: UInt64,
         newByCipher: [String: Set<PublishedCredentialIdentity>]
     ) async -> Bool {
-        guard (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
+        guard await keyring.isUnlocked(accountID: accountID),
+              (accountIdentityEpochs[accountID] ?? 0) == capturedEpoch else {
             return false
         }
 

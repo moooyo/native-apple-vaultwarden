@@ -12,6 +12,7 @@ extension VaultContainer {
     // MARK: - Accounts
 
     public func accounts() async throws -> [AccountInfo] {
+        await resumeRemovalCleanup()
         do {
             let accountRows = try await database.allAccounts()
             let sessions = try await database.allSessions()
@@ -19,7 +20,7 @@ extension VaultContainer {
 
             var result: [AccountInfo] = []
             result.reserveCapacity(accountRows.count)
-            for row in accountRows {
+            for row in accountRows where sessionsByAccountID[row.id] != nil {
                 let info = try await buildAccountInfo(
                     accountRow: row,
                     sessionRow: sessionsByAccountID[row.id]
@@ -101,6 +102,23 @@ extension VaultContainer {
 
     // MARK: - Sign In & Two-Factor
 
+    func loginEnvironment(
+        serverURL: String, identityURL: String?, apiURL: String?, homelab: HomelabNetworkConfigPatch?
+    ) throws -> ServerEnvironment {
+        try makeServerEnvironment(
+            serverURL: serverURL,
+            identityURL: identityURL,
+            apiURL: apiURL,
+            notificationsURL: homelab?.notificationsURL ?? nil,
+            iconsURL: homelab?.iconsURL ?? nil,
+            pinnedSPKISHA256Strings: homelab?.pinnedSPKISHA256 ?? [],
+            customRootCADER: homelab?.customRootCADER ?? [],
+            customHeaders: homelab?.customHeaders ?? [:],
+            clientCertificatePKCS12: homelab?.clientCertificatePKCS12 ?? nil,
+            clientCertificatePassword: homelab?.clientCertificatePassword ?? nil
+        )
+    }
+
     public func signIn(_ request: LoginRequest) async throws -> LoginOutcome {
         let normalizedEmail = request.email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedEmail.isEmpty else {
@@ -110,18 +128,9 @@ extension VaultContainer {
             throw VaultCoreError.invalidInput("Master password is required.")
         }
 
-        let homelab = request.homelabConfig
-        let environment = try makeServerEnvironment(
-            serverURL: request.serverURL,
-            identityURL: request.identityURL,
-            apiURL: request.apiURL,
-            notificationsURL: homelab?.notificationsURL ?? nil,
-            iconsURL: homelab?.iconsURL ?? nil,
-            pinnedSPKISHA256Strings: homelab?.pinnedSPKISHA256 ?? [],
-            customRootCADER: homelab?.customRootCADER ?? [],
-            customHeaders: homelab?.customHeaders ?? [:],
-            clientCertificatePKCS12: homelab?.clientCertificatePKCS12 ?? nil,
-            clientCertificatePassword: homelab?.clientCertificatePassword ?? nil
+        let environment = try loginEnvironment(
+            serverURL: request.serverURL, identityURL: request.identityURL,
+            apiURL: request.apiURL, homelab: request.homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
         await wireRefreshHandler(on: client)
@@ -203,7 +212,6 @@ extension VaultContainer {
         // Use an isolated provisional auth key so a failed re-login never clobbers or revokes an
         // already-active session's live `AuthMiddleware` grant for the same `accountID`.
         let jwtSubject = Self.extractJWTSubject(from: tokenResponse.accessToken)
-            ?? UUID().uuidString.lowercased()
         let provisionalAuthKey = "__signin__.\(UUID().uuidString.lowercased())"
         let provisionalLease = AccountSessionLease(
             accountID: provisionalAuthKey,
@@ -237,7 +245,12 @@ extension VaultContainer {
         }
         await authMiddleware.revoke(accountID: provisionalAuthKey)
 
-        let accountID = profile?.id ?? jwtSubject
+        guard let subject = profile?.id ?? jwtSubject, !subject.isEmpty else {
+            throw VaultCoreError.invalidCredentials
+        }
+        let accountID = try await database.resolveAccount(
+            environment: environment, subject: RemoteUserID(rawValue: subject)
+        ).rawValue
 
         guard let protectedUserKey = tokenResponse.key ?? profile?.key else {
             throw VaultCoreError.crypto("Server did not return a protected user key.")
@@ -321,7 +334,7 @@ extension VaultContainer {
                 userKey = preUnwrappedUserKey.isolatedCopy()
             } else {
                 do {
-                    userKey = try await computePool.run {
+                    userKey = try await computePool.run(accountID: accountID) {
                         try Self.deriveAndUnwrapUserKey(
                             password: password,
                             email: effectiveEmail,
@@ -382,32 +395,36 @@ extension VaultContainer {
             let didRotateExistingAccountKey: Bool
             do {
                 didRotateExistingAccountKey = try await mutationCoordinator(for: accountID).run { [database, profile] in
-                    var rotated = false
-                    if let existingAccount = try await database.account(id: accountID),
-                       let priorEncKey = existingAccount.encUserKey,
-                       !priorEncKey.isEmpty,
-                       priorEncKey != accountRow.encUserKey {
-                        // Account key rotated on server before re-sign-in: park local outbox
-                        // mutations encrypted under the old key so sync cannot corrupt items.
-                        try await database.parkOutboxForChangedAccountKey(accountID: accountID)
-                        rotated = true
-                    }
-                    try await database.upsertAccount(accountRow)
-                    try await database.upsertSession(sessionRow)
-                    if let organizations = profile?.organizations, !organizations.isEmpty {
-                        let orgRows = organizations.map { org in
-                            OrganizationRow(
-                                id: org.id,
-                                accountID: accountID,
-                                name: org.name,
-                                encOrgKey: org.key?.stringValue,
-                                status: org.status,
-                                enabled: org.enabled
-                            )
+                    try await database.inTransaction { db in
+                        // A removal may retire a binding after prelogin reserved it.
+                        _ = try db.remoteUserID(for: accountID)
+                        var rotated = false
+                        if let existingAccount = try db.account(id: accountID),
+                           let priorEncKey = existingAccount.encUserKey,
+                           !priorEncKey.isEmpty,
+                           priorEncKey != accountRow.encUserKey {
+                            // Account key rotated on server before re-sign-in: park local outbox
+                            // mutations encrypted under the old key so sync cannot corrupt items.
+                            try db.parkOutboxForChangedAccountKey(accountID: accountID)
+                            rotated = true
                         }
-                        try await database.upsertOrganizations(orgRows)
+                        try db.upsertAccount(accountRow)
+                        try db.upsertSession(sessionRow)
+                        if let organizations = profile?.organizations, !organizations.isEmpty {
+                            let orgRows = organizations.map { org in
+                                OrganizationRow(
+                                    id: org.id,
+                                    accountID: accountID,
+                                    name: org.name,
+                                    encOrgKey: org.key?.stringValue,
+                                    status: org.status,
+                                    enabled: org.enabled
+                                )
+                            }
+                            try db.upsertOrganizations(orgRows)
+                        }
+                        return rotated
                     }
-                    return rotated
                 }
             } catch {
                 await keyring.lock(accountID: accountID)
@@ -443,7 +460,16 @@ extension VaultContainer {
                 try? await sessionTokenStore.setRememberedDevice(rememberedToken, accountID: accountID)
             }
             if let homelabPatch = request.homelabConfig {
-                _ = try await updateHomelabNetworkConfig(accountID: accountID, patch: homelabPatch)
+                do {
+                    _ = try await updateHomelabNetworkConfig(accountID: accountID, patch: homelabPatch)
+                } catch {
+                    await database.fenceWriter(accountID: accountID)
+                    await keyring.lock(accountID: accountID)
+                    await authMiddleware.revoke(accountID: accountID)
+                    _ = try? await database.removeSession(accountID: accountID, sessionID: sessionID)
+                    try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+                    throw error
+                }
             }
 
             guard await sessionActor.isCurrent(epoch: epoch) else {
@@ -459,6 +485,8 @@ extension VaultContainer {
                 issuedAt: now()
             )
             let acctEngine = accountEngine(for: accountID)
+            try await database.activateWriter(finalLease)
+            await refreshProviderPolicy()
             await acctEngine.setSessionLease(finalLease)
             await authMiddleware.installGrant(
                 accountID: accountID,
@@ -476,6 +504,7 @@ extension VaultContainer {
             await acctEngine.installAPIClient(client, environment: environment)
             await acctEngine.invalidateSearchIndex()
 
+            try await eventInbox?.reopenRetainedInbox(accountID: accountID)
             _ = try? await writeOnlyBox.ensureKeyPair(accountID: accountID, keyring: keyring)
 
             guard await sessionActor.isCurrent(epoch: epoch) else {
@@ -502,6 +531,7 @@ extension VaultContainer {
             }
 
             await startRealtimePushIfEnabled(accountID: accountID, lease: finalLease)
+            await scheduleDelivery(lease: finalLease)
             emit(.signedIn(info))
             emit(.unlocked(accountID: accountID))
             emit(.activeAccountChanged(accountID: accountID))
@@ -528,17 +558,16 @@ extension VaultContainer {
         identityURL: String? = nil,
         apiURL: String? = nil,
         email: String,
-        password: String
+        password: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedEmail.isEmpty, !password.isEmpty else {
             throw VaultCoreError.invalidInput("Email and master password are required.")
         }
 
-        let environment = try makeServerEnvironment(
-            serverURL: serverURL,
-            identityURL: identityURL,
-            apiURL: apiURL
+        let environment = try loginEnvironment(
+            serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, homelab: homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
 
@@ -588,17 +617,16 @@ extension VaultContainer {
         serverURL: String,
         identityURL: String? = nil,
         apiURL: String? = nil,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {
         let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedEmail.isEmpty, normalizedEmail.contains("@") else {
             throw VaultCoreError.invalidInput("A valid email address is required.")
         }
 
-        let environment = try makeServerEnvironment(
-            serverURL: serverURL,
-            identityURL: identityURL,
-            apiURL: apiURL
+        let environment = try loginEnvironment(
+            serverURL: serverURL, identityURL: identityURL, apiURL: apiURL, homelab: homelabConfig
         )
         let client = apiClientFactory(environment, authMiddleware)
 
@@ -643,7 +671,7 @@ extension VaultContainer {
 
             let userKey: SymmetricCryptoKey
             do {
-                userKey = try await computePool.run {
+                userKey = try await computePool.run(accountID: accountID) {
                     try Self.deriveAndUnwrapUserKey(
                         password: password,
                         email: email,
@@ -799,7 +827,7 @@ extension VaultContainer {
         await conditionalTicketStore.clear(accountID: accountID)
 
         if await autoFillAccessMode(for: accountID) == .independentBiometric {
-            await setAutoFillAccessMode(.activeAppSession, for: accountID)
+            try await setAutoFillAccessMode(.activeAppSession, for: accountID)
             if session.isActive {
                 _ = try? await applyCorePolicyPatch(CorePolicyPatch(autoFillIndependentBiometric: false))
                 if await keyring.isUnlocked(accountID: accountID) {
@@ -859,7 +887,7 @@ extension VaultContainer {
             guard hasBio else {
                 throw VaultCoreError.biometricUnavailable
             }
-            await setAutoFillAccessMode(.independentBiometric, for: targetAccountID)
+            try await setAutoFillAccessMode(.independentBiometric, for: targetAccountID)
             if let session, isActive {
                 _ = try? await writeOnlyBox.ensureKeyPair(accountID: targetAccountID, keyring: keyring)
                 try? await publishAutoFillLeaseIfAvailable(
@@ -868,7 +896,8 @@ extension VaultContainer {
                 )
             }
         } else {
-            await setAutoFillAccessMode(.activeAppSession, for: targetAccountID)
+            try await autoFillLease.revokeIfMatching(accountID: targetAccountID)
+            try await setAutoFillAccessMode(.activeAppSession, for: targetAccountID)
             if let session, isActive, await keyring.isUnlocked(accountID: targetAccountID) {
                 try? await publishAutoFillLeaseIfAvailable(
                     accountID: targetAccountID,
@@ -899,6 +928,7 @@ extension VaultContainer {
         sessionActor: AccountSessionActor
     ) async -> LockResult {
         _ = await sessionActor.setState(.locking)
+        await database.fenceWriter(accountID: accountID)
         await teardownRuntimeForLock(accountID: accountID)
         await keyring.lock(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
@@ -928,8 +958,8 @@ extension VaultContainer {
     private func sortedSessionActorsForAllAccounts() async -> [AccountSessionActor] {
         var ids = Set(allKnownSessionAccountIDs())
         ids.formUnion(await keyring.unlockedAccountIDs())
-        if let rows = try? await database.allAccounts() {
-            ids.formUnion(rows.map(\.id))
+        if let rows = try? await database.allSessions() {
+            ids.formUnion(rows.map(\.accountID))
         }
         return ids.sorted().map { sessionActor(for: $0) }
     }
@@ -953,6 +983,7 @@ extension VaultContainer {
             _ = await actor.setState(.locking)
         }
         let unlockedIDs = await keyring.unlockedAccountIDs()
+        await database.fenceAllWriters()
         await teardownAllRuntimesForLock()
         await keyring.lockAll()
         await authMiddleware.revokeAll()
@@ -1000,16 +1031,18 @@ extension VaultContainer {
 
     public func signOut(accountID: String) async throws {
         let actor = sessionActor(for: accountID)
-        try await actor.runSerializedTransition { [self] _ in
+        try await actor.runSerializedTransition(priority: .lock) { [self] _ in
             try await self.performSignOut(accountID: accountID, sessionActor: actor)
         }
     }
 
-    private func performSignOut(
+    func performSignOut(
         accountID: String,
         sessionActor: AccountSessionActor
     ) async throws {
         _ = await sessionActor.setState(.locking)
+        await database.fenceWriter(accountID: accountID)
+        removalAssessments.removeValue(forKey: accountID)
         let wasActive = (try? await database.activeSession()?.accountID) == accountID
 
         await keyring.lock(accountID: accountID)
@@ -1024,19 +1057,27 @@ extension VaultContainer {
 
         await keychain.disableBiometricUnlock(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
-        await writeOnlyBox.deleteKeyPair(accountID: accountID)
+        await writeOnlyBox.retirePublicKey(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
         if let server = sshAgentServer {
             await server.approvalCache.clear(accountID: accountID)
         }
-        await eventInbox?.clearAccount(accountID: accountID)
-        await sessionTokenStore.clearAccount(accountID: accountID)
-        await clearHomelabPublicConfigOnSignOut(accountID: accountID)
+        try await networkConfigGate.run { [self] in
+            await sessionTokenStore.clearAccount(accountID: accountID)
+            try await sessionTokenStore.setHomelabSecrets(nil, accountID: accountID + ":network-alt")
+            await clearHomelabPublicConfigOnSignOut(accountID: accountID)
+        }
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
         await resetAutoFillAccessModeOnSignOut(for: accountID)
 
         do {
-            try await database.deleteAccount(id: accountID)
+            // A sign-out ends access, never ownership. Pending work and sealed inbox
+            // material must remain available after reauthentication on this profile.
+            try await database.inTransaction { db in
+                guard try db.removeSession(accountID: accountID) else { throw VaultStorageError.notFound }
+                try db.clearPublishedCredentialIdentities(accountID: accountID)
+                try db.bumpVaultRevision(accountID: accountID, dirtyTargets: .all)
+            }
         } catch VaultStorageError.notFound {
             _ = await sessionActor.setState(.signedOut)
             throw VaultCoreError.accountNotFound
@@ -1085,7 +1126,7 @@ extension VaultContainer {
         accountID: String,
         lease: AccountSessionLease
     ) async throws -> AccessGrant {
-        guard let currentLease = await accountEngine(for: accountID).currentSessionLease(),
+        guard let currentLease = await existingAccountEngine(for: accountID)?.currentSessionLease(),
               currentLease.matches(lease) else {
             throw NetworkingError.accessTokenUnavailable
         }
@@ -1212,7 +1253,7 @@ extension VaultContainer {
         let accountRow = try await requireAccountRow(accountID: accountID)
         let (kdfParameters, email, protectedUserKey, _, _) = try await loadUnlockMaterials(for: accountRow)
 
-        try await computePool.run {
+        try await computePool.run(accountID: accountID) {
             let masterKey: SecretBox
             do {
                 masterKey = try KDF.deriveMasterKey(
@@ -1258,6 +1299,8 @@ extension VaultContainer {
             generation: generation,
             issuedAt: now()
         )
+        try await database.activateWriter(lease)
+        await refreshProviderPolicy()
         await accountEngine(for: accountRow.id).setSessionLease(lease)
         await authMiddleware.registerLease(accountID: accountRow.id, lease: lease)
 
@@ -1315,6 +1358,7 @@ extension VaultContainer {
         }
 
         await startRealtimePushIfEnabled(accountID: accountRow.id, lease: lease)
+        await scheduleDelivery(lease: lease)
         emit(.unlocked(accountID: accountRow.id))
         return try await buildAccountInfo(accountRow: accountRow, sessionRow: session)
     }
@@ -1391,22 +1435,17 @@ extension VaultContainer {
 
     private func resolvedActiveAppSessionLeaseLifetime() async -> TimeInterval? {
         let configuredMax = configuration.autoFillLeaseLifetime
-        let policyData: Data?
-        if let json = (try? await corePolicyPreferences().autoLockPolicyJSON),
-           let data = json.data(using: .utf8) {
-            policyData = data
-        } else {
-            policyData = OpenVaultConstants.Preference.defaults.data(
-                forKey: OpenVaultConstants.Preference.autoLockPolicy
-            )
-        }
-        guard let policyData,
-              let policy = try? JSONDecoder().decode(AutoLockPolicy.self, from: policyData) else {
-            return configuredMax
-        }
+        let policy: AutoLockPolicy
+        do {
+            if let json = try await corePolicyPreferences().autoLockPolicyJSON {
+                policy = try JSONDecoder().decode(AutoLockPolicy.self, from: Data(json.utf8))
+            } else {
+                policy = .minutes(15)
+            }
+        } catch { return 0 }
         switch policy {
         case .minutes(let minutes), .onSystemIdle(let minutes):
-            let policySeconds = TimeInterval(max(minutes, 1) * 60)
+            let policySeconds = TimeInterval(max(minutes, 1)) * 60
             return configuredMax.map { min($0, policySeconds) } ?? policySeconds
         case .immediately:
             let shortTTL: TimeInterval = 60
@@ -1430,6 +1469,10 @@ extension VaultContainer {
         } else {
             effectiveMode = .activeAppSession
             effectiveLifetime = await resolvedActiveAppSessionLeaseLifetime()
+            if let effectiveLifetime, effectiveLifetime <= 0 {
+                try await autoFillLease.revokeIfMatching(accountID: accountID)
+                throw VaultCoreError.locked
+            }
         }
 
         _ = try await autoFillLease.publish(

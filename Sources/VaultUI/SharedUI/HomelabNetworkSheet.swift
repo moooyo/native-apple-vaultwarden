@@ -3,18 +3,28 @@ import UniformTypeIdentifiers
 import VaultCoreAPI
 import VaultPrimitives
 
-/// Sheet for inspecting and updating per-account Homelab networking overrides
-/// (`notificationsURL`, `iconsURL`, SPKI SHA-256 certificate pins, custom Root CA DER certificates,
-/// custom HTTP headers, and mTLS PKCS#12 client certificates).
+/// Shared sheet for inspecting and updating Homelab networking overrides
+/// (`identityURL` and `apiURL` before first login, plus `notificationsURL`, `iconsURL`,
+/// SPKI SHA-256 certificate pins, custom Root CA DER/PEM certificates, custom HTTP headers,
+/// and mTLS PKCS#12 client certificates).
 ///
-/// Security: Existing custom HTTP header values and mTLS PKCS#12 credentials live strictly inside
-/// Core's private Keychain and are never read back into the UI layer. Only header names and
-/// certificate presence are displayed; replacing them writes directly through `VaultCoreServicing`.
+/// Security: Existing custom HTTP header values and mTLS PKCS#12 credentials are never displayed
+/// back into the UI layer. Only header names and certificate presence are rendered; replacing them
+/// writes directly through `VaultCoreServicing` (for signed-in accounts) or private non-observable
+/// storage on `LoginViewModel` (for first login).
 struct HomelabNetworkSheet: View {
-    let settingsModel: SettingsViewModel
-    let account: AccountInfo
-    let onDismiss: () -> Void
+    @Environment(\.locale) private var locale
 
+    private enum Mode {
+        case accountSettings(settingsModel: SettingsViewModel, account: AccountInfo)
+        case preLogin(loginViewModel: LoginViewModel)
+    }
+
+    private let mode: Mode
+    private let onDismiss: () -> Void
+
+    @State private var identityURL: String = ""
+    @State private var apiURL: String = ""
     @State private var notificationsURL: String = ""
     @State private var iconsURL: String = ""
     @State private var pinnedSPKIText: String = ""
@@ -39,188 +49,107 @@ struct HomelabNetworkSheet: View {
         }
     }
 
+    /// Account settings mode for inspecting and updating an already-signed-in account.
+    init(
+        settingsModel: SettingsViewModel,
+        account: AccountInfo,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.mode = .accountSettings(settingsModel: settingsModel, account: account)
+        self.onDismiss = onDismiss
+    }
+
+    /// Pre-login mode for staging Homelab networking overrides before first sign-in.
+    init(
+        loginViewModel: LoginViewModel,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.mode = .preLogin(loginViewModel: loginViewModel)
+        self.onDismiss = onDismiss
+    }
+
+    private var isPreLoginMode: Bool {
+        if case .preLogin = mode { return true }
+        return false
+    }
+
+    private var currentConfig: HomelabNetworkConfig {
+        switch mode {
+        case .accountSettings(let settingsModel, _):
+            return settingsModel.homelabConfig
+        case .preLogin(let loginViewModel):
+            return loginViewModel.homelabNetworkConfig
+        }
+    }
+
+    private var externalErrorMessage: String? {
+        switch mode {
+        case .accountSettings(let settingsModel, _):
+            return settingsModel.homelabConfigErrorMessage
+        case .preLogin:
+            return nil
+        }
+    }
+
+    private var isSaving: Bool {
+        switch mode {
+        case .accountSettings(let settingsModel, _):
+            return settingsModel.isUpdatingHomelabConfig
+        case .preLogin:
+            return false
+        }
+    }
+
+    private var effectiveCACount: Int {
+        (pendingRootCADER ?? currentConfig.customRootCADER).count
+    }
+
+    private var hasClientCertificate: Bool {
+        switch pendingClientCertPKCS12 {
+        case .some(.some):
+            return true
+        case .some(.none):
+            return false
+        case .none:
+            return currentConfig.hasClientCertificate
+        }
+    }
+
+    private var hasAnyPreLoginDraftOverride: Bool {
+        !identityURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !apiURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !iconsURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !pinnedSPKIText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || effectiveCACount > 0
+            || (!currentConfig.customHeaderNames.isEmpty && !shouldClearHeaders)
+            || (shouldReplaceHeaders && !replacementHeadersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || hasClientCertificate
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if let error = localError ?? settingsModel.homelabConfigErrorMessage {
+                if let error = localError ?? externalErrorMessage {
                     Section {
                         ErrorBannerView(message: error)
                     }
                 }
 
-                Section {
-                    TextField(
-                        text: $notificationsURL,
-                        prompt: Text("https://notifications.example.com", bundle: .module)
-                    ) {
-                        Text("Notifications URL", bundle: .module)
-                    }
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
+                splitEndpointsSection
+                tlsTrustAndPinningSection
+                customHeadersSection
+                mutualTLSSection
 
-                    TextField(
-                        text: $iconsURL,
-                        prompt: Text("https://icons.example.com", bundle: .module)
-                    ) {
-                        Text("Icons URL", bundle: .module)
-                    }
-                    .textContentType(.URL)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .keyboardType(.URL)
-                    #endif
-                } header: {
-                    Text("Split Endpoints", bundle: .module)
-                } footer: {
-                    Text(
-                        "Leave blank to derive SignalR notifications and website icon endpoints from the server URL.",
-                        bundle: .module
-                    )
-                }
-
-                Section {
-                    TextField(
-                        text: $pinnedSPKIText,
-                        prompt: Text("Base64 or hex SHA-256 pins (one per line)", bundle: .module),
-                        axis: .vertical
-                    ) {
-                        Text("SPKI SHA-256 Pins", bundle: .module)
-                    }
-                    .lineLimit(2...5)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-
-                    let effectiveCACount = (pendingRootCADER ?? settingsModel.homelabConfig.customRootCADER).count
-                    HStack {
-                        Text("Custom Root CA", bundle: .module)
-                        Spacer()
-                        Text(effectiveCACount == 0 ? "None" : "\(effectiveCACount) installed")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        activeFileImport = .rootCA
-                    } label: {
-                        Label {
-                            Text("Import Root CA (.der / .cer)", bundle: .module)
-                        } icon: {
-                            Image(systemName: "doc.badge.plus")
-                        }
-                    }
-
-                    if effectiveCACount > 0 {
+                if isPreLoginMode && hasAnyPreLoginDraftOverride {
+                    Section {
                         Button(role: .destructive) {
-                            pendingRootCADER = []
+                            resetDraftOverrides()
                         } label: {
-                            Text("Clear Custom Root CA", bundle: .module)
+                            Text("Reset Network Overrides", bundle: .module)
                         }
+                        .accessibilityIdentifier("homelab-reset-overrides-button")
                     }
-                } header: {
-                    Text("TLS Trust & Pinning", bundle: .module)
-                }
-
-                Section {
-                    if !settingsModel.homelabConfig.customHeaderNames.isEmpty && !shouldClearHeaders {
-                        LabeledContent {
-                            Text(settingsModel.homelabConfig.customHeaderNames.joined(separator: ", "))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(3)
-                        } label: {
-                            Text("Active Headers", bundle: .module)
-                        }
-                    }
-
-                    Toggle(isOn: $shouldReplaceHeaders) {
-                        Text("Set or Replace Custom Headers", bundle: .module)
-                    }
-                    .onChange(of: shouldReplaceHeaders) { _, replacing in
-                        if replacing {
-                            shouldClearHeaders = false
-                        }
-                    }
-
-                    if shouldReplaceHeaders {
-                        TextField(
-                            text: $replacementHeadersText,
-                            prompt: Text("CF-Access-Client-Id: value", bundle: .module),
-                            axis: .vertical
-                        ) {
-                            Text("Headers (Name: Value)", bundle: .module)
-                        }
-                        .lineLimit(2...5)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                    }
-
-                    if !settingsModel.homelabConfig.customHeaderNames.isEmpty {
-                        Button(role: .destructive) {
-                            shouldClearHeaders = true
-                            shouldReplaceHeaders = false
-                            replacementHeadersText = ""
-                        } label: {
-                            Text("Clear Custom Headers", bundle: .module)
-                        }
-                    }
-                } header: {
-                    Text("Custom HTTP Headers", bundle: .module)
-                } footer: {
-                    Text(
-                        "Header values (such as Cloudflare Access service tokens) are stored exclusively in Core's private Keychain and are never displayed back.",
-                        bundle: .module
-                    )
-                }
-
-                Section {
-                    let hasCert: Bool = switch pendingClientCertPKCS12 {
-                    case .some(.some): true
-                    case .some(.none): false
-                    case .none: settingsModel.homelabConfig.hasClientCertificate
-                    }
-                    HStack {
-                        Text("mTLS Client Certificate", bundle: .module)
-                        Spacer()
-                        Text(hasCert ? "Configured" : "None")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        activeFileImport = .clientPKCS12
-                    } label: {
-                        Label {
-                            Text("Import PKCS#12 (.p12 / .pfx)", bundle: .module)
-                        } icon: {
-                            Image(systemName: "key.horizontal")
-                        }
-                    }
-
-                    if case .some(.some) = pendingClientCertPKCS12 {
-                        SecureField(
-                            text: $clientCertPassword,
-                            prompt: Text("Certificate Password (Optional)", bundle: .module)
-                        ) {
-                            Text("Certificate Password", bundle: .module)
-                        }
-                    }
-
-                    if hasCert {
-                        Button(role: .destructive) {
-                            pendingClientCertPKCS12 = .some(nil)
-                            clientCertPassword = ""
-                        } label: {
-                            Text("Remove Client Certificate", bundle: .module)
-                        }
-                    }
-                } header: {
-                    Text("Mutual TLS (mTLS)", bundle: .module)
                 }
             }
             .formStyle(.grouped)
@@ -231,10 +160,12 @@ struct HomelabNetworkSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
+                        wipeTransientDraftSecrets()
                         onDismiss()
                     } label: {
                         Text("Cancel", bundle: .module)
                     }
+                    .accessibilityIdentifier("homelab-cancel-button")
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -242,21 +173,22 @@ struct HomelabNetworkSheet: View {
                             await saveChanges()
                         }
                     } label: {
-                        if settingsModel.isUpdatingHomelabConfig {
+                        if isSaving {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
                             Text("Save", bundle: .module)
                         }
                     }
-                    .disabled(settingsModel.isUpdatingHomelabConfig)
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("homelab-save-button")
                 }
             }
             .onAppear {
-                let current = settingsModel.homelabConfig
-                notificationsURL = current.notificationsURL ?? ""
-                iconsURL = current.iconsURL ?? ""
-                pinnedSPKIText = current.pinnedSPKISHA256.joined(separator: "\n")
+                loadInitialDraft()
+            }
+            .onDisappear {
+                wipeTransientDraftSecrets()
             }
             .fileImporter(
                 isPresented: Binding(
@@ -270,16 +202,314 @@ struct HomelabNetworkSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 520)
+        .macScreenCaptureProtected()
+        .frame(minWidth: 460, minHeight: isPreLoginMode ? 580 : 520)
+        #else
+        .presentationDragIndicator(.visible)
         #endif
+    }
+
+    // MARK: - Form Sections
+
+    private var splitEndpointsSection: some View {
+        Section {
+            if isPreLoginMode {
+                TextField(
+                    text: $identityURL,
+                    prompt: Text("https://identity.example.com", bundle: .module)
+                ) {
+                    Text("Identity URL", bundle: .module)
+                }
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+                .accessibilityIdentifier("homelab-identity-url-field")
+
+                TextField(
+                    text: $apiURL,
+                    prompt: Text("https://api.example.com", bundle: .module)
+                ) {
+                    Text("API URL", bundle: .module)
+                }
+                .textContentType(.URL)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .keyboardType(.URL)
+                #endif
+                .accessibilityIdentifier("homelab-api-url-field")
+            }
+
+            TextField(
+                text: $notificationsURL,
+                prompt: Text("https://notifications.example.com", bundle: .module)
+            ) {
+                Text("Notifications URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+            .accessibilityIdentifier("homelab-notifications-url-field")
+
+            TextField(
+                text: $iconsURL,
+                prompt: Text("https://icons.example.com", bundle: .module)
+            ) {
+                Text("Icons URL", bundle: .module)
+            }
+            .textContentType(.URL)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .keyboardType(.URL)
+            #endif
+            .accessibilityIdentifier("homelab-icons-url-field")
+        } header: {
+            Text("Split Endpoints", bundle: .module)
+        } footer: {
+            if isPreLoginMode {
+                Text(
+                    "Leave blank to derive identity, API, SignalR notifications, and website icon endpoints from the server URL.",
+                    bundle: .module
+                )
+            } else {
+                Text(
+                    "Leave blank to derive SignalR notifications and website icon endpoints from the server URL.",
+                    bundle: .module
+                )
+            }
+        }
+    }
+
+    private var tlsTrustAndPinningSection: some View {
+        Section {
+            TextField(
+                text: $pinnedSPKIText,
+                prompt: Text("Base64 or hex SHA-256 pins (one per line)", bundle: .module),
+                axis: .vertical
+            ) {
+                Text("SPKI SHA-256 Pins", bundle: .module)
+            }
+            .font(VaultTokens.Typography.footnote.monospaced())
+            .lineLimit(2...5)
+            .autocorrectionDisabled()
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            #endif
+            .accessibilityIdentifier("homelab-spki-pins-field")
+
+            HStack {
+                Text("Custom Root CA", bundle: .module)
+                Spacer()
+                if effectiveCACount == 0 {
+                    Text("None", bundle: .module)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(effectiveCACount) installed", bundle: .module)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityElement(children: .combine)
+
+            Button {
+                activeFileImport = .rootCA
+            } label: {
+                Label {
+                    Text("Import Root CA (.der / .cer / .pem)", bundle: .module)
+                } icon: {
+                    Image(systemName: "doc.badge.plus")
+                }
+            }
+            .accessibilityIdentifier("homelab-import-root-ca-button")
+
+            if effectiveCACount > 0 {
+                Button(role: .destructive) {
+                    pendingRootCADER = []
+                } label: {
+                    Text("Clear Custom Root CA", bundle: .module)
+                }
+                .accessibilityIdentifier("homelab-clear-root-ca-button")
+            }
+        } header: {
+            Text("TLS Trust & Pinning", bundle: .module)
+        }
+    }
+
+    private var customHeadersSection: some View {
+        Section {
+            if !currentConfig.customHeaderNames.isEmpty && !shouldClearHeaders {
+                LabeledContent {
+                    Text(currentConfig.customHeaderNames.joined(separator: ", "))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                } label: {
+                    Text("Active Headers", bundle: .module)
+                }
+            }
+
+            Toggle(isOn: $shouldReplaceHeaders) {
+                Text("Set or Replace Custom Headers", bundle: .module)
+            }
+            .accessibilityIdentifier("homelab-replace-headers-toggle")
+            .onChange(of: shouldReplaceHeaders) { _, replacing in
+                if replacing {
+                    shouldClearHeaders = false
+                }
+            }
+
+            if shouldReplaceHeaders {
+                TextField(
+                    text: $replacementHeadersText,
+                    prompt: Text("CF-Access-Client-Id: value", bundle: .module),
+                    axis: .vertical
+                ) {
+                    Text("Headers (Name: Value)", bundle: .module)
+                }
+                .font(VaultTokens.Typography.footnote.monospaced())
+                .lineLimit(2...5)
+                .autocorrectionDisabled()
+                .privacySensitive()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .accessibilityIdentifier("homelab-headers-field")
+            }
+
+            if !currentConfig.customHeaderNames.isEmpty && !shouldClearHeaders {
+                Button(role: .destructive) {
+                    shouldClearHeaders = true
+                    shouldReplaceHeaders = false
+                    replacementHeadersText = ""
+                } label: {
+                    Text("Clear Custom Headers", bundle: .module)
+                }
+                .accessibilityIdentifier("homelab-clear-headers-button")
+            }
+        } header: {
+            Text("Custom HTTP Headers", bundle: .module)
+        } footer: {
+            if isPreLoginMode {
+                Text(
+                    "Header values (such as Cloudflare Access service tokens) are sent only during sign-in, stored exclusively in Core's private Keychain, and never displayed back.",
+                    bundle: .module
+                )
+            } else {
+                Text(
+                    "Header values (such as Cloudflare Access service tokens) are stored exclusively in Core's private Keychain and are never displayed back.",
+                    bundle: .module
+                )
+            }
+        }
+    }
+
+    private var mutualTLSSection: some View {
+        Section {
+            HStack {
+                Text("mTLS Client Certificate", bundle: .module)
+                Spacer()
+                Text(hasClientCertificate ? "Configured" : "None", bundle: .module)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+
+            Button {
+                activeFileImport = .clientPKCS12
+            } label: {
+                Label {
+                    Text("Import PKCS#12 (.p12 / .pfx)", bundle: .module)
+                } icon: {
+                    Image(systemName: "key.horizontal")
+                }
+            }
+            .accessibilityIdentifier("homelab-import-mtls-button")
+
+            if case .some(.some) = pendingClientCertPKCS12 {
+                SecureField(
+                    text: $clientCertPassword,
+                    prompt: Text("Certificate Password (Optional)", bundle: .module)
+                ) {
+                    Text("Certificate Password", bundle: .module)
+                }
+                .autocorrectionDisabled()
+                .privacySensitive()
+                .accessibilityIdentifier("homelab-mtls-password-field")
+            }
+
+            if hasClientCertificate {
+                Button(role: .destructive) {
+                    pendingClientCertPKCS12 = .some(nil)
+                    clientCertPassword = ""
+                } label: {
+                    Text("Remove Client Certificate", bundle: .module)
+                }
+                .accessibilityIdentifier("homelab-remove-mtls-button")
+            }
+        } header: {
+            Text("Mutual TLS (mTLS)", bundle: .module)
+        }
+    }
+
+    // MARK: - Actions & File Import
+
+    private func loadInitialDraft() {
+        switch mode {
+        case .accountSettings(let settingsModel, _):
+            let current = settingsModel.homelabConfig
+            identityURL = ""
+            apiURL = ""
+            notificationsURL = current.notificationsURL ?? ""
+            iconsURL = current.iconsURL ?? ""
+            pinnedSPKIText = current.pinnedSPKISHA256.joined(separator: "\n")
+        case .preLogin(let loginViewModel):
+            identityURL = loginViewModel.identityURL
+            apiURL = loginViewModel.apiURL
+            notificationsURL = loginViewModel.notificationsURL
+            iconsURL = loginViewModel.iconsURL
+            pinnedSPKIText = loginViewModel.pinnedSPKISHA256Text
+        }
+    }
+
+    private func resetDraftOverrides() {
+        localError = nil
+        identityURL = ""
+        apiURL = ""
+        notificationsURL = ""
+        iconsURL = ""
+        pinnedSPKIText = ""
+        pendingRootCADER = []
+        shouldClearHeaders = true
+        shouldReplaceHeaders = false
+        replacementHeadersText = ""
+        pendingClientCertPKCS12 = .some(nil)
+        clientCertPassword = ""
+    }
+
+    private func wipeTransientDraftSecrets() {
+        replacementHeadersText = ""
+        clientCertPassword = ""
     }
 
     private func allowedTypes(for kind: FileImportKind?) -> [UTType] {
         switch kind {
         case .rootCA:
-            return [.x509Certificate, .data]
+            return [
+                .x509Certificate,
+                UTType(filenameExtension: "pem"),
+                UTType(filenameExtension: "crt"),
+                .data,
+            ].compactMap { $0 }
         case .clientPKCS12:
-            return [.pkcs12, .data]
+            return [
+                .pkcs12,
+                UTType(filenameExtension: "pfx"),
+                .data,
+            ].compactMap { $0 }
         case .none:
             return [.data]
         }
@@ -303,20 +533,20 @@ struct HomelabNetworkSheet: View {
             }
             do {
                 let data = try Data(contentsOf: url)
-                guard !data.isEmpty, data.count <= 262_144 else {
-                    localError = "Certificate file must be non-empty and under 256 KiB."
-                    return
-                }
                 switch kind {
                 case .rootCA:
-                    var updated = pendingRootCADER ?? settingsModel.homelabConfig.customRootCADER
-                    updated.append(data)
+                    let parsedCerts = try HomelabCertificateImport.parseRootCACertificates(from: data)
+                    var updated = pendingRootCADER ?? currentConfig.customRootCADER
+                    updated.append(contentsOf: parsedCerts)
                     pendingRootCADER = updated
                 case .clientPKCS12:
-                    pendingClientCertPKCS12 = .some(data)
+                    let validated = try HomelabCertificateImport.validatePKCS12Archive(data)
+                    pendingClientCertPKCS12 = .some(validated)
                 case .none:
                     break
                 }
+            } catch let validationError as HomelabNetworkValidationError {
+                localError = validationError.localizedMessage(locale: locale)
             } catch {
                 localError = error.localizedDescription
             }
@@ -325,15 +555,43 @@ struct HomelabNetworkSheet: View {
 
     private func saveChanges() async {
         localError = nil
+        let trimmedIdentity = identityURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAPI = apiURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedNotif = notificationsURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedIcons = iconsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let urlsToValidate = isPreLoginMode
+            ? [trimmedIdentity, trimmedAPI, trimmedNotif, trimmedIcons]
+            : [trimmedNotif, trimmedIcons]
+        guard urlsToValidate.allSatisfy(HomelabNetworkValidation.isValidOptionalEndpointURL) else {
+            localError = HomelabNetworkValidationError.invalidEndpointURL.localizedMessage(locale: locale)
+            return
+        }
+
         let pins = LoginViewModel.parseSPKIPins(pinnedSPKIText)
+        do {
+            try HomelabNetworkValidation.validateSPKIPins(pins)
+        } catch let validationError as HomelabNetworkValidationError {
+            localError = validationError.localizedMessage(locale: locale)
+            return
+        } catch {
+            localError = error.localizedDescription
+            return
+        }
 
         let headersPatch: [String: String]?
         if shouldClearHeaders {
             headersPatch = [:]
         } else if shouldReplaceHeaders {
-            headersPatch = LoginViewModel.parseCustomHeaders(replacementHeadersText)
+            do {
+                headersPatch = try HomelabNetworkValidation.validateCustomHeadersText(replacementHeadersText)
+            } catch let validationError as HomelabNetworkValidationError {
+                localError = validationError.localizedMessage(locale: locale)
+                return
+            } catch {
+                localError = error.localizedDescription
+                return
+            }
         } else {
             headersPatch = nil
         }
@@ -348,9 +606,8 @@ struct HomelabNetworkSheet: View {
             passwordPatch = nil
         }
 
-        // Clear sensitive draft strings immediately before suspension.
-        replacementHeadersText = ""
-        clientCertPassword = ""
+        // Clear sensitive draft strings immediately before saving / suspension.
+        wipeTransientDraftSecrets()
 
         let patch = HomelabNetworkConfigPatch(
             notificationsURL: .some(trimmedNotif.isEmpty ? nil : trimmedNotif),
@@ -362,11 +619,21 @@ struct HomelabNetworkSheet: View {
             clientCertificatePassword: passwordPatch
         )
 
-        do {
-            _ = try await settingsModel.updateHomelabConfig(accountID: account.id, patch: patch)
+        switch mode {
+        case .accountSettings(let settingsModel, let account):
+            do {
+                _ = try await settingsModel.updateHomelabConfig(accountID: account.id, patch: patch)
+                onDismiss()
+            } catch {
+                localError = error.localizedDescription
+            }
+        case .preLogin(let loginViewModel):
+            loginViewModel.applyHomelabNetworkConfiguration(
+                identityURL: trimmedIdentity,
+                apiURL: trimmedAPI,
+                patch: patch
+            )
             onDismiss()
-        } catch {
-            localError = error.localizedDescription
         }
     }
 }

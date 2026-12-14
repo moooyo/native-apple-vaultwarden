@@ -170,7 +170,7 @@ public enum CSVTransfer {
         var excludedTrashCount = 0
         var excludedAttachmentsCount = 0
         var excludedUnsupportedTypesCount = 0
-        var rows: [[String]] = [bitwardenHeaders]
+        var encoded = encodeBitwardenCSVHeader()
 
         for cipher in ciphers {
             if cipher.deletedDate != nil {
@@ -179,58 +179,21 @@ public enum CSVTransfer {
             }
             excludedAttachmentsCount += cipher.attachments.count
 
-            let typeString: String
-            switch cipher.type {
-            case .login:
-                typeString = "login"
-            case .secureNote:
-                typeString = "note"
-            case .card, .identity, .sshKey:
+            guard let rowData = encodeBitwardenCSVRow(
+                for: cipher,
+                folderNameByID: folderNameByID,
+                protectFormulas: protectFormulas
+            ) else {
                 // Bitwarden CSV only represents login and secure note items.
                 excludedUnsupportedTypesCount += 1
                 continue
             }
 
-            let folderName = cipher.folderID.flatMap { folderNameByID[$0] } ?? ""
-            let favorite = cipher.favorite ? "1" : ""
-            let reprompt = cipher.reprompt > 0 ? String(cipher.reprompt) : ""
-            let notes = cipher.notes ?? ""
-            let fields = formatCustomFields(cipher.fields)
-
-            let loginUris: String
-            let loginUsername: String
-            let loginPassword: String
-            let loginTotp: String
-            if cipher.type == .login, let login = cipher.login {
-                loginUris = login.uris.map(\.uri).joined(separator: ",")
-                loginUsername = login.username ?? ""
-                loginPassword = login.password ?? ""
-                loginTotp = login.totp ?? ""
-            } else {
-                loginUris = ""
-                loginUsername = ""
-                loginPassword = ""
-                loginTotp = ""
+            guard encoded.count + rowData.count <= TransferLimits.maxPayloadBytes else {
+                encoded.withUnsafeMutableBytes(SecureBytes.erase)
+                throw TransferError.fileTooLarge
             }
-
-            rows.append([
-                folderName,
-                favorite,
-                typeString,
-                cipher.name,
-                notes,
-                fields,
-                reprompt,
-                loginUris,
-                loginUsername,
-                loginPassword,
-                loginTotp,
-            ])
-        }
-
-        let encoded = encodeCSV(rows, protectFormulas: protectFormulas)
-        guard encoded.count <= TransferLimits.maxPayloadBytes else {
-            throw TransferError.fileTooLarge
+            encoded.append(rowData)
         }
 
         return TransferExportPayload(
@@ -241,6 +204,75 @@ public enum CSVTransfer {
             excludedTrashCount: excludedTrashCount,
             excludedUnsupportedTypesCount: excludedUnsupportedTypesCount
         )
+    }
+
+    /// Encodes the canonical Bitwarden CSV header line directly into UTF-8 bytes.
+    static func encodeBitwardenCSVHeader(lineEnding: String = "\n") -> Data {
+        let headerLine = bitwardenHeaders
+            .map { encodeField($0, protectFormulas: false) }
+            .joined(separator: ",")
+        return Data((headerLine + lineEnding).utf8)
+    }
+
+    /// Encodes a single non-trashed login or secure-note cipher into one RFC-4180 CSV line.
+    /// Returns `nil` for trashed items or unsupported cipher types (`.card`, `.identity`, `.sshKey`).
+    static func encodeBitwardenCSVRow(
+        for cipher: PlaintextCipher,
+        folderNameByID: [String: String],
+        lineEnding: String = "\n",
+        protectFormulas: Bool = false
+    ) -> Data? {
+        guard cipher.deletedDate == nil else { return nil }
+
+        let typeString: String
+        switch cipher.type {
+        case .login:
+            typeString = "login"
+        case .secureNote:
+            typeString = "note"
+        case .card, .identity, .sshKey:
+            return nil
+        }
+
+        let folderName = cipher.folderID.flatMap { folderNameByID[$0] } ?? ""
+        let favorite = cipher.favorite ? "1" : ""
+        let reprompt = cipher.reprompt > 0 ? String(cipher.reprompt) : ""
+        let notes = cipher.notes ?? ""
+        let fields = formatCustomFields(cipher.fields)
+
+        let loginUris: String
+        let loginUsername: String
+        let loginPassword: String
+        let loginTotp: String
+        if cipher.type == .login, let login = cipher.login {
+            loginUris = login.uris.map(\.uri).joined(separator: ",")
+            loginUsername = login.username ?? ""
+            loginPassword = login.password ?? ""
+            loginTotp = login.totp ?? ""
+        } else {
+            loginUris = ""
+            loginUsername = ""
+            loginPassword = ""
+            loginTotp = ""
+        }
+
+        let cells = [
+            folderName,
+            favorite,
+            typeString,
+            cipher.name,
+            notes,
+            fields,
+            reprompt,
+            loginUris,
+            loginUsername,
+            loginPassword,
+            loginTotp,
+        ]
+        let line = cells
+            .map { encodeField($0, protectFormulas: protectFormulas) }
+            .joined(separator: ",") + lineEnding
+        return Data(line.utf8)
     }
 
     // MARK: - Bitwarden CSV Import

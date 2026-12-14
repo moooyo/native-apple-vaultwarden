@@ -125,7 +125,7 @@ struct AutoFillV3CoreTests {
         #expect(afterCreate.baseGeneration == initialBaseGen)
         #expect(afterCreate.generation == initialGen + 1)
         #expect(afterCreate.deltaCount == 1)
-        #expect(try afterCreate.cipher(id: created.id) != nil)
+        #expect(try afterCreate.cipher(id: afterCreate.resolveCipherID(created.id)) != nil)
         afterCreate.close()
 
         // Delete (trash) the login -> appends another delta tombstoning it cleanly.
@@ -136,7 +136,7 @@ struct AutoFillV3CoreTests {
         )
         #expect(afterDelete.baseGeneration == initialBaseGen)
         #expect(afterDelete.deltaCount == 2)
-        #expect(try afterDelete.cipher(id: created.id) == nil)
+        #expect(try afterDelete.cipher(id: afterDelete.resolveCipherID(created.id)) == nil)
         afterDelete.close()
     }
 
@@ -215,8 +215,9 @@ struct AutoFillV3CoreTests {
             password: "SelfHealPassword!2026"
         )
 
-        // Force the next incremental + full publish during createCipher to fail so cursor stays behind!
-        await publisher.setFailNextWrites(2)
+        // Keep the sink offline through both the local commit and any later server
+        // acknowledgement; the number of attempts depends on transport latency.
+        await publisher.setFailNextWrites(20)
         _ = try await harness.container.createCipher(
             accountID: account.id,
             draft: CipherCreateInput(
@@ -234,7 +235,9 @@ struct AutoFillV3CoreTests {
         let pendingBefore = try await harness.database.pendingProjectionTargets(accountID: account.id)
         #expect(pendingBefore[.osCredentialStore] != nil)
 
-        // Now trigger reconcileProjections -> performOSCredentialStoreProjectionPublish runs publishAllIdentities!
+        #expect(await publisher.failNextWrites < 20)
+        await publisher.setFailNextWrites(0)
+        // Now trigger reconciliation with the sink available again.
         await harness.container.reconcileProjections(
             accountID: account.id,
             targets: Set<ProjectionTarget>([.osCredentialStore])
@@ -249,5 +252,50 @@ struct AutoFillV3CoreTests {
             incCalls.flatMap(\.add).map(\.user) + repCalls.flatMap { $0 }.map(\.user)
         )
         #expect(allPublishedUsers.contains("heal@example.com"))
+    }
+    private func eligibleDraft(_ name: String) -> CipherCreateInput {
+        CipherCreateInput(type: .login, name: name, login: PlaintextLogin(
+            username: name, password: "synthetic", uris: [PlaintextUri(uri: "https://app.example.com", match: .domain)]
+        ))
+    }
+
+    @Test("R3: failed publication during a full pull remains pending even after a successful pull")
+    func failedFullPullPublication() async throws {
+        let publisher = FlakyIdentityPublisher()
+        let h = try VaultCoreTestHarness(identityPublisher: publisher)
+        defer { h.cleanup() }
+        let a = try await signInAccount(in: h)
+        await publisher.setFailNextWrites(20)
+        _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("first"))
+        let attempts = await publisher.failNextWrites
+        #expect(attempts < 20)
+        _ = try await h.container.sync(accountID: a.id, forceFullSync: true)
+        #expect(await publisher.failNextWrites < attempts)
+        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
+        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == true)
+        await publisher.setFailNextWrites(0)
+        _ = try await h.container.sync(accountID: a.id, forceFullSync: false)
+        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
+        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == false)
+        let added = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
+        #expect(added.contains { $0.user == "first" })
+    }
+
+    @Test("R4: later publication cannot skip an earlier failed identity")
+    func failedPrefix() async throws {
+        let publisher = FlakyIdentityPublisher()
+        let h = try VaultCoreTestHarness(identityPublisher: publisher)
+        defer { h.cleanup() }
+        let a = try await signInAccount(in: h)
+        await publisher.setFailNextWrites(20)
+        _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("first"))
+        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
+        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == true)
+        await publisher.setFailNextWrites(0)
+        _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("second"))
+        let users = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
+        #expect(Set(users.map(\.user)) == ["first", "second"])
+        #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
+        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == false)
     }
 }

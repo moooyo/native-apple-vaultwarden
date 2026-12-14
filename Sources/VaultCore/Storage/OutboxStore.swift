@@ -82,6 +82,9 @@ extension VaultDatabase {
                 try removeCipher.bind(op.accountID, at: 1)
                 try removeCipher.bind(op.entityID, at: 2)
                 try removeCipher.stepDone()
+                try bumpVaultRevisionInCurrentTransaction(
+                    accountID: op.accountID, dirtyTargets: .allCipherProjections, changedIDs: [op.entityID]
+                )
             }
 
             try normalizeOutboxEntityInCurrentTransaction(
@@ -488,15 +491,38 @@ extension VaultDatabase {
         }
 
         let laterStmt = try prepare("""
-        SELECT 1
+        SELECT op_type
         FROM outbox
         WHERE account_id = ?1 AND entity_type = 'cipher' AND entity_id = ?2 AND id <> ?3
-        LIMIT 1;
+        ORDER BY id LIMIT 1;
         """)
         try laterStmt.bind(accountID, at: 1)
         try laterStmt.bind(localEntityID, at: 2)
         try laterStmt.bind(id, at: 3)
         let hasLaterMutation = try laterStmt.step() == .row
+
+        if hasLaterMutation, laterStmt.text(at: 0) == OutboxOpType.delete.rawValue {
+            // A queued tombstone must not flicker back into existence while its
+            // uncertain predecessor is reconciled. Only bind the delete target.
+            if serverCipher.id != localEntityID {
+                let binding = try prepareWrite("INSERT INTO entity_id_alias(account_id, local_id, server_id) VALUES (?, ?, ?);")
+                try binding.bind(accountID, at: 1)
+                try binding.bind(localEntityID, at: 2)
+                try binding.bind(serverCipher.id, at: 3)
+                try binding.stepDone()
+            }
+            let tombstone = try prepareWrite("""
+                UPDATE outbox SET entity_id = ?, last_known_revision_date = ?
+                WHERE account_id = ? AND entity_type = 'cipher' AND entity_id = ? AND op_type = 'delete';
+                """)
+            try tombstone.bind(serverCipher.id, at: 1)
+            try tombstone.bind(serverCipher.revisionDate, at: 2)
+            try tombstone.bind(accountID, at: 3)
+            try tombstone.bind(localEntityID, at: 4)
+            try tombstone.stepDone()
+            try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
+            return
+        }
 
         if supersededInPlace && rawOp == OutboxOpType.delete.rawValue {
             if serverCipher.id != localEntityID {
@@ -602,11 +628,15 @@ extension VaultDatabase {
             try removePlaceholder.bind(localEntityID, at: 1)
             try removePlaceholder.bind(accountID, at: 2)
             try removePlaceholder.stepDone()
+            try bumpVaultRevisionInCurrentTransaction(
+                accountID: accountID, dirtyTargets: .allCipherProjections, changedIDs: [localEntityID]
+            )
         }
 
         let remapOutbox = try prepareWrite("""
         UPDATE outbox
         SET entity_id = ?1,
+            base_payload_json = CASE WHEN op_type = 'update' THEN ?6 ELSE base_payload_json END,
             last_known_revision_date = CASE
                 WHEN op_type = 'update' THEN ?2
                 ELSE last_known_revision_date
@@ -618,6 +648,7 @@ extension VaultDatabase {
         try remapOutbox.bind(accountID, at: 3)
         try remapOutbox.bind(localEntityID, at: 4)
         try remapOutbox.bind(id, at: 5)
+        try remapOutbox.bind(Self.makeBasePayloadJSON(from: serverCipher), at: 6)
         try remapOutbox.stepDone()
 
         if supersededInPlace {
@@ -652,6 +683,25 @@ extension VaultDatabase {
         try completeReceipt.stepDone()
 
         try deleteOutboxInCurrentTransaction(id: id, accountID: accountID)
+    }
+
+    /// Match both sides uniquely on the original encrypted name. A duplicate
+    /// candidate or an incomplete listing leaves the create parked for review.
+    func reconcileFolderCreates(accountID: String, remote: [FolderRow]) throws {
+        let queued = try outbox(accountID: accountID).filter {
+            $0.entityType == .folder && $0.opType == .create && $0.issue == .unconfirmedCreate
+        }
+        guard !queued.isEmpty else { return }
+        let candidates = Dictionary(grouping: remote, by: \.encName)
+        let byName = Dictionary(grouping: queued) { row in
+            try? OutboxFolderPayload.decode(from: row.payloadJSON).name.stringValue
+        }
+        for (name, group) in byName {
+            guard let name, group.count == 1, let command = group.first,
+                  let matches = candidates[name], matches.count == 1, let match = matches.first,
+                  match.accountID == accountID else { continue }
+            try finalizeFolderOutboxWrite(expected: command, serverFolder: match)
+        }
     }
 
     /// Atomically reconciles a successful server folder create/update with its queued outbox row:
@@ -766,6 +816,11 @@ extension VaultDatabase {
             }
 
             if serverID != localID {
+                let alias = try prepareWrite("INSERT INTO folder_alias(account_id, local_id, server_id) VALUES (?, ?, ?);")
+                try alias.bind(accountID, at: 1)
+                try alias.bind(localID, at: 2)
+                try alias.bind(serverID, at: 3)
+                try alias.stepDone()
                 let remapCiphers = try prepareWrite("""
                 UPDATE cipher
                 SET folder_id = ?1
@@ -834,15 +889,14 @@ extension VaultDatabase {
                 entityType: .cipher,
                 entityID: expected.entityID
             )
-            guard storedRows.count == 1 else {
-                if storedRows.isEmpty {
-                    throw VaultStorageError.notFound
-                }
+            guard storedRows.contains(where: { $0.row == expected }) else { throw VaultStorageError.notFound }
+            let others = storedRows.filter { $0.row.id != expected.id }
+            let visibility: Set<OutboxOpType> = [.trash, .restore, .archive, .unarchive]
+            guard others.allSatisfy({ visibility.contains($0.row.opType) }),
+                  others.isEmpty || serverCipher != nil else {
                 throw VaultStorageError.stepFailed("Ambiguous outbox resolution")
             }
-            guard storedRows[0].row == expected else {
-                throw VaultStorageError.notFound
-            }
+            let working = try cipher(id: expected.entityID, accountID: accountID)
 
             let newOutboxID: Int64?
             if let copy, let copyOperation {
@@ -872,6 +926,15 @@ extension VaultDatabase {
 
             if let serverCipher {
                 try upsertCiphersInCurrentTransaction([serverCipher])
+                if let working, !others.isEmpty {
+                    let trash = others.contains { $0.row.opType == .trash || $0.row.opType == .restore }
+                    let archive = others.contains { $0.row.opType == .archive || $0.row.opType == .unarchive }
+                    try setCipherVisibilityInCurrentTransaction(
+                        id: expected.entityID, accountID: accountID,
+                        deletedDate: trash ? working.deletedDate : serverCipher.deletedDate,
+                        archivedDate: archive ? working.archivedDate : serverCipher.archivedDate
+                    )
+                }
             } else {
                 let deleteLocal = try prepareWrite("""
                 DELETE FROM cipher WHERE id = ?1 AND account_id = ?2;
@@ -879,6 +942,8 @@ extension VaultDatabase {
                 try deleteLocal.bind(expected.entityID, at: 1)
                 try deleteLocal.bind(accountID, at: 2)
                 try deleteLocal.stepDone()
+                try bumpVaultRevisionInCurrentTransaction(accountID: accountID, dirtyTargets: .allCipherProjections,
+                                                          changedIDs: [expected.entityID])
             }
 
             let updateReceipt = try prepareWrite("""
@@ -1033,6 +1098,18 @@ extension VaultDatabase {
         guard let first = rows.first else { return }
         let firstID = first.row.id
 
+        // Once a create may have left this device its bytes are immutable. Keep
+        // the newest edit as a successor, never fold it back into the claimed POST.
+        if entityType == .cipher, first.row.opType == .create, first.row.issue == .unconfirmedCreate,
+           rows.count > 1, let latest = rows.last, latest.row.issue == nil,
+           latest.row.opType == .update || latest.row.opType == .delete,
+           rows.dropFirst().dropLast().allSatisfy({ $0.row.issue == nil && $0.row.opType == .update }) {
+            try deleteOutboxEntityRowsExceptInCurrentTransaction(
+                accountID: accountID, entityType: entityType, entityID: entityID,
+                keepingIDs: [firstID, latest.row.id]
+            )
+            return
+        }
         guard rows.count == 1 || rows.allSatisfy({ $0.row.issue == nil }) else {
             throw VaultStorageError.stepFailed("Resolve the pending outbox issue before editing")
         }

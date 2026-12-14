@@ -60,6 +60,7 @@ extension VaultContainer {
         let maxBackoffSeconds: UInt64 = 60
         var consecutiveQuickDisconnects = 0
         var circuitBreaker = PushAuthCircuitBreaker()
+        var needsCatchUp = false
 
         while !Task.isCancelled {
             guard !circuitBreaker.isTripped,
@@ -145,6 +146,10 @@ extension VaultContainer {
                 )
             }
 
+            // The notification stream is a hint, not a durable event log. A new
+            // connection must recover edits made during the disconnected interval.
+            if needsCatchUp { await coalescer.enqueue(.syncVault) }
+            needsCatchUp = true
             let connectedAt = ContinuousClock.now
             var receivedAnyNotification = false
             var loggedOut = false
@@ -319,21 +324,7 @@ extension VaultContainer {
             emit(.syncCompleted(accountID: accountID, outcome: outcome))
             return
         }
-        if !outcome.skippedUnchanged {
-            if let rev = try? await database.vaultRevisionState(accountID: accountID).osCredentialStoreRevision,
-               rev > 0 {
-                try? await database.advanceProjectionCursor(
-                    accountID: accountID,
-                    target: .osCredentialStore,
-                    appliedRevision: rev,
-                    at: now()
-                )
-            }
-            await reconcileProjections(
-                accountID: accountID,
-                targets: [.autofillSnapshot, .autofillRecents, .sshIdentities]
-            )
-        }
+        await reconcileProjections(accountID: accountID)
         emit(.syncCompleted(accountID: accountID, outcome: outcome))
         emit(.vaultChanged(accountID: accountID))
     }

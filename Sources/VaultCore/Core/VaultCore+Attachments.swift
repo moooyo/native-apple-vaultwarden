@@ -70,7 +70,7 @@ extension VaultContainer {
             repromptPassword: repromptPassword
         )
 
-        let pendingOps = (try? await database.outbox(accountID: accountID)) ?? []
+        let pendingOps = try await database.outboxRowsForEntity(accountID: accountID, entityType: .cipher, entityID: existingRow.id)
         if pendingOps.contains(where: {
             $0.entityType == .cipher && $0.entityID == existingRow.id && $0.opType == .create
         }) {
@@ -123,7 +123,7 @@ extension VaultContainer {
         let maximumBytes = configuration.maximumSendFileBytes
         let encryptedByteCount: Int
         do {
-            encryptedByteCount = try await computePool.run {
+            encryptedByteCount = try await computePool.run(budget: .fileIO, accountID: accountID) {
                 let inputHandle = try FileHandle(forReadingFrom: fileURL)
                 defer { try? inputHandle.close() }
                 let outputHandle = try FileHandle(forWritingTo: encryptedTempURL)
@@ -184,7 +184,7 @@ extension VaultContainer {
             accountID: accountID,
             lease: lease
         ) {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, accountID: accountID)
+            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
         } else {
             let sizeName = ByteCountFormatter.string(
                 fromByteCount: Int64(encryptedByteCount),
@@ -211,7 +211,7 @@ extension VaultContainer {
                 existingRow: existingRow,
                 attachmentModel: newModel,
                 attachmentRow: newRow,
-                accountID: accountID
+                lease: lease
             )
         }
 
@@ -332,7 +332,7 @@ extension VaultContainer {
         let allowLegacyType0 = (encAttachmentKey == nil)
         let sendableDecrypted = AttachmentSendableFileHandle(handle: decryptedHandle)
         do {
-            _ = try await computePool.run {
+            _ = try await computePool.run(budget: .fileIO, accountID: accountID) {
                 let inputHandle = try FileHandle(forReadingFrom: encryptedTempURL)
                 defer { try? inputHandle.close() }
                 return try SendCryptography.readDecryptedFile(
@@ -417,12 +417,12 @@ extension VaultContainer {
             accountID: accountID,
             lease: lease
         ) {
-            try await persistAuthoritativeAttachmentCipher(serverCipher, accountID: accountID)
+            try await persistAuthoritativeAttachmentCipher(serverCipher, expected: existingRow, lease: lease)
         } else {
             try await applyLocalAttachmentDeletion(
                 existingRow: existingRow,
                 attachmentID: attachmentID,
-                accountID: accountID
+                lease: lease
             )
         }
 
@@ -433,87 +433,69 @@ extension VaultContainer {
     // MARK: - Attachment Persistence & Security Helpers
 
     private func persistAuthoritativeAttachmentCipher(
-        _ serverCipher: CipherResponse,
-        accountID: String
+        _ serverCipher: CipherResponse, expected: CipherRow, lease: AccountSessionLease
     ) async throws {
-        let updatedRow = try Self.makeCipherRow(from: serverCipher, accountID: accountID)
-        let attachmentRows = SyncEngine.makeAttachmentRows(from: serverCipher, accountID: accountID)
-        do {
-            try await mutationCoordinator(for: accountID).run { [database] in
-                try await database.upsertCiphers([updatedRow])
-                try await database.replaceAttachments(
-                    accountID: accountID,
-                    cipherID: updatedRow.id,
-                    rows: attachmentRows
-                )
+        let accountID = lease.accountID
+        guard serverCipher.id == expected.id else { throw VaultCoreError.conflict("Attachment owner changed.") }
+        let remote = try Self.makeCipherRow(from: serverCipher, accountID: accountID)
+        let attachments = SyncEngine.makeAttachmentRows(from: serverCipher, accountID: accountID)
+        try await commitAttachment(lease: lease, expected: expected) { db, latest in
+            let updated: CipherRow
+            if latest == expected, try !db.hasPendingOutbox(accountID: accountID, entityType: .cipher, entityID: latest.id) {
+                updated = remote
+            } else {
+                var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
+                payload.attachments = CipherPayload(from: serverCipher).attachments
+                updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
             }
-        } catch {
-            throw VaultCoreError.map(error)
+            try db.upsertCiphers([updated])
+            try db.replaceAttachments(accountID: accountID, cipherID: latest.id, rows: attachments)
+        }
+    }
+
+    private func commitAttachment(
+        lease: AccountSessionLease, expected: CipherRow,
+        mutation: @escaping @Sendable (isolated VaultDatabase, CipherRow) throws -> Void
+    ) async throws {
+        try await mutationCoordinator(for: lease.accountID).run { [database] in
+            try await database.inTransaction { db in
+                guard try db.accepts(lease),
+                      let latest = try db.cipher(id: expected.id, accountID: lease.accountID),
+                      latest.encCipherKey == expected.encCipherKey, latest.organizationID == expected.organizationID else {
+                    throw VaultCoreError.conflict("Attachment target changed. Sync to refresh the item.")
+                }
+                try mutation(db, latest)
+            }
         }
     }
 
     private func applyLocalAttachmentAddition(
-        existingRow: CipherRow,
-        attachmentModel: AttachmentModel,
-        attachmentRow: AttachmentRow,
-        accountID: String
+        existingRow: CipherRow, attachmentModel: AttachmentModel, attachmentRow: AttachmentRow, lease: AccountSessionLease
     ) async throws {
-        do {
-            try await mutationCoordinator(for: accountID).run { [database, now] in
-                // Re-read the live row inside the mutation lock so concurrent edits or push syncs
-                // that ran during the upload are never clobbered by a pre-upload snapshot.
-                let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
-                var payload = latestRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
-                    ?? CipherPayload()
-                var attachments = payload.attachments ?? []
-                attachments.removeAll { $0.id == attachmentModel.id }
-                attachments.append(attachmentModel)
-                payload.attachments = attachments
-
-                let updatedBlob = try Self.encodeCipherPayload(payload)
-                let updatedRow = Self.copyingCipherRow(
-                    latestRow,
-                    encBlob: updatedBlob,
-                    revisionDate: BitwardenJSON.formatISO8601Date(now())
-                )
-                try await database.upsertCiphers([updatedRow])
-                try await database.upsertAttachments([attachmentRow])
-            }
-        } catch {
-            throw VaultCoreError.map(error)
+        try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
+            var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
+            var attachments = payload.attachments ?? []
+            attachments.removeAll { $0.id == attachmentModel.id }
+            attachments.append(attachmentModel)
+            payload.attachments = attachments
+            let updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
+            try db.upsertCiphers([updated])
+            try db.upsertAttachments([attachmentRow])
         }
     }
 
     private func applyLocalAttachmentDeletion(
-        existingRow: CipherRow,
-        attachmentID: String,
-        accountID: String
+        existingRow: CipherRow, attachmentID: String, lease: AccountSessionLease
     ) async throws {
-        do {
-            try await mutationCoordinator(for: accountID).run { [database, now] in
-                let latestRow = try await database.cipher(id: existingRow.id, accountID: accountID) ?? existingRow
-                var payload = latestRow.encBlob.flatMap { try? CipherPayload.decode(from: $0) }
-                    ?? CipherPayload()
-                if var attachments = payload.attachments {
-                    attachments.removeAll { $0.id == attachmentID }
-                    payload.attachments = attachments.isEmpty ? nil : attachments
-                }
-
-                let updatedBlob = try Self.encodeCipherPayload(payload)
-                let updatedRow = Self.copyingCipherRow(
-                    latestRow,
-                    encBlob: updatedBlob,
-                    revisionDate: BitwardenJSON.formatISO8601Date(now())
-                )
-                try await database.upsertCiphers([updatedRow])
-                try await database.deleteAttachment(
-                    id: attachmentID,
-                    cipherID: latestRow.id,
-                    accountID: accountID
-                )
+        try await commitAttachment(lease: lease, expected: existingRow) { db, latest in
+            var payload = try latest.encBlob.map(CipherPayload.decode(from:)) ?? CipherPayload()
+            if var attachments = payload.attachments {
+                attachments.removeAll { $0.id == attachmentID }
+                payload.attachments = attachments.isEmpty ? nil : attachments
             }
-        } catch {
-            throw VaultCoreError.map(error)
+            let updated = try Self.copyingCipherRow(latest, encBlob: Self.encodeCipherPayload(payload), revisionDate: latest.revisionDate)
+            try db.upsertCiphers([updated])
+            try db.deleteAttachment(id: attachmentID, cipherID: latest.id, accountID: lease.accountID)
         }
     }
 

@@ -396,7 +396,8 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws -> PendingDeviceLoginRequest {
         PendingDeviceLoginRequest(
             requestID: "fixture-req-1",
@@ -432,14 +433,16 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         identityURL: String?,
         apiURL: String?,
         email: String,
-        password: String
+        password: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {}
 
     public func requestPasswordHint(
         serverURL: String,
         identityURL: String?,
         apiURL: String?,
-        email: String
+        email: String,
+        homelabConfig: HomelabNetworkConfigPatch? = nil
     ) async throws {}
 
     public func unlockWithMasterPassword(accountID: String, password: String) async throws -> AccountInfo {
@@ -896,8 +899,8 @@ public actor InterfaceFixtureCore: VaultCoreServicing {
         return outcome
     }
 
-    public func pendingOutbox(accountID: String) async throws -> [OutboxRow] {
-        outbox.filter { $0.accountID == accountID }
+    public func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
+        outbox.filter { $0.accountID == accountID }.map(PendingChangeSummary.init)
     }
 
     public func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {

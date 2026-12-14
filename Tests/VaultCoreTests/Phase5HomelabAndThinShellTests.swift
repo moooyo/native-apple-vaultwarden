@@ -156,4 +156,28 @@ struct Phase5HomelabNetworkingTests {
         let nextClient = try await harness.container.apiClient(for: account.id)
         #expect(nextClient !== initialClient)
     }
+
+    @Test("Only the activated settings version is used and a missing or mismatched slot never falls back")
+    func networkProfileActivation() async throws {
+        let h = try VaultCoreTestHarness()
+        defer { h.cleanup() }
+        let account = try await signInAccount(in: h, email: "profile@example.test", password: "test-only",
+                                             homelabConfig: HomelabNetworkConfigPatch(customHeaders: ["X-Test": "one"]))
+        let id = account.id
+        let store = await h.container.sessionTokenStore
+        let old = try #require(try await store.homelabSecrets(accountID: id))
+        let inactive = id + ":network-alt"
+        try await store.setHomelabSecrets(HomelabSecretBundle(version: UUID(), customHeaders: ["X-Staged": "two"]),
+                                          accountID: inactive)
+        #expect(try await h.container.homelabNetworkConfig(accountID: id).customHeaderNames == ["X-Test"])
+        _ = try await h.container.updateHomelabNetworkConfig(accountID: id,
+                                                            patch: HomelabNetworkConfigPatch(customHeaders: ["X-New": "three"]))
+        #expect(try await store.homelabSecrets(accountID: id) == nil)
+        #expect(try await h.container.homelabNetworkConfig(accountID: id).customHeaderNames == ["X-New"])
+        try await store.setHomelabSecrets(old, accountID: inactive)
+        await #expect(throws: VaultCoreError.self) { _ = try await h.container.apiClient(for: id) }
+        try await store.setHomelabSecrets(nil, accountID: inactive)
+        await #expect(throws: VaultCoreError.self) { _ = try await h.container.homelabNetworkConfig(accountID: id) }
+        try await h.container.signOut(accountID: id)
+    }
 }
