@@ -326,7 +326,6 @@ struct V5TransferR6Tests {
             masterPassword: password,
             format: .bitwardenEncryptedJSON,
             exportPassword: "FileEncryptionPassword!7",
-            chunkSize: 1,
             temporaryDirectory: tempDir
         )
         defer { staged.cleanup() }

@@ -14,21 +14,12 @@ public protocol VaultEventServicing: Sendable {
 public struct SyncStatusCapabilities: Sendable {
     public let sync: any VaultSyncServicing
     public let eventStream: (@Sendable () async -> AsyncStream<VaultSessionEvent>)?
-    public let statusSampler: (any SyncStatusSamplingServicing)?
-    public let projectionHealth: (any ProjectionHealthServicing)?
     public let fileUploadRecovery: (any FileUploadRecoveryServicing)?
-    /// Sources explicitly designated as not applicable by the composition root.
-    /// A missing runtime service for any source NOT listed here is treated as unavailable,
-    /// never as proof of success.
-    public let unsupportedSources: Set<SyncStatusSource>
 
     public init(
         sync: any VaultSyncServicing,
         events: (any VaultEventServicing)? = nil,
-        statusSampler: (any SyncStatusSamplingServicing)? = nil,
-        projectionHealth: (any ProjectionHealthServicing)? = nil,
-        fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil,
-        unsupportedSources: Set<SyncStatusSource> = []
+        fileUploadRecovery: (any FileUploadRecoveryServicing)? = nil
     ) {
         self.sync = sync
         if let events {
@@ -40,10 +31,7 @@ public struct SyncStatusCapabilities: Sendable {
         } else {
             self.eventStream = nil
         }
-        self.statusSampler = statusSampler ?? (sync as? any SyncStatusSamplingServicing)
-        self.projectionHealth = projectionHealth ?? (sync as? any ProjectionHealthServicing)
         self.fileUploadRecovery = fileUploadRecovery ?? (sync as? any FileUploadRecoveryServicing)
-        self.unsupportedSources = unsupportedSources
     }
 }
 

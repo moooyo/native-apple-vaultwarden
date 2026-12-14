@@ -1,6 +1,6 @@
 # OpenVault v5 Simplification Plan (Option C)
 
-**2026-12-15 · Active engineering plan · Personal password manager scope (≤ 5,000 items).**
+**2026-12-15 · Completed engineering record · Personal password manager scope (≤ 5,000 items).**
 
 OpenVault is a personal native Apple client backed by a self-hosted Vaultwarden server. This plan supersedes the cancelled host schema 12 design (`V5_SCHEMA_12`, `V5_STORAGE_DECISION`, `V5_BUSINESS_SEMANTICS`) and simplifies the architecture around real personal-vault needs without weakening cryptography, credential isolation, or data-loss protection.
 
@@ -36,3 +36,13 @@ OpenVault is a personal native Apple client backed by a self-hosted Vaultwarden 
 - **Fix R21 (Bounded uncertain-create verification):** Cap automatic verification checks on `command_attempt` (`uncertain` state) to 8 rounds with exponential backoff (`2, 4, 8, 16, 32, 64, 128s`), then park with an outbox issue instead of polling every 2 seconds indefinitely.
 - **Lightweight database open guard:** Check `user_version` on `.readOnly` opens as well as `.readWrite`, open existing stores on reopen without `SQLITE_OPEN_CREATE`, remove the iOS resume create-on-missing fallback, and fail closed on unknown/future schema versions before running persistent PRAGMAs or migrations.
 - **Exit gate:** Full SwiftPM test suite (with new targeted regressions for R17, R20/R24, R21, online-only Send/Folder, and open guard), `./Scripts/verify-security-boundaries.sh`, and unsigned macOS + iOS Simulator builds pass.
+
+## Follow-Up Simplifications (Completed — 2026-12-15)
+
+After Stages 1–3 landed, five additional internal over-engineering layers built for 20k-item enterprise scale were removed without weakening cryptography, credential isolation, or conflict safety:
+
+1. **Dead offline-Send & stale UI string cleanup (`7d674d3`):** Collapsed `SendStore` to a ~195-line read-only cache, removed `.send` outbox flush/reconciliation branches, narrowed `SendPublicationState` to `.published` and `.publishUncertain`, removed unreachable `SyncStatusHeadline.localRepairNeeded`, and removed 26 obsolete `Localizable.xcstrings` entries.
+2. **Online-only bulk import folders & Cipher-only outbox (`ab44c2a`):** Replaced offline folder staging in `VaultCore+Transfers` with replay-safe online `createImportedFolder` (backed by `import_folder_receipt`), removed `OutboxFolderPayload`, `OutboxOpType.removePassword`, `flushFolder*`, `folderCreateMatches`, `finalizeFolderOutboxWrite`, `FolderKind`/`SendKind` bindings, `missingParentFolder`, and `checkMetadataHeads` / `hasSendEvidence`.
+3. **AutoFill snapshot `.ovdel` delta overlay & `projection_change` journal removal (`34e4369`):** Replaced `.ovdel v3` delta segments, compaction policies, reader overlay merging, and bounded `projection_change` journals with direct single-file atomic `.ovsnap v3` publishing (preserving two-generation lock-free GC and `recents.ovrec`).
+4. **3-way encrypted cipher merge removal & `NonCooperativeWorkerPool` slimming (`34e4369`):** Removed `CipherThreeWayMerger`, `SyncEngine+ConflictResolution`, and `applyMergedCipherOutbox` (concurrent remote edits fail closed to `.updateConflict` for explicit Use Server / Keep Local Copy resolution while preserving R17 pre-head lifecycle ancestor comparison), and simplified `NonCooperativeWorkerPool` from a 640-line multi-lane fair scheduler to a ~150-line lock-bounded GCD worker pool.
+5. **Streamlined `SyncStatus` stack & single-pass personal export:** Removed `SyncStatusSamplingServicing`, `ProjectionHealthServicing`, 6-source `SyncStatusObservation` wrappers, and `unavailableSourcesCard`/`localPublicationCard` in favor of concrete `SyncStatusReport` reduction (preserving R20/R24 fencing and all user actions); replaced 20k-item paged cursor / snapshot-restart streaming export with single-pass read → decrypt → encode → atomic `0600` staged file export.

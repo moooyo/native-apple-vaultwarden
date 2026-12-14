@@ -168,41 +168,32 @@ extension VaultContainer {
         exportPassword: String?
     ) async throws -> TransferExportPayload {
         try await accountEngine(for: accountID).run { _ in
-            try await self.runConsistentPagedExportPayload(
+            try await self.runPersonalExportPayload(
                 accountID: accountID,
                 masterPassword: masterPassword,
                 format: format,
-                exportPassword: exportPassword,
-                chunkSize: TransferExportLimits.defaultChunkSize
+                exportPassword: exportPassword
             )
         }
     }
 
-    /// Streams a personal vault export into a private `0600` temporary file using consistent
-    /// bounded paging and chunk decryption, removing partial output automatically on error,
-    /// lock, revision change, or cancellation.
+    /// Exports the personal vault into a private `0600` temporary file using a single-pass read,
+    /// decrypt, encode, and atomic write, removing partial output automatically on error, lock,
+    /// or cancellation.
     package nonisolated func exportVaultToTemporaryFile(
         accountID: String,
         masterPassword: String,
         format: TransferExportFormat,
         exportPassword: String?,
-        chunkSize: Int = TransferExportLimits.defaultChunkSize,
-        maxChunkBytes: Int = TransferExportLimits.defaultMaxChunkBytes,
-        maxRecordBytes: Int = TransferExportLimits.defaultMaxRecordBytes,
         maxOutputBytes: Int? = nil,
-        maxSnapshotRestarts: Int = TransferExportLimits.defaultMaxSnapshotRestarts,
         temporaryDirectory: URL? = nil
     ) async throws -> StagedTransferExportFile {
-        try await runConsistentPagedExportToFile(
+        try await runPersonalExportToFile(
             accountID: accountID,
             masterPassword: masterPassword,
             format: format,
             exportPassword: exportPassword,
-            chunkSize: chunkSize,
-            maxChunkBytes: maxChunkBytes,
-            maxRecordBytes: maxRecordBytes,
             maxOutputBytes: maxOutputBytes,
-            maxSnapshotRestarts: maxSnapshotRestarts,
             temporaryDirectory: temporaryDirectory
         )
     }

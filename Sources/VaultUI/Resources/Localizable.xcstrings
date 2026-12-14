@@ -193,38 +193,6 @@
         }
       }
     },
-    "AutoFill data on this device is waiting to refresh.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "AutoFill data on this device is waiting to refresh."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此设备上的自动填充数据尚未刷新。"
-          }
-        }
-      }
-    },
-    "System suggestions are not up to date. Sync again to retry.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "System suggestions are not up to date. Sync again to retry."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "系统建议尚未更新。请再次同步以重试。"
-          }
-        }
-      }
-    },
     "Discard this local change?": {
       "localizations": {
         "en": {
@@ -13555,22 +13523,6 @@
         }
       }
     },
-    "Updating Device": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Updating Device"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在更新设备数据"
-          }
-        }
-      }
-    },
     "Up to Date": {
       "localizations": {
         "en": {
@@ -13839,54 +13791,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "所有本地更改均已在服务器上确认。"
-          }
-        }
-      }
-    },
-    "On-Device Data": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "On-Device Data"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本机派生数据"
-          }
-        }
-      }
-    },
-    "Updating Locally": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Updating Locally"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在本地更新"
-          }
-        }
-      }
-    },
-    "Server changes are confirmed, but derived data on this device is still catching up.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Server changes are confirmed, but derived data on this device is still catching up."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务器更改已确认，但此设备上的派生数据仍在同步更新。"
           }
         }
       }
@@ -14163,22 +14067,6 @@
         }
       }
     },
-    "Status Unavailable": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Status Unavailable"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "状态不可用"
-          }
-        }
-      }
-    },
     "Checking Status": {
       "localizations": {
         "en": {
@@ -14211,22 +14099,6 @@
         }
       }
     },
-    "Status unavailable · Retry check": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Status unavailable · Retry check"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "状态不可用 · 重试检查"
-          }
-        }
-      }
-    },
     "Checking status…": {
       "localizations": {
         "en": {
@@ -14239,70 +14111,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在检查状态…"
-          }
-        }
-      }
-    },
-    "Some sync status information is unavailable. Retry status check.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some sync status information is unavailable. Retry status check."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "部分同步状态信息不可用。请重试状态检查。"
-          }
-        }
-      }
-    },
-    "Some sync status information could not be read. Previously loaded counts may be out of date and cannot confirm current status.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Some sync status information could not be read. Previously loaded counts may be out of date and cannot confirm current status."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取部分同步状态信息。先前加载的计数可能已过期，不能证明当前状态。"
-          }
-        }
-      }
-    },
-    "Retry Status Check": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retry Status Check"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重试状态检查"
-          }
-        }
-      }
-    },
-    "Last known · may be out of date": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Last known · may be out of date"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上次已知结果 · 可能已过期"
           }
         }
       }
@@ -14387,230 +14195,6 @@
         }
       }
     },
-    "Pending changes": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pending changes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待同步更改"
-          }
-        }
-      }
-    },
-    "Pending file uploads": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pending file uploads"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "待上传文件"
-          }
-        }
-      }
-    },
-    "Server refresh status": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Server refresh status"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务器刷新状态"
-          }
-        }
-      }
-    },
-    "AutoFill data status": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "AutoFill data status"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动填充数据状态"
-          }
-        }
-      }
-    },
-    "System suggestions status": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "System suggestions status"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "系统建议状态"
-          }
-        }
-      }
-    },
-    "AutoFill handoff inbox": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "AutoFill handoff inbox"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动填充暂存箱"
-          }
-        }
-      }
-    },
-    "Status source is unavailable in this session.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Status source is unavailable in this session."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此会话中状态来源不可用。"
-          }
-        }
-      }
-    },
-    "Vault is locked or session changed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vault is locked or session changed."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "密码库已锁定或会话已变更。"
-          }
-        }
-      }
-    },
-    "Local storage could not be read.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local storage could not be read."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取本地存储。"
-          }
-        }
-      }
-    },
-    "Vault state changed while checking status.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vault state changed while checking status."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "检查状态期间密码库状态已变化。"
-          }
-        }
-      }
-    },
-    "Status could not be read.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Status could not be read."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取状态。"
-          }
-        }
-      }
-    },
-    "Unable to verify AutoFill data status on this device.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to verify AutoFill data status on this device."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法验证此设备上的自动填充数据状态。"
-          }
-        }
-      }
-    },
-    "Unable to verify system suggestions status.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to verify system suggestions status."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法验证系统建议状态。"
-          }
-        }
-      }
-    },
-    "Unable to verify pending file uploads.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to verify pending file uploads."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法验证待上传文件。"
-          }
-        }
-      }
-    },
     "Checking pending local changes…": {
       "localizations": {
         "en": {
@@ -14627,22 +14211,6 @@
         }
       }
     },
-    "Pending local changes have not been checked yet.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pending local changes have not been checked yet."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚未检查本地待同步更改。"
-          }
-        }
-      }
-    },
     "Unable to verify pending local changes.": {
       "localizations": {
         "en": {
@@ -14655,22 +14223,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "无法验证本地待同步更改。"
-          }
-        }
-      }
-    },
-    "Unable to read staged AutoFill saves. Verify storage availability and retry the status check.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to read staged AutoFill saves. Verify storage availability and retry the status check."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取暂存的自动填充保存项。请确认存储可用后重试状态检查。"
           }
         }
       }

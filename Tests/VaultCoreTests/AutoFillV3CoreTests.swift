@@ -268,11 +268,9 @@ struct AutoFillV3CoreTests {
         _ = try await h.container.sync(accountID: a.id, forceFullSync: true)
         #expect(await publisher.failNextWrites < attempts)
         #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
-        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == true)
         await publisher.setFailNextWrites(0)
         _ = try await h.container.sync(accountID: a.id, forceFullSync: false)
         #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
-        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == false)
         let added = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(added.contains { $0.user == "first" })
     }
@@ -286,12 +284,10 @@ struct AutoFillV3CoreTests {
         await publisher.setFailNextWrites(20)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("first"))
         #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] != nil)
-        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == true)
         await publisher.setFailNextWrites(0)
         _ = try await h.container.createCipher(accountID: a.id, draft: eligibleDraft("second"))
         let users = await publisher.incrementalCalls.flatMap(\.add) + publisher.replaceAllCalls.flatMap { $0 }
         #expect(Set(users.map(\.user)) == ["first", "second"])
         #expect(try await h.database.pendingProjectionTargets(accountID: a.id)[.osCredentialStore] == nil)
-        #expect(try await h.container.projectionHealth(accountID: a.id).suggestionsPending == false)
     }
 }

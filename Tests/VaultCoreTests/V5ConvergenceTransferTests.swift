@@ -5,7 +5,7 @@ import VaultCoreAPI
 import VaultPrimitives
 @testable import VaultCore
 
-@Suite("V5Convergence — Package H Bounded Transfer, Source Pinning, Protected File Handoff & Cleanup")
+@Suite("V5Convergence — Package H Personal Transfer Export, Protected File Handoff, Cleanup & Import")
 struct V5ConvergenceTransferTests {
     private func signInAccount(
         in harness: VaultCoreTestHarness,
@@ -50,94 +50,133 @@ struct V5ConvergenceTransferTests {
         ).map(\.lastPathComponent)) ?? []
     }
 
-    @Test("V5Convergence H1: Paged export keeps maxBufferedRows and maxBufferedBytes bounded and constant as item count grows")
-    func pagedExportBoundedBuffersConstantAcrossVaultSizes() async throws {
+    @Test("V5Convergence H1: Single-pass file export covers all formats, excludes organization and trashed items, enforces 0600 permissions, and releases cleanly")
+    func singlePassExportAllFormatsExcludesOrgAndTrash() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let (account, password) = try await signInAccount(in: harness, email: "h1-bounded@example.test")
+        let (account, password) = try await signInAccount(in: harness, email: "h1-personal@example.test")
         let folder = try await harness.container.createFolder(accountID: account.id, name: "Work")
         harness.server.setOffline(true)
 
-        // Seed 80 synthetic items (exceeds 64-row page ceiling).
         _ = try await harness.container.importVault(
             accountID: account.id,
-            data: Self.makeSyntheticCSV(count: 80, prefix: "SmallBatch", notePadding: String(repeating: "a", count: 120)),
+            data: Self.makeSyntheticCSV(count: 20, prefix: "Personal", notePadding: String(repeating: "a", count: 80)),
             format: .browserCSV,
             password: nil,
             destinationFolderID: folder.id
         )
 
-        let export1 = try await harness.container.exportVaultToFile(
+        // Add a card (included in JSON/encrypted JSON, excluded from CSV) and a trashed personal item.
+        _ = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .card,
+                name: "Personal Card",
+                card: PlaintextCard(cardholderName: "Alice", brand: "Visa", number: "4111111111111111", code: "123")
+            )
+        )
+        let trashed = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Trashed Login",
+                login: PlaintextLogin(username: "old", password: "TrashedPassword!1")
+            )
+        )
+        try await harness.container.trashCipher(accountID: account.id, cipherID: trashed.id)
+
+        // Seed an organization cipher directly in SQLCipher — must be excluded from personal exports.
+        let nowISO = BitwardenJSON.formatISO8601Date(Date())
+        try await harness.database.upsertCiphers([
+            CipherRow(
+                id: "org-cipher-1",
+                accountID: account.id,
+                type: CipherType.login.rawValue,
+                folderID: nil,
+                organizationID: "org-shared-1",
+                revisionDate: nowISO,
+                creationDate: nowISO,
+                encName: "2.invalid-org-ciphertext|must-not-be-decrypted"
+            )
+        ])
+
+        // Wrong master password fails closed without staging any file.
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await harness.container.exportVaultToFile(
+                accountID: account.id,
+                masterPassword: "WrongMasterPassword!",
+                format: .bitwardenJSON,
+                exportPassword: nil
+            )
+        }
+        #expect(Self.directoryFileNames(at: harness.container.exportStagingDirectory()).isEmpty)
+
+        // 1. Unencrypted Bitwarden JSON
+        let jsonExport = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: password,
             format: .bitwardenJSON,
             exportPassword: nil
         )
-        #expect(export1.metrics.maxBufferedRows <= TransferExportLimits.maxChunkRows)
-        #expect(export1.metrics.maxBufferedRows == 64)
-        #expect(export1.metrics.pagesRead == 2)
-        #expect(export1.metrics.exportedCipherCount == 80)
-        #expect(export1.metrics.temporaryBytes == export1.byteCount)
+        #expect(jsonExport.excludedTrashCount == 1)
+        #expect(jsonExport.metrics.exportedCipherCount == 21)
+        #expect(jsonExport.metrics.temporaryBytes == jsonExport.byteCount)
 
-        let attrs1 = try FileManager.default.attributesOfItem(atPath: export1.fileURL.path)
-        #expect((attrs1[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        let attrs = try FileManager.default.attributesOfItem(atPath: jsonExport.fileURL.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #expect(try jsonExport.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
 
-        let roundTrip1 = try TransferEngine.importData(try Data(contentsOf: export1.fileURL), format: .bitwardenJSON)
-        #expect(roundTrip1.ciphers.count == 80)
-        #expect(roundTrip1.folders.map(\.name) == ["Work"])
+        let jsonRoundTrip = try TransferEngine.importData(try Data(contentsOf: jsonExport.fileURL), format: .bitwardenJSON)
+        #expect(jsonRoundTrip.ciphers.count == 21)
+        #expect(jsonRoundTrip.folders.map(\.name) == ["Work"])
+        #expect(!jsonRoundTrip.ciphers.contains(where: { $0.id == "org-cipher-1" }))
 
-        await harness.container.releaseExportFile(id: export1.id)
-        #expect(!FileManager.default.fileExists(atPath: export1.fileURL.path))
+        await harness.container.releaseExportFile(id: jsonExport.id)
+        #expect(!FileManager.default.fileExists(atPath: jsonExport.fileURL.path))
 
-        // Grow the vault 4x to 320 items with the same record-size distribution.
-        _ = try await harness.container.importVault(
-            accountID: account.id,
-            data: Self.makeSyntheticCSV(count: 240, prefix: "GrowBatch", notePadding: String(repeating: "b", count: 120)),
-            format: .browserCSV,
-            password: nil,
-            destinationFolderID: folder.id
-        )
-
-        let export2 = try await harness.container.exportVaultToFile(
+        // 2. Password-protected Encrypted JSON
+        let encExport = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: password,
-            format: .bitwardenJSON,
-            exportPassword: nil
+            format: .bitwardenEncryptedJSON,
+            exportPassword: "ExportPassphrase!2026"
         )
-        defer { Task { await harness.container.releaseExportFile(id: export2.id) } }
+        #expect(encExport.isEncrypted == true)
+        #expect(encExport.excludedTrashCount == 1)
+        #expect(encExport.metrics.exportedCipherCount == 21)
+        let encRoundTrip = try TransferEngine.importData(
+            try Data(contentsOf: encExport.fileURL),
+            format: .bitwardenEncryptedJSON,
+            password: "ExportPassphrase!2026"
+        )
+        #expect(encRoundTrip.ciphers.count == 21)
+        await harness.container.releaseExportFile(id: encExport.id)
+        #expect(!FileManager.default.fileExists(atPath: encExport.fileURL.path))
 
-        #expect(export2.metrics.exportedCipherCount == 320)
-        #expect(export2.metrics.pagesRead == 5)
-        #expect(export2.metrics.maxBufferedRows == 64)
-        // With a fixed record-size distribution, maxBufferedBytes must NOT scale linearly with item count.
-        // Allow small variance from base64/IV padding while proving it stays far below 2x of the 80-item peak.
-        #expect(export2.metrics.maxBufferedBytes <= export1.metrics.maxBufferedBytes + 64 * 1_024)
-        #expect(export2.metrics.maxBufferedBytes < export2.byteCount)
-
-        // CSV streaming export also bounds buffers and round-trips cleanly.
+        // 3. Bitwarden CSV (excludes trash, org items, and unsupported card type)
         let csvExport = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: password,
             format: .bitwardenCSV,
             exportPassword: nil
         )
-        #expect(csvExport.metrics.maxBufferedRows == 64)
-        #expect(csvExport.metrics.exportedCipherCount == 320)
+        #expect(csvExport.excludedTrashCount == 1)
+        #expect(csvExport.excludedUnsupportedTypesCount == 1)
+        #expect(csvExport.metrics.exportedCipherCount == 20)
         let csvRoundTrip = try TransferEngine.importData(try Data(contentsOf: csvExport.fileURL), format: .bitwardenCSV)
-        #expect(csvRoundTrip.ciphers.count == 320)
+        #expect(csvRoundTrip.ciphers.count == 20)
 
         await harness.container.releaseExportFile(id: csvExport.id)
-        await harness.container.releaseExportFile(id: export2.id)
         #expect(Self.directoryFileNames(at: harness.container.exportStagingDirectory()).isEmpty)
     }
 
-    @Test("V5Convergence H2: Byte limits split pages/batches below row ceilings and reject oversized records explicitly")
-    func byteLimitsAndOversizedRecordRejection() async throws {
+    @Test("V5Convergence H2: Import byte limits split batches below row ceilings and reject oversized records explicitly")
+    func importByteLimitsAndOversizedRecordRejection() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let (account, password) = try await signInAccount(in: harness, email: "h2-bytelimits@example.test")
+        let (account, _) = try await signInAccount(in: harness, email: "h2-bytelimits@example.test")
         harness.server.setOffline(true)
 
         // 1. Oversized import record is rejected explicitly without mutating the vault.
@@ -180,207 +219,72 @@ struct V5ConvergenceTransferTests {
         #expect(importReport.metrics.batchesCommitted >= 3)
         #expect(importReport.metrics.maxBufferedBatchRows < 12)
         #expect(importReport.metrics.maxBufferedBatchBytes <= 2_500)
-
-        // 3. Byte-bounded export splits 12 items into multiple pages below the 64-row ceiling.
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-conv-h2-\(UUID().uuidString.lowercased())", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let byteCappedExport = try await harness.container.exportVaultToTemporaryFile(
-            accountID: account.id,
-            masterPassword: password,
-            format: .bitwardenJSON,
-            exportPassword: nil,
-            chunkSize: 64,
-            maxChunkBytes: 6_000,
-            maxRecordBytes: 10_000,
-            temporaryDirectory: tempDir
-        )
-        #expect(byteCappedExport.metrics.exportedCipherCount == 12)
-        #expect(byteCappedExport.metrics.pagesRead > 1)
-        #expect(byteCappedExport.metrics.maxBufferedRows < 12)
-        byteCappedExport.cleanup()
-
-        // 4. Oversized export record fails loudly and leaves zero temporary files behind.
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.exportVaultToTemporaryFile(
-                accountID: account.id,
-                masterPassword: password,
-                format: .bitwardenJSON,
-                exportPassword: nil,
-                chunkSize: 64,
-                maxChunkBytes: 4_096,
-                maxRecordBytes: 512,
-                temporaryDirectory: tempDir
-            )
-        }
-        #expect(Self.directoryFileNames(at: tempDir).isEmpty)
     }
 
-    @Test("V5Convergence H3: Export pins the item and folder source revision, cleanly restarts on change, and fails closed when restarts are exhausted")
-    func exportPinnedSourceContextRestartsAndFailsClosed() async throws {
+    @Test("V5Convergence H4: Lock, sign-out, and account removal reject exports and release staged export files for that account")
+    func lockSignOutAndAccountRemovalCleanUpStagedExports() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let (account, password) = try await signInAccount(in: harness, email: "h3-pinned@example.test")
-        let folder = try await harness.container.createFolder(accountID: account.id, name: "OriginalFolder")
+        let (accountA, passwordA) = try await signInAccount(in: harness, email: "h4-lock-a@example.test")
+        let (accountB, passwordB) = try await signInAccount(in: harness, email: "h4-lock-b@example.test")
         harness.server.setOffline(true)
-
         _ = try await harness.container.importVault(
-            accountID: account.id,
-            data: Self.makeSyntheticCSV(count: 6, prefix: "Snap"),
+            accountID: accountA.id,
+            data: Self.makeSyntheticCSV(count: 4, prefix: "LockA"),
             format: .browserCSV,
             password: nil,
-            destinationFolderID: folder.id
+            destinationFolderID: nil
         )
-
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-conv-h3-\(UUID().uuidString.lowercased())", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        // 1. Mutate a cipher between page 0 and page 1 on attempt 0 -> must restart cleanly and emit consistent post-mutation snapshot.
-        actor MutationTrigger {
-            var didMutate = false
-            func shouldMutate(page: Int, attempt: Int) -> Bool {
-                guard page == 1, attempt == 0, !didMutate else { return false }
-                didMutate = true
-                return true
-            }
-        }
-        let cipherTrigger = MutationTrigger()
-
-        let restartedExport = try await harness.container.runConsistentPagedExportToFile(
-            accountID: account.id,
-            masterPassword: password,
-            format: .bitwardenJSON,
-            exportPassword: nil,
-            chunkSize: 2,
-            maxSnapshotRestarts: 2,
-            temporaryDirectory: tempDir,
-            onBeforePageRead: { page, attempt in
-                if await cipherTrigger.shouldMutate(page: page, attempt: attempt) {
-                    _ = try await harness.container.createCipher(
-                        accountID: account.id,
-                        draft: CipherCreateInput(
-                            type: .login,
-                            name: "MidExportCreated",
-                            folderID: folder.id,
-                            login: PlaintextLogin(username: "new", password: "NewSecret!1")
-                        )
-                    )
-                }
-            }
-        )
-        defer { restartedExport.cleanup() }
-
-        #expect(restartedExport.metrics.snapshotRestarts == 1)
-        let restartedRoundTrip = try TransferEngine.importData(try Data(contentsOf: restartedExport.fileURL), format: .bitwardenJSON)
-        #expect(restartedRoundTrip.ciphers.count == 7)
-        #expect(restartedRoundTrip.ciphers.contains(where: { $0.name == "MidExportCreated" }))
-        restartedExport.cleanup()
-        #expect(Self.directoryFileNames(at: tempDir).isEmpty)
-
-        // 2. Rename a folder between page 0 and page 1; the source revision forces a clean restart.
-        harness.server.setOffline(false)
-        let folderTrigger = MutationTrigger()
-        let folderRestartedExport = try await harness.container.runConsistentPagedExportToFile(
-            accountID: account.id,
-            masterPassword: password,
-            format: .bitwardenCSV,
-            exportPassword: nil,
-            chunkSize: 2,
-            maxSnapshotRestarts: 2,
-            temporaryDirectory: tempDir,
-            onBeforePageRead: { page, attempt in
-                if await folderTrigger.shouldMutate(page: page, attempt: attempt) {
-                    _ = try await harness.container.renameFolder(
-                        accountID: account.id,
-                        folderID: folder.id,
-                        name: "RenamedFolder"
-                    )
-                }
-            }
-        )
-        #expect(folderRestartedExport.metrics.snapshotRestarts == 1)
-        let csvText = try #require(String(data: try Data(contentsOf: folderRestartedExport.fileURL), encoding: .utf8))
-        #expect(csvText.contains("RenamedFolder"))
-        #expect(!csvText.contains("OriginalFolder"))
-        folderRestartedExport.cleanup()
-
-        // 3. With maxSnapshotRestarts == 0, an incompatible mid-export mutation fails loudly and leaves no file.
-        let failClosedTrigger = MutationTrigger()
-        do {
-            _ = try await harness.container.runConsistentPagedExportToFile(
-                accountID: account.id,
-                masterPassword: password,
-                format: .bitwardenJSON,
-                exportPassword: nil,
-                chunkSize: 2,
-                maxSnapshotRestarts: 0,
-                temporaryDirectory: tempDir,
-                onBeforePageRead: { page, attempt in
-                    if await failClosedTrigger.shouldMutate(page: page, attempt: attempt) {
-                        _ = try await harness.container.createCipher(
-                            accountID: account.id,
-                            draft: CipherCreateInput(type: .secureNote, name: "ConflictNote")
-                        )
-                    }
-                }
-            )
-            Issue.record("Expected VaultCoreError.conflict when snapshot restarts are exhausted")
-        } catch let error as VaultCoreError {
-            if case .conflict = error {
-                // Expected fail-closed behavior.
-            } else {
-                Issue.record("Expected .conflict, got \(error)")
-            }
-        }
-        #expect(Self.directoryFileNames(at: tempDir).isEmpty)
-    }
-
-    @Test("V5Convergence H4: Account lock mid-export fences immediately and cleans up partial staging files")
-    func accountLockMidExportFencesAndCleansUp() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let (account, password) = try await signInAccount(in: harness, email: "h4-lock@example.test")
-        harness.server.setOffline(true)
         _ = try await harness.container.importVault(
-            accountID: account.id,
-            data: Self.makeSyntheticCSV(count: 8, prefix: "LockTest"),
+            accountID: accountB.id,
+            data: Self.makeSyntheticCSV(count: 4, prefix: "LockB"),
             format: .browserCSV,
             password: nil,
             destinationFolderID: nil
         )
 
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("v5-conv-h4-\(UUID().uuidString.lowercased())", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let exportA = try await harness.container.exportVaultToFile(
+            accountID: accountA.id,
+            masterPassword: passwordA,
+            format: .bitwardenJSON,
+            exportPassword: nil
+        )
+        let exportB = try await harness.container.exportVaultToFile(
+            accountID: accountB.id,
+            masterPassword: passwordB,
+            format: .bitwardenJSON,
+            exportPassword: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: exportA.fileURL.path))
+        #expect(FileManager.default.fileExists(atPath: exportB.fileURL.path))
 
-        do {
-            _ = try await harness.container.runConsistentPagedExportToFile(
-                accountID: account.id,
-                masterPassword: password,
+        // Locking account A releases account A's staged export without disturbing account B's lease.
+        _ = await harness.container.lock(accountID: accountA.id)
+        #expect(!FileManager.default.fileExists(atPath: exportA.fileURL.path))
+        #expect(!TransferExportStagingRegistry.shared.isActive(id: exportA.id))
+        #expect(FileManager.default.fileExists(atPath: exportB.fileURL.path))
+        #expect(TransferExportStagingRegistry.shared.isActive(id: exportB.id))
+
+        // Locked account rejects new exports with `.locked`.
+        await #expect(throws: VaultCoreError.locked) {
+            _ = try await harness.container.exportVaultToFile(
+                accountID: accountA.id,
+                masterPassword: passwordA,
                 format: .bitwardenJSON,
-                exportPassword: nil,
-                chunkSize: 2,
-                maxSnapshotRestarts: 2,
-                temporaryDirectory: tempDir,
-                onBeforePageRead: { page, _ in
-                    if page == 1 {
-                        _ = await harness.container.lock(accountID: account.id)
-                    }
-                }
+                exportPassword: nil
             )
-            Issue.record("Expected VaultCoreError.locked when account locks mid-export")
-        } catch let error as VaultCoreError {
-            #expect(error == .locked)
         }
-        #expect(Self.directoryFileNames(at: tempDir).isEmpty)
+
+        // Signing out account B releases account B's staged export file.
+        try await harness.container.signOut(accountID: accountB.id)
+        #expect(!FileManager.default.fileExists(atPath: exportB.fileURL.path))
+        #expect(!TransferExportStagingRegistry.shared.isActive(id: exportB.id))
+        #expect(Self.directoryFileNames(at: harness.container.exportStagingDirectory()).isEmpty)
     }
 
-    @Test("V5Convergence H5: Low-disk ENOSPC write failure and interrupted-export sweep leave no orphaned files while preserving live leases")
-    func lowDiskWriteFailureAndInterruptedSweep() async throws {
+    @Test("V5Convergence H5: Interrupted-export sweep removes orphaned artifacts while preserving live leases, unrelated files, and symlinks")
+    func interruptedExportSweepPreservesLiveLeases() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -396,38 +300,7 @@ struct V5ConvergenceTransferTests {
 
         let stagingDir = harness.container.exportStagingDirectory()
 
-        // 1. Simulate ENOSPC during streaming write -> fails cleanly and zeroes/unlinks partial file.
-        final class WriteFailBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var writes = 0
-            func shouldFail() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                writes += 1
-                return writes >= 1
-            }
-        }
-        let failBox = WriteFailBox()
-
-        await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.runConsistentPagedExportToFile(
-                accountID: account.id,
-                masterPassword: password,
-                format: .bitwardenJSON,
-                exportPassword: nil,
-                chunkSize: 4,
-                temporaryDirectory: stagingDir,
-                writeChunkToFile: { handle, chunk in
-                    if failBox.shouldFail() {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
-                    }
-                    try handle.write(contentsOf: chunk)
-                }
-            )
-        }
-        #expect(Self.directoryFileNames(at: stagingDir).isEmpty)
-
-        // 2. Create one live finalized export lease, plus two synthetic orphaned files from a simulated crash.
+        // Create one live finalized export lease, plus synthetic orphaned files from a simulated crash.
         let liveExport = try await harness.container.exportVaultToFile(
             accountID: account.id,
             masterPassword: password,
@@ -461,7 +334,7 @@ struct V5ConvergenceTransferTests {
         #expect(swept == 2)
         #expect(!FileManager.default.fileExists(atPath: staleInProgress.path))
         #expect(!FileManager.default.fileExists(atPath: staleFinalized.path))
-        // Live single-owner export file, unrelated files, and symlinks must remain untouched!
+        // Live single-owner export file, unrelated files, and symlinks must remain untouched.
         #expect(FileManager.default.fileExists(atPath: liveExport.fileURL.path))
         #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
         #expect(FileManager.default.fileExists(atPath: nonUUIDExportName.path))
@@ -504,9 +377,9 @@ struct V5ConvergenceTransferTests {
             .appendingPathComponent("v5-conv-h6-\(UUID().uuidString.lowercased())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // Upfront / incremental materialization ceiling rejection leaves zero temp files.
+        // Materialization ceiling rejection leaves zero temp files.
         await #expect(throws: VaultCoreError.self) {
-            _ = try await harness.container.runConsistentPagedExportToFile(
+            _ = try await harness.container.exportVaultToTemporaryFile(
                 accountID: account.id,
                 masterPassword: password,
                 format: .bitwardenEncryptedJSON,
@@ -591,7 +464,7 @@ struct V5ConvergenceTransferTests {
             rowReceiptIDs: batch2Slice.map { TransferImportRunner.rowReceiptID(jobID: ckpt.jobID, rowID: $0.rowID) }
         )
 
-        // 4. reviewImport must reconcile SQLCipher receipts and report 10 previouslyCommitted (not stale 5)!
+        // 4. reviewImport must reconcile SQLCipher receipts and report 10 previouslyCommitted (not stale 5).
         let review = try await harness.container.reviewImport(
             accountID: accountA.id,
             data: csv,
@@ -605,7 +478,7 @@ struct V5ConvergenceTransferTests {
         #expect(review.format == .browserCSV)
         #expect(review.destinationFolderID == folderA.id)
 
-        // 5. Resuming commits ONLY the remaining 5 rows (1 batch), never re-committing batch 2!
+        // 5. Resuming commits ONLY the remaining 5 rows (1 batch), never re-committing batch 2.
         let resumed = try await harness.container.importVaultWithReport(
             accountID: accountA.id,
             data: csv,
@@ -624,57 +497,6 @@ struct V5ConvergenceTransferTests {
         let finalItems = try await harness.container.vaultSnapshot(accountID: accountA.id, scope: .active)
         #expect(finalItems.summaries.count == 15)
         #expect(finalItems.summaries.allSatisfy { $0.folderID == folderA.id })
-    }
-
-    @Test("V5Convergence H8: Export does not hold the SQLCipher writer across page decryption or handoff")
-    func exportDoesNotHoldDatabaseWriterAcrossPages() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let (accountA, passwordA) = try await signInAccount(in: harness, email: "h8-export-a@example.test")
-        let (accountB, _) = try await signInAccount(in: harness, email: "h8-writer-b@example.test")
-        harness.server.setOffline(true)
-
-        _ = try await harness.container.importVault(
-            accountID: accountA.id,
-            data: Self.makeSyntheticCSV(count: 10, prefix: "AccountA"),
-            format: .browserCSV,
-            password: nil,
-            destinationFolderID: nil
-        )
-
-        let paused = AsyncStream<Void>.makeStream()
-        let resume = AsyncStream<Void>.makeStream()
-
-        let exportTask = Task {
-            try await harness.container.runConsistentPagedExportToFile(
-                accountID: accountA.id,
-                masterPassword: passwordA,
-                format: .bitwardenJSON,
-                exportPassword: nil,
-                chunkSize: 3,
-                onBeforePageRead: { page, _ in
-                    if page == 1 {
-                        paused.continuation.finish()
-                        for await _ in resume.stream { break }
-                    }
-                }
-            )
-        }
-
-        for await _ in paused.stream { break }
-
-        // While account A's export is paused mid-flight, account B can write to VaultDatabase immediately.
-        let createdOnB = try await harness.container.createCipher(
-            accountID: accountB.id,
-            draft: CipherCreateInput(type: .login, name: "ConcurrentWriteOnB")
-        )
-        #expect(createdOnB.name == "ConcurrentWriteOnB")
-
-        resume.continuation.finish()
-        let staged = try await exportTask.value
-        #expect(staged.metrics.exportedCipherCount == 10)
-        staged.cleanup()
     }
 
     #if os(macOS)
@@ -700,78 +522,4 @@ struct V5ConvergenceTransferTests {
         #expect(try Data(contentsOf: active) == Data("active".utf8))
     }
     #endif
-
-    @Test(
-        "V5Convergence H9: Opt-in 200 / 10k / 20k scale export residency, cancellation latency, and cleanup benchmark",
-        .enabled(if: ProcessInfo.processInfo.environment["OPENVAULT_SCALE"] == "1")
-    )
-    func scaleExportResidencyAndCancellationBenchmark() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let (account, password) = try await signInAccount(in: harness, email: "h9-scale@example.test")
-        harness.server.setOffline(true)
-        let tiers = [200, 10_000, 20_000]
-        var seeded = 0
-        let clock = ContinuousClock()
-
-        for target in tiers {
-            let delta = target - seeded
-            if delta > 0 {
-                let csv = Self.makeSyntheticCSV(count: delta, prefix: "Scale-\(target)")
-                _ = try await harness.container.importVault(
-                    accountID: account.id,
-                    data: csv,
-                    format: .browserCSV,
-                    password: nil,
-                    destinationFolderID: nil
-                )
-                seeded = target
-            }
-
-            let start = clock.now
-            let exported = try await harness.container.exportVaultToFile(
-                accountID: account.id,
-                masterPassword: password,
-                format: .bitwardenCSV,
-                exportPassword: nil
-            )
-            let elapsed = start.duration(to: clock.now)
-            #expect(exported.metrics.exportedCipherCount == target)
-            #expect(exported.metrics.maxBufferedRows <= TransferExportLimits.maxChunkRows)
-            #expect(exported.metrics.maxBufferedBytes <= TransferExportLimits.defaultMaxChunkBytes + TransferExportLimits.fileFlushBufferBytes)
-
-            await harness.container.releaseExportFile(id: exported.id)
-            #expect(!FileManager.default.fileExists(atPath: exported.fileURL.path))
-            var usage = rusage()
-            _ = getrusage(RUSAGE_SELF, &usage)
-            print("V5ConvergenceH9 processPeakRSS=\(usage.ru_maxrss) items=\(target) pages=\(exported.metrics.pagesRead) maxRows=\(exported.metrics.maxBufferedRows) maxBufBytes=\(exported.metrics.maxBufferedBytes) tempBytes=\(exported.metrics.temporaryBytes) elapsed=\(elapsed)")
-        }
-
-        // Measure cancellation latency on the 20k vault and confirm zero leftover files.
-        let started = AsyncStream<Void>.makeStream()
-        let cancelTask = Task {
-            defer { started.continuation.finish() }
-            return try await harness.container.runConsistentPagedExportToFile(
-                accountID: account.id,
-                masterPassword: password,
-                format: .bitwardenJSON,
-                exportPassword: nil,
-                onBeforePageRead: { page, _ in
-                    if page == 2 {
-                        started.continuation.finish()
-                    }
-                }
-            )
-        }
-        for await _ in started.stream { break }
-        let cancelStart = clock.now
-        cancelTask.cancel()
-        await #expect(throws: CancellationError.self) {
-            _ = try await cancelTask.value
-        }
-        let cancelLatency = cancelStart.duration(to: clock.now)
-        #expect(Self.directoryFileNames(at: harness.container.exportStagingDirectory()).isEmpty)
-        print("V5ConvergenceH9 cancel20kLatency=\(cancelLatency)")
-    }
 }
