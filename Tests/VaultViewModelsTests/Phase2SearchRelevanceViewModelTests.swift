@@ -29,9 +29,7 @@ struct Phase2SearchRelevanceViewModelTests {
                 summaries: [titleMatchZebra, notesMatchAlpha],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             ),
             for: .active
         )
@@ -118,9 +116,7 @@ struct Phase2SearchRelevanceViewModelTests {
                 summaries: items,
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             ),
             for: .active
         )

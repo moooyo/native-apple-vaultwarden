@@ -299,8 +299,8 @@ struct SyncEngineCoreTests {
         #expect(try await harness.database.ciphers(accountID: harness.accountID, scope: .all).map(\.id) == ["cipher-1"])
     }
 
-    @Test("Account key change parks outbox with .accountKeyChanged without overwriting local vault")
-    func accountKeyChangeParksOutboxAndPreservesLocalState() async throws {
+    @Test("Account key change reports accountKeyChanged without overwriting local vault")
+    func accountKeyChangePreservesLocalState() async throws {
         let harness = try await SyncTestHarness()
         defer { Task { await harness.cleanup() } }
 
@@ -315,23 +315,6 @@ struct SyncEngineCoreTests {
             SyncResponse(profile: initialProfile, ciphers: [initialCipher])
         }
         _ = try await harness.engine.syncIfNeeded(accountID: harness.accountID, lease: harness.lease)
-
-        // Enqueue a pending local edit encrypted under the old user key.
-        let draftPayload = OutboxCipherPayload(
-            type: .login,
-            name: try SymmetricCrypto.encrypt("Offline Edit", using: harness.userKey),
-            payload: CipherPayload(login: initialCipher.login)
-        )
-        try await harness.database.enqueueOutbox(
-            OutboxDraft(
-                accountID: harness.accountID,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "cipher-1",
-                payloadJSON: try draftPayload.encodedJSON(),
-                lastKnownRevisionDate: BitwardenJSON.formatISO8601Date(initialCipher.revisionDate)
-            )
-        )
 
         // Server now advertises a rotated profile.key and a different cipher list.
         let rotatedWrapper = try SymmetricCryptoKey.random()
@@ -348,10 +331,6 @@ struct SyncEngineCoreTests {
         await harness.api.setSyncHandler { _, _, _ in
             SyncResponse(profile: rotatedProfile, ciphers: [])
         }
-        await harness.api.setUpdateCipherHandler { _, _, _, _ in
-            Issue.record("Must NOT flush stale-key outbox update when account key changed")
-            throw NetworkingError.unauthorized(message: "should not be called")
-        }
 
         let outcome = try await harness.engine.syncIfNeeded(
             accountID: harness.accountID,
@@ -360,12 +339,6 @@ struct SyncEngineCoreTests {
         )
 
         #expect(outcome.accountKeyChanged == true)
-        #expect(outcome.flushedOutboxOperations == 0)
-
-        // Outbox must be parked with `.accountKeyChanged`.
-        let outbox = try await harness.database.outbox(accountID: harness.accountID)
-        #expect(outbox.count == 1)
-        #expect(outbox[0].issue == .accountKeyChanged)
 
         // Stored account key and local ciphers must NOT be overwritten.
         let storedAccount = try await harness.database.account(id: harness.accountID)

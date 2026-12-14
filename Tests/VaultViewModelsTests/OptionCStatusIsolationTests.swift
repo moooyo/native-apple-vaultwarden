@@ -6,8 +6,7 @@ import VaultPrimitives
 
 private actor R20R24Double:
     VaultSyncServicing,
-    VaultEventServicing,
-    FileUploadRecoveryServicing
+    VaultEventServicing
 {
     private var continuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
@@ -39,13 +38,8 @@ private actor R20R24Double:
         return SyncOutcome(skippedUnchanged: false, syncedCiphers: 3, syncedFolders: 1)
     }
 
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] { [] }
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {}
     func drainPasskeyHandoffs(accountID: String) async throws -> Int { 0 }
     func pendingAutoFillHandoffStatus(accountID: String) async throws -> PendingAutoFillHandoffStatus { PendingAutoFillHandoffStatus() }
-    func pendingFileUploads(accountID: String) async throws -> [PendingFileUpload] { [] }
-    func resumeFileUpload(accountID: String, jobID: UUID, repromptPassword: String?) async throws {}
-    func discardFileUpload(accountID: String, jobID: UUID) async throws {}
 }
 
 @MainActor
@@ -58,7 +52,7 @@ struct OptionCStatusIsolationTests {
 
         // Establish initial verified green.
         _ = try await vm.sync(accountID: "acct-1")
-        #expect(vm.statusReport.isFullySynchronized == true)
+        #expect(vm.statusReport.headline == .upToDate)
 
         // Next sync fails.
         await double.setSyncHandler { _, _ in throw VaultCoreError.offline }
@@ -66,9 +60,9 @@ struct OptionCStatusIsolationTests {
             _ = try await vm.sync(accountID: "acct-1")
         }
         #expect(vm.lastSyncAttemptFailed == true)
-        #expect(vm.statusReport.isFullySynchronized == false)
+        #expect(vm.statusReport.headline == .syncFailed)
 
-        // Start retry A and pause mid-flight: MUST NOT flash green while in flight!
+        // Start retry A and pause mid-flight.
         let aEntered = AsyncStream<Void>.makeStream()
         let aRelease = AsyncStream<Void>.makeStream()
         await double.setSyncHandler { _, _ in
@@ -79,7 +73,7 @@ struct OptionCStatusIsolationTests {
         let taskA = Task { @MainActor in try await vm.sync(accountID: "acct-1") }
         for await _ in aEntered.stream { break }
         #expect(vm.isSyncing == true)
-        #expect(vm.statusReport.isFullySynchronized == false)
+        #expect(vm.lastOutcome == nil)
 
         // Start newer request B which fails immediately while A is still paused.
         await double.setSyncHandler { _, _ in throw VaultCoreError.network(statusCode: 503, message: "Unavailable") }
@@ -89,12 +83,11 @@ struct OptionCStatusIsolationTests {
         #expect(vm.lastSyncAttemptFailed == true)
         #expect(vm.statusReport.headline == .syncFailed)
 
-        // Now let older request A succeed late: MUST NOT clear B's failure or claim green!
+        // Now let older request A succeed late: MUST NOT clear B's failure!
         aRelease.continuation.finish()
         _ = try await taskA.value
         #expect(vm.lastSyncAttemptFailed == true)
         #expect(vm.statusReport.headline == .syncFailed)
-        #expect(vm.statusReport.isFullySynchronized == false)
         #expect(vm.isSyncing == false)
     }
 
@@ -114,7 +107,6 @@ struct OptionCStatusIsolationTests {
         try await Task.sleep(for: .milliseconds(40))
         #expect(vm.lastSuccessfulPullAt == nil)
         #expect(vm.lastOutcome == nil)
-        #expect(vm.statusReport.isFullySynchronized == false)
 
         // 2. Full sync fails -> incremental push must NOT clear the failure.
         await double.setSyncHandler { _, _ in throw VaultCoreError.offline }
@@ -130,6 +122,6 @@ struct OptionCStatusIsolationTests {
         try await Task.sleep(for: .milliseconds(40))
         #expect(vm.lastSyncAttemptFailed == true)
         #expect(vm.lastSuccessfulPullAt == nil)
-        #expect(vm.statusReport.isFullySynchronized == false)
+        #expect(vm.statusReport.headline == .syncFailed)
     }
 }

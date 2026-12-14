@@ -112,51 +112,6 @@ struct V5ConvergenceAuthorityTests {
         await h.cleanup()
     }
 
-    @Test func revokedOrganizationParksPendingEditWithoutDroppingInput() async throws {
-        let h = try await SyncTestHarness()
-        do {
-            let engine = try await managed(h)
-            let db = h.database, id = h.accountID
-            let item = try await h.makeEncryptedLoginCipher(id: "pending", name: "edited", organizationID: "org")
-            let row = try VaultContainer.makeCipherRow(from: item, accountID: id)
-            try await db.upsertOrganizations([OrganizationRow(id: "org", accountID: id)])
-            try await db.upsertCiphers([row])
-            _ = try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .update, entityType: .cipher,
-                                                       entityID: row.id, payloadJSON: "{}"))
-            let profile = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey,
-                                          organizations: [ProfileOrganization(id: "org", enabled: false)])
-            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [item]) }
-            let outcome = try await engine.syncIfNeeded(accountID: id, lease: h.lease)
-            #expect(outcome.partialPull && outcome.flushedOutboxOperations == 0)
-            #expect(try await db.organizations(accountID: id).first?.enabled == false)
-            #expect(try await db.outbox(accountID: id).first?.issue == .validationRejected)
-            #expect(try await db.cipher(id: row.id, accountID: id) == row)
-        } catch { await h.cleanup(); throw error }
-        await h.cleanup()
-    }
-
-    @Test func successfulPullAndInterruptedDelivery() async throws {
-        let h = try await SyncTestHarness()
-        do {
-            let engine = try await managed(h)
-            let id = h.accountID
-            let item = try await h.makeEncryptedLoginCipher(id: "incoming", name: "fixture")
-            let profile = ProfileResponse(id: id, email: "fixture@example.test", key: h.protectedUserKey)
-            let outgoing = try await h.makeEncryptedLoginCipher(id: "outgoing", name: "fixture")
-            await h.api.setSyncHandler { _, _, _ in SyncResponse(profile: profile, ciphers: [item, outgoing]) }
-            _ = try await h.database.enqueueOutbox(OutboxDraft(accountID: id, opType: .delete, entityType: .cipher,
-                                                               entityID: "outgoing", payloadJSON: "{}",
-                                                               lastKnownRevisionDate: BitwardenJSON.formatISO8601Date(outgoing.revisionDate)))
-            await h.api.setDeleteCipherHandler { _, _, _ in throw NetworkingError.offline }
-            let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease)
-            #expect(!result.partialPull && result.deliveryInterrupted)
-            #expect(result.syncedCiphers == 1 && result.flushedOutboxOperations == 0)
-            #expect(try await h.database.syncState(accountID: id)?.lastRevisionDate != nil)
-            #expect(try await h.database.pendingChangeSummaries(accountID: id).first?.retryAt != nil)
-        } catch { await h.cleanup(); throw error }
-        await h.cleanup()
-    }
-
     @Test func r8StorageRejectsUnsupportedDelete() async throws {
         let h = try await SyncTestHarness()
         do {
@@ -207,8 +162,6 @@ struct V5ConvergenceAuthorityTests {
         do {
             let engine = try await managed(h)
             let db = h.database, id = h.accountID
-            _ = try await db.enqueueOutbox(OutboxDraft(accountID: id, opType: .update, entityType: .cipher,
-                                                       entityID: "fixture", payloadJSON: "{}"))
             let profile = ProfileResponse(id: id, email: "fixture@example.test",
                                           key: try SymmetricCrypto.encrypt("fixture", using: h.userKey))
             await h.api.setSyncHandler { _, _, _ in
@@ -219,8 +172,6 @@ struct V5ConvergenceAuthorityTests {
                 let result = try await engine.syncIfNeeded(accountID: id, lease: h.lease, forceFullSync: true)
                 #expect(!retire && result.accountKeyChanged)
             } catch VaultCoreError.locked { #expect(retire) }
-            let row = try #require(try await db.outbox(accountID: id).first)
-            #expect(row.issue == (retire ? nil : .accountKeyChanged))
         } catch { await h.cleanup(); throw error }
         await h.cleanup()
     }

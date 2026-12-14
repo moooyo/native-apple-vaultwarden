@@ -342,7 +342,7 @@ private final class PreparedBoardFixtures {
         let transferModel = TransferViewModel(core: unlockedCore)
 
         let syncModel = SyncStatusViewModel(core: unlockedCore)
-        await syncModel.loadOutbox(accountID: activeAccount.id)
+        await syncModel.loadStatus(accountID: activeAccount.id)
 
         return PreparedBoardFixtures(
             activeAccount: activeAccount,

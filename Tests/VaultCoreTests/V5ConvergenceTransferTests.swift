@@ -57,7 +57,6 @@ struct V5ConvergenceTransferTests {
 
         let (account, password) = try await signInAccount(in: harness, email: "h1-personal@example.test")
         let folder = try await harness.container.createFolder(accountID: account.id, name: "Work")
-        harness.server.setOffline(true)
 
         _ = try await harness.container.importVault(
             accountID: account.id,
@@ -177,7 +176,6 @@ struct V5ConvergenceTransferTests {
         defer { harness.cleanup() }
 
         let (account, _) = try await signInAccount(in: harness, email: "h2-bytelimits@example.test")
-        harness.server.setOffline(true)
 
         // 1. Oversized import record is rejected explicitly without mutating the vault.
         let oversizedImport = Self.makeSyntheticCSV(
@@ -228,7 +226,6 @@ struct V5ConvergenceTransferTests {
 
         let (accountA, passwordA) = try await signInAccount(in: harness, email: "h4-lock-a@example.test")
         let (accountB, passwordB) = try await signInAccount(in: harness, email: "h4-lock-b@example.test")
-        harness.server.setOffline(true)
         _ = try await harness.container.importVault(
             accountID: accountA.id,
             data: Self.makeSyntheticCSV(count: 4, prefix: "LockA"),
@@ -289,7 +286,6 @@ struct V5ConvergenceTransferTests {
         defer { harness.cleanup() }
 
         let (account, password) = try await signInAccount(in: harness, email: "h5-disk-sweep@example.test")
-        harness.server.setOffline(true)
         _ = try await harness.container.importVault(
             accountID: account.id,
             data: Self.makeSyntheticCSV(count: 10, prefix: "DiskTest", notePadding: String(repeating: "D", count: 200)),
@@ -364,7 +360,6 @@ struct V5ConvergenceTransferTests {
         defer { harness.cleanup() }
 
         let (account, password) = try await signInAccount(in: harness, email: "h6-enc-limit@example.test")
-        harness.server.setOffline(true)
         _ = try await harness.container.importVault(
             accountID: account.id,
             data: Self.makeSyntheticCSV(count: 10, prefix: "EncItem"),
@@ -400,7 +395,6 @@ struct V5ConvergenceTransferTests {
         let (accountB, _) = try await signInAccount(in: harness, email: "h7-b@example.test")
         let folderA = try await harness.container.createFolder(accountID: accountA.id, name: "DestA")
         let folderB = try await harness.container.createFolder(accountID: accountB.id, name: "DestB")
-        harness.server.setOffline(true)
 
         let csv = Self.makeSyntheticCSV(count: 15, prefix: "ReceiptRow")
 

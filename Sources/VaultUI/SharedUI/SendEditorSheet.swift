@@ -508,18 +508,6 @@ struct SendEditorSheet: View {
                     }
                 }
                 onDismiss()
-            } catch is FileUploadPendingError {
-                // The encrypted file and upload job are durably saved on this device.
-                // Clean up the temporary picker copy and dismiss the editor so the user
-                // is directed to Sync Status instead of invited to submit a duplicate.
-                if let stagedFileURL {
-                    platformBridge.cleanupStagedSendFile(at: stagedFileURL)
-                    cleanupStagedSendFileFallback(stagedFileURL)
-                    if selectedFileURL == stagedFileURL {
-                        selectedFileURL = nil
-                    }
-                }
-                onDismiss()
             } catch {
                 // Error surfaced via viewModel.errorMessage
             }

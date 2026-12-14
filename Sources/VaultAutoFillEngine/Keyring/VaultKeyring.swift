@@ -969,9 +969,7 @@ public actor VaultKeyring {
                     revisionDate: record.revisionDate,
                     creationDate: record.creationDate,
                     deletedDate: record.deletedDate,
-                    archivedDate: record.archivedDate,
-                    hasPendingChanges: record.hasPendingChanges,
-                    pendingIssue: record.pendingIssue
+                    archivedDate: record.archivedDate
                 )
             )
         }
@@ -2472,9 +2470,7 @@ public actor VaultKeyring {
             revisionDate: record.revisionDate,
             creationDate: record.creationDate,
             deletedDate: record.deletedDate,
-            archivedDate: record.archivedDate,
-            hasPendingChanges: record.hasPendingChanges,
-            pendingIssue: record.pendingIssue
+            archivedDate: record.archivedDate
         )
     }
 

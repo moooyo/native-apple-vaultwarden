@@ -55,31 +55,51 @@ extension SettingsScreen {
 
             let syncReport = syncModel.statusReport
             let syncedTimestamp = syncModel.lastSuccessfulPullAt ?? account.lastSyncedAt
-            let rowPresentation = SyncStatusPresentation.settingsRow(
-                for: syncReport,
-                errorMessage: syncModel.errorMessage,
-                hasTimestamp: syncedTimestamp != nil
-            )
+            let dotColor: Color = switch syncReport.headline {
+            case .accountKeyChanged, .syncFailed:
+                VaultTokens.Colors.weak
+            case .partialSync, .refreshRequired, .pendingAutoFillSaves:
+                VaultTokens.Colors.expiring
+            case .upToDate:
+                syncedTimestamp == nil ? Color.secondary : VaultTokens.Colors.strong
+            }
 
             syncLayout {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(rowPresentation.tone.color)
+                        .fill(dotColor)
                         .frame(width: 7, height: 7)
-                    if rowPresentation.showsVerifiedRelativeTimestamp, let syncedAt = syncedTimestamp {
-                        Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
+                    switch syncReport.headline {
+                    case .accountKeyChanged:
+                        Text("Account key changed", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
-                    } else if rowPresentation.showsHistoricalRelativeTimestamp, let syncedAt = syncedTimestamp {
-                        Text("Last synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    case .syncFailed:
+                        Text("Sync failed", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(LocalizedStringKey(rowPresentation.labelKey), bundle: .module)
+                            .foregroundStyle(VaultTokens.Colors.weak)
+                    case .partialSync:
+                        Text("Partial sync", bundle: .module)
                             .font(VaultTokens.Typography.footnote)
-                            .foregroundStyle(
-                                rowPresentation.tone == .neutral ? Color.secondary : rowPresentation.tone.color
-                            )
+                            .foregroundStyle(VaultTokens.Colors.expiring)
+                    case .refreshRequired:
+                        Text("Refresh needed", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(VaultTokens.Colors.expiring)
+                    case .pendingAutoFillSaves:
+                        Text("AutoFill saves pending", bundle: .module)
+                            .font(VaultTokens.Typography.footnote)
+                            .foregroundStyle(VaultTokens.Colors.expiring)
+                    case .upToDate:
+                        if let syncedAt = syncedTimestamp {
+                            Text("Synced · \(syncedAt, format: .relative(presentation: .named))", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Not synced yet", bundle: .module)
+                                .font(VaultTokens.Typography.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if !isAccessibility {
@@ -924,15 +944,21 @@ extension SettingsScreen {
                         Image(systemName: "arrow.triangle.2.circlepath")
                     }
                     Spacer()
-                    if let toolsBadge = SyncStatusPresentation.settingsToolsBadge(for: syncModel.statusReport) {
-                        StatusPillBadge(
-                            text: toolsBadge.numericBadge.map { Text("\($0)") }
-                                ?? Text(LocalizedStringKey(toolsBadge.labelKey ?? ""), bundle: .module),
-                            tint: toolsBadge.tone.color
-                        )
-                        .accessibilityLabel(
-                            Text(LocalizedStringKey(toolsBadge.accessibilityLabelKey), bundle: .module)
-                        )
+                    if syncModel.statusReport.needsAttention {
+                        let report = syncModel.statusReport
+                        if report.pendingAutoFillCount > 0 {
+                            StatusPillBadge(
+                                text: Text("\(report.pendingAutoFillCount)"),
+                                tint: VaultTokens.Colors.expiring
+                            )
+                        } else {
+                            StatusPillBadge(
+                                text: Text("Attention", bundle: .module),
+                                tint: report.headline == .syncFailed || report.headline == .accountKeyChanged
+                                    ? VaultTokens.Colors.weak
+                                    : VaultTokens.Colors.expiring
+                            )
+                        }
                     }
                 }
             }

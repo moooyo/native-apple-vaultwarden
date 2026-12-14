@@ -40,367 +40,6 @@ struct DeterministicRNG: Sendable {
 @Suite("Step 4: Deterministic Simulation Testing (DST)")
 struct DeterministicSimulationTests {
 
-    // MARK: - 1. Multi-Seed Vault + Outbox + Dual-Tier Search Index Convergence DST
-
-    @Test("DST: randomized offline/online mutations, concurrent remote edits, conflicts, lock/unlock, and pagination converge across seeds")
-    func vaultOutboxAndSearchIndexConvergenceDST() async throws {
-        let seeds: [UInt64] = [0x2026_0001, 0x2026_0002, 0x2026_0003, 0x2026_0004]
-
-        for seed in seeds {
-            try await runVaultSimulation(seed: seed, steps: 65)
-        }
-    }
-
-    private func runVaultSimulation(seed: UInt64, steps: Int) async throws {
-        var rng = DeterministicRNG(seed: seed)
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let fixture = try harness.server.addAccount(
-            email: "dst-\(seed)@example.com",
-            password: "DSTStrongPassword!\(seed)",
-            kdfParameters: .pbkdf2(iterations: 5_000)
-        )
-        guard case .authenticated(let account) = try await harness.container.signIn(
-            LoginRequest(
-                serverURL: harness.server.baseURLString,
-                email: fixture.email,
-                password: fixture.password
-            )
-        ) else {
-            Issue.record("Seed \(seed): sign-in failed")
-            return
-        }
-
-        // Seed 3 initial items so every operation has targets from step 0.
-        var knownCipherIDs: [String] = []
-        for i in 0..<3 {
-            let summary = try await harness.container.createCipher(
-                accountID: account.id,
-                draft: CipherCreateInput(
-                    type: .login,
-                    name: "SeedItem-\(i)",
-                    notes: "initial-note-\(i)",
-                    favorite: i == 0,
-                    login: PlaintextLogin(
-                        username: "user\(i)@example.com",
-                        password: "pw-\(i)",
-                        totp: i == 1 ? "JBSWY3DPEHPK3PXP" : nil,
-                        uris: [PlaintextUri(uri: "https://svc\(i).example.com")]
-                    )
-                )
-            )
-            knownCipherIDs.append(summary.id)
-        }
-
-        var isOffline = false
-        var opCounter = 0
-
-        for step in 0..<steps {
-            opCounter += 1
-            let action = rng.nextInt(upperBound: 100)
-
-            switch action {
-            case 0..<12:
-                // Toggle network partition.
-                isOffline.toggle()
-                if !isOffline { try await harness.advancePastRetries() }
-                harness.server.setOffline(isOffline)
-
-            case 12..<28:
-                // Create a new cipher (online or offline).
-                let kindRoll = rng.nextInt(upperBound: 3)
-                let created: CipherSummary
-                if kindRoll == 0 {
-                    created = try await harness.container.createCipher(
-                        accountID: account.id,
-                        draft: CipherCreateInput(
-                            type: .login,
-                            name: "Login-\(seed)-\(opCounter)",
-                            notes: "note-\(opCounter)",
-                            favorite: rng.nextBool(probabilityPercent: 30),
-                            login: PlaintextLogin(
-                                username: "u\(opCounter)@test.dev",
-                                password: "secret-\(opCounter)",
-                                totp: rng.nextBool(probabilityPercent: 35) ? "JBSWY3DPEHPK3PXP" : nil,
-                                uris: [PlaintextUri(uri: "https://app\(opCounter).test.dev")]
-                            )
-                        )
-                    )
-                } else if kindRoll == 1 {
-                    created = try await harness.container.createCipher(
-                        accountID: account.id,
-                        draft: CipherCreateInput(
-                            type: .secureNote,
-                            name: "Note-\(seed)-\(opCounter)",
-                            notes: "body-\(opCounter)",
-                            favorite: rng.nextBool(probabilityPercent: 25),
-                            secureNote: PlaintextSecureNote(type: .generic)
-                        )
-                    )
-                } else {
-                    created = try await harness.container.createCipher(
-                        accountID: account.id,
-                        draft: CipherCreateInput(
-                            type: .card,
-                            name: "Card-\(seed)-\(opCounter)",
-                            favorite: rng.nextBool(probabilityPercent: 20),
-                            card: PlaintextCard(cardholderName: "Alice", brand: "Visa", number: "411111111111\(1000 + opCounter)")
-                        )
-                    )
-                }
-                knownCipherIDs.append(created.id)
-
-            case 28..<48:
-                // Patch an active cipher's name/notes/favorite (coalescing offline updates).
-                let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
-                if let target = rng.pick(activeRows) {
-                    let changeName = rng.nextBool(probabilityPercent: 60)
-                    let changeNotes = rng.nextBool(probabilityPercent: 50)
-                    let changeFav = rng.nextBool(probabilityPercent: 40)
-                    do {
-                        _ = try await harness.container.patchCipher(
-                            accountID: account.id,
-                            patch: CipherPatch(
-                                cipherID: target.id,
-                                name: changeName ? "Renamed-\(opCounter)" : nil,
-                                favorite: changeFav ? !target.favorite : nil,
-                                notes: changeNotes ? .replace("patched-note-\(opCounter)") : .unchanged
-                            )
-                        )
-                    } catch VaultCoreError.conflict {
-                        // Expected when an online patch races a concurrent remote edit on the server.
-                        harness.server.setConflict(cipherID: try await harness.database.resolveCipherID(target.id, accountID: account.id), enabled: false)
-                    }
-                }
-
-            case 48..<58:
-                // Trash or restore a cipher (supported both online and offline via Unified Command Outbox).
-                let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
-                let trashedRows = try await harness.database.ciphers(accountID: account.id, scope: .trashed)
-                let blockedIDs = Set(
-                    (try await harness.container.pendingOutbox(accountID: account.id))
-                        .filter { $0.entityType == .cipher && $0.issue != nil }
-                        .map(\.entityID)
-                )
-                if rng.nextBool(probabilityPercent: 60),
-                   let target = rng.pick(activeRows.filter { !blockedIDs.contains($0.id) }),
-                   activeRows.count > 1 {
-                    try await harness.container.trashCipher(accountID: account.id, cipherID: target.id)
-                } else if let target = rng.pick(trashedRows.filter { !blockedIDs.contains($0.id) }) {
-                    try await harness.container.restoreCipher(accountID: account.id, cipherID: target.id)
-                }
-
-            case 58..<66:
-                // Archive or unarchive a cipher (supported both online and offline via Unified Command Outbox).
-                let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
-                let archivedRows = try await harness.database.ciphers(accountID: account.id, scope: .archived)
-                let blockedIDs = Set(
-                    (try await harness.container.pendingOutbox(accountID: account.id))
-                        .filter { $0.entityType == .cipher && $0.issue != nil }
-                        .map(\.entityID)
-                )
-                if rng.nextBool(probabilityPercent: 55),
-                   let target = rng.pick(activeRows.filter { !blockedIDs.contains($0.id) }),
-                   activeRows.count > 1 {
-                    try await harness.container.archiveCipher(accountID: account.id, cipherID: target.id)
-                } else if let target = rng.pick(archivedRows.filter { !blockedIDs.contains($0.id) }) {
-                    try await harness.container.unarchiveCipher(accountID: account.id, cipherID: target.id)
-                }
-
-            case 66..<72:
-                // Permanently delete a trashed cipher (or occasionally an active offline-created cipher).
-                let trashedRows = try await harness.database.ciphers(accountID: account.id, scope: .trashed)
-                if let target = rng.pick(trashedRows) {
-                    try await harness.container.permanentlyDeleteCipher(accountID: account.id, cipherID: target.id)
-                }
-
-            case 72..<82:
-                // Concurrent remote-device edit on the server (either disjoint notes or conflicting name).
-                let serverCiphers = harness.server.ciphers(forEmail: fixture.email)
-                    .filter { $0.deletedDate == nil && $0.archivedDate == nil }
-                if let remoteTarget = rng.pick(serverCiphers) {
-                    harness.server.setConflict(cipherID: remoteTarget.id, enabled: true)
-                    if rng.nextBool(probabilityPercent: 55) {
-                        try harness.server.updateServerCipherNotes(
-                            email: fixture.email,
-                            cipherID: remoteTarget.id,
-                            newNotes: "remote-note-\(opCounter)"
-                        )
-                    } else {
-                        try harness.server.updateServerCipherName(
-                            email: fixture.email,
-                            cipherID: remoteTarget.id,
-                            newName: "RemoteName-\(opCounter)"
-                        )
-                    }
-                }
-
-            case 82..<90:
-                // Sync when online, and randomly resolve any parked outbox conflicts.
-                if !isOffline {
-                    _ = try? await harness.container.sync(
-                        accountID: account.id,
-                        forceFullSync: rng.nextBool(probabilityPercent: 30)
-                    )
-                    let pending = try await harness.container.pendingOutbox(accountID: account.id)
-                    for item in pending where item.issue != nil {
-                        harness.server.setConflict(cipherID: try await harness.database.resolveCipherID(item.entityID, accountID: account.id), enabled: false)
-                        let choice: OutboxResolutionAction = rng.nextBool() ? .useServer : .keepLocalCopy
-                        try? await harness.container.resolveOutboxIssue(
-                            accountID: account.id,
-                            outboxID: item.id,
-                            action: choice
-                        )
-                    }
-                }
-
-            case 90..<96:
-                // Lock and unlock mid-simulation to test full AccountRuntime + VaultSearchIndexDatabase teardown & rebuild.
-                _ = await harness.container.lock(accountID: account.id)
-                _ = try await harness.container.unlockWithMasterPassword(
-                    accountID: account.id,
-                    password: fixture.password
-                )
-
-            default:
-                // Online attachment upload or delete.
-                if !isOffline {
-                    let activeRows = try await harness.database.ciphers(accountID: account.id, scope: .active)
-                    let pendingIDs = Set(
-                        (try await harness.container.pendingOutbox(accountID: account.id))
-                            .filter { $0.entityType == .cipher && $0.opType == .create }
-                            .map(\.entityID)
-                    )
-                    if let target = rng.pick(activeRows.filter { !pendingIDs.contains($0.id) }) {
-                        let detail = try await harness.container.cipherDetail(accountID: account.id, cipherID: target.id)
-                        if let existingAtt = detail.attachments.first, rng.nextBool(probabilityPercent: 50) {
-                            _ = try await harness.container.deleteAttachment(
-                                accountID: account.id,
-                                cipherID: target.id,
-                                attachmentID: existingAtt.id,
-                                repromptPassword: nil
-                            )
-                        } else {
-                            let fileURL = harness.tempDirectory.appendingPathComponent("dst-att-\(opCounter).bin")
-                            try Data("dst-payload-\(seed)-\(opCounter)".utf8).write(to: fileURL)
-                            _ = try await harness.container.uploadAttachment(
-                                accountID: account.id,
-                                cipherID: target.id,
-                                fileURL: fileURL,
-                                fileName: "att-\(opCounter).bin",
-                                repromptPassword: nil
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Periodically assert strict SQLCipher <-> VaultSearchIndexDatabase <-> Pagination invariants.
-            if step % 10 == 9 {
-                try await assertLocalStorageAndSearchIndexParity(
-                    harness: harness,
-                    accountID: account.id,
-                    context: "seed=\(seed) step=\(step)"
-                )
-            }
-        }
-
-        // Heal network, resolve all remaining conflicts, and converge via full sync.
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        for c in harness.server.ciphers(forEmail: fixture.email) {
-            harness.server.setConflict(cipherID: c.id, enabled: false)
-        }
-        for _ in 0..<4 {
-            _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-            let pending = try await harness.container.pendingOutbox(accountID: account.id)
-            if pending.isEmpty { break }
-            for item in pending where item.issue != nil {
-                try await harness.container.resolveOutboxIssue(
-                    accountID: account.id,
-                    outboxID: item.id,
-                    action: .useServer
-                )
-            }
-        }
-
-        let remainingOutbox = try await harness.container.pendingOutbox(accountID: account.id)
-        #expect(remainingOutbox.isEmpty, "Seed \(seed): outbox failed to drain after network heal")
-
-        try await assertLocalStorageAndSearchIndexParity(
-            harness: harness,
-            accountID: account.id,
-            context: "seed=\(seed) final-convergence"
-        )
-
-        // Verify local SQLCipher IDs match authoritative server IDs 1-to-1.
-        let serverIDs = Set(harness.server.ciphers(forEmail: fixture.email).map(\.id))
-        let localActive = try await harness.database.ciphers(accountID: account.id, scope: .active)
-        let localTrashed = try await harness.database.ciphers(accountID: account.id, scope: .trashed)
-        let localArchived = try await harness.database.ciphers(accountID: account.id, scope: .archived)
-        let localIDs = Set((localActive + localTrashed + localArchived).map(\.id))
-        var wireIDs = Set<String>()
-        for localID in localIDs {
-            wireIDs.insert(try await harness.database.resolveCipherID(localID, accountID: account.id))
-        }
-        #expect(wireIDs.count == localIDs.count)
-        #expect(wireIDs == serverIDs, "Seed \(seed): bound inventory diverged from server after convergence")
-    }
-
-    private func assertLocalStorageAndSearchIndexParity(
-        harness: VaultCoreTestHarness,
-        accountID: String,
-        context: String
-    ) async throws {
-        let overview = try await harness.container.vaultOverview(accountID: accountID)
-        let activeRows = try await harness.database.ciphers(accountID: accountID, scope: .active)
-        let trashedRows = try await harness.database.ciphers(accountID: accountID, scope: .trashed)
-        let archivedRows = try await harness.database.ciphers(accountID: accountID, scope: .archived)
-
-        #expect(overview.totalActiveCount == activeRows.count, "\(context): activeCount mismatch")
-        #expect(overview.trashedCount == trashedRows.count, "\(context): trashedCount mismatch")
-        #expect(overview.archivedCount == archivedRows.count, "\(context): archivedCount mismatch")
-        #expect(
-            overview.pinnedCount == activeRows.filter(\.favorite).count,
-            "\(context): pinnedCount mismatch"
-        )
-
-        // Drain keyset pagination with tiny page size (limit: 3) across every scope and verify
-        // zero duplicates and exact set equality against SQLCipher rows.
-        for (scope, expectedRows) in [
-            (VaultScope.active, activeRows),
-            (VaultScope.trashed, trashedRows),
-            (VaultScope.archived, archivedRows),
-        ] {
-            var collectedIDs: [String] = []
-            var cursor: SummaryPageCursor?
-            var pageGuard = 0
-            repeat {
-                pageGuard += 1
-                #expect(pageGuard <= 200, "\(context): pagination loop exceeded guard for scope \(scope)")
-                let page = try await harness.container.querySummaries(
-                    accountID: accountID,
-                    request: SummaryQueryRequest(
-                        scope: scope,
-                        sortOrder: .name,
-                        sortPinnedFirst: true,
-                        cursor: cursor,
-                        limit: 3
-                    )
-                )
-                collectedIDs.append(contentsOf: page.items.map(\.id))
-                cursor = page.nextCursor
-            } while cursor != nil
-
-            let uniqueIDs = Set(collectedIDs)
-            #expect(uniqueIDs.count == collectedIDs.count, "\(context): duplicate items in paginated \(scope)")
-            #expect(uniqueIDs == Set(expectedRows.map(\.id)), "\(context): paginated \(scope) IDs mismatch SQLCipher")
-        }
-    }
-
-    // MARK: - 2. ProjectionCoordinator Fault-Injection & Crash-Recovery DST
-
     @Test("DST: ProjectionCoordinator preserves single-flight exclusion, cursor monotonicity under faults, and self-heals on recovery")
     func projectionCoordinatorFaultInjectionAndCrashRecoveryDST() async throws {
         let seeds: [UInt64] = [0xA11C_0001, 0xA11C_0002, 0xA11C_0003, 0xA11C_0004]
@@ -447,7 +86,6 @@ struct DeterministicSimulationTests {
                             s.concurrencyViolation = true
                         }
                     }
-                    // Yield briefly so concurrent callers overlap and test single-flight exclusion.
                     await Task.yield()
                     let shouldSucceed = handlerLock.withLock { s -> Bool in
                         s.activeByTarget[target] = max(0, (s.activeByTarget[target] ?? 1) - 1)
@@ -464,7 +102,6 @@ struct DeterministicSimulationTests {
                 publishOSCredentialStore: makeHandler(for: .osCredentialStore)
             )
 
-            // Execute 50 randomized steps mixing mutations, recency bumps, and concurrent reconciles under faults.
             for step in 0..<50 {
                 let roll = rng.nextInt(upperBound: 100)
                 if roll < 45 {
@@ -487,7 +124,6 @@ struct DeterministicSimulationTests {
                     )
                 }
 
-                // Launch 3 concurrent reconcile tasks to stress single-flight coalescing.
                 await withTaskGroup(of: Void.self) { group in
                     for _ in 0..<3 {
                         group.addTask {
@@ -496,7 +132,6 @@ struct DeterministicSimulationTests {
                     }
                 }
 
-                // Invariant: applied_revision MUST NEVER exceed required_revision.
                 let rev = try await db.vaultRevisionState(accountID: accountID)
                 let cursors = try await db.projectionCursors(accountID: accountID)
                 for target in ProjectionTarget.allCases {
@@ -509,7 +144,6 @@ struct DeterministicSimulationTests {
                 }
             }
 
-            // Disable faults (simulating clean restart/unlock) and run one crash-recovery reconcile.
             handlerLock.withLock { $0.failRatePercent = 0 }
             await coordinator.reconcile(accountID: accountID, handlers: handlers)
 

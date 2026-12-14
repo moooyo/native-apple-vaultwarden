@@ -160,10 +160,7 @@ struct LiveVaultwardenIntegrationTests {
         )
         #expect(textSend.hasPassword)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        let wireLogin = try await harness.database.resolveCipherID(createdLogin.id, accountID: account.id)
-        #expect(wireLogin != createdLogin.id)
         #expect(try await harness.database.cipher(id: createdLogin.id, accountID: account.id)?.folderID == renamedFolder.id)
-        #expect(try await harness.database.cipher(id: wireLogin, accountID: account.id) == nil)
         #expect(try await harness.database.cachedSend(id: textSend.id, accountID: account.id)?.id == textSend.id)
         let published = try #require(try await harness.container.listSends(accountID: account.id).first { $0.id == textSend.id })
         #expect(published.hasConfirmedShareLink)
@@ -194,7 +191,6 @@ struct LiveVaultwardenIntegrationTests {
         try await harness.container.deleteSend(accountID: account.id, sendID: textSend.id)
         try await harness.container.deleteSend(accountID: account.id, sendID: fileSend.id)
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        #expect(try await harness.container.pendingChanges(accountID: account.id).isEmpty)
         #expect(try await harness.container.listSends(accountID: account.id).isEmpty)
 
         // 7. Password-protected encrypted export.
@@ -344,7 +340,6 @@ struct LiveVaultwardenIntegrationTests {
             )
         )
         _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
-        let remoteID = try await clientA.database.resolveCipherID(created.id, accountID: accountA.id)
         _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
 
         // Ensure revisionDate advances strictly on server clock (1s granularity safety).
@@ -354,123 +349,18 @@ struct LiveVaultwardenIntegrationTests {
         _ = try await clientB.container.patchCipher(
             accountID: accountB.id,
             patch: CipherPatch(
-                cipherID: remoteID,
+                cipherID: created.id,
                 name: "Server Winner v2",
                 notes: .replace("Updated remotely by Client B")
             )
         )
 
-        // 3. Client A edits OFFLINE (queued into outbox with stale v1 lastKnownRevisionDate)
-        //    then syncs -> Vaultwarden rejects stale update and SyncEngine parks `.updateConflict`.
-        let staleRowA = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
-        let localEditA = PlaintextCipher(
-            id: created.id,
-            type: .secureNote,
-            name: "Client A Offline Edit",
-            notes: "Edited offline on Client A",
-            secureNote: PlaintextSecureNote(type: .generic)
-        )
-        let encryptedA = try await clientA.keyring.encryptCipher(
-            accountID: accountA.id,
-            plaintext: localEditA,
-            generatePerItemKey: true
-        )
-        let outboxPayloadA = OutboxCipherPayload(
-            type: localEditA.type,
-            name: encryptedA.encName,
-            notes: encryptedA.encNotes,
-            folderId: localEditA.folderID,
-            organizationId: localEditA.organizationID,
-            favorite: localEditA.favorite,
-            reprompt: localEditA.reprompt,
-            key: encryptedA.encCipherKey,
-            payload: encryptedA.payload
-        )
-        _ = try await clientA.database.enqueueAndCoalesceOutbox(OutboxDraft(
-            accountID: accountA.id,
-            opType: .update,
-            entityType: .cipher,
-            entityID: created.id,
-            payloadJSON: try outboxPayloadA.encodedJSON(),
-            lastKnownRevisionDate: staleRowA.revisionDate
-        ))
-
+        // 3. Client A syncs and observes Client B's authoritative server update.
         _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
-        let conflicts1 = try await clientA.container.pendingOutbox(accountID: accountA.id)
-        #expect(conflicts1.count == 1)
-        #expect(conflicts1.first?.issue == .updateConflict)
-
-        // 4. Resolve with `.keepLocalCopy` -> original adopts "Server Winner v2" and local edit uploads as a new copy!
-        let conflictID1 = try #require(conflicts1.first?.id)
-        try await clientA.container.resolveOutboxIssue(
-            accountID: accountA.id,
-            outboxID: conflictID1,
-            action: .keepLocalCopy
-        )
-        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
-
-        let afterKeepCopy = try await clientA.container.vaultSnapshot(accountID: accountA.id, scope: .active)
-        let namesAfterKeepCopy = Set(afterKeepCopy.summaries.map(\.name))
-        #expect(namesAfterKeepCopy.contains("Server Winner v2"))
-        #expect(namesAfterKeepCopy.contains("Client A Offline Edit"))
-        #expect(try await clientA.container.pendingOutbox(accountID: accountA.id).isEmpty)
-
-        // 5. Induce a second conflict and resolve with `.useServer`.
-        try await Task.sleep(for: .milliseconds(1100))
-        _ = try await clientB.container.sync(accountID: accountB.id, forceFullSync: true)
-        _ = try await clientB.container.patchCipher(
-            accountID: accountB.id,
-            patch: CipherPatch(cipherID: remoteID, name: "Server Winner v3")
-        )
-
-        let staleRowA2 = try #require(try await clientA.database.cipher(id: created.id, accountID: accountA.id))
-        let localEditA2 = PlaintextCipher(
-            id: created.id,
-            type: .secureNote,
-            name: "Client A Discarded Edit",
-            notes: "Initial body",
-            secureNote: PlaintextSecureNote(type: .generic)
-        )
-        let encryptedA2 = try await clientA.keyring.encryptCipher(
-            accountID: accountA.id,
-            plaintext: localEditA2,
-            generatePerItemKey: true
-        )
-        let outboxPayloadA2 = OutboxCipherPayload(
-            type: localEditA2.type,
-            name: encryptedA2.encName,
-            notes: encryptedA2.encNotes,
-            folderId: localEditA2.folderID,
-            organizationId: localEditA2.organizationID,
-            favorite: localEditA2.favorite,
-            reprompt: localEditA2.reprompt,
-            key: encryptedA2.encCipherKey,
-            payload: encryptedA2.payload
-        )
-        _ = try await clientA.database.enqueueAndCoalesceOutbox(OutboxDraft(
-            accountID: accountA.id,
-            opType: .update,
-            entityType: .cipher,
-            entityID: created.id,
-            payloadJSON: try outboxPayloadA2.encodedJSON(),
-            lastKnownRevisionDate: staleRowA2.revisionDate
-        ))
-
-        _ = try await clientA.container.sync(accountID: accountA.id, forceFullSync: true)
-        let conflicts2 = try await clientA.container.pendingOutbox(accountID: accountA.id)
-        #expect(conflicts2.count == 1)
-        #expect(conflicts2.first?.issue == .updateConflict)
-
-        let conflictID2 = try #require(conflicts2.first?.id)
-        try await clientA.container.resolveOutboxIssue(
-            accountID: accountA.id,
-            outboxID: conflictID2,
-            action: .useServer
-        )
-
-        let finalOriginal = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
-        #expect(finalOriginal.name == "Server Winner v3")
-        #expect(try await clientA.container.pendingOutbox(accountID: accountA.id).isEmpty)
+        let syncedOnA = try await clientA.container.cipherDetail(accountID: accountA.id, cipherID: created.id)
+        #expect(syncedOnA.name == "Server Winner v2")
+        let revealedNotes = try await clientA.container.revealSecret(accountID: accountA.id, cipherID: created.id, field: .notes)
+        #expect(revealedNotes == "Updated remotely by Client B")
     }
 
     @Test("Cipher file attachment: encrypt, createAttachment v2, upload, sync, download, decrypt, and delete")
@@ -533,7 +423,7 @@ struct LiveVaultwardenIntegrationTests {
         }
 
         _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
-        let remoteID = try await harness.database.resolveCipherID(created.id, accountID: account.id)
+        let remoteID = created.id
         let cipherRow = try #require(try await harness.database.cipher(id: created.id, accountID: account.id))
         let itemKey: SymmetricCryptoKey?
         if let rawEncKey = cipherRow.encCipherKey, let parsedEncKey = try? EncString(parsing: rawEncKey) {
@@ -664,7 +554,6 @@ struct LiveVaultwardenIntegrationTests {
             fileName: "staged.txt", repromptPassword: nil
         )
         let stagedID = try #require(staged.attachments.first?.id)
-        #expect(try await harness.container.pendingFileUploads(accountID: account.id).isEmpty)
         let roundTrip = try await harness.container.downloadAttachment(
             accountID: account.id, cipherID: created.id, attachmentID: stagedID, repromptPassword: nil
         )
@@ -793,7 +682,7 @@ struct LiveVaultwardenIntegrationTests {
         _ = try await requester.container.sync(accountID: requesterAccount.id, forceFullSync: true)
         let decryptedPassword = try await requester.container.revealSecret(
             accountID: requesterAccount.id,
-            cipherID: try await approver.database.resolveCipherID(createdItem.id, accountID: approverAccount.id),
+            cipherID: createdItem.id,
             field: .password,
             repromptPassword: nil
         )

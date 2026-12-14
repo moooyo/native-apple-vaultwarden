@@ -481,18 +481,22 @@ private struct MacSidebarColumnView: View {
                     Label("Generator", systemImage: "wand.and.stars")
                         .tag(MacSidebarDestination.generator)
 
-                    let pendingOutboxCount = appState.syncModel.pendingOutbox.count
+                    let syncReport = appState.syncModel.statusReport
                     Label {
                         Text("Sync Status")
                     } icon: {
                         Image(
-                            systemName: appState.syncModel.hasOutboxIssues
+                            systemName: syncReport.needsAttention
                                 ? "exclamationmark.triangle.fill"
                                 : "arrow.triangle.2.circlepath"
                         )
-                        .foregroundStyle(appState.syncModel.hasOutboxIssues ? VaultTokens.Colors.weak : Color.secondary)
+                        .foregroundStyle(
+                            syncReport.headline == .syncFailed || syncReport.headline == .accountKeyChanged
+                                ? VaultTokens.Colors.weak
+                                : (syncReport.needsAttention ? VaultTokens.Colors.expiring : Color.secondary)
+                        )
                     }
-                    .badge(pendingOutboxCount > 0 ? pendingOutboxCount : 0)
+                    .badge(syncReport.pendingAutoFillCount > 0 ? syncReport.pendingAutoFillCount : 0)
                     .tag(MacSidebarDestination.sync)
                 }
 

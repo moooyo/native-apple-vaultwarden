@@ -10,8 +10,6 @@ public enum SyncError: Error, Sendable, Equatable {
     case profileAccountMismatch(expected: String, actual: String)
     /// The target account is not currently unlocked in `VaultKeyring`.
     case accountLocked(String)
-    /// An outbox mutation payload could not be decoded or validated.
-    case invalidOutboxPayload(String)
     /// The sync operation was cancelled.
     case cancelled
     /// Underlying network error.
@@ -31,8 +29,6 @@ extension SyncError: LocalizedError {
             return "Sync profile account mismatch (expected \(LogRedaction.redact(expected)), got \(LogRedaction.redact(actual)))."
         case .accountLocked(let accountID):
             return "Account \(LogRedaction.redact(accountID)) is locked."
-        case .invalidOutboxPayload(let detail):
-            return "Invalid outbox payload: \(LogRedaction.redact(detail))"
         case .cancelled:
             return "Sync operation was cancelled."
         case .networking(let error):

@@ -126,7 +126,7 @@ public struct SettingsScreen: View {
         .navigationTitle(Text("Settings", bundle: .module))
         .task(id: "\(account.id)::\(sessionModel.phase.isUnlocked)") {
             await settingsModel.loadStatus(for: account)
-            await syncModel.loadOutbox(accountID: account.id)
+            await syncModel.loadStatus(accountID: account.id)
             if case .unlocked(let unlockedAccount) = sessionModel.phase, unlockedAccount.id == account.id {
                 await settingsModel.loadPendingDeviceApprovals(accountID: account.id)
                 await settingsModel.loadTwoFactorProviders(accountID: account.id)

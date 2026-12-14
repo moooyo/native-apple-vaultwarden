@@ -21,8 +21,6 @@ public struct CipherRecordInput: Sendable, Equatable {
     public let encNotes: EncString?
     public let encBlob: String?
     public let encCipherKey: EncString?
-    public let hasPendingChanges: Bool
-    public let pendingIssue: OutboxIssue?
 
     public init(
         id: String,
@@ -41,9 +39,7 @@ public struct CipherRecordInput: Sendable, Equatable {
         encName: EncString,
         encNotes: EncString? = nil,
         encBlob: String? = nil,
-        encCipherKey: EncString? = nil,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        encCipherKey: EncString? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -62,16 +58,12 @@ public struct CipherRecordInput: Sendable, Equatable {
         self.encNotes = encNotes
         self.encBlob = encBlob
         self.encCipherKey = encCipherKey
-        self.hasPendingChanges = hasPendingChanges
-        self.pendingIssue = pendingIssue
     }
 
     /// Convenience initializer bridging a wire `CipherResponse` directly into a `CipherRecordInput`.
     public init(
         accountID: String,
-        response: CipherResponse,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        response: CipherResponse
     ) throws {
         let blob = try CipherPayload(from: response).encodedJSON()
         self.init(
@@ -91,9 +83,7 @@ public struct CipherRecordInput: Sendable, Equatable {
             encName: response.name,
             encNotes: response.notes,
             encBlob: blob,
-            encCipherKey: response.key,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue
+            encCipherKey: response.key
         )
     }
 }

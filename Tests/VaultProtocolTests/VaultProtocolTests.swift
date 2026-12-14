@@ -330,8 +330,8 @@ struct CipherPayloadTests {
         #expect(decoded == withEmpties)
     }
 
-    @Test("OutboxCipherPayload and CipherRequest share canonical CipherPayload and emit camelCase JSON")
-    func outboxAndCipherRequest() throws {
+    @Test("CipherRequest shares canonical CipherPayload and emits camelCase JSON")
+    func cipherRequestAndDeviceApproval() throws {
         let encName = try sampleEnc("item")
         let encUser = try sampleEnc("alice")
         let payload = CipherPayload(
@@ -339,20 +339,15 @@ struct CipherPayloadTests {
             collectionIds: ["c-2", "c-1"]
         )
 
-        let outbox = OutboxCipherPayload(
+        let revision = Date(timeIntervalSince1970: 1_773_584_551.25)
+        let request = CipherRequest(
             type: .login,
             name: encName,
             folderId: "f-1",
             favorite: true,
-            payload: payload
+            payload: payload,
+            lastKnownRevision: RevisionTimestamp(date: revision)
         )
-
-        let json = try outbox.encodedJSON()
-        let decoded = try OutboxCipherPayload.decode(from: json)
-        #expect(decoded == outbox)
-
-        let revision = Date(timeIntervalSince1970: 1_773_584_551.25)
-        let request = outbox.toCipherRequest(lastKnownRevision: RevisionTimestamp(date: revision))
         let requestData = try BitwardenJSON.encoder().encode(request)
         let requestJSON = String(decoding: requestData, as: UTF8.self)
         #expect(requestJSON.contains("\"lastKnownRevisionDate\""))
@@ -751,9 +746,7 @@ struct AppConstantsAndSecurityTests {
             hasPasskey: true,
             hasAttachments: false,
             domains: ["github.com"],
-            revisionDate: Date(timeIntervalSince1970: 1_773_584_551),
-            hasPendingChanges: true,
-            pendingIssue: .updateConflict
+            revisionDate: Date(timeIntervalSince1970: 1_773_584_551)
         )
         #expect(summary.isActive)
         #expect(!summary.isArchived)
@@ -853,8 +846,8 @@ struct AppConstantsAndSecurityTests {
         }
     }
 
-    @Test("Enums, Outbox models, SendRequest, AttachmentUploadRequest, and TwoFactor DTOs")
-    func enumsOutboxAndRequestDTOs() throws {
+    @Test("Enums, SendRequest, AttachmentUploadRequest, and TwoFactor DTOs")
+    func enumsAndRequestDTOs() throws {
         #expect(CipherType.login.rawValue == 1)
         #expect(CipherType.secureNote.rawValue == 2)
         #expect(CipherType.card.rawValue == 3)
@@ -868,25 +861,6 @@ struct AppConstantsAndSecurityTests {
         #expect(VaultScope.trashed.rawValue == "trashed")
 
         let enc = try sampleEnc("send")
-        let draft = OutboxDraft(
-            accountID: "acct-1",
-            opType: .create,
-            entityType: .cipher,
-            entityID: "tmp-1",
-            payloadJSON: "{}",
-            issue: .unconfirmedCreate
-        )
-        let row = OutboxRow(
-            id: 7,
-            accountID: draft.accountID,
-            opType: draft.opType,
-            entityType: draft.entityType,
-            entityID: draft.entityID,
-            payloadJSON: draft.payloadJSON,
-            issue: draft.issue
-        )
-        #expect(row.id == 7)
-        #expect(row.issue == .unconfirmedCreate)
 
         let sendReq = SendRequest(
             type: .text,

@@ -119,8 +119,6 @@ extension VaultCoreError {
             )
         case .accountLocked:
             return .locked
-        case .invalidOutboxPayload(let detail):
-            return .invalidInput(LogRedaction.redact(detail))
         case .cancelled:
             return .network(statusCode: nil, message: "Sync was canceled.")
         case .networking(let netError):

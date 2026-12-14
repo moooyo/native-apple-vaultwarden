@@ -113,7 +113,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Actor State
 
     internal let computePool = NonCooperativeWorkerPool()
-    nonisolated let deliveryCapacity = DeliveryCapacity()
 
     /// Cached decrypted folder, organization, and collection metadata per unlocked account.
     struct SnapshotMetadataCache: Sendable {
@@ -152,7 +151,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
 
     var relocationTickets: [String: RelocationTicket] = [:]
     var relocationAttempts: Set<UUID> = []
-    var activeFileUploads: Set<UUID> = []
     var removalAssessments: [String: (assessment: RemovalAssessment, lease: AccountSessionLease, revision: UInt64)] = [:]
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
     var inFlightDeviceLoginPolls: Set<String> = []
@@ -440,7 +438,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         await database.fenceAllWriters()
         for runtime in allAccountEngines() {
             _ = TransferExportStagingRegistry.shared.releaseAll(accountID: runtime.accountID)
-            await runtime.cancelDelivery()
         }
         do {
             try await database.suspendAndClose()
@@ -470,7 +467,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
                 try await database.activateWriter(lease)
                 await engine.setSessionLease(lease)
                 await authMiddleware.registerLease(accountID: id, lease: lease)
-                await scheduleDelivery(lease: lease)
             }
         }
     }
@@ -790,7 +786,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
             identityPublisher: identityCoordinator.publisher(for: accountID),
             managedProjections: true,
             route: route,
-            capacity: deliveryCapacity,
             hostGate: acctEngine.syncGate,
             now: now
         )

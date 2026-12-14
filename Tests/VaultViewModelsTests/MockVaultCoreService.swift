@@ -74,7 +74,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
     var totpSnapshotsByCipherID: [String: TOTPCodeSnapshot] = [:]
     var activeTOTPs: [TOTPCodeSnapshot] = []
     var sends: [PlaintextSend] = []
-    var outboxRows: [OutboxRow] = []
     var generatorHistoryItems: [GeneratorHistoryItem] = []
     var upgradeSummaryToReturn = CipherKeyUpgradeSummary(upgradedCount: 2, skippedCount: 0, stoppedEarly: false)
     var syncOutcomeToReturn = SyncOutcome(syncedCiphers: 3, syncedFolders: 1)
@@ -142,7 +141,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
     var attachmentUploadCalls: [(cipherID: String, fileName: String?, repromptPassword: String?)] = []
     var attachmentDownloadCalls: [(cipherID: String, attachmentID: String, repromptPassword: String?)] = []
     var attachmentDeleteCalls: [(cipherID: String, attachmentID: String, repromptPassword: String?)] = []
-    var resolvedOutboxCalls: [(outboxID: Int64, action: OutboxResolutionAction)] = []
     var biometricUnlockCallCount = 0
     var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
     var exportCalls: [(masterPassword: String, format: TransferExportFormat, exportPassword: String?)] = []
@@ -222,10 +220,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
 
     func setSends(_ sends: [PlaintextSend]) {
         self.sends = sends
-    }
-
-    func setOutbox(_ rows: [OutboxRow]) {
-        self.outboxRows = rows
     }
 
     func setDrainedPasskeyCount(_ count: Int) {
@@ -767,9 +761,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
                 summaries: [],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             )
         }
         let archivedSnap = snapshotsByScope[.archived]
@@ -803,8 +795,6 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
             folders: activeSnap.folders,
             organizations: activeSnap.organizations,
             collections: activeSnap.collections,
-            pendingOutboxCount: activeSnap.pendingOutboxCount,
-            outboxIssuesCount: activeSnap.outboxIssuesCount,
             pinnedSummaries: Array(pinned.prefix(20)),
             recentActiveSummaries: Array(recent.prefix(20))
         )
@@ -852,9 +842,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
                 summaries: [],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             )
         }
 
@@ -1063,9 +1051,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
             summaries: [],
             folders: snapshotsByScope[.active]?.folders ?? [],
             organizations: [],
-            collections: [],
-            pendingOutboxCount: 0,
-            outboxIssuesCount: 0
+            collections: []
         )
         return count
     }
@@ -1168,9 +1154,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
             summaries: [],
             folders: [],
             organizations: [],
-            collections: [],
-            pendingOutboxCount: 0,
-            outboxIssuesCount: 0
+            collections: []
         )
         var folders = snapshot.folders
         folders.append(created)
@@ -1179,9 +1163,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
             summaries: snapshot.summaries,
             folders: folders,
             organizations: snapshot.organizations,
-            collections: snapshot.collections,
-            pendingOutboxCount: snapshot.pendingOutboxCount,
-            outboxIssuesCount: snapshot.outboxIssuesCount
+            collections: snapshot.collections
         )
         snapshotsByScope[.active] = snapshot
         return created
@@ -1196,9 +1178,7 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
                 summaries: snapshot.summaries,
                 folders: folders,
                 organizations: snapshot.organizations,
-                collections: snapshot.collections,
-                pendingOutboxCount: snapshot.pendingOutboxCount,
-                outboxIssuesCount: snapshot.outboxIssuesCount
+                collections: snapshot.collections
             )
         }
         return renamed
@@ -1212,28 +1192,17 @@ actor MockVaultCoreService: VaultCoreServicing, ServerRelocationServicing {
                 summaries: snapshot.summaries,
                 folders: folders,
                 organizations: snapshot.organizations,
-                collections: snapshot.collections,
-                pendingOutboxCount: snapshot.pendingOutboxCount,
-                outboxIssuesCount: snapshot.outboxIssuesCount
+                collections: snapshot.collections
             )
         }
     }
 
-    // MARK: - VaultCoreServicing: Sync & Outbox
+    // MARK: - VaultCoreServicing: Sync
 
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome {
         syncCalls.append((accountID, forceFullSync))
         emit(.syncCompleted(accountID: accountID, outcome: syncOutcomeToReturn))
         return syncOutcomeToReturn
-    }
-
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
-        outboxRows.map(PendingChangeSummary.init)
-    }
-
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
-        resolvedOutboxCalls.append((outboxID, action))
-        outboxRows.removeAll { $0.id == outboxID }
     }
 
     func drainPasskeyHandoffs(accountID: String) async throws -> Int {

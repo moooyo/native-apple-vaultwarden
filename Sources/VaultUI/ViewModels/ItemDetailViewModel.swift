@@ -323,12 +323,6 @@ public final class ItemDetailViewModel {
             }
             self.cipher = updated
             return updated
-        } catch let pending as FileUploadPendingError {
-            if currentRequestID == loadRequestID {
-                errorMessage = nil
-                statusMessage = pending.localizedDescription
-            }
-            throw pending
         } catch {
             if currentRequestID == loadRequestID {
                 errorMessage = error.localizedDescription

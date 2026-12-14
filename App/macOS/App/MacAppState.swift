@@ -267,7 +267,7 @@ final class MacAppState {
                 if self.sidebarSelection == .codes {
                     await self.codesModel.load(accountID: account.id)
                 }
-                await self.syncModel.loadOutbox(accountID: account.id)
+                await self.syncModel.loadStatus(accountID: account.id)
             }
         }
         settingsModel.onAutoLockPolicyChanged = { [weak self] _ in
@@ -350,15 +350,13 @@ final class MacAppState {
         guard showToast else { return }
         switch syncModel.lastHandoffOutcome {
         case .importedAndSynced(let count):
-            showResultToast(localized("Imported \(count) AutoFill item(s) and synced."))
-        case .importedPendingSync(let count, _):
-            showResultToast(localized("Saved \(count) AutoFill item(s) on this device. Waiting for server confirmation."))
+            showResultToast(localized("Uploaded \(count) AutoFill item(s) to Vaultwarden."))
         case .stagedRemaining(let imported, let pending, _):
-            showResultToast(localized("Saved \(imported) AutoFill item(s) on this device. \(pending) staged item(s) remaining."))
+            showResultToast(localized("Uploaded \(imported) AutoFill item(s). \(pending) staged item(s) waiting for network."))
         case .needsAttention:
             showResultToast(localized("AutoFill handoff needs attention."))
         case .waitingForUnlock, .none:
-            showResultToast(localized("Saved \(drained) AutoFill item(s) on this device."))
+            showResultToast(localized("Uploaded \(drained) AutoFill item(s) to Vaultwarden."))
         }
     }
 
@@ -481,8 +479,8 @@ final class MacAppState {
                 self.lockVault()
             }
             await settingsModel.loadStatus(for: account)
-            // Drain staged AutoFill saves into SQLCipher + outbox before loading the list and
-            // kicking off initial auto-sync so newly imported saves appear and flush immediately.
+            // Drain staged AutoFill saves directly to Vaultwarden before loading the list and
+            // kicking off initial auto-sync so newly imported saves appear immediately.
             let initialDrained = (try? await syncModel.drainPasskeyHandoffs(
                 accountID: account.id,
                 queueSyncAfterImport: false
@@ -497,7 +495,7 @@ final class MacAppState {
                 forceReload: initialDrained > 0
             )
             await refreshRecentActiveSummaries(accountID: account.id)
-            await syncModel.loadOutbox(accountID: account.id)
+            await syncModel.loadStatus(accountID: account.id)
             guard case .unlocked(let stillCurrent) = sessionModel.phase,
                   stillCurrent.id == account.id else {
                 return
@@ -657,7 +655,7 @@ final class MacAppState {
         case .sync:
             vaultListModel.selectedCipherID = nil
             vaultListModel.exitMultiSelectMode()
-            await syncModel.loadOutbox(accountID: accountID)
+            await syncModel.loadStatus(accountID: accountID)
         }
     }
 
@@ -894,10 +892,8 @@ final class MacAppState {
                 if sidebarSelection == .codes {
                     await codesModel.load(accountID: account.id)
                 }
-                if syncModel.hasOutboxIssues {
+                if syncModel.statusReport.needsAttention {
                     showResultToast(localized("Sync needs attention"))
-                } else if syncModel.hasPendingServerDelivery {
-                    showResultToast(localized("Saved on this device. Waiting for server confirmation."))
                 } else {
                     showResultToast(localized("Synced"))
                 }

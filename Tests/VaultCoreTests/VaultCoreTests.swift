@@ -430,10 +430,10 @@ struct VaultCoreTests {
         #expect(try await harness.container.activeAccount()?.id == infoB.id)
     }
 
-    // MARK: - 3. Offline Create/Update/Delete Coalescing + Flush + Conflict Resolution
+    // MARK: - 3. Online-First Direct Create/Update/Delete & Offline Fail-Closed
 
-    @Test("Offline create/update/delete coalescing, outbox flush, and conflict resolution (.useServer & .keepLocalCopy)")
-    func offlineCoalescingFlushAndConflictResolution() async throws {
+    @Test("Direct online create/update/delete persists server-authoritative state and rejects offline writes")
+    func onlineDirectMutationsAndOfflineFailClosed() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
@@ -458,130 +458,56 @@ struct VaultCoreTests {
         }
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
 
-        // Go offline.
+        // Offline writes fail closed without modifying local SQLCipher cache.
         harness.server.setOffline(true)
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await harness.container.createCipher(
+                accountID: info.id,
+                draft: CipherCreateInput(
+                    type: .login,
+                    name: "Offline Draft v1",
+                    login: PlaintextLogin(username: "u1", password: "p1")
+                )
+            )
+        }
+        await #expect(throws: VaultCoreError.offline) {
+            _ = try await harness.container.patchCipher(
+                accountID: info.id,
+                patch: CipherPatch(cipherID: "existing-server-id", name: "Offline Edit")
+            )
+        }
+        #expect(try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id").name == "Original Server Title")
 
-        // 1) Offline create -> offline update coalesces into a single `.create` outbox entry.
+        // Online create -> patch -> delete commit directly to server and local cache.
+        harness.server.setOffline(false)
         let createdSummary = try await harness.container.createCipher(
             accountID: info.id,
             draft: CipherCreateInput(
                 type: .login,
-                name: "Offline Draft v1",
-                login: PlaintextLogin(username: "u1", password: "p1", uris: [PlaintextUri(uri: "https://offline.example")])
+                name: "Online Item v1",
+                login: PlaintextLogin(username: "u1", password: "p1", uris: [PlaintextUri(uri: "https://online.example")])
             )
         )
-        #expect(createdSummary.hasPendingChanges == true)
+        #expect(harness.server.ciphers(forEmail: account.email).contains { $0.id == createdSummary.id })
 
         let updatedSummary = try await harness.container.patchCipher(
             accountID: info.id,
             patch: CipherPatch(
                 cipherID: createdSummary.id,
-                name: "Offline Draft v2",
+                name: "Online Item v2",
                 login: LoginPatch(password: .replace("p2"))
             )
         )
-        #expect(updatedSummary.name == "Offline Draft v2")
-
-        // 2) Offline create -> offline delete cancels completely (0 outbox entries for that item).
-        let ephemeral = try await harness.container.createCipher(
-            accountID: info.id,
-            draft: CipherCreateInput(type: .secureNote, name: "Temporary Note", notes: "Discard me", secureNote: PlaintextSecureNote())
-        )
-        try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: ephemeral.id)
-
-        let queued = try await harness.container.pendingOutbox(accountID: info.id)
-        #expect(queued.count == 1)
-        #expect(queued[0].opType == .create)
-        #expect(queued[0].entityID == createdSummary.id)
-
-        // Come back online and sync: flushes outbox and maps local placeholder ID -> server ID.
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        let flushSync = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-        #expect(flushSync.flushedOutboxOperations == 1)
-        #expect(try await harness.container.pendingOutbox(accountID: info.id).isEmpty)
-
-        // The UI keeps the local identity; protocol-facing reads resolve to the server key.
-        let resolvedDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: createdSummary.id)
-        #expect(resolvedDetail.name == "Offline Draft v2")
+        #expect(updatedSummary.name == "Online Item v2")
         #expect(try await harness.container.revealSecret(accountID: info.id, cipherID: createdSummary.id, field: .password) == "p2")
-        #expect(resolvedDetail.id == createdSummary.id)
-        let remoteID = try await harness.database.resolveCipherID(createdSummary.id, accountID: info.id)
-        #expect(remoteID != createdSummary.id)
-        #expect(harness.server.ciphers(forEmail: account.email).contains { $0.id == remoteID })
 
-        // 3) Conflict resolution: go offline, edit existing cipher, inject server 409 conflict.
-        harness.server.setOffline(true)
-        _ = try await harness.container.patchCipher(
-            accountID: info.id,
-            patch: CipherPatch(cipherID: "existing-server-id", name: "Local Conflicted Edit")
-        )
-
-        // Server receives newer version and rejects stale update with 409.
-        try harness.server.updateServerCipherName(
-            email: account.email,
-            cipherID: "existing-server-id",
-            newName: "Remote Authoritative Title"
-        )
-        harness.server.setConflict(cipherID: "existing-server-id", enabled: true)
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-
-        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-        let conflictedOutbox = try await harness.container.pendingOutbox(accountID: info.id)
-        #expect(conflictedOutbox.count == 1)
-        #expect(conflictedOutbox[0].issue == .updateConflict)
-
-        // Resolve with `.keepLocalCopy`: restores server cipher AND saves local copy as a fresh `.create`.
-        try await harness.container.resolveOutboxIssue(
-            accountID: info.id,
-            outboxID: conflictedOutbox[0].id,
-            action: .keepLocalCopy
-        )
-
-        let serverRestored = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
-        #expect(serverRestored.name == "Remote Authoritative Title")
-
-        let postKeepCopyOutbox = try await harness.container.pendingOutbox(accountID: info.id)
-        #expect(postKeepCopyOutbox.count == 1)
-        #expect(postKeepCopyOutbox[0].opType == .create)
-        #expect(postKeepCopyOutbox[0].issue == nil)
-
-        let copyDetail = try await harness.container.cipherDetail(accountID: info.id, cipherID: postKeepCopyOutbox[0].entityID)
-        #expect(copyDetail.name == "Local Conflicted Edit")
-
-        // Also verify `.useServer` clears a conflicted outbox row cleanly.
-        harness.server.setOffline(true)
-        _ = try await harness.container.patchCipher(
-            accountID: info.id,
-            patch: CipherPatch(cipherID: "existing-server-id", name: "Discardable Local Edit")
-        )
-        try await harness.advancePastRetries()
-        harness.server.setOffline(false)
-        _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-
-        let useServerTarget = try #require(
-            try await harness.container.pendingOutbox(accountID: info.id).first(where: { $0.entityID == "existing-server-id" })
-        )
-        #expect(useServerTarget.issue == .updateConflict)
-
-        try await harness.container.resolveOutboxIssue(
-            accountID: info.id,
-            outboxID: useServerTarget.id,
-            action: .useServer
-        )
-        let restoredAgain = try await harness.container.cipherDetail(accountID: info.id, cipherID: "existing-server-id")
-        #expect(restoredAgain.name == "Remote Authoritative Title")
-        #expect(
-            try await harness.container.pendingOutbox(accountID: info.id)
-                .filter { $0.entityID == "existing-server-id" }
-                .isEmpty
-        )
+        try await harness.container.permanentlyDeleteCipher(accountID: info.id, cipherID: createdSummary.id)
+        #expect(!harness.server.ciphers(forEmail: account.email).contains { $0.id == createdSummary.id })
     }
 
-    // MARK: - 4. Passkey Handoff Drain -> Atomic Receipt & Cipher Creation
+    // MARK: - 4. Passkey Handoff Drain -> Atomic Receipt & Direct Server Creation
 
-    @Test("Passkey handoff drain atomically records receipt, creates login cipher + outbox, and is idempotent")
+    @Test("Passkey handoff drain uploads login cipher directly to server, records receipt, and is idempotent")
     func passkeyHandoffDrainIsAtomicAndIdempotent() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
@@ -640,7 +566,7 @@ struct VaultCoreTests {
         #expect(detail.login?.passkeys.count == 1)
         #expect(detail.login?.passkeys.first?.rpID == "passkeys.example.com")
         // Verify the private key was persisted in SQLCipher while remaining absent from CipherDetailView.
-        let storedPasskeyRow = try #require(try await harness.database.resolvedCipher(detail.id, accountID: info.id))
+        let storedPasskeyRow = try #require(try await harness.database.cipher(id: detail.id, accountID: info.id))
         let storedPasskeyRecord = CipherRecordInput(
             id: storedPasskeyRow.id,
             accountID: storedPasskeyRow.accountID,
@@ -659,11 +585,7 @@ struct VaultCoreTests {
         )
         let decryptedPasskeyCipher = try await harness.keyring.decryptDetail(accountID: info.id, record: storedPasskeyRecord)
         #expect(decryptedPasskeyCipher.login?.passkeys.first?.keyValue == pkcs8Base64URL)
-
-        let outbox = try await harness.container.pendingOutbox(accountID: info.id)
-        #expect(outbox.count == 1)
-        #expect(outbox[0].opType == .create)
-        #expect(outbox[0].entityID == summary.id)
+        #expect(harness.server.ciphers(forEmail: account.email).contains { $0.id == summary.id })
 
         // Idempotent second drain returns 0 and creates no duplicates.
         let drainedSecond = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
@@ -848,7 +770,6 @@ struct VaultCoreTests {
 
         try await harness.container.deleteSend(accountID: info.id, sendID: textSend.id)
         _ = try await harness.container.sync(accountID: info.id, forceFullSync: true)
-        #expect(try await harness.container.pendingChanges(accountID: info.id).isEmpty)
         #expect(try await harness.container.listSends(accountID: info.id).count == 1)
 
         // Generator history is encrypted in SQLCipher and round-trips cleanly.
@@ -955,54 +876,6 @@ struct VaultCoreTests {
             _ = try await harness.container.updateCorePolicyPreferences(stale)
         }
         #expect(try await harness.container.corePolicyPreferences() == reloadedPolicy)
-    }
-
-    @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")
-    func resolveOutboxIssueRejectsKeepLocalCopyOnAccountKeyChanged() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let accountFixture = try harness.server.addAccount(
-            email: "keychange@example.com",
-            password: "CorrectHorseBatteryStaple!2026",
-            kdfParameters: .pbkdf2(iterations: 5_000)
-        )
-        let outcome = try await harness.container.signIn(
-            LoginRequest(
-                serverURL: harness.server.baseURLString,
-                email: accountFixture.email,
-                password: accountFixture.password
-            )
-        )
-        guard case .authenticated(let info) = outcome else {
-            Issue.record("Expected authenticated outcome")
-            return
-        }
-
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: info.id,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "cipher-rotated",
-                payloadJSON: "{}",
-                lastKnownRevisionDate: nil,
-                issue: .accountKeyChanged
-            )
-        )
-        let row = try #require(try await harness.container.pendingOutbox(accountID: info.id).first)
-
-        await #expect(throws: VaultCoreError.self) {
-            try await harness.container.resolveOutboxIssue(
-                accountID: info.id,
-                outboxID: row.id,
-                action: .keepLocalCopy
-            )
-        }
-        // Outbox entry remains parked rather than being uploaded under the old key.
-        let stillParked = try await harness.container.pendingOutbox(accountID: info.id)
-        #expect(stillParked.count == 1)
-        #expect(stillParked[0].issue == OutboxIssue.accountKeyChanged)
     }
 
     @Test("Re-signing in clears stale Keychain biometric unlock and failed re-login preserves live session")
@@ -1173,7 +1046,7 @@ struct VaultCoreTests {
         let drained = try await harness.container.drainPasskeyHandoffs(accountID: info.id)
         #expect(drained == 1)
 
-        let updatedRow = try #require(try await harness.database.resolvedCipher(createdSummary.id, accountID: info.id))
+        let updatedRow = try #require(try await harness.database.cipher(id: createdSummary.id, accountID: info.id))
         let updatedRecord = CipherRecordInput(
             id: updatedRow.id,
             accountID: updatedRow.accountID,
@@ -1234,9 +1107,40 @@ struct VaultCoreTests {
             )
         )
 
-        // Simulate server-enforced organization permission `viewPassword == false` in SQLCipher.
+        // Simulate server-enforced organization permission `viewPassword == false` on both server and SQLCipher.
+        if let serverCipher = harness.server.ciphers(forEmail: accountFixture.email).first(where: { $0.id == created.id }) {
+            harness.server.addCipher(
+                email: accountFixture.email,
+                cipher: CipherResponse(
+                    id: serverCipher.id,
+                    organizationId: serverCipher.organizationId,
+                    folderId: serverCipher.folderId,
+                    type: serverCipher.type,
+                    name: serverCipher.name,
+                    notes: serverCipher.notes,
+                    favorite: serverCipher.favorite,
+                    reprompt: serverCipher.reprompt,
+                    edit: serverCipher.edit,
+                    viewPassword: false,
+                    login: serverCipher.login,
+                    card: serverCipher.card,
+                    identity: serverCipher.identity,
+                    secureNote: serverCipher.secureNote,
+                    sshKey: serverCipher.sshKey,
+                    fields: serverCipher.fields,
+                    attachments: serverCipher.attachments,
+                    collectionIds: serverCipher.collectionIds,
+                    passwordHistory: serverCipher.passwordHistory,
+                    key: serverCipher.key,
+                    revisionDate: serverCipher.revisionDate,
+                    creationDate: serverCipher.creationDate,
+                    deletedDate: serverCipher.deletedDate,
+                    archivedDate: serverCipher.archivedDate
+                )
+            )
+        }
         let storedRow = try #require(
-            try await harness.database.resolvedCipher(created.id, accountID: info.id)
+            try await harness.database.cipher(id: created.id, accountID: info.id)
         )
         let restrictedRow = CipherRow(
             id: storedRow.id,
@@ -1299,7 +1203,6 @@ struct VaultCoreTests {
         }
 
         // Non-secret patch succeeds without touching restricted fields.
-        harness.server.setOffline(true)
         let renamed = try await harness.container.patchCipher(
             accountID: info.id,
             patch: CipherPatch(cipherID: created.id, name: "Restricted Org Login Renamed")
@@ -1392,7 +1295,7 @@ struct VaultCoreTests {
         #expect(updated.reprompt == 0)
 
         // Read-only cipher (edit == false) rejects patch and all lifecycle mutations.
-        let storedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: info.id))
+        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
         let readOnlyRow = CipherRow(
             id: storedRow.id,
             accountID: storedRow.accountID,
@@ -1526,7 +1429,7 @@ struct VaultCoreTests {
             )
         )
 
-        let storedRow = try #require(try await harness.database.resolvedCipher(created.id, accountID: info.id))
+        let storedRow = try #require(try await harness.database.cipher(id: created.id, accountID: info.id))
         let restrictedRow = CipherRow(
             id: storedRow.id,
             accountID: storedRow.accountID,
@@ -1584,7 +1487,6 @@ struct VaultCoreTests {
         }
 
         // Non-secret SSH patch with privateKey: .unchanged succeeds.
-        harness.server.setOffline(true)
         let updated = try await harness.container.patchCipher(
             accountID: info.id,
             patch: CipherPatch(
@@ -1643,7 +1545,7 @@ struct VaultCoreTests {
             )
         )
 
-        let storedRestricted = try #require(try await harness.database.resolvedCipher(restricted.id, accountID: info.id))
+        let storedRestricted = try #require(try await harness.database.cipher(id: restricted.id, accountID: info.id))
         try await harness.database.upsertCiphers([
             CipherRow(
                 id: storedRestricted.id,
@@ -1686,130 +1588,7 @@ struct VaultCoreTests {
         #expect(activeSnapshots.map(\.cipherID) == [allowed.id])
     }
 
-    @Test("resolveOutboxIssue(.keepLocalCopy) preserves viewPassword == false and reprompt on restricted org items")
-    func resolveOutboxKeepLocalCopyPreservesRestrictedPermissions() async throws {
-        let harness = try VaultCoreTestHarness()
-        defer { harness.cleanup() }
-
-        let accountFixture = try harness.server.addAccount(
-            email: "outbox-org@example.com",
-            password: "CorrectHorseBatteryStaple!2026",
-            kdfParameters: .pbkdf2(iterations: 5_000)
-        )
-        guard case .authenticated(let info) = try await harness.container.signIn(
-            LoginRequest(
-                serverURL: harness.server.baseURLString,
-                email: accountFixture.email,
-                password: accountFixture.password
-            )
-        ) else {
-            Issue.record("Expected authenticated outcome")
-            return
-        }
-
-        // Seed a server-side restricted organization cipher (`viewPassword == false`, `reprompt == 1`).
-        let baseServerCipher = try harness.server.makeCipherResponse(
-            email: accountFixture.email,
-            id: "org-restricted-cipher",
-            name: "Corp Prod DB",
-            username: "dba",
-            password: "SuperSecretCorpPassword!"
-        )
-        let orgServerCipher = CipherResponse(
-            id: baseServerCipher.id,
-            organizationId: "org-corp-1",
-            folderId: nil,
-            type: baseServerCipher.type,
-            name: baseServerCipher.name,
-            notes: baseServerCipher.notes,
-            favorite: false,
-            reprompt: 1,
-            edit: true,
-            viewPassword: false,
-            login: baseServerCipher.login,
-            card: nil,
-            identity: nil,
-            secureNote: nil,
-            sshKey: nil,
-            fields: nil,
-            attachments: nil,
-            collectionIds: nil,
-            passwordHistory: nil,
-            key: baseServerCipher.key,
-            revisionDate: baseServerCipher.revisionDate,
-            creationDate: baseServerCipher.creationDate,
-            deletedDate: nil,
-            archivedDate: nil
-        )
-        harness.server.addCipher(email: accountFixture.email, cipher: orgServerCipher)
-
-        let encBlob = try CipherPayload(from: orgServerCipher).encodedJSON()
-        let localOrgRow = CipherRow(
-            id: orgServerCipher.id,
-            accountID: info.id,
-            type: orgServerCipher.type.rawValue,
-            folderID: nil,
-            organizationID: "org-corp-1",
-            favorite: false,
-            reprompt: 1,
-            edit: true,
-            viewPassword: false,
-            revisionDate: BitwardenJSON.formatISO8601Date(orgServerCipher.revisionDate),
-            creationDate: BitwardenJSON.formatISO8601Date(orgServerCipher.revisionDate),
-            deletedDate: nil,
-            archivedDate: nil,
-            encName: orgServerCipher.name.stringValue,
-            encNotes: orgServerCipher.notes?.stringValue,
-            encBlob: encBlob,
-            encCipherKey: orgServerCipher.key?.stringValue
-        )
-        try await harness.database.upsertCiphers([localOrgRow])
-
-        let outboxPayload = OutboxCipherPayload(
-            type: orgServerCipher.type,
-            name: orgServerCipher.name,
-            notes: orgServerCipher.notes,
-            folderId: nil,
-            organizationId: "org-corp-1",
-            favorite: false,
-            reprompt: 0,
-            key: orgServerCipher.key,
-            payload: CipherPayload(from: orgServerCipher)
-        )
-        try await harness.database.enqueueAndCoalesceOutbox(
-            OutboxDraft(
-                accountID: info.id,
-                opType: .update,
-                entityType: .cipher,
-                entityID: orgServerCipher.id,
-                payloadJSON: try outboxPayload.encodedJSON(),
-                lastKnownRevisionDate: localOrgRow.revisionDate,
-                issue: .updateConflict
-            )
-        )
-
-        let conflictEntry = try #require(
-            try await harness.container.pendingOutbox(accountID: info.id)
-                .first(where: { $0.entityID == orgServerCipher.id })
-        )
-        try await harness.container.resolveOutboxIssue(
-            accountID: info.id,
-            outboxID: conflictEntry.id,
-            action: .keepLocalCopy
-        )
-
-        let postOutbox = try await harness.container.pendingOutbox(accountID: info.id)
-        let copyOutbox = try #require(postOutbox.first(where: { $0.opType == .create }))
-        let copyRow = try #require(
-            try await harness.database.cipher(id: copyOutbox.entityID, accountID: info.id)
-        )
-        #expect(copyRow.organizationID == "org-corp-1")
-        #expect(copyRow.viewPassword == false)
-        #expect(copyRow.edit == true)
-        #expect(copyRow.reprompt == 1)
-    }
-
-    @Test("Locked vault rejects clearGeneratorHistory, pendingOutbox, policy/SSH, and biometric mutation RPCs")
+    @Test("Locked vault rejects clearGeneratorHistory, policy/SSH, and biometric mutation RPCs")
     func lockedVaultRejectsSecurityAndPolicyRPCs() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
@@ -1837,9 +1616,6 @@ struct VaultCoreTests {
 
         await #expect(throws: VaultCoreError.locked) {
             try await harness.container.clearGeneratorHistory(accountID: info.id)
-        }
-        await #expect(throws: VaultCoreError.locked) {
-            _ = try await harness.container.pendingOutbox(accountID: info.id)
         }
         await #expect(throws: VaultCoreError.locked) {
             _ = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)

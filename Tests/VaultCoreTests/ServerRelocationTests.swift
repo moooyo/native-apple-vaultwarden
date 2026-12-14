@@ -47,13 +47,8 @@ struct ServerRelocationTests {
             let oldLease = try await h.container.activeLease(for: id)
             let oldProfile = try await h.database.relocationSource(lease: oldLease, destination: ServerRoute(
                 ServerEnvironment(baseURL: URL(string: target.baseURLString)!))).profileID
-            h.server.setOffline(true)
-            let local = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .secureNote, name: "Offline"))
-            // Review a known offline draft, not an outstanding dispatch.
-            let engine = try await h.container.syncEngine(for: id)
-            try await engine.runExclusiveWithSync(accountID: id) {}
             let ticket = try await preview(h, id: id, target: target)
-            #expect(ticket.queuedChanges == 1 && ticket.canRelocate)
+            #expect(ticket.canRelocate)
             #expect(target.requestCount == 0)
             guard case .authenticated(let moved) = try await h.container.confirmServerRelocation(
                 ticket, request: request(target, headers: ["X-Destination": "target"])) else {
@@ -72,19 +67,15 @@ struct ServerRelocationTests {
             #expect(settings.customHeaderNames == ["X-Destination"])
             #expect(try await h.container.sessionTokenStore.homelabSecrets(accountID: id) == nil)
             let requests = target.requestCount
-            #expect(try await h.container.retryPendingDelivery(lease: oldLease))
             await #expect(throws: VaultCoreError.self) { _ = try await h.container.sync(lease: oldLease, forceFullSync: true) }
             await #expect(throws: NetworkingError.self) {
                 _ = try await h.container.refreshAccessGrant(accountID: id, lease: oldLease)
             }
             #expect(target.requestCount == requests)
             #expect(try await h.container.cipherDetail(accountID: id, cipherID: original.id).name == "Existing")
-            #expect(try await h.container.cipherDetail(accountID: id, cipherID: local.id).name == "Offline")
-            try await h.advancePastRetries()
             _ = try await h.container.sync(accountID: id, forceFullSync: false)
-            #expect(try await h.container.pendingChanges(accountID: id).isEmpty)
             #expect(h.server.ciphers(forEmail: email).count == 1)
-            #expect(target.ciphers(forEmail: email).count == 2)
+            #expect(target.ciphers(forEmail: email).count == 1)
             #expect(!target.sawSourceHeader)
             await #expect(throws: VaultCoreError.self) {
                 _ = try await h.container.confirmServerRelocation(ticket, request: request(target))
@@ -96,7 +87,7 @@ struct ServerRelocationTests {
                 throw VaultCoreError.notAuthenticated
             }
             #expect(restored.id == id)
-            #expect(try await h.container.cipherDetail(accountID: id, cipherID: local.id).name == "Offline")
+            #expect(try await h.container.cipherDetail(accountID: id, cipherID: original.id).name == "Existing")
         }
     }
 
@@ -134,16 +125,11 @@ struct ServerRelocationTests {
             let changed = try await preview(h, id: id, target: target)
             let split = LoginRequest(serverURL: target.baseURLString, identityURL: target.baseURLString + "/other", email: email, password: password)
             await #expect(throws: VaultCoreError.self) { _ = try await h.container.confirmServerRelocation(changed, request: split) }
-            let pending = try await preview(h, id: id, target: target)
-            h.server.setOffline(true)
-            _ = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .login, name: "New work"))
-            await #expect(throws: VaultCoreError.self) { _ = try await h.container.confirmServerRelocation(pending, request: request(target)) }
             let stale = try await preview(h, id: id, target: target)
             _ = await h.container.lock(accountID: id)
             _ = try await h.container.unlockWithMasterPassword(accountID: id, password: password)
             await #expect(throws: VaultCoreError.self) { _ = try await h.container.confirmServerRelocation(stale, request: request(target)) }
             #expect(target.requestCount == 0)
-            #expect(try await h.container.pendingChanges(accountID: id).count == 1)
         }
     }
 
@@ -208,20 +194,13 @@ struct ServerRelocationTests {
             await #expect(throws: VaultCoreError.self) {
                 _ = try await h.container.confirmServerRelocation(approved, request: request(target))
             }
-            let file = h.tempDirectory.appendingPathComponent("test.txt")
-            try Data("sample".utf8).write(to: file)
-            let draft = SendDraftInput(type: .file, name: "Private", fileName: file.lastPathComponent,
-                                       deletionDate: Date().addingTimeInterval(3600))
-            await #expect(throws: FileUploadPendingError.self) {
-                _ = try await h.container.createSend(accountID: id, draft: draft, fileURL: file)
-            }
             try await h.eventInbox.append(.passwordSaved(StagedPasswordSave(
                 accountID: id, sessionID: UUID().uuidString, state: .confirmed, title: "Staged",
                 serviceIdentifier: "example.test", username: "fixture", password: "fixture"
             )))
             let review = try await preview(h, id: id, target: target)
             #expect(!review.canRelocate && review.queuedChanges == 0)
-            #expect(review.stagedEvents == 1 && review.unfinishedImports == 1 && review.pendingUploads == 1)
+            #expect(review.stagedEvents == 1 && review.unfinishedImports == 1 && review.pendingUploads == 0)
             await #expect(throws: VaultCoreError.self) {
                 _ = try await h.container.confirmServerRelocation(review, request: request(target))
             }
@@ -254,50 +233,6 @@ struct ServerRelocationTests {
         }
     }
 
-    @Test("A retry wake-up during a foreground sync does not queue a second pull", .timeLimit(.minutes(1)))
-    func retryWhileBusy() async throws {
-        try await fixture { h, id, _ in
-            let lease = try await h.container.activeLease(for: id)
-            let engine = try await h.container.syncEngine(for: id)
-            let data = Data("name,url,username,password,note\nFixture,https://demo.example.test,user,test,note\n".utf8)
-            _ = try await h.container.importVault(accountID: id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil)
-            let requests = h.server.requestCount
-            let retryFinished = try await engine.runExclusiveWithSync(accountID: id) {
-                try await h.container.retryPendingDelivery(lease: lease)
-            }
-            #expect(!retryFinished)
-            #expect(h.server.requestCount == requests)
-            _ = try await h.container.sync(accountID: id, forceFullSync: false)
-            #expect(try await h.container.retryPendingDelivery(lease: lease))
-            #expect(h.server.ciphers(forEmail: email).count == 1)
-        }
-    }
-
-    @Test("An in-flight claim invalidates a reviewed personal create before login")
-    func inFlight() async throws {
-        try await fixture { h, id, target in
-            h.server.setOffline(true)
-            _ = try await h.container.createCipher(
-                accountID: id,
-                draft: CipherCreateInput(type: .login, name: "Offline")
-            )
-            // Review a known offline draft, not an outstanding dispatch.
-            let engine = try await h.container.syncEngine(for: id)
-            try await engine.runExclusiveWithSync(accountID: id) {}
-            let review = try await preview(h, id: id, target: target)
-            try #require(review.canRelocate && review.queuedChanges == 1)
-            let row = try #require(try await h.database.outbox(accountID: id).first)
-            let lease = try await h.container.activeLease(for: id)
-            try await h.advancePastRetries()
-            _ = try #require(try await h.database.beginAttempt(row, permit: .session(lease), now: h.clock.now()))
-            await #expect(throws: VaultCoreError.self) {
-                _ = try await h.container.confirmServerRelocation(review, request: request(target))
-            }
-            #expect(try await preview(h, id: id, target: target).blockedChanges == 1)
-            #expect(target.requestCount == 0)
-        }
-    }
-
     @Test("A failed Keychain staging write leaves the original runtime usable")
     func failedStage() async throws {
         try await fixture { h, id, target in
@@ -318,18 +253,12 @@ struct ServerRelocationTests {
     @Test("SQL rollback restores the binding, keeps offline input, and permits a fresh reviewed move")
     func rollback() async throws {
         try await fixture { h, id, target in
+            let item = try await h.container.createCipher(accountID: id, draft: CipherCreateInput(type: .login, name: "Retain"))
+            _ = try await h.container.sync(accountID: id, forceFullSync: true)
             try target.restoreFixture(from: h.server, email: email)
-            h.server.setOffline(true)
-            // Stage a queued create without the single-save delivery race. If an
-            // attempt changes after preview, validation correctly stops before SQL
-            // and this test would never exercise the injected session failure.
-            let data = Data("name,url,username,password,note\nRetain,https://demo.example.test,user,test,note\n".utf8)
-            _ = try await h.container.importVault(accountID: id, data: data, format: .browserCSV, password: nil, destinationFolderID: nil)
-            await h.container.accountEngine(for: id).cancelDelivery()
-            let item = try #require(try await h.database.ciphers(accountID: id).first)
             let original = try await h.container.activeLease(for: id)
             let ticket = try await preview(h, id: id, target: target)
-            try #require(ticket.canRelocate && ticket.queuedChanges == 1)
+            try #require(ticket.canRelocate)
             try await h.database.inTransaction { db in
                 let trigger = try db.prepareWrite("""
                     CREATE TEMP TRIGGER fail_activation BEFORE INSERT ON account_session
@@ -350,7 +279,6 @@ struct ServerRelocationTests {
             #expect(try await h.container.homelabNetworkConfig(accountID: id).customHeaderNames == ["X-Source-Only"])
             #expect(try await h.container.cipherDetail(accountID: id, cipherID: item.id).name == "Retain")
             let retry = try await preview(h, id: id, target: target)
-            #expect(retry.queuedChanges == 1)
             _ = try await h.container.confirmServerRelocation(retry, request: request(target))
             #expect(try await h.database.account(id: id)?.serverURL == target.baseURLString)
         }

@@ -43,9 +43,7 @@ struct VaultListViewModelTests {
                 FolderSummary(id: "f2", accountID: "acct-1", name: "Finance", itemCount: 1),
             ],
             organizations: [OrganizationSummary(id: "org-1", accountID: "acct-1", name: "Acme")],
-            collections: [CollectionSummary(id: "col-1", accountID: "acct-1", organizationID: "org-1", name: "Eng")],
-            pendingOutboxCount: 2,
-            outboxIssuesCount: 1
+            collections: [CollectionSummary(id: "col-1", accountID: "acct-1", organizationID: "org-1", name: "Eng")]
         )
         await mock.setSnapshot(snapshot, for: .active)
 
@@ -55,8 +53,6 @@ struct VaultListViewModelTests {
         #expect(vm.folders.count == 2)
         #expect(vm.organizations.count == 1)
         #expect(vm.collections.count == 1)
-        #expect(vm.pendingOutboxCount == 2)
-        #expect(vm.outboxIssuesCount == 1)
         #expect(vm.totalActiveCount == 3)
         #expect(vm.pinnedCount == 2)
         #expect(vm.count(for: .login) == 1)
@@ -139,9 +135,7 @@ struct VaultListViewModelTests {
                 summaries: [item],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             ),
             for: .active
         )
@@ -215,9 +209,7 @@ struct VaultListViewModelTests {
                 summaries: [summary],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             )
         }
 
@@ -251,9 +243,7 @@ struct VaultListViewModelTests {
                 summaries: [login, card],
                 folders: [FolderSummary(id: "f1", accountID: accountID, name: "Work", itemCount: 1)],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             )
         }
         await mock.setSearchResults([login])
@@ -522,9 +512,7 @@ struct ItemEditViewModelTests {
                 summaries: [sPersonal, sOrgA, sOrgB],
                 folders: [],
                 organizations: orgs,
-                collections: cols,
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: cols
             )
         )
         let listVM = VaultListViewModel(core: mock)
@@ -567,9 +555,7 @@ struct ItemEditViewModelTests {
                 summaries: [s1, s2],
                 folders: [FolderSummary(id: "f-work", accountID: "acct-1", name: "Work", itemCount: 0)],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             )
         )
 

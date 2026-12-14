@@ -38,8 +38,6 @@ public actor AccountEngine {
 
     nonisolated let indexWriteGate = VaultMutationCoordinator()
     var memoryIndex: InMemoryVaultIndex?
-    var retryTask: Task<Void, Never>?
-    var retryGeneration: UInt64 = 0
     /// Ephemeral Bitwarden/Vaultwarden `userVerificationToken` JWT returned by
     /// `POST /api/two-factor/get-authenticator`, retained strictly inside Core memory and wiped
     /// on lock, sign-out, or authenticator activation.
@@ -118,7 +116,6 @@ public actor AccountEngine {
 
     func setSessionLease(_ lease: AccountSessionLease?) {
         if sessionLease != lease {
-            cancelDelivery()
             clearInMemoryIndex()
         }
         sessionLease = lease
@@ -216,7 +213,6 @@ public actor AccountEngine {
     }
 
     func clearResourcesForLock() {
-        cancelDelivery()
         sessionLease = nil
         pendingAuthenticatorUVT = nil
         clearInMemoryIndex()

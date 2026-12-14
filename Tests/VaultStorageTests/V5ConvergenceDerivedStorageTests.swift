@@ -13,24 +13,6 @@ struct V5ConvergenceDerivedStorageTests {
         return (dir, key, db)
     }
 
-    @Test func pendingFlagsInvalidateSearchButNotCredentialTargets() async throws {
-        let (dir, _, db) = try await makeFixture()
-        defer { TestDBFactory.removeTempDirectory(dir) }
-        let id = "acct-1"
-        let command = OutboxDraft(accountID: id, opType: .update, entityType: .cipher, entityID: "item", payloadJSON: "{}")
-        let rowID = try await db.enqueueOutbox(command)
-        let row = try #require(try await db.outbox(accountID: id).first)
-        let before = try await db.committedSearchRevision(accountID: id)
-        #expect(try await db.setOutboxIssue(expected: row, issue: .updateConflict))
-        #expect(try await db.committedSearchRevision(accountID: id) == before + 1)
-        #expect(try await !db.setOutboxIssue(expected: row, issue: .validationRejected))
-        #expect(try await db.committedSearchRevision(accountID: id) == before + 1)
-        try await db.clearOutbox(id: rowID, accountID: id)
-        #expect(try await db.committedSearchRevision(accountID: id) == before + 2)
-        #expect(try await db.pendingProjectionTargets(accountID: id).isEmpty)
-        try await db.suspendAndClose()
-    }
-
     @Test("Producer-to-target invalidation matrix covers folders, collections, attachments, orgs, domains, recents, status, and cipher lifecycle")
     func producerToTargetMatrix() async throws {
         let (dir, _, db) = try await makeFixture()

@@ -263,19 +263,11 @@ final class MacInteractionChecks {
         let savedSummary = try await validEditor.save(accountID: accountID)
         try require(savedSummary.name == "Regression Created Login", "Expected saved cipher summary name.")
 
-        // 7. SyncStatusViewModel: conflict detection and resolution clears issue.
+        // 7. SyncStatusViewModel: status loading and manual sync.
         let syncModel = SyncStatusViewModel(core: core)
-        await syncModel.loadOutbox(accountID: accountID)
-        try require(syncModel.hasOutboxIssues, "Expected fixture to start with conflicted outbox item.")
-        guard let conflictRow = syncModel.conflictedOutbox.first else {
-            throw CheckAssertionFailure(message: "Expected conflicted outbox row.")
-        }
-        try await syncModel.resolveOutboxIssue(
-            accountID: accountID,
-            outboxID: conflictRow.id,
-            action: .useServer
-        )
-        try require(!syncModel.hasOutboxIssues, "Expected resolving outbox issue to clear conflicts.")
+        await syncModel.loadStatus(accountID: accountID)
+        _ = try await syncModel.sync(accountID: accountID, forceFullSync: true)
+        try require(syncModel.statusReport.headline == .upToDate, "Expected clean sync status after full sync.")
 
         // 8. Legacy key upgrade.
         let upgradeSummary = try await core.upgradeLegacyCipherKeys(accountID: accountID)

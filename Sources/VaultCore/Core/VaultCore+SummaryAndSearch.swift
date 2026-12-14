@@ -31,13 +31,10 @@ public enum SearchIndexDocumentBuilder {
     }
 
     /// Computes a deterministic SHA-256 content hash over all encrypted columns, folder metadata,
-    /// organization access state, and outbox state that affect the derived summary + search index
-    /// document for `row`.
+    /// and organization access state that affect the derived summary + search index document for `row`.
     public static func contentHash(
         for row: CipherRow,
         folderName: String?,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil,
         organizationAccessState: String? = nil
     ) -> Data {
         var hasher = SHA256()
@@ -46,14 +43,11 @@ public enum SearchIndexDocumentBuilder {
         withUnsafeBytes(of: &typeLE) { hasher.update(bufferPointer: $0) }
         var favoriteByte: UInt8 = row.favorite ? 1 : 0
         withUnsafeBytes(of: &favoriteByte) { hasher.update(bufferPointer: $0) }
-        var pendingByte: UInt8 = hasPendingChanges ? 1 : 0
-        withUnsafeBytes(of: &pendingByte) { hasher.update(bufferPointer: $0) }
         updateOptionalField(&hasher, row.accountID)
         updateOptionalField(&hasher, row.id)
         updateOptionalField(&hasher, row.organizationID)
         updateOptionalField(&hasher, organizationAccessState)
         hasher.update(data: Data([row.edit ? 1 : 0, row.viewPassword ? 1 : 0]))
-        updateOptionalField(&hasher, pendingIssue?.rawValue)
         updateOptionalField(&hasher, row.encName)
         updateOptionalField(&hasher, row.encNotes)
         updateOptionalField(&hasher, row.encBlob)
@@ -76,9 +70,7 @@ public enum SearchIndexDocumentBuilder {
         accountID: String = "",
         cipher: PlaintextCipher,
         folderName: String?,
-        contentHash: Data,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        contentHash: Data
     ) -> CipherSearchIndexEntry {
         let name = cipher.name
         let subtitle = buildSubtitle(for: cipher)
@@ -229,8 +221,6 @@ public enum SearchIndexDocumentBuilder {
             creationDate: cipher.creationDate,
             deletedDate: cipher.deletedDate,
             archivedDate: cipher.archivedDate,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue,
             name: name,
             subtitle: subtitle,
             displaySubtitle: subtitle.isEmpty ? nil : subtitle,
@@ -252,9 +242,7 @@ public enum SearchIndexDocumentBuilder {
         accountID: String = "",
         searchDocument doc: SearchDocumentCipher,
         folderName: String?,
-        contentHash: Data,
-        hasPendingChanges: Bool = false,
-        pendingIssue: OutboxIssue? = nil
+        contentHash: Data
     ) -> CipherSearchIndexEntry {
         let name = doc.name
         let subtitle = buildSubtitle(for: doc)
@@ -347,8 +335,6 @@ public enum SearchIndexDocumentBuilder {
             creationDate: doc.creationDate,
             deletedDate: doc.deletedDate,
             archivedDate: doc.archivedDate,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue,
             name: name,
             subtitle: subtitle,
             displaySubtitle: subtitle.isEmpty ? nil : subtitle,
@@ -395,8 +381,6 @@ public enum SearchIndexDocumentBuilder {
             creationDate: summary.creationDate,
             deletedDate: summary.deletedDate,
             archivedDate: summary.archivedDate,
-            hasPendingChanges: summary.hasPendingChanges,
-            pendingIssue: summary.pendingIssue,
             name: summary.name,
             subtitle: subtitleText,
             displaySubtitle: summary.subtitle,
@@ -584,7 +568,6 @@ extension VaultContainer {
         stats: SearchIndexOverviewStats,
         metadata: SnapshotMetadataCache
     ) async throws -> VaultOverview {
-        let counts = try await database.overviewPendingCounts(accountID: accountID)
         let folders = metadata.folders.map { folder in
             FolderSummary(
                 id: folder.id,
@@ -607,8 +590,6 @@ extension VaultContainer {
             folders: folders,
             organizations: metadata.organizations,
             collections: metadata.collections,
-            pendingOutboxCount: counts.pending,
-            outboxIssuesCount: counts.issues,
             pinnedSummaries: stats.pinnedSummaries,
             recentActiveSummaries: stats.recentActiveSummaries
         )
@@ -683,7 +664,6 @@ extension VaultContainer {
                 let orgRows = try await database.organizations(accountID: accountID)
                 let organizationsByID = Dictionary(uniqueKeysWithValues: orgRows.map { ($0.id, $0) })
                 let rows = try await database.allCiphers(accountID: accountID)
-                let flags = try await database.cipherPendingFlags(accountID: accountID)
 
                 let isInitialBuild = currentState.index == nil
                 var index = currentState.index ?? InMemoryVaultIndex()
@@ -694,8 +674,6 @@ extension VaultContainer {
                     try Task.checkCancellation()
                     seenIDs.insert(row.id)
                     let folderName = row.folderID.flatMap { folderNameByID[$0] }
-                    let hasPending = flags.ids.contains(row.id)
-                    let issue = flags.issues[row.id]
                     let orgState = SearchIndexDocumentBuilder.organizationAccessState(
                         for: row.organizationID,
                         organizationsByID: organizationsByID
@@ -703,8 +681,6 @@ extension VaultContainer {
                     let hash = SearchIndexDocumentBuilder.contentHash(
                         for: row,
                         folderName: folderName,
-                        hasPendingChanges: hasPending,
-                        pendingIssue: issue,
                         organizationAccessState: orgState
                     )
                     if index.contentHash(for: row.id) == hash {
@@ -714,9 +690,7 @@ extension VaultContainer {
                         accountID: accountID,
                         row: row,
                         folderName: folderName,
-                        contentHash: hash,
-                        hasPendingChanges: hasPending,
-                        pendingIssue: issue
+                        contentHash: hash
                     ) {
                         upserts.append(entry)
                     } else if let type = CipherType(rawValue: row.type) {
@@ -731,9 +705,7 @@ extension VaultContainer {
                             reprompt: row.reprompt,
                             revisionDate: BitwardenJSON.parseISO8601Date(row.revisionDate) ?? .distantPast,
                             deletedDate: row.deletedDate.flatMap(BitwardenJSON.parseISO8601Date),
-                            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date),
-                            hasPendingChanges: hasPending,
-                            pendingIssue: issue
+                            archivedDate: row.archivedDate.flatMap(BitwardenJSON.parseISO8601Date)
                         )
                         upserts.append(SearchIndexDocumentBuilder.buildPlaceholder(from: unreadable, contentHash: hash))
                     }
@@ -838,15 +810,9 @@ extension VaultContainer {
         accountID: String,
         row: CipherRow,
         folderName: String?,
-        contentHash: Data,
-        hasPendingChanges: Bool,
-        pendingIssue: OutboxIssue?
+        contentHash: Data
     ) async -> CipherSearchIndexEntry? {
-        guard let input = try? Self.makeCipherRecordInput(
-            from: row,
-            hasPendingChanges: hasPendingChanges,
-            pendingIssue: pendingIssue
-        ) else {
+        guard let input = try? Self.makeCipherRecordInput(from: row) else {
             return nil
         }
         if let searchDoc = try? await keyring.decryptSearchDocument(accountID: accountID, record: input) {
@@ -855,9 +821,7 @@ extension VaultContainer {
                 accountID: accountID,
                 searchDocument: searchDoc,
                 folderName: folderName,
-                contentHash: contentHash,
-                hasPendingChanges: hasPendingChanges,
-                pendingIssue: pendingIssue
+                contentHash: contentHash
             )
         }
         // Fallback for items whose organization key is missing so they remain visible as placeholders.

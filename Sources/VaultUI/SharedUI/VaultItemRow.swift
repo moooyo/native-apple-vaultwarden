@@ -41,7 +41,7 @@ public struct VaultItemRow: View, Equatable {
     public var body: some View {
         let isAccessibility = dynamicTypeSize.isAccessibilitySize
         let lineLimit = isAccessibility ? 3 : 1
-        let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments || summary.pendingIssue != nil || summary.hasPendingChanges
+        let hasIndicators = summary.hasTOTP || summary.hasPasskey || summary.hasAttachments
         #if os(macOS)
         let isActiveSelected = isSelected && controlActiveState == .key
         #else
@@ -214,18 +214,6 @@ public struct VaultItemRow: View, Equatable {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
                     .accessibilityLabel(Text("Has attachments", bundle: .module))
-            }
-
-            if summary.pendingIssue != nil {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(onAccent ?? VaultTokens.Colors.expiring)
-                    .accessibilityLabel(Text("Sync conflict", bundle: .module))
-            } else if summary.hasPendingChanges {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(onAccent?.opacity(0.88) ?? Color.secondary)
-                    .accessibilityLabel(Text("Pending sync", bundle: .module))
             }
         }
     }

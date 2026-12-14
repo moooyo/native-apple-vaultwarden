@@ -32,9 +32,7 @@ struct CodesViewModelTests {
                 summaries: [gh, aws, noTotp],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             ),
             for: .active
         )
@@ -88,9 +86,7 @@ struct CodesViewModelTests {
                 summaries: [gh, custom15],
                 folders: [],
                 organizations: [],
-                collections: [],
-                pendingOutboxCount: 0,
-                outboxIssuesCount: 0
+                collections: []
             ),
             for: .active
         )
@@ -531,33 +527,16 @@ struct TransferAuditSyncSettingsViewModelTests {
         #expect(vm.lastExportPayload == payload)
     }
 
-    @Test("SyncStatusViewModel syncs, resolves outbox conflicts, and drains passkey handoffs")
-    func syncOutboxAndPasskeys() async throws {
+    @Test("SyncStatusViewModel syncs and drains passkey handoffs")
+    func syncAndPasskeys() async throws {
         let mock = MockVaultCoreService()
-        await mock.setOutbox([
-            OutboxRow(id: 1, accountID: "acct-1", opType: .update, entityType: .cipher, entityID: "c1", payloadJSON: "{}", issue: .updateConflict),
-            OutboxRow(id: 2, accountID: "acct-1", opType: .create, entityType: .cipher, entityID: "c2", payloadJSON: "{}", issue: .unconfirmedCreate),
-            OutboxRow(id: 3, accountID: "acct-1", opType: .update, entityType: .folder, entityID: "f1", payloadJSON: "{}", issue: nil),
-        ])
         await mock.setDrainedPasskeyCount(4)
 
         let vm = SyncStatusViewModel(core: mock)
         let outcome = try await vm.sync(accountID: "acct-1", forceFullSync: true)
         #expect(outcome.syncedCiphers == 3)
         #expect(vm.lastOutcome == outcome)
-        #expect(vm.pendingOutbox.count == 3)
-        #expect(vm.conflictedOutbox.count == 2)
-        #expect(vm.hasOutboxIssues == true)
-
-        try await vm.resolveOutboxIssue(accountID: "acct-1", outboxID: 1, action: .useServer)
-        try await vm.resolveOutboxIssue(accountID: "acct-1", outboxID: 2, action: .keepLocalCopy)
-        #expect(vm.conflictedOutbox.isEmpty)
-        #expect(vm.hasOutboxIssues == false)
-
-        let resolved = await mock.resolvedOutboxCalls
-        #expect(resolved.count == 2)
-        #expect(resolved[0].action == .useServer)
-        #expect(resolved[1].action == .keepLocalCopy)
+        #expect(vm.statusReport.headline == .upToDate)
 
         let drained = try await vm.drainPasskeyHandoffs(accountID: "acct-1")
         #expect(drained == 4)

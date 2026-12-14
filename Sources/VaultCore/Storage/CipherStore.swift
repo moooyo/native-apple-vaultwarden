@@ -490,8 +490,7 @@ extension VaultDatabase {
         )
     }
 
-    /// Deletes a folder and cleanly nullifies `cipher.folder_id` and `outbox.folder_id`
-    /// directly via relational columns without touching JSON blobs.
+    /// Deletes a folder and cleanly nullifies `cipher.folder_id`.
     public func deleteFolder(id: String, accountID: String) throws {
         try transaction {
             try deleteFolderInCurrentTransaction(id: id, accountID: accountID, requireExisting: true)
@@ -504,28 +503,7 @@ extension VaultDatabase {
         requireExisting: Bool,
         remoteOmission: Bool = false
     ) throws {
-        // A local delete must wait. An authoritative omission, however, must
-        // not wedge every future pull. Keep the exact reference for review.
-        let frozen = """
-            (issue IS NOT NULL OR EXISTS (SELECT 1 FROM command_attempt WHERE command_id = outbox.id)
-             OR EXISTS (SELECT 1 FROM passkey_import_receipt WHERE outbox_id = outbox.id))
-            """
-        let protected = try prepare("SELECT 1 FROM outbox WHERE account_id = ?1 AND folder_id = ?2 AND \(frozen) LIMIT 1;")
-        try protected.bind(accountID, at: 1)
-        try protected.bind(id, at: 2)
-        if try protected.step() == .row {
-            try protected.reset()
-            guard remoteOmission else {
-                throw VaultCoreError.conflict("Sync or resolve pending items before removing this folder.")
-            }
-            let park = try prepareWrite("""
-                UPDATE outbox SET issue = 'updateConflict'
-                WHERE account_id = ?1 AND folder_id = ?2 AND issue IS NULL AND \(frozen);
-                """)
-            try park.bind(accountID, at: 1)
-            try park.bind(id, at: 2)
-            try park.stepDone()
-        }
+        _ = remoteOmission
         let remove = try prepareWrite("DELETE FROM folder WHERE id = ?1 AND account_id = ?2;")
         try remove.bind(id, at: 1)
         try remove.bind(accountID, at: 2)
@@ -545,18 +523,7 @@ extension VaultDatabase {
         try detachCiphers.stepDone()
         let detachedCipherCount = try changes()
 
-        let detachOutbox = try prepareWrite("""
-        UPDATE outbox
-        SET folder_id = NULL
-        WHERE account_id = ?2
-          AND folder_id = ?1 AND NOT \(frozen);
-        """)
-        try detachOutbox.bind(id, at: 1)
-        try detachOutbox.bind(accountID, at: 2)
-        try detachOutbox.stepDone()
-        let detachedOutboxCount = try changes()
-
-        if removedFolderCount > 0 || detachedCipherCount > 0 || detachedOutboxCount > 0 {
+        if removedFolderCount > 0 || detachedCipherCount > 0 {
             try bumpSourceRevisionInCurrentTransaction(accountID: accountID)
         }
     }

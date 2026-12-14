@@ -149,11 +149,9 @@ public struct PendingAutoFillHandoffStatus: Sendable, Equatable {
     }
 }
 
-/// Sync, outbox conflict resolution, and AutoFill handoff draining.
+/// Sync and AutoFill handoff draining.
 public protocol VaultSyncServicing: Sendable {
     func sync(accountID: String, forceFullSync: Bool) async throws -> SyncOutcome
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary]
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws
     func drainPasskeyHandoffs(accountID: String) async throws -> Int
     func pendingAutoFillHandoffStatus(accountID: String) async throws -> PendingAutoFillHandoffStatus
     func requiresFullRefresh(accountID: String) async throws -> Bool
@@ -393,8 +391,6 @@ extension VaultItemServicing {
             folders: overview.folders,
             organizations: overview.organizations,
             collections: overview.collections,
-            pendingOutboxCount: overview.pendingOutboxCount,
-            outboxIssuesCount: overview.outboxIssuesCount,
             archivedCount: overview.archivedCount,
             trashedCount: overview.trashedCount
         )

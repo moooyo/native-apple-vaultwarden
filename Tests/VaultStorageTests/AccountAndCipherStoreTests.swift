@@ -90,56 +90,12 @@ struct AccountAndCipherStoreTests {
             TestDBFactory.makeCipher(id: "c-in-keep", folderID: "f-keep"),
         ])
 
-        let unblockedID = try await db.enqueueOutbox(
-            OutboxDraft(
-                accountID: "acct-1",
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-in-del",
-                payloadJSON: "{\"opaque\":\"not-touched\"}"
-            ),
-            folderID: "f-del"
-        )
-        let blockedID = try await db.enqueueOutbox(
-            OutboxDraft(
-                accountID: "acct-1",
-                opType: .update,
-                entityType: .cipher,
-                entityID: "c-blocked",
-                payloadJSON: "{\"opaque\":\"blocked\"}",
-                issue: .updateConflict
-            ),
-            folderID: "f-del"
-        )
-        let keepFolderOutboxID = try await db.enqueueOutbox(
-            OutboxDraft(
-                accountID: "acct-1",
-                opType: .create,
-                entityType: .cipher,
-                entityID: "c-keep-outbox",
-                payloadJSON: "{\"opaque\":\"keep\"}"
-            ),
-            folderID: "f-keep"
-        )
-
-        await #expect(throws: VaultCoreError.self) {
-            try await db.deleteFolder(id: "f-del", accountID: "acct-1")
-        }
-        #expect(try await db.outboxFolderID(id: blockedID, accountID: "acct-1") == "f-del")
-        #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == "f-del")
-        try await db.clearOutbox(id: blockedID, accountID: "acct-1")
         try await db.deleteFolder(id: "f-del", accountID: "acct-1")
 
         #expect(try await db.folder(id: "f-del", accountID: "acct-1") == nil)
         #expect(try await db.folders(accountID: "acct-1").map(\.id) == ["f-keep"])
         #expect(try await db.cipher(id: "c-in-del", accountID: "acct-1")?.folderID == nil)
         #expect(try await db.cipher(id: "c-in-keep", accountID: "acct-1")?.folderID == "f-keep")
-
-        // The draft is detached without rewriting its encrypted payload.
-        #expect(try await db.outboxFolderID(id: unblockedID, accountID: "acct-1") == nil)
-        #expect(try await db.outboxFolderID(id: keepFolderOutboxID, accountID: "acct-1") == "f-keep")
-        let outboxRows = try await db.outbox(accountID: "acct-1")
-        #expect(outboxRows.first(where: { $0.id == unblockedID })?.payloadJSON == "{\"opaque\":\"not-touched\"}")
 
         await #expect(throws: VaultStorageError.notFound) {
             try await db.deleteFolder(id: "f-del", accountID: "acct-1")

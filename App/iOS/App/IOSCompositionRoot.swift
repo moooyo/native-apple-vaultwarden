@@ -376,12 +376,8 @@ final class IOSCompositionRoot {
         case .unlocked(let account):
             let status = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
             let hasStaged = (status == nil) || (status?.hasPendingEvents ?? false)
-            let hasPendingUpload = (syncModel?.hasPendingServerDelivery ?? false)
-                || (syncModel?.hasQueuedPostImportSync ?? false)
-            hasDeferredBackgroundHandoffs = hasStaged || hasPendingUpload
+            hasDeferredBackgroundHandoffs = hasStaged
             if hasStaged {
-                scheduleBackgroundInboxDrainTask(soon: true, requiresNetwork: false)
-            } else if hasPendingUpload {
                 scheduleBackgroundInboxDrainTask(soon: true, requiresNetwork: true)
             } else {
                 scheduleBackgroundInboxDrainTask(soon: false, requiresNetwork: false)
@@ -533,10 +529,8 @@ final class IOSCompositionRoot {
         case .unlocked(let account):
             // Inspect non-sensitive inbox file counts before reopening SQLCipher.
             let preStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
-            let hadPendingOutbox = (syncModel?.hasPendingServerDelivery ?? false)
-                || (syncModel?.hasQueuedPostImportSync ?? false)
 
-            if let preStatus, !preStatus.hasPendingEvents, !hadPendingOutbox {
+            if let preStatus, !preStatus.hasPendingEvents {
                 hasDeferredBackgroundHandoffs = false
                 return (true, .periodic)
             }
@@ -599,48 +593,24 @@ final class IOSCompositionRoot {
 
             guard !handle.isExpired, !Task.isCancelled else {
                 hasDeferredBackgroundHandoffs = true
-                let needsNetworkOnly = (postDrainStatus?.hasPendingEvents == false)
-                return (false, .soon(requiresNetwork: needsNetworkOnly))
+                return (false, .soon(requiresNetwork: true))
             }
 
-            let shouldAttemptSync = drainedCount > 0
-                || hadPendingOutbox
-                || (syncModel?.hasPendingServerDelivery ?? false)
-                || (syncModel?.hasQueuedPostImportSync ?? false)
-
-            var syncOutcome: SyncOutcome?
-            if shouldAttemptSync, let syncModel {
-                syncOutcome = await syncModel.syncAfterHandoffImportIfNeeded(
-                    accountID: account.id,
-                    importedCount: drainedCount
-                )
+            if drainedCount > 0, let syncModel {
+                _ = await syncModel.syncIfNeeded(accountID: account.id, forceFullSync: false)
             }
 
             let finalStatus = await refreshPendingAutoFillStatus(for: account.id, isAccountLocked: false)
             let stillHasStagedInbox = (finalStatus == nil) || (finalStatus?.hasPendingEvents ?? false)
-            let stillPendingUpload = (syncModel?.hasPendingServerDelivery ?? false)
-                || (syncModel?.hasQueuedPostImportSync ?? false)
 
             if handle.isExpired || Task.isCancelled {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: !stillHasStagedInbox && stillPendingUpload))
-            }
-
-            if stillHasStagedInbox {
-                hasDeferredBackgroundHandoffs = true
-                return (false, .soon(requiresNetwork: false))
-            }
-
-            if drainedCount == 0 && (stillPendingUpload || (hadPendingOutbox && syncOutcome == nil)) {
-                // Background pass only needed to flush queued outbox work, and sync did not complete.
                 hasDeferredBackgroundHandoffs = true
                 return (false, .soon(requiresNetwork: true))
             }
 
-            if stillPendingUpload {
-                // Local handoff import committed durably to SQLCipher; queue network-gated upload.
+            if stillHasStagedInbox {
                 hasDeferredBackgroundHandoffs = true
-                return (true, .soon(requiresNetwork: true))
+                return (false, .soon(requiresNetwork: true))
             }
 
             hasDeferredBackgroundHandoffs = false
@@ -851,8 +821,8 @@ final class IOSCompositionRoot {
         let accountID = account.id
         autoSyncTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Drain staged AutoFill saves into SQLCipher + outbox BEFORE syncing so they flush
-            // in the initial sync pass (or remain visibly queued in the outbox if offline).
+            // Drain staged AutoFill saves directly to Vaultwarden BEFORE syncing so they
+            // upload immediately (or remain staged in the inbox if offline).
             await self.drainPasskeyHandoffsIfUnlocked(
                 accountID: accountID,
                 queueSyncAfterImport: false
@@ -888,7 +858,6 @@ final class IOSCompositionRoot {
             pendingAutoFillStatus = syncModel.pendingAutoFillStatus
             isAutoFillStatusIndeterminate = syncModel.isAutoFillStatusIndeterminate
             hasDeferredBackgroundHandoffs = syncModel.hasPendingAutoFillHandoffs
-                || syncModel.hasPendingServerDelivery
             if count > 0 {
                 logger.notice("Drained \(count, privacy: .public) staged AutoFill handoff(s).")
             }

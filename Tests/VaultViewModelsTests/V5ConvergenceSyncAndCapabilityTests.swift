@@ -9,22 +9,16 @@ import VaultPrimitives
 /// Minimal `SyncStatusViewModel` test double conforming ONLY to narrow sync/status capabilities.
 private actor NarrowSyncStatusDouble:
     VaultSyncServicing,
-    VaultEventServicing,
-    FileUploadRecoveryServicing
+    VaultEventServicing
 {
     private var eventContinuations: [UUID: AsyncStream<VaultSessionEvent>.Continuation] = [:]
 
-    var pendingRowsByAccount: [String: [PendingChangeSummary]] = [:]
     var requiresFullRefreshByAccount: [String: Bool] = [:]
     var handoffStatusByAccount: [String: PendingAutoFillHandoffStatus] = [:]
     var syncHandler: (@Sendable (String, Bool) async throws -> SyncOutcome)?
     var drainHandler: (@Sendable (String) async throws -> Int)?
 
     private(set) var syncCalls: [(accountID: String, forceFullSync: Bool)] = []
-
-    func setPendingRows(_ rows: [PendingChangeSummary], for accountID: String) {
-        pendingRowsByAccount[accountID] = rows
-    }
 
     func setRequiresFullRefresh(_ required: Bool, for accountID: String) {
         requiresFullRefreshByAccount[accountID] = required
@@ -68,15 +62,6 @@ private actor NarrowSyncStatusDouble:
         return SyncOutcome(skippedUnchanged: true)
     }
 
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
-        pendingRowsByAccount[accountID] ?? []
-    }
-
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
-        _ = action
-        pendingRowsByAccount[accountID]?.removeAll { $0.id == outboxID }
-    }
-
     func drainPasskeyHandoffs(accountID: String) async throws -> Int {
         if let drainHandler {
             return try await drainHandler(accountID)
@@ -90,20 +75,6 @@ private actor NarrowSyncStatusDouble:
 
     func requiresFullRefresh(accountID: String) async throws -> Bool {
         requiresFullRefreshByAccount[accountID] ?? false
-    }
-
-    // FileUploadRecoveryServicing
-    func pendingFileUploads(accountID: String) async throws -> [PendingFileUpload] {
-        _ = accountID
-        return []
-    }
-
-    func resumeFileUpload(accountID: String, jobID: UUID, repromptPassword: String?) async throws {
-        _ = (accountID, jobID, repromptPassword)
-    }
-
-    func discardFileUpload(accountID: String, jobID: UUID) async throws {
-        _ = (accountID, jobID)
     }
 }
 
@@ -221,19 +192,18 @@ private actor NarrowGeneratorHistoryDouble: GeneratorHistoryServicing {
 @Suite("V5Convergence — Separate Sync Outcomes & Narrow Capabilities (D/G)")
 struct V5ConvergenceSyncAndCapabilityTests {
 
-    @Test("Partial pull is never reported as fully synchronized, and missing watermark survives relaunch")
+    @Test("Partial pull is never reported as upToDate, and missing watermark survives relaunch")
     func partialPullAndRelaunchRefreshRequired() async throws {
         let double = NarrowSyncStatusDouble()
         await double.setRequiresFullRefresh(true, for: "acct-1")
 
         // 1. Fresh relaunch: lastOutcome is nil, durable requiresFullRefresh is true.
         let relaunchedVM = SyncStatusViewModel(core: double)
-        await relaunchedVM.loadOutbox(accountID: "acct-1")
+        await relaunchedVM.loadStatus(accountID: "acct-1")
 
         #expect(relaunchedVM.lastOutcome == nil)
-        #expect(relaunchedVM.statusReport.pull == .refreshRequired)
+        #expect(relaunchedVM.statusReport.headline == .refreshRequired)
         #expect(relaunchedVM.hasPartialPull == true)
-        #expect(relaunchedVM.statusReport.isFullySynchronized == false)
         #expect(relaunchedVM.statusReport.needsAttention == true)
 
         // 2. Partial pull during session (droppedMessages non-empty -> SyncOutcome.partialPull == true).
@@ -242,142 +212,30 @@ struct V5ConvergenceSyncAndCapabilityTests {
                 skippedUnchanged: false,
                 syncedCiphers: 7,
                 syncedFolders: 2,
-                flushedOutboxOperations: 0,
-                deliveryInterrupted: false,
                 droppedMessages: ["ciphers:1"]
             )
         }
         let partialOutcome = try await relaunchedVM.sync(accountID: "acct-1", forceFullSync: false)
         #expect(partialOutcome.partialPull == true)
-        #expect(relaunchedVM.statusReport.pull == .partial(syncedCiphers: 7, syncedFolders: 2, droppedCount: 1))
+        #expect(relaunchedVM.statusReport.headline == .partialSync)
+        #expect(relaunchedVM.statusReport.partialPullDropCount == 1)
         #expect(relaunchedVM.hasPartialPull == true)
-        #expect(relaunchedVM.statusReport.isFullySynchronized == false)
         #expect(relaunchedVM.statusReport.needsAttention == true)
 
-        // 3. Subsequent clean full sync clears requiresFullRefresh and reports fully synchronized.
+        // 3. Subsequent clean full sync clears requiresFullRefresh and reports upToDate.
         await double.setSyncHandler { accountID, _ in
             await double.setRequiresFullRefresh(false, for: accountID)
             return SyncOutcome(
                 skippedUnchanged: false,
                 syncedCiphers: 8,
                 syncedFolders: 2,
-                flushedOutboxOperations: 0,
-                deliveryInterrupted: false,
                 droppedMessages: []
             )
         }
         _ = try await relaunchedVM.sync(accountID: "acct-1", forceFullSync: true)
-        #expect(relaunchedVM.statusReport.pull == .completed(syncedCiphers: 8, syncedFolders: 2, deletedCiphers: 0))
+        #expect(relaunchedVM.statusReport.headline == .upToDate)
         #expect(relaunchedVM.hasPartialPull == false)
-        #expect(relaunchedVM.statusReport.isFullySynchronized == true)
         #expect(relaunchedVM.statusReport.needsAttention == false)
-    }
-
-    @Test("Pull succeeded + delivery interrupted reports both outcomes and never claims synced")
-    func pullSucceededDeliveryInterrupted() async throws {
-        let double = NarrowSyncStatusDouble()
-        let remaining = [
-            PendingChangeSummary(
-                id: 10,
-                opType: .update,
-                entityType: .cipher,
-                entityID: "item-1",
-                issue: nil,
-                createdAt: Date(),
-                attemptState: .retryScheduled,
-                attemptCount: 2,
-                retryAt: Date().addingTimeInterval(60)
-            ),
-            PendingChangeSummary(
-                id: 11,
-                opType: .create,
-                entityType: .cipher,
-                entityID: "item-2",
-                issue: nil,
-                createdAt: Date(),
-                attemptState: .queued,
-                attemptCount: 0,
-                retryAt: nil
-            ),
-        ]
-
-        await double.setDrainHandler { accountID in
-            await double.setPendingRows(remaining, for: accountID)
-            return 1
-        }
-        await double.setSyncHandler { accountID, _ in
-            await double.setPendingRows(remaining, for: accountID)
-            return SyncOutcome(
-                skippedUnchanged: false,
-                syncedCiphers: 5,
-                syncedFolders: 1,
-                flushedOutboxOperations: 1,
-                deliveryInterrupted: true,
-                droppedMessages: []
-            )
-        }
-
-        let vm = SyncStatusViewModel(core: double)
-        _ = try await vm.drainPasskeyHandoffs(accountID: "acct-1", queueSyncAfterImport: true)
-
-        let report = vm.statusReport
-        #expect(report.pull == .completed(syncedCiphers: 5, syncedFolders: 1, deletedCiphers: 0))
-        #expect(report.delivery.interrupted == true)
-        #expect(report.delivery.flushedCount == 1)
-        #expect(report.delivery.totalPendingOutboxCount == 2)
-        #expect(report.delivery.waitingForRetryCount == 1)
-        #expect(report.delivery.readyToSendCount == 1)
-        #expect(report.isFullySynchronized == false)
-        #expect(report.needsAttention == true)
-        #expect(vm.isDeliveryInterrupted == true)
-        #expect(vm.lastHandoffOutcome == .importedPendingSync(importedCount: 1, queuedOutboxCount: 2))
-    }
-
-    @Test("Pending delivery reasons distinguish ready, retry timer, prerequisite, unknown result, conflict, key change, and rejection")
-    func pendingDeliveryReasonsDistinguished() async {
-        let double = NarrowSyncStatusDouble()
-        let retrySoon = Date().addingTimeInterval(30)
-        let retryLater = Date().addingTimeInterval(120)
-
-        let rows: [PendingChangeSummary] = [
-            PendingChangeSummary(id: 1, opType: .create, entityType: .cipher, entityID: "e-ready", issue: nil, createdAt: Date(), attemptState: .queued),
-            PendingChangeSummary(id: 2, opType: .update, entityType: .cipher, entityID: "e-ready", issue: nil, createdAt: Date(), attemptState: .queued),
-            PendingChangeSummary(id: 3, opType: .update, entityType: .cipher, entityID: "e-retry-1", issue: nil, createdAt: Date(), attemptState: .retryScheduled, attemptCount: 1, retryAt: retryLater),
-            PendingChangeSummary(id: 4, opType: .delete, entityType: .cipher, entityID: "e-retry-2", issue: nil, createdAt: Date(), attemptState: .retryScheduled, attemptCount: 2, retryAt: retrySoon),
-            PendingChangeSummary(id: 5, opType: .update, entityType: .folder, entityID: "e-blocked", issue: nil, createdAt: Date(), attemptState: .blocked),
-            PendingChangeSummary(id: 6, opType: .create, entityType: .cipher, entityID: "e-uncertain", issue: .unconfirmedCreate, createdAt: Date()),
-            PendingChangeSummary(id: 7, opType: .update, entityType: .cipher, entityID: "e-conflict", issue: .updateConflict, createdAt: Date()),
-            PendingChangeSummary(id: 8, opType: .update, entityType: .cipher, entityID: "e-key", issue: .accountKeyChanged, createdAt: Date()),
-            PendingChangeSummary(id: 9, opType: .update, entityType: .cipher, entityID: "e-rejected", issue: .validationRejected, createdAt: Date()),
-            PendingChangeSummary(id: 10, opType: .create, entityType: .cipher, entityID: "e-inflight", issue: .unconfirmedCreate, createdAt: Date(), attemptState: .inFlight),
-        ]
-
-        await double.setPendingRows(rows, for: "acct-1")
-        let vm = SyncStatusViewModel(core: double)
-        await vm.loadOutbox(accountID: "acct-1")
-
-        #expect(vm.pendingReason(for: rows[0]) == .readyToSend)
-        #expect(vm.pendingReason(for: rows[1]) == .waitingOnPrerequisite)
-        #expect(vm.pendingReason(for: rows[2]) == .waitingForRetryTime(retryLater))
-        #expect(vm.pendingReason(for: rows[3]) == .waitingForRetryTime(retrySoon))
-        #expect(vm.pendingReason(for: rows[4]) == .waitingOnPrerequisite)
-        #expect(vm.pendingReason(for: rows[5]) == .unknownResultNeedsVerification)
-        #expect(vm.pendingReason(for: rows[6]) == .needsConflictReview)
-        #expect(vm.pendingReason(for: rows[7]) == .blockedByAccountKeyChange)
-        #expect(vm.pendingReason(for: rows[8]) == .blockedByPermissionOrValidation)
-        #expect(vm.pendingReason(for: rows[9]) == .inFlight)
-
-        let delivery = vm.statusReport.delivery
-        #expect(delivery.readyToSendCount == 1)
-        #expect(delivery.waitingOnPrerequisiteCount == 2)
-        #expect(delivery.waitingForRetryCount == 2)
-        #expect(delivery.earliestRetryAt == retrySoon)
-        #expect(delivery.uncertainCount == 1)
-        #expect(delivery.conflictCount == 1)
-        #expect(delivery.keyChangedCount == 1)
-        #expect(delivery.rejectedCount == 1)
-        #expect(delivery.inFlightCount == 1)
-        #expect(delivery.totalPendingOutboxCount == 10)
     }
 
     @Test("Second window updates on syncCompleted and account switch fences stale sync outcomes")
@@ -399,11 +257,11 @@ struct V5ConvergenceSyncAndCapabilityTests {
         #expect(vmWindowB.lastOutcome == nil)
 
         // Event for matching account updates second window truthfully.
-        let outcome = SyncOutcome(syncedCiphers: 4, syncedFolders: 1, deliveryInterrupted: true)
+        let outcome = SyncOutcome(syncedCiphers: 4, syncedFolders: 1, droppedMessages: ["ciphers:1"])
         await double.emit(.syncCompleted(accountID: "acct-1", outcome: outcome))
         try await Task.sleep(for: .milliseconds(40))
         #expect(vmWindowB.lastOutcome == outcome)
-        #expect(vmWindowB.isDeliveryInterrupted == true)
+        #expect(vmWindowB.hasPartialPull == true)
 
         // Account switch while a sync is in flight must fence stale completion.
         let gate = AsyncGate()
@@ -422,7 +280,7 @@ struct V5ConvergenceSyncAndCapabilityTests {
         await gate.waitUntilStarted()
 
         // Switch to acct-2 before acct-1 finishes.
-        await vm.loadOutbox(accountID: "acct-2")
+        await vm.loadStatus(accountID: "acct-2")
         #expect(vm.lastOutcome == nil)
 
         await gate.release()
@@ -479,31 +337,13 @@ struct V5ConvergenceSyncAndCapabilityTests {
         #expect(genVM.history.count == 1)
     }
 
-    @Test("Product-facing D/G status strings are localized in both EN and zh-Hans")
+    @Test("Product-facing sync status strings are localized in both EN and zh-Hans")
     func enAndZhHansLocalizationCoverage() {
         let keys = [
             "Partial Sync",
-            "Refresh Required",
             "Up to Date",
-            "Some server data could not be confirmed in a previous sync. Permitted local data was kept. Run Full Sync to refresh.",
-            "Server data is up to date.",
-            "Permitted local data was retained. Retry sync to refresh missing records.",
-            "Delivery interrupted before all local changes could be confirmed.",
-            "Checking server for earlier creation",
-            "Saved on this device · Ready to send",
-            "Waiting on an earlier change",
-            "Unknown server result · Sync to verify",
-            "Needs review · Conflict with server",
-            "Sign-in or review required · Encryption key changed",
-            "Blocked · Rejected by server or permission",
-            "Ready to Send",
-            "Waiting for Retry",
-            "Waiting on Prerequisite",
-            "Unknown Result",
             "Key Changed",
-            "Rejected by Server",
-            "Delivery interrupted",
-            "Partial sync · Retry needed",
+            "Sync Status",
         ]
 
         let enLocale = Locale(identifier: "en")

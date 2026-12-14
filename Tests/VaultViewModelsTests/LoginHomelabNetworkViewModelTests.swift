@@ -305,14 +305,6 @@ actor HomelabRecordingCoreProxy: VaultCoreServicing {
         try await base.sync(accountID: accountID, forceFullSync: forceFullSync)
     }
 
-    func pendingChanges(accountID: String) async throws -> [PendingChangeSummary] {
-        try await base.pendingChanges(accountID: accountID)
-    }
-
-    func resolveOutboxIssue(accountID: String, outboxID: Int64, action: OutboxResolutionAction) async throws {
-        try await base.resolveOutboxIssue(accountID: accountID, outboxID: outboxID, action: action)
-    }
-
     func drainPasskeyHandoffs(accountID: String) async throws -> Int {
         try await base.drainPasskeyHandoffs(accountID: accountID)
     }
