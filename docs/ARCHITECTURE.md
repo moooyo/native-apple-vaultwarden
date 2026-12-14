@@ -4,6 +4,8 @@ OpenVault is a native Swift 6.2 client for self-hosted Vaultwarden and Bitwarden
 
 This is an implementation overview, not a release certificate. See the [v4 design record](ARCHITECTURE_V4_REDESIGN.md), [v5 contract](ARCHITECTURE_V5.md), [delivery gates](V5_DELIVERY.md) and [observed results and open work](V5_EVIDENCE.md).
 
+**Known limits at `f008c62`.** Synthetic tests showed that a missing or null item list could remove a confirmed local row, a retired writer could still flag pending work on the key-change path, and a sync could dispatch a retry before its deadline. See the [observations](V5_EVIDENCE.md#convergence-review--2026-12-14) and [proposed fixes](V5_CONVERGENCE.md). The safeguards below do not yet cover every path.
+
 ## Ownership and recovery
 
 **Accounts.** The host allocates a local account for a profile and server subject. Profiles are currently matched on normalized base, identity and API URLs. Changing that tuple selects a different profile; there is no implicit move of pending work. The host stages private network settings in the inactive Keychain slot, reads them back, then switches a versioned SQLCipher preference. Missing or mismatched required secrets stop configuration loading. Signing out revokes access but retains encrypted data. Removing a settled account rechecks its session, revision, inbox, unfinished imports and uploads, then records cleanup work before deleting the binding.

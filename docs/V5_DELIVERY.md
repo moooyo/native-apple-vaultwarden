@@ -6,6 +6,8 @@
 
 **Review baseline:** `a981cbc`. Timings and observations below describe that baseline, not the proposed implementation.
 
+**Follow-up:** The [convergence plan](V5_CONVERGENCE.md) orders the remaining work at `f008c62` and proposes R8–R10 in addition to the original regression scenarios below.
+
 ## 1. Start with reproducible evidence
 
 The original review used a disposable copy of the core, the existing mock transport and synthetic accounts, and a local SQLCipher build. All seven observations ran under macOS Release. The ordinary SwiftPM suite and repository static checks passed separately; eight live-server cases were skipped. No physical-device, live-server, distribution, or Apple store approval is implied. The temporary experiments were removed. The first deliverable is permanent, deterministic regression coverage, not a new database.
