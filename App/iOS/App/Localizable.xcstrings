@@ -280,6 +280,23 @@
         }
       }
     },
+    "Archived %lld items (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived %lld items (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档 %lld 个条目（跳过 %lld 个）"
+          }
+        }
+      }
+    },
     "Archived items are hidden from your main vault list and search.": {
       "localizations": {
         "en": {
@@ -1232,6 +1249,23 @@
         }
       }
     },
+    "Moved %lld items (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移动 %lld 个条目（跳过 %lld 个）"
+          }
+        }
+      }
+    },
     "Moved %lld items to Trash": {
       "extractionState": "manual",
       "localizations": {
@@ -1245,6 +1279,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已将 %lld 个条目移至废纸篓"
+          }
+        }
+      }
+    },
+    "Moved %lld items to Trash (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items to Trash (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %lld 个条目移至废纸篓（跳过 %lld 个）"
           }
         }
       }

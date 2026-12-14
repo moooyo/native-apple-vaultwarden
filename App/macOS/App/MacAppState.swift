@@ -134,11 +134,17 @@ enum MacPendingRepromptAction: Identifiable {
         accountID: String,
         cipherID: String
     )
+    case clone(
+        id: UUID = UUID(),
+        accountID: String,
+        cipherID: String
+    )
 
     var id: UUID {
         switch self {
         case .copy(let id, _, _, _, _, _),
-             .edit(let id, _, _):
+             .edit(let id, _, _),
+             .clone(let id, _, _):
             return id
         }
     }
@@ -634,6 +640,7 @@ final class MacAppState {
 
         case .codes:
             vaultListModel.selectedCipherID = nil
+            vaultListModel.exitMultiSelectMode()
             if forceReload || !vaultListModel.hasLoadedSnapshot(accountID: accountID, scope: .active) {
                 await vaultListModel.load(accountID: accountID)
             }
@@ -641,17 +648,21 @@ final class MacAppState {
 
         case .send:
             vaultListModel.selectedCipherID = nil
+            vaultListModel.exitMultiSelectMode()
             await sendModel.load(accountID: accountID)
 
         case .generator:
             vaultListModel.selectedCipherID = nil
+            vaultListModel.exitMultiSelectMode()
             await generatorModel.loadHistory(accountID: accountID)
 
         case .audit:
             vaultListModel.selectedCipherID = nil
+            vaultListModel.exitMultiSelectMode()
 
         case .sync:
             vaultListModel.selectedCipherID = nil
+            vaultListModel.exitMultiSelectMode()
             await syncModel.loadOutbox(accountID: accountID)
         }
     }
@@ -725,6 +736,7 @@ final class MacAppState {
             return
         }
         vaultListModel.selectedCipherID = summary.id
+        vaultListModel.selectedCipherIDs = [summary.id]
         if summary.reprompt != 0 {
             pendingRepromptAction = .edit(accountID: accountID, cipherID: summary.id)
             return
@@ -746,6 +758,41 @@ final class MacAppState {
         }
     }
 
+    func beginCloningCipher(accountID: String, summary: CipherSummary) {
+        guard !summary.isTrashed else { return }
+        if itemDetailModel.cipher?.id == summary.id && itemDetailModel.cipher?.viewPassword == false {
+            return
+        }
+        if summary.reprompt != 0 {
+            pendingRepromptAction = .clone(accountID: accountID, cipherID: summary.id)
+            return
+        }
+        Task {
+            await performClone(accountID: accountID, cipherID: summary.id, repromptPassword: nil)
+        }
+    }
+
+    func performClone(accountID: String, cipherID: String, repromptPassword: String?) async {
+        do {
+            let cloned = try await vaultListModel.cloneCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: repromptPassword
+            )
+            if sidebarSelection == .archive || sidebarSelection == .favorites {
+                sidebarSelection = .allItems
+            } else if case .organization = sidebarSelection {
+                sidebarSelection = .allItems
+            } else if case .collection = sidebarSelection {
+                sidebarSelection = .allItems
+            }
+            await refreshRecentActiveSummaries(accountID: accountID)
+            showResultToast(localized("Cloned \"\(cloned.name)\""))
+        } catch {
+            showResultToast(error.localizedDescription)
+        }
+    }
+
     func dismissEditSheet() {
         activeEditModel?.clear()
         activeEditModel = nil
@@ -755,9 +802,11 @@ final class MacAppState {
         guard case .unlocked(let account) = sessionModel.phase else { return }
         vaultListModel.searchQuery = ""
         isSearchPresented = false
+        vaultListModel.exitMultiSelectMode()
         sidebarSelection = .allItems
         vaultListModel.applyFilters(scope: .active, typeFilter: nil, folderFilter: nil)
         vaultListModel.selectedCipherID = cipherID
+        vaultListModel.selectedCipherIDs = [cipherID]
         Task {
             if !vaultListModel.hasLoadedSnapshot(accountID: account.id, scope: .active) {
                 await vaultListModel.load(accountID: account.id)
@@ -765,6 +814,7 @@ final class MacAppState {
                 await vaultListModel.restoreCachedSnapshotIfAvailable(accountID: account.id)
             }
             vaultListModel.selectedCipherID = cipherID
+            vaultListModel.selectedCipherIDs = [cipherID]
         }
     }
 
@@ -938,6 +988,23 @@ final class MacAppState {
             )
             pendingRepromptAction = nil
             beginEditing(cipher: draft, repromptPassword: draft.reprompt != 0 ? password : nil)
+
+        case .clone(_, let accountID, let cipherID):
+            let cloned = try await vaultListModel.cloneCipher(
+                accountID: accountID,
+                cipherID: cipherID,
+                repromptPassword: password
+            )
+            pendingRepromptAction = nil
+            if sidebarSelection == .archive || sidebarSelection == .favorites {
+                sidebarSelection = .allItems
+            } else if case .organization = sidebarSelection {
+                sidebarSelection = .allItems
+            } else if case .collection = sidebarSelection {
+                sidebarSelection = .allItems
+            }
+            await refreshRecentActiveSummaries(accountID: accountID)
+            showResultToast(localized("Cloned \"\(cloned.name)\""))
         }
     }
 

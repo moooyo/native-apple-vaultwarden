@@ -540,6 +540,23 @@
         }
       }
     },
+    "Archived %lld items (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived %lld items (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档 %lld 个条目（跳过 %lld 个）"
+          }
+        }
+      }
+    },
     "Ask every time": {
       "localizations": {
         "en": {
@@ -1353,6 +1370,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已彻底删除 %lld 个条目"
+          }
+        }
+      }
+    },
+    "Deleted %lld items permanently (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %lld items permanently (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已彻底删除 %lld 个条目（跳过 %lld 个）"
           }
         }
       }
@@ -2219,6 +2253,23 @@
         }
       }
     },
+    "Moved %lld items to Trash (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items to Trash (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %lld 个条目移至废纸篓（跳过 %lld 个）"
+          }
+        }
+      }
+    },
     "Name": {
       "localizations": {
         "en": {
@@ -2889,6 +2940,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已恢复 %lld 个条目"
+          }
+        }
+      }
+    },
+    "Restored %lld items (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restored %lld items (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复 %lld 个条目（跳过 %lld 个）"
           }
         }
       }
@@ -3796,6 +3864,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已取消归档 %lld 个条目"
+          }
+        }
+      }
+    },
+    "Unarchived %lld items (%lld skipped)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unarchived %lld items (%lld skipped)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已取消归档 %lld 个条目（跳过 %lld 个）"
           }
         }
       }

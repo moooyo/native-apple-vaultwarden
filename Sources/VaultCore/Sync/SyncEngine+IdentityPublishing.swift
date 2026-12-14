@@ -55,6 +55,22 @@ extension SyncEngine {
         }
     }
 
+    /// Seeds `publishedIdentitiesByCipher[accountID][row.id]` from the pre-mutation `row` when
+    /// running on a cold-started Core process before the first full sync, so the subsequent
+    /// `publishIncrementalDiff` computes exact `remove` entries (e.g. for a deleted passkey)
+    /// without issuing a destructive `replaceAll`.
+    public func seedPublishedIdentitiesIfAbsent(accountID: String, preMutationRow row: CipherRow) async {
+        guard await keyring.isUnlocked(accountID: accountID) else { return }
+        guard publishedIdentitiesByCipher[accountID]?[row.id] == nil else { return }
+        let existingIdentities = await extractCredentialIdentities(accountID: accountID, row: row)
+        guard !existingIdentities.isEmpty else { return }
+        var map = publishedIdentitiesByCipher[accountID] ?? [:]
+        if map[row.id] == nil {
+            map[row.id] = existingIdentities
+            publishedIdentitiesByCipher[accountID] = map
+        }
+    }
+
     /// Recomputes AutoFill credential identities for all active login ciphers of `accountID`,
     /// calling `replaceAll` on first initialization and `applyIncremental` on subsequent syncs.
     public func publishAllIdentities(accountID: String) async {

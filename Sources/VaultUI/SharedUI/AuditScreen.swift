@@ -311,6 +311,7 @@ public struct AuditScreen: View {
                         HStack(spacing: VaultTokens.Spacing.sm) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(VaultTokens.Colors.strong)
+                                .accessibilityHidden(true)
                             Text(
                                 "Checked \(breach.checkedUniquePasswords) unique passwords across \(breach.scannedLoginCount) logins. None appeared in known data breaches.",
                                 bundle: .module
@@ -318,39 +319,50 @@ public struct AuditScreen: View {
                             .font(VaultTokens.Typography.caption)
                             .foregroundStyle(.secondary)
                         }
+                        .accessibilityElement(children: .combine)
                     } else {
                         Divider()
                         ForEach(Array(breach.findings.enumerated()), id: \.element.id) { index, finding in
                             if index > 0 {
                                 Divider()
                             }
-                            Button {
-                                onSelectCipher?(finding.cipherID)
-                            } label: {
-                                HStack(spacing: VaultTokens.Spacing.sm) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(finding.cipherName)
-                                            .font(VaultTokens.Typography.body.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        if let username = finding.username, !username.isEmpty {
-                                            Text(username)
-                                                .font(VaultTokens.Typography.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    StatusPillBadge(
-                                        text: Text(verbatim: "\(finding.exposureCount.formatted())×"),
-                                        tint: VaultTokens.Colors.weak
-                                    )
-                                    if onSelectCipher != nil {
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
+                            let rowContent = HStack(spacing: VaultTokens.Spacing.sm) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(finding.cipherName)
+                                        .font(VaultTokens.Typography.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                    if let username = finding.username, !username.isEmpty {
+                                        Text(username)
+                                            .font(VaultTokens.Typography.caption)
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
+                                Spacer()
+                                StatusPillBadge(
+                                    text: Text(verbatim: "\(finding.exposureCount.formatted())×"),
+                                    tint: VaultTokens.Colors.weak
+                                )
+                                if onSelectCipher != nil {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                        .accessibilityHidden(true)
+                                }
                             }
-                            .buttonStyle(.plain)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+
+                            if let onSelectCipher {
+                                AuditInteractiveRowButton {
+                                    onSelectCipher(finding.cipherID)
+                                } label: {
+                                    rowContent
+                                }
+                                .accessibilityElement(children: .combine)
+                            } else {
+                                rowContent
+                                    .accessibilityElement(children: .combine)
+                            }
                         }
                     }
                 }

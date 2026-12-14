@@ -4,6 +4,41 @@ import SQLCipher
 extension VaultDatabase {
     // MARK: - Accounts
 
+    /// Atomically updates an existing account's KDF parameters and wrapped `UserKey`,
+    /// explicitly overwriting nullable `kdf_memory` and `kdf_parallelism` (no `COALESCE`)
+    /// while leaving unrelated metadata (`revision_date`, `security_stamp`, `enc_private_key`) intact.
+    /// Returns the refreshed `AccountRow`, or `nil` if the account row was deleted (e.g. by sign-out).
+    @discardableResult
+    public func updateAccountCredentials(
+        id: String,
+        kdfType: Int,
+        kdfIterations: Int,
+        kdfMemory: Int?,
+        kdfParallelism: Int?,
+        encUserKey: String
+    ) throws -> AccountRow? {
+        try transaction {
+            let sql = """
+            UPDATE account
+            SET kdf_type = ?2,
+                kdf_iterations = ?3,
+                kdf_memory = ?4,
+                kdf_parallelism = ?5,
+                enc_user_key = ?6
+            WHERE id = ?1;
+            """
+            let stmt = try prepareWrite(sql)
+            try stmt.bind(id, at: 1)
+            try stmt.bind(kdfType, at: 2)
+            try stmt.bind(kdfIterations, at: 3)
+            try stmt.bind(kdfMemory, at: 4)
+            try stmt.bind(kdfParallelism, at: 5)
+            try stmt.bind(encUserKey, at: 6)
+            try stmt.stepDone()
+            return try account(id: id)
+        }
+    }
+
     /// Inserts or updates a single account row, preserving non-nil existing columns
     /// when incoming fields are `nil`.
     public func upsertAccount(_ row: AccountRow) throws {

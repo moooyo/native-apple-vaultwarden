@@ -21,6 +21,23 @@ extension VaultContainer {
         newPassword: String,
         hint: String?
     ) async throws -> AccountCredentialChangeResult {
+        let sessionActor = sessionActor(for: accountID)
+        return try await sessionActor.runSerializedTransition { [self] _ in
+            try await self.performChangeMasterPassword(
+                accountID: accountID,
+                currentPassword: currentPassword,
+                newPassword: newPassword,
+                hint: hint
+            )
+        }
+    }
+
+    private func performChangeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
         try await requireUnlocked(accountID: accountID)
         guard newPassword.count >= Self.minimumMasterPasswordLength else {
             throw VaultCoreError.invalidInput(
@@ -48,19 +65,24 @@ extension VaultContainer {
         )
         try await requireUnlocked(accountID: accountID)
 
-        let (newHash, newStretchedKey): (String, SymmetricCryptoKey) = try await computePool.run {
-            let newMasterKey = try KDF.deriveMasterKey(
-                password: newPassword,
-                email: email,
-                parameters: kdfParameters
-            )
-            let hash = try KDF.masterPasswordHash(
-                masterKey: newMasterKey,
-                password: newPassword,
-                purpose: .serverAuthorization
-            )
-            let stretched = KeyStretch.stretchMasterKey(newMasterKey)
-            return (hash, stretched)
+        let (newHash, newStretchedKey): (String, SymmetricCryptoKey)
+        do {
+            (newHash, newStretchedKey) = try await computePool.run {
+                let newMasterKey = try KDF.deriveMasterKey(
+                    password: newPassword,
+                    email: email,
+                    parameters: kdfParameters
+                )
+                let hash = try KDF.masterPasswordHash(
+                    masterKey: newMasterKey,
+                    password: newPassword,
+                    purpose: .serverAuthorization
+                )
+                let stretched = KeyStretch.stretchMasterKey(newMasterKey)
+                return (hash, stretched)
+            }
+        } catch {
+            throw VaultCoreError.map(error)
         }
         defer { newStretchedKey.erase() }
 
@@ -77,6 +99,11 @@ extension VaultContainer {
 
         let lease = try await activeLease(for: accountID)
         let client = try await apiClient(for: accountID)
+
+        // Pause SignalR push before mutating credentials so the server's `PushType::LogOut`
+        // broadcast on security-stamp rotation cannot lock the vault mid-commit.
+        stopRealtimePush(accountID: accountID)
+
         do {
             try await client.changeMasterPassword(
                 ChangeMasterPasswordRequest(
@@ -89,27 +116,29 @@ extension VaultContainer {
                 lease: lease
             )
         } catch {
+            if await keyring.isUnlocked(accountID: accountID),
+               accountRuntimes[accountID]?.sessionLease?.matches(lease) == true {
+                startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+            }
             throw VaultCoreError.map(error)
         }
 
-        try await requireUnlocked(accountID: accountID)
-        let updatedRow = AccountRow(
-            id: accountRow.id,
-            email: accountRow.email,
-            serverURL: accountRow.serverURL,
-            identityURL: accountRow.identityURL,
-            apiURL: accountRow.apiURL,
-            kdfType: accountRow.kdfType,
-            kdfIterations: accountRow.kdfIterations,
-            kdfMemory: accountRow.kdfMemory,
-            kdfParallelism: accountRow.kdfParallelism,
-            revisionDate: accountRow.revisionDate,
-            securityStamp: accountRow.securityStamp,
-            encUserKey: newProtectedUserKey.stringValue,
-            encPrivateKey: accountRow.encPrivateKey
-        )
-        try await mutationCoordinator.run { [database] in
-            try await database.upsertAccount(updatedRow)
+        // Server has committed the new wrapped key: unconditionally persist it to SQLCipher
+        // (unless the account was deleted by sign-out) so server and local state never split-brain.
+        let kdfTypeRaw = accountRow.kdfType ?? KdfType.pbkdf2.rawValue
+        let kdfIterations = accountRow.kdfIterations ?? KDF.recommendedPBKDF2Iterations
+        let updatedRow: AccountRow? = try await mutationCoordinator.run { [database] in
+            try await database.updateAccountCredentials(
+                id: accountRow.id,
+                kdfType: kdfTypeRaw,
+                kdfIterations: kdfIterations,
+                kdfMemory: accountRow.kdfMemory,
+                kdfParallelism: accountRow.kdfParallelism,
+                encUserKey: newProtectedUserKey.stringValue
+            )
+        }
+        guard let committedRow = updatedRow else {
+            throw VaultCoreError.accountNotFound
         }
 
         let sessionRequiresReauth = await silentlyRefreshTokensAfterCredentialChange(
@@ -121,7 +150,7 @@ extension VaultContainer {
         )
 
         let sessionRow = try? await database.session(accountID: accountID)
-        let accountInfo = try await buildAccountInfo(accountRow: updatedRow, sessionRow: sessionRow)
+        let accountInfo = try await buildAccountInfo(accountRow: committedRow, sessionRow: sessionRow)
         return AccountCredentialChangeResult(
             account: accountInfo,
             sessionRequiresReauth: sessionRequiresReauth
@@ -137,8 +166,23 @@ extension VaultContainer {
         masterPassword: String,
         newParameters: KdfParameters
     ) async throws -> AccountCredentialChangeResult {
+        let sessionActor = sessionActor(for: accountID)
+        return try await sessionActor.runSerializedTransition { [self] _ in
+            try await self.performChangeKDF(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                newParameters: newParameters
+            )
+        }
+    }
+
+    private func performChangeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
         try await requireUnlocked(accountID: accountID)
-        try Self.validateTargetKdfParameters(newParameters)
+        try Self.validateTargetKDFParameters(newParameters)
 
         let accountRow = try await requireAccountRow(accountID: accountID)
         let (currentKDF, email, _, _, _) = try await loadUnlockMaterials(for: accountRow)
@@ -152,19 +196,24 @@ extension VaultContainer {
         )
         try await requireUnlocked(accountID: accountID)
 
-        let (newHash, newStretchedKey): (String, SymmetricCryptoKey) = try await computePool.run {
-            let newMasterKey = try KDF.deriveMasterKey(
-                password: masterPassword,
-                email: email,
-                parameters: newParameters
-            )
-            let hash = try KDF.masterPasswordHash(
-                masterKey: newMasterKey,
-                password: masterPassword,
-                purpose: .serverAuthorization
-            )
-            let stretched = KeyStretch.stretchMasterKey(newMasterKey)
-            return (hash, stretched)
+        let (newHash, newStretchedKey): (String, SymmetricCryptoKey)
+        do {
+            (newHash, newStretchedKey) = try await computePool.run {
+                let newMasterKey = try KDF.deriveMasterKey(
+                    password: masterPassword,
+                    email: email,
+                    parameters: newParameters
+                )
+                let hash = try KDF.masterPasswordHash(
+                    masterKey: newMasterKey,
+                    password: masterPassword,
+                    purpose: .serverAuthorization
+                )
+                let stretched = KeyStretch.stretchMasterKey(newMasterKey)
+                return (hash, stretched)
+            }
+        } catch {
+            throw VaultCoreError.map(error)
         }
         defer { newStretchedKey.erase() }
 
@@ -205,6 +254,11 @@ extension VaultContainer {
             memory: kdfMemory,
             parallelism: kdfParallelism
         )
+
+        // Pause SignalR push before mutating KDF so the server's `PushType::LogOut`
+        // broadcast on security-stamp rotation cannot lock the vault mid-commit.
+        stopRealtimePush(accountID: accountID)
+
         do {
             try await client.changeKDF(
                 ChangeKDFRequest(
@@ -224,27 +278,27 @@ extension VaultContainer {
                 lease: lease
             )
         } catch {
+            if await keyring.isUnlocked(accountID: accountID),
+               accountRuntimes[accountID]?.sessionLease?.matches(lease) == true {
+                startRealtimePushIfEnabled(accountID: accountID, lease: lease)
+            }
             throw VaultCoreError.map(error)
         }
 
-        try await requireUnlocked(accountID: accountID)
-        let updatedRow = AccountRow(
-            id: accountRow.id,
-            email: accountRow.email,
-            serverURL: accountRow.serverURL,
-            identityURL: accountRow.identityURL,
-            apiURL: accountRow.apiURL,
-            kdfType: kdfTypeRaw,
-            kdfIterations: kdfIterations,
-            kdfMemory: kdfMemory,
-            kdfParallelism: kdfParallelism,
-            revisionDate: accountRow.revisionDate,
-            securityStamp: accountRow.securityStamp,
-            encUserKey: newProtectedUserKey.stringValue,
-            encPrivateKey: accountRow.encPrivateKey
-        )
-        try await mutationCoordinator.run { [database] in
-            try await database.upsertAccount(updatedRow)
+        // Server has committed the new KDF and wrapped key: unconditionally persist both
+        // (clearing nullable kdf_memory/kdf_parallelism on PBKDF2 switch) unless deleted by sign-out.
+        let updatedRow: AccountRow? = try await mutationCoordinator.run { [database] in
+            try await database.updateAccountCredentials(
+                id: accountRow.id,
+                kdfType: kdfTypeRaw,
+                kdfIterations: kdfIterations,
+                kdfMemory: kdfMemory,
+                kdfParallelism: kdfParallelism,
+                encUserKey: newProtectedUserKey.stringValue
+            )
+        }
+        guard let committedRow = updatedRow else {
+            throw VaultCoreError.accountNotFound
         }
 
         let sessionRequiresReauth = await silentlyRefreshTokensAfterCredentialChange(
@@ -256,7 +310,7 @@ extension VaultContainer {
         )
 
         let sessionRow = try? await database.session(accountID: accountID)
-        let accountInfo = try await buildAccountInfo(accountRow: updatedRow, sessionRow: sessionRow)
+        let accountInfo = try await buildAccountInfo(accountRow: committedRow, sessionRow: sessionRow)
         return AccountCredentialChangeResult(
             account: accountInfo,
             sessionRequiresReauth: sessionRequiresReauth
@@ -265,7 +319,7 @@ extension VaultContainer {
 
     // MARK: - Private Helpers
 
-    private static func validateTargetKdfParameters(_ parameters: KdfParameters) throws {
+    private static func validateTargetKDFParameters(_ parameters: KdfParameters) throws {
         switch parameters {
         case .pbkdf2(let iterations):
             guard iterations >= KDF.recommendedPBKDF2Iterations,
@@ -284,12 +338,25 @@ extension VaultContainer {
             guard validArgon2ParallelismRange.contains(parallelism) else {
                 throw VaultCoreError.invalidInput("Argon2id parallelism must be between 1 and 16.")
             }
+            guard iterations * memoryMiB <= KDF.maximumArgon2WorkMiBPasses else {
+                throw VaultCoreError.invalidInput(
+                    "Argon2id iterations × memory must not exceed \(KDF.maximumArgon2WorkMiBPasses) MiB-passes."
+                )
+            }
+        }
+        do {
+            try KDF.validate(parameters)
+        } catch {
+            throw VaultCoreError.invalidInput(error.localizedDescription)
         }
     }
 
     /// Re-acquires fresh OAuth access & refresh tokens using `newMasterPasswordHash` because
     /// Bitwarden/Vaultwarden rotates `security_stamp` upon master password or KDF changes.
-    /// Returns `true` if re-authentication requires user interaction (e.g. active 2FA without a remembered token).
+    ///
+    /// Re-checks unlock state, active lease, and DB session after suspending so concurrent
+    /// lock or sign-out can never have tokens or grants resurrected. Restarts SignalR push on
+    /// success and purges stale refresh tokens on failure.
     private func silentlyRefreshTokensAfterCredentialChange(
         accountID: String,
         email: String,
@@ -311,6 +378,29 @@ extension VaultContainer {
                 device: configuration.deviceMetadata,
                 twoFactor: twoFactor
             )
+
+            // Guard against concurrent lock or sign-out while `passwordToken` was in flight.
+            guard await keyring.isUnlocked(accountID: accountID),
+                  accountRuntimes[accountID]?.sessionLease?.matches(lease) == true,
+                  let liveSession = try? await database.session(accountID: accountID),
+                  liveSession.sessionID == lease.sessionID else {
+                return true
+            }
+
+            guard let refresh = tokenResponse.refreshToken, !refresh.isEmpty else {
+                await authMiddleware.revoke(accountID: accountID)
+                try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+                return true
+            }
+            try await sessionTokenStore.setRefreshToken(
+                refresh,
+                accountID: accountID,
+                sessionID: lease.sessionID
+            )
+            if let newRemembered = tokenResponse.twoFactorToken, !newRemembered.isEmpty {
+                try? await sessionTokenStore.setRememberedDevice(newRemembered, accountID: accountID)
+            }
+
             let grant = AccessGrant(
                 token: tokenResponse.accessToken,
                 expiresIn: TimeInterval(tokenResponse.expiresIn)
@@ -320,21 +410,12 @@ extension VaultContainer {
                 lease: lease,
                 grant: grant
             )
-            if let refresh = tokenResponse.refreshToken, !refresh.isEmpty {
-                try? await sessionTokenStore.setRefreshToken(
-                    refresh,
-                    accountID: accountID,
-                    sessionID: lease.sessionID
-                )
-            }
-            if let newRemembered = tokenResponse.twoFactorToken, !newRemembered.isEmpty {
-                try? await sessionTokenStore.setRememberedDevice(newRemembered, accountID: accountID)
-            }
+            startRealtimePushIfEnabled(accountID: accountID, lease: lease)
             return false
         } catch {
-            // Security stamp rotated and silent re-auth failed (e.g. 2FA required).
-            // Revoke stale access grant so the next sync surfaces a clean re-auth prompt.
             await authMiddleware.revoke(accountID: accountID)
+            try? await sessionTokenStore.removeRefreshToken(accountID: accountID)
+            stopRealtimePush(accountID: accountID)
             return true
         }
     }

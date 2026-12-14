@@ -103,11 +103,10 @@ public struct HIBPBreachChecker: Sendable {
     }
 
     /// Computes local SHA-1 and splits into a 5-char uppercase hex prefix and 35-char suffix.
+    /// Does not copy `passwordBytes`; callers retain ownership and are responsible for erasing
+    /// their wipeable `Data` buffer immediately after calling this helper.
     internal static func sha1PrefixAndSuffix(for passwordBytes: Data) -> (prefix: String, suffix: String) {
-        var localBytes = passwordBytes
-        defer { localBytes.withUnsafeMutableBytes(SecureBytes.erase) }
-
-        let digest = Insecure.SHA1.hash(data: localBytes)
+        let digest = Insecure.SHA1.hash(data: passwordBytes)
         let fullHex = digest.map { byte -> String in
             let hi = hexDigits[Int(byte >> 4)]
             let lo = hexDigits[Int(byte & 0x0F)]
@@ -117,24 +116,54 @@ public struct HIBPBreachChecker: Sendable {
         return (String(fullHex[..<splitIndex]), String(fullHex[splitIndex...]))
     }
 
+    /// Queries a single 5-character SHA-1 hex prefix once and returns exposure counts for every
+    /// matching 35-character suffix in `suffixes` (zero-count padding entries are ignored).
+    internal func queryPrefix(
+        _ prefix: String,
+        matchingSuffixes suffixes: Set<String>
+    ) async throws -> [String: Int] {
+        guard !suffixes.isEmpty else { return [:] }
+        let body = try await fetchRangeBody(prefix: prefix)
+        return Self.parseRangeResponse(body, matchingSuffixes: suffixes)
+    }
+
     /// Parses an HIBP `SUFFIX:COUNT` range response body, ignoring zero-count padding entries.
     internal static func parseRangeResponse(_ responseBody: String, matchingSuffix suffix: String) -> Int {
         let normalizedTarget = suffix.uppercased()
+        return parseRangeResponse(responseBody, matchingSuffixes: [normalizedTarget])[normalizedTarget] ?? 0
+    }
+
+    /// Parses an HIBP `SUFFIX:COUNT` range response body against a set of uppercase 35-char suffixes.
+    internal static func parseRangeResponse(
+        _ responseBody: String,
+        matchingSuffixes suffixes: Set<String>
+    ) -> [String: Int] {
+        guard !suffixes.isEmpty else { return [:] }
+        let normalizedTargets = Set(suffixes.map { $0.uppercased() })
+        var matches: [String: Int] = [:]
         for rawLine in responseBody.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard let colonIndex = line.firstIndex(of: ":") else { continue }
             let candidateSuffix = line[..<colonIndex].trimmingCharacters(in: .whitespaces).uppercased()
-            guard candidateSuffix == normalizedTarget else { continue }
+            guard normalizedTargets.contains(candidateSuffix) else { continue }
             let countString = line[line.index(after: colonIndex)...].trimmingCharacters(in: .whitespaces)
             if let count = Int(countString), count > 0 {
-                return count
+                matches[candidateSuffix] = count
             }
-            return 0
+            if matches.count == normalizedTargets.count {
+                break
+            }
         }
-        return 0
+        return matches
     }
 
     private func queryRange(prefix: String, suffix: String) async throws -> HIBPBreachResult {
+        let body = try await fetchRangeBody(prefix: prefix)
+        let count = Self.parseRangeResponse(body, matchingSuffix: suffix)
+        return HIBPBreachResult(exposureCount: count)
+    }
+
+    private func fetchRangeBody(prefix: String) async throws -> String {
         guard baseURL.scheme?.lowercased() == "https",
               let host = baseURL.host, !host.isEmpty else {
             throw HIBPBreachCheckerError.invalidEndpoint
@@ -161,9 +190,7 @@ public struct HIBPBreachChecker: Sendable {
         guard let body = String(data: data, encoding: .utf8) else {
             throw HIBPBreachCheckerError.invalidResponseEncoding
         }
-
-        let count = Self.parseRangeResponse(body, matchingSuffix: suffix)
-        return HIBPBreachResult(exposureCount: count)
+        return body
     }
 
     private static let hexDigits: [Character] = Array("0123456789ABCDEF")

@@ -529,6 +529,13 @@ struct IOSVaultTab: View {
                 pendingPermanentDeleteCipherID = cipherID
             },
             onCloned: { cloned in
+                if vaultListModel.favoritesOnly || vaultListModel.organizationFilter != nil || vaultListModel.collectionFilter != nil {
+                    vaultListModel.applyFilters(
+                        scope: .active,
+                        typeFilter: nil,
+                        folderFilter: cloned.folderID
+                    )
+                }
                 vaultListModel.selectedCipherID = cloned.id
                 hasExplicitSelection = true
                 if !usesPadSplitLayout {
@@ -560,8 +567,13 @@ struct IOSVaultTab: View {
         )
 
         Group {
-            if isSplitView {
+            if isSplitView && !vaultListModel.isMultiSelectMode {
                 List(selection: splitSelection) {
+                    vaultListSections(isSplitView: true, isScopedSidebarView: isScopedSidebarView)
+                }
+                .listStyle(.sidebar)
+            } else if isSplitView {
+                List {
                     vaultListSections(isSplitView: true, isScopedSidebarView: isScopedSidebarView)
                 }
                 .listStyle(.sidebar)
@@ -587,17 +599,13 @@ struct IOSVaultTab: View {
             ToolbarItem(placement: .topBarLeading) {
                 if vaultListModel.isMultiSelectMode {
                     Button {
-                        if vaultListModel.selectedCipherIDs.count == vaultListModel.summaries.count {
+                        if vaultListModel.areAllDisplayedSelected {
                             vaultListModel.selectedCipherIDs.removeAll()
                         } else {
                             vaultListModel.selectAllDisplayed()
                         }
                     } label: {
-                        Text(
-                            vaultListModel.selectedCipherIDs.count == vaultListModel.summaries.count && !vaultListModel.summaries.isEmpty
-                                ? "Deselect All"
-                                : "Select All"
-                        )
+                        Text(vaultListModel.areAllDisplayedSelected ? "Deselect All" : "Select All")
                     }
                     .disabled(vaultListModel.isPerformingBulkAction)
                 } else {
@@ -956,9 +964,9 @@ struct IOSVaultTab: View {
                                     )
                                 }
                             }
-                            // Leading swipe: Copy Password (§1.1 #14)
+                            // Leading swipe: Copy Password (§1.1 #14; disabled during multi-select)
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if summary.type == .login {
+                                if !vaultListModel.isMultiSelectMode, summary.type == .login {
                                     Button {
                                         copyPasswordFromList(summary: summary)
                                     } label: {
@@ -967,55 +975,59 @@ struct IOSVaultTab: View {
                                     .tint(.blue)
                                 }
                             }
-                            // Trailing swipe: Trash + Archive
+                            // Trailing swipe: Trash + Archive (disabled during multi-select)
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    trashHapticTrigger &+= 1
-                                    Task {
-                                        try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                        await refreshHiddenCounts()
+                                if !vaultListModel.isMultiSelectMode {
+                                    Button(role: .destructive) {
+                                        trashHapticTrigger &+= 1
+                                        Task {
+                                            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                            await refreshHiddenCounts()
+                                        }
+                                    } label: {
+                                        Label("Trash", systemImage: "trash")
                                     }
-                                } label: {
-                                    Label("Trash", systemImage: "trash")
-                                }
 
-                                Button {
-                                    trashHapticTrigger &+= 1
-                                    Task {
-                                        try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                        await refreshHiddenCounts()
+                                    Button {
+                                        trashHapticTrigger &+= 1
+                                        Task {
+                                            try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                            await refreshHiddenCounts()
+                                        }
+                                    } label: {
+                                        Label("Archive", systemImage: "archivebox")
                                     }
-                                } label: {
-                                    Label("Archive", systemImage: "archivebox")
+                                    .tint(.orange)
                                 }
-                                .tint(.orange)
                             }
                             // Context menu matches swipe order: Copy Password first, Trash second (§1.1 #14)
                             .contextMenu {
-                                if summary.type == .login {
-                                    Button {
-                                        copyPasswordFromList(summary: summary)
+                                if !vaultListModel.isMultiSelectMode {
+                                    if summary.type == .login {
+                                        Button {
+                                            copyPasswordFromList(summary: summary)
+                                        } label: {
+                                            Label("Copy Password", systemImage: "key.fill")
+                                        }
+                                    }
+                                    Button(role: .destructive) {
+                                        trashHapticTrigger &+= 1
+                                        Task {
+                                            try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
+                                            await refreshHiddenCounts()
+                                        }
                                     } label: {
-                                        Label("Copy Password", systemImage: "key.fill")
+                                        Label("Move to Trash", systemImage: "trash")
                                     }
-                                }
-                                Button(role: .destructive) {
-                                    trashHapticTrigger &+= 1
-                                    Task {
-                                        try? await vaultListModel.trashCipher(accountID: account.id, cipherID: summary.id)
-                                        await refreshHiddenCounts()
+                                    Button {
+                                        trashHapticTrigger &+= 1
+                                        Task {
+                                            try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
+                                            await refreshHiddenCounts()
+                                        }
+                                    } label: {
+                                        Label("Archive", systemImage: "archivebox")
                                     }
-                                } label: {
-                                    Label("Move to Trash", systemImage: "trash")
-                                }
-                                Button {
-                                    trashHapticTrigger &+= 1
-                                    Task {
-                                        try? await vaultListModel.archiveCipher(accountID: account.id, cipherID: summary.id)
-                                        await refreshHiddenCounts()
-                                    }
-                                } label: {
-                                    Label("Archive", systemImage: "archivebox")
                                 }
                             }
                             .tag(summary.id)
@@ -1073,7 +1085,7 @@ struct IOSVaultTab: View {
                             folderID: nil
                         )
                         await refreshHiddenCounts()
-                        showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items", locale: locale))
+                        showResultToast(iosBulkToast(verb: "Moved", result: result))
                     }
                 }
                 if !vaultListModel.folders.isEmpty {
@@ -1087,7 +1099,7 @@ struct IOSVaultTab: View {
                                     folderID: folder.id
                                 )
                                 await refreshHiddenCounts()
-                                showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items", locale: locale))
+                                showResultToast(iosBulkToast(verb: "Moved", result: result))
                             }
                         }
                     }
@@ -1108,7 +1120,7 @@ struct IOSVaultTab: View {
                         cipherIDs: selected
                     )
                     await refreshHiddenCounts()
-                    showResultToast(IOSLocalized.text("Archived \(result.succeededCount) items", locale: locale))
+                    showResultToast(iosBulkToast(verb: "Archived", result: result))
                 }
             } label: {
                 Image(systemName: "archivebox")
@@ -1125,7 +1137,7 @@ struct IOSVaultTab: View {
                         cipherIDs: selected
                     )
                     await refreshHiddenCounts()
-                    showResultToast(IOSLocalized.text("Moved \(result.succeededCount) items to Trash", locale: locale))
+                    showResultToast(iosBulkToast(verb: "Trashed", result: result))
                 }
             } label: {
                 Image(systemName: "trash")
@@ -1139,6 +1151,25 @@ struct IOSVaultTab: View {
         .background(.bar)
         .overlay(alignment: .top) {
             Divider()
+        }
+    }
+
+    private func iosBulkToast(verb: String, result: VaultListViewModel.BulkOperationResult) -> String {
+        let ok = result.succeededCount
+        let skipped = result.failedCount
+        switch verb {
+        case "Moved":
+            return skipped > 0
+                ? IOSLocalized.text("Moved \(ok) items (\(skipped) skipped)", locale: locale)
+                : IOSLocalized.text("Moved \(ok) items", locale: locale)
+        case "Archived":
+            return skipped > 0
+                ? IOSLocalized.text("Archived \(ok) items (\(skipped) skipped)", locale: locale)
+                : IOSLocalized.text("Archived \(ok) items", locale: locale)
+        default:
+            return skipped > 0
+                ? IOSLocalized.text("Moved \(ok) items to Trash (\(skipped) skipped)", locale: locale)
+                : IOSLocalized.text("Moved \(ok) items to Trash", locale: locale)
         }
     }
 
