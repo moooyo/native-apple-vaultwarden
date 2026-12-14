@@ -33,6 +33,23 @@
         }
       }
     },
+    "%lld selected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选 %lld 项"
+          }
+        }
+      }
+    },
     "1 Result": {
       "localizations": {
         "en": {
@@ -45,6 +62,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "1 个结果"
+          }
+        }
+      }
+    },
+    "API URL": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 地址"
+          }
+        }
+      }
+    },
+    "API URL (Optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API URL (Optional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "API 地址（可选）"
           }
         }
       }
@@ -77,6 +128,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "全部"
+          }
+        }
+      }
+    },
+    "All Collections": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Collections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有集合"
           }
         }
       }
@@ -145,6 +213,23 @@
         }
       }
     },
+    "Archive Selected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive Selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归档所选"
+          }
+        }
+      }
+    },
     "Archived": {
       "localizations": {
         "en": {
@@ -157,6 +242,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "已归档"
+          }
+        }
+      }
+    },
+    "Archived \"%@\"": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived \"%@\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档“%@”"
+          }
+        }
+      }
+    },
+    "Archived %lld items": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archived %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已归档 %lld 个条目"
           }
         }
       }
@@ -305,6 +424,23 @@
         }
       }
     },
+    "Collections": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "集合"
+          }
+        }
+      }
+    },
     "Copied password": {
       "localizations": {
         "en": {
@@ -405,6 +541,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "凭据"
+          }
+        }
+      }
+    },
+    "Custom Server Endpoints": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom Server Endpoints"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自定义服务端点"
           }
         }
       }
@@ -521,6 +674,40 @@
         }
       }
     },
+    "Deleted %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@删除"
+          }
+        }
+      }
+    },
+    "Deleted %@ · Was in %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted %@ · Was in %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@删除 · 原位于 %@"
+          }
+        }
+      }
+    },
     "Deleted folder \"%@\"": {
       "localizations": {
         "en": {
@@ -565,6 +752,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已永久删除"
+          }
+        }
+      }
+    },
+    "Deselect All": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消全选"
           }
         }
       }
@@ -787,6 +991,57 @@
         }
       }
     },
+    "Identity URL": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity URL"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "身份认证地址"
+          }
+        }
+      }
+    },
+    "Identity URL (Optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identity URL (Optional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "身份认证地址（可选）"
+          }
+        }
+      }
+    },
+    "Import file exceeds the 32 MiB size limit.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import file exceeds the 32 MiB size limit."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入文件超过 32 MiB 大小限制。"
+          }
+        }
+      }
+    },
     "Items (%lld)": {
       "localizations": {
         "en": {
@@ -799,6 +1054,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "项目 (%lld)"
+          }
+        }
+      }
+    },
+    "Loading OpenVault": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading OpenVault"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载 OpenVault"
           }
         }
       }
@@ -893,6 +1165,23 @@
         }
       }
     },
+    "Move to Folder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至文件夹"
+          }
+        }
+      }
+    },
     "Move to Trash": {
       "localizations": {
         "en": {
@@ -905,6 +1194,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "移到废纸篓"
+          }
+        }
+      }
+    },
+    "Moved \"%@\" to Trash": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved \"%@\" to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将“%@”移到废纸篓"
+          }
+        }
+      }
+    },
+    "Moved %lld items": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移动 %lld 个条目"
+          }
+        }
+      }
+    },
+    "Moved %lld items to Trash": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Moved %lld items to Trash"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %lld 个条目移至废纸篓"
           }
         }
       }
@@ -953,6 +1293,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建项目"
+          }
+        }
+      }
+    },
+    "New Item in Collection": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Item in Collection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在集合中新建条目"
           }
         }
       }
@@ -1149,6 +1506,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "OpenVault"
+          }
+        }
+      }
+    },
+    "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用于分域名 Bitwarden 或自托管部署的可选覆盖项。留空将自动从服务器 URL 推导端点。"
           }
         }
       }
@@ -1521,6 +1895,40 @@
         }
       }
     },
+    "Select All": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全选"
+          }
+        }
+      }
+    },
+    "Select Items": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多选条目"
+          }
+        }
+      }
+    },
     "Select an Item": {
       "localizations": {
         "en": {
@@ -1633,6 +2041,23 @@
         }
       }
     },
+    "Syncing vault…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing vault…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步保险库…"
+          }
+        }
+      }
+    },
     "The %lld item(s) in this folder will not be deleted and will move to Unfiled.": {
       "localizations": {
         "en": {
@@ -1721,6 +2146,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "废纸篓为空"
+          }
+        }
+      }
+    },
+    "Trash Selected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trash Selected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至废纸篓"
           }
         }
       }
@@ -1933,226 +2375,6 @@
         }
       }
     },
-    "Was in %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Was in %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "原位于 %@"
-          }
-        }
-      }
-    },
-    "Custom Server Endpoints": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Custom Server Endpoints"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自定义服务端点"
-          }
-        }
-      }
-    },
-    "Identity URL": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Identity URL"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "身份认证地址"
-          }
-        }
-      }
-    },
-    "Identity URL (Optional)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Identity URL (Optional)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "身份认证地址（可选）"
-          }
-        }
-      }
-    },
-    "API URL": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API URL"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 地址"
-          }
-        }
-      }
-    },
-    "API URL (Optional)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API URL (Optional)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 地址（可选）"
-          }
-        }
-      }
-    },
-    "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Optional overrides for split-host Bitwarden or self-hosted deployments. Leave blank to derive endpoints from the server URL."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "用于分域名 Bitwarden 或自托管部署的可选覆盖项。留空将自动从服务器 URL 推导端点。"
-          }
-        }
-      }
-    },
-    "Syncing vault…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Syncing vault…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在同步保险库…"
-          }
-        }
-      }
-    },
-    "Archived \"%@\"": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Archived \"%@\""
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已归档“%@”"
-          }
-        }
-      }
-    },
-    "Moved \"%@\" to Trash": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Moved \"%@\" to Trash"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已将“%@”移到废纸篓"
-          }
-        }
-      }
-    },
-    "Deleted %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deleted %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@删除"
-          }
-        }
-      }
-    },
-    "Deleted %@ · Was in %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deleted %@ · Was in %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@删除 · 原位于 %@"
-          }
-        }
-      }
-    },
-    "Loading OpenVault": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loading OpenVault"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在加载 OpenVault"
-          }
-        }
-      }
-    },
     "Vault database configuration is unavailable.": {
       "extractionState": "manual",
       "localizations": {
@@ -2170,70 +2392,18 @@
         }
       }
     },
-    "Import file exceeds the 32 MiB size limit.": {
-      "extractionState": "manual",
+    "Was in %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Import file exceeds the 32 MiB size limit."
+            "value": "Was in %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "导入文件超过 32 MiB 大小限制。"
-          }
-        }
-      }
-    },
-    "Collections": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Collections"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "集合"
-          }
-        }
-      }
-    },
-    "All Collections": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All Collections"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "所有集合"
-          }
-        }
-      }
-    },
-    "New Item in Collection": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Item in Collection"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在集合中新建条目"
+            "value": "原位于 %@"
           }
         }
       }

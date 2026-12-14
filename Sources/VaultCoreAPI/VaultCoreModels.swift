@@ -179,6 +179,81 @@ public struct TwoFactorRecoveryCode: Codable, Sendable, Equatable {
     }
 }
 
+/// Single login item whose password appeared in a Have I Been Pwned k-anonymity range lookup.
+public struct BreachFinding: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public var id: String { cipherID }
+    public let cipherID: String
+    public let cipherName: String
+    public let username: String?
+    public let exposureCount: Int
+
+    public init(
+        cipherID: String,
+        cipherName: String,
+        username: String?,
+        exposureCount: Int
+    ) {
+        self.cipherID = cipherID
+        self.cipherName = cipherName
+        self.username = username
+        self.exposureCount = exposureCount
+    }
+}
+
+/// Aggregated result of an opt-in Have I Been Pwned k-anonymity vault breach check.
+public struct VaultBreachReport: Codable, Sendable, Equatable, Hashable {
+    public let scannedLoginCount: Int
+    public let checkedUniquePasswords: Int
+    public let findings: [BreachFinding]
+    public let skippedCount: Int
+    public let generatedAt: Date
+
+    public init(
+        scannedLoginCount: Int,
+        checkedUniquePasswords: Int,
+        findings: [BreachFinding],
+        skippedCount: Int,
+        generatedAt: Date
+    ) {
+        self.scannedLoginCount = scannedLoginCount
+        self.checkedUniquePasswords = checkedUniquePasswords
+        self.findings = findings
+        self.skippedCount = skippedCount
+        self.generatedAt = generatedAt
+    }
+}
+
+/// Result of an opt-in single-item HIBP k-anonymity password breach check.
+public struct PasswordBreachCheckResult: Codable, Sendable, Equatable, Hashable {
+    public let isBreached: Bool
+    public let exposureCount: Int
+    public let checkedAt: Date
+
+    public init(
+        isBreached: Bool,
+        exposureCount: Int,
+        checkedAt: Date
+    ) {
+        self.isBreached = isBreached
+        self.exposureCount = exposureCount
+        self.checkedAt = checkedAt
+    }
+}
+
+/// Result returned after changing master password or KDF parameters on the server.
+public struct AccountCredentialChangeResult: Codable, Sendable, Equatable {
+    public let account: AccountInfo
+    /// `true` when the server rotated the security stamp and silent token refresh could not
+    /// re-establish OAuth tokens (e.g. account has 2FA enabled without a remembered device token),
+    /// meaning the user should sign in again on the next sync.
+    public let sessionRequiresReauth: Bool
+
+    public init(account: AccountInfo, sessionRequiresReauth: Bool) {
+        self.account = account
+        self.sessionRequiresReauth = sessionRequiresReauth
+    }
+}
+
 /// Multicast session and vault lifecycle events broadcast by `VaultCoreServicing.events()`.
 public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case signedIn(AccountInfo)

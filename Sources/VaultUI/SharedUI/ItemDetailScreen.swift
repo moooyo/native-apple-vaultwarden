@@ -39,6 +39,8 @@ public struct ItemDetailScreen: View {
     private let onToggleFavorite: (() -> Void)?
     private let onRestore: (() -> Void)?
     private let onDeletePermanently: (() -> Void)?
+    private let onCloned: ((CipherSummary) -> Void)?
+    private let onPasskeyDeleted: (() -> Void)?
 
     private enum PendingRepromptAction: Identifiable {
         case reveal(SecretFieldKind)
@@ -47,6 +49,9 @@ public struct ItemDetailScreen: View {
         case uploadAttachment(URL)
         case downloadAttachment(PlaintextAttachment)
         case deleteAttachment(PlaintextAttachment)
+        case checkBreach
+        case cloneCipher
+        case deletePasskey(PasskeyPublicView)
 
         var id: String {
             switch self {
@@ -62,6 +67,12 @@ public struct ItemDetailScreen: View {
                 return "download-attachment-\(attachment.id)"
             case .deleteAttachment(let attachment):
                 return "delete-attachment-\(attachment.id)"
+            case .checkBreach:
+                return "check-breach"
+            case .cloneCipher:
+                return "clone-cipher"
+            case .deletePasskey(let passkey):
+                return "delete-passkey-\(passkey.credentialID ?? "unknown")"
             }
         }
     }
@@ -77,6 +88,7 @@ public struct ItemDetailScreen: View {
     @State private var stagedAttachmentUploadURL: URL?
     @State private var pendingExportAttachment: DownloadedAttachment?
     @State var attachmentPendingDeletion: PlaintextAttachment?
+    @State var passkeyPendingDeletion: PasskeyPublicView?
     @State private var hoverRevealTasks: [SecretFieldKind: Task<Void, Never>] = [:]
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
@@ -96,7 +108,9 @@ public struct ItemDetailScreen: View {
         onArchive: @escaping () -> Void,
         onToggleFavorite: (() -> Void)? = nil,
         onRestore: (() -> Void)? = nil,
-        onDeletePermanently: (() -> Void)? = nil
+        onDeletePermanently: (() -> Void)? = nil,
+        onCloned: ((CipherSummary) -> Void)? = nil,
+        onPasskeyDeleted: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.accountID = accountID
@@ -113,6 +127,8 @@ public struct ItemDetailScreen: View {
         self.onToggleFavorite = onToggleFavorite
         self.onRestore = onRestore
         self.onDeletePermanently = onDeletePermanently
+        self.onCloned = onCloned
+        self.onPasskeyDeleted = onPasskeyDeleted
     }
 
     public var body: some View {
@@ -240,9 +256,37 @@ public struct ItemDetailScreen: View {
                 Text("Remove \"\(attachment.fileName)\" from this item? This cannot be undone.", bundle: .module)
             }
         }
+        .confirmationDialog(
+            Text("Delete Passkey?", bundle: .module),
+            isPresented: Binding(
+                get: { passkeyPendingDeletion != nil },
+                set: { if !$0 { passkeyPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let passkey = passkeyPendingDeletion {
+                Button(role: .destructive) {
+                    passkeyPendingDeletion = nil
+                    beginDeletePasskey(passkey)
+                } label: {
+                    Text("Remove Passkey", bundle: .module)
+                }
+            }
+            Button(role: .cancel) {
+                passkeyPendingDeletion = nil
+            } label: {
+                Text("Cancel", bundle: .module)
+            }
+        } message: {
+            if let passkey = passkeyPendingDeletion {
+                let target = passkey.rpName ?? passkey.rpID ?? passkey.userName ?? "this site"
+                Text("Remove the passkey for \(target) from this item? You will no longer be able to sign in with it unless you register a new passkey.", bundle: .module)
+            }
+        }
         .task(id: "\(accountID)::\(cipherID)::\(reloadToken)") {
             clearPendingRepromptAction()
             attachmentPendingDeletion = nil
+            passkeyPendingDeletion = nil
             showPasswordHistory = false
             showItemInfoPopover = false
             copiedNoteBadge = false
@@ -253,6 +297,7 @@ public struct ItemDetailScreen: View {
         .onChange(of: contextResetToken) { _, _ in
             clearPendingRepromptAction()
             attachmentPendingDeletion = nil
+            passkeyPendingDeletion = nil
             showItemInfoPopover = false
         }
         .onChange(of: editCommandTrigger) { _, newValue in
@@ -268,6 +313,7 @@ public struct ItemDetailScreen: View {
         .onDisappear {
             clearPendingRepromptAction()
             attachmentPendingDeletion = nil
+            passkeyPendingDeletion = nil
             toastTask?.cancel()
             cancelHoverRevealTasks()
             viewModel.hideAllSecrets()
@@ -276,6 +322,7 @@ public struct ItemDetailScreen: View {
             if newPhase != .active {
                 clearPendingRepromptAction()
                 attachmentPendingDeletion = nil
+                passkeyPendingDeletion = nil
                 cancelHoverRevealTasks()
                 viewModel.hideAllSecrets()
             }
@@ -321,6 +368,34 @@ public struct ItemDetailScreen: View {
                 }
 
                 if cipher.deletedDate == nil {
+                    if cipher.type == .login, cipher.viewPassword, cipher.login?.hasPassword == true {
+                        Button {
+                            beginCheckPasswordBreach()
+                        } label: {
+                            Label {
+                                Text("Check Password Breach", bundle: .module)
+                            } icon: {
+                                Image(systemName: "shield.lefthalf.filled")
+                            }
+                        }
+                        .disabled(viewModel.isCheckingBreach)
+                        .help(Text("Check Password Breach (HIBP)", bundle: .module))
+                    }
+
+                    if cipher.viewPassword {
+                        Button {
+                            beginCloneCipher()
+                        } label: {
+                            Label {
+                                Text("Clone Item", bundle: .module)
+                            } icon: {
+                                Image(systemName: "plus.square.on.square")
+                            }
+                        }
+                        .disabled(viewModel.isCloning)
+                        .help(Text("Clone Item", bundle: .module))
+                    }
+
                     if cipher.edit {
                         Button {
                             beginAddAttachment()
@@ -421,6 +496,32 @@ public struct ItemDetailScreen: View {
                             }
                         }
 
+                        if cipher.type == .login, cipher.viewPassword, cipher.login?.hasPassword == true {
+                            Button {
+                                beginCheckPasswordBreach()
+                            } label: {
+                                Label {
+                                    Text("Check Password Breach", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "shield.lefthalf.filled")
+                                }
+                            }
+                            .disabled(viewModel.isCheckingBreach)
+                        }
+
+                        if cipher.viewPassword {
+                            Button {
+                                beginCloneCipher()
+                            } label: {
+                                Label {
+                                    Text("Clone Item", bundle: .module)
+                                } icon: {
+                                    Image(systemName: "plus.square.on.square")
+                                }
+                            }
+                            .disabled(viewModel.isCloning)
+                        }
+
                         if cipher.edit {
                             Button {
                                 beginAddAttachment()
@@ -485,6 +586,9 @@ public struct ItemDetailScreen: View {
                     case .login:
                         if let login = cipher.login {
                             loginSections(login: login, canViewPassword: cipher.viewPassword)
+                            if let breach = viewModel.breachCheckResult {
+                                breachCheckBanner(breach)
+                            }
                         }
                     case .card:
                         if let card = cipher.card {
@@ -927,6 +1031,110 @@ public struct ItemDetailScreen: View {
             guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
             pendingRepromptAction = nil
             showToast(VaultSharedStrings.localized("Attachment deleted", locale: locale))
+        case .checkBreach:
+            _ = try await viewModel.checkPasswordBreach(repromptPassword: password)
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+        case .cloneCipher:
+            let cloned = try await viewModel.cloneCurrentCipher(repromptPassword: password)
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
+            onCloned?(cloned)
+        case .deletePasskey(let passkey):
+            guard let credentialID = passkey.credentialID else {
+                pendingRepromptAction = nil
+                return
+            }
+            _ = try await viewModel.deletePasskey(credentialID: credentialID, repromptPassword: password)
+            guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+            pendingRepromptAction = nil
+            showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
+            onPasskeyDeleted?()
+        }
+    }
+
+    @ViewBuilder
+    private func breachCheckBanner(_ result: PasswordBreachCheckResult) -> some View {
+        ConcentricRectangleCard {
+            HStack(spacing: VaultTokens.Spacing.sm) {
+                Image(systemName: result.isBreached ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
+                    .foregroundStyle(result.isBreached ? VaultTokens.Colors.weak : VaultTokens.Colors.strong)
+                    .accessibilityHidden(true)
+                if result.isBreached {
+                    Text(
+                        "Found in \(result.exposureCount.formatted()) known data breaches. Consider updating this password.",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.weak)
+                } else {
+                    Text(
+                        "Not found in known data breaches (Have I Been Pwned).",
+                        bundle: .module
+                    )
+                    .font(VaultTokens.Typography.footnote)
+                    .foregroundStyle(VaultTokens.Colors.strong)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    func beginCheckPasswordBreach() {
+        guard !viewModel.isCheckingBreach else { return }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .checkBreach
+            return
+        }
+        Task {
+            do {
+                _ = try await viewModel.checkPasswordBreach()
+            } catch {
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func beginCloneCipher() {
+        guard !viewModel.isCloning else { return }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .cloneCipher
+            return
+        }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            do {
+                let cloned = try await viewModel.cloneCurrentCipher()
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                showToast(VaultSharedStrings.localized("Item cloned", locale: locale))
+                onCloned?(cloned)
+            } catch {
+                showToast(error.localizedDescription)
+            }
+        }
+    }
+
+    func beginDeletePasskey(_ passkey: PasskeyPublicView) {
+        guard !viewModel.isDeletingPasskey, let credentialID = passkey.credentialID, !credentialID.isEmpty else {
+            return
+        }
+        if viewModel.requiresReprompt {
+            pendingRepromptAction = .deletePasskey(passkey)
+            return
+        }
+        let targetAccountID = accountID
+        let targetCipherID = cipherID
+        Task {
+            do {
+                _ = try await viewModel.deletePasskey(credentialID: credentialID)
+                guard viewModel.accountID == targetAccountID, viewModel.cipherID == targetCipherID else { return }
+                showToast(VaultSharedStrings.localized("Passkey removed", locale: locale))
+                onPasskeyDeleted?()
+            } catch {
+                showToast(error.localizedDescription)
+            }
         }
     }
 

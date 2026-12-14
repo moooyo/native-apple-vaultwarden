@@ -21,6 +21,10 @@ public final class ItemDetailViewModel {
     public private(set) var currentTOTP: TOTPCodeSnapshot?
     public private(set) var isUploadingAttachment: Bool = false
     public private(set) var activeAttachmentID: String?
+    public private(set) var breachCheckResult: PasswordBreachCheckResult?
+    public private(set) var isCheckingBreach: Bool = false
+    public private(set) var isDeletingPasskey: Bool = false
+    public private(set) var isCloning: Bool = false
 
     /// Whether the currently loaded cipher requires master-password reprompt verification
     /// before revealing secrets or opening the item editor.
@@ -62,6 +66,10 @@ public final class ItemDetailViewModel {
         self.errorMessage = nil
         self.isUploadingAttachment = false
         self.activeAttachmentID = nil
+        self.breachCheckResult = nil
+        self.isCheckingBreach = false
+        self.isDeletingPasskey = false
+        self.isCloning = false
 
         do {
             let detail = try await core.cipherDetail(accountID: accountID, cipherID: cipherID)
@@ -127,6 +135,7 @@ public final class ItemDetailViewModel {
         revealedFields.removeAll()
         revealedValues.removeAll()
         pendingEditRepromptPassword = nil
+        breachCheckResult = nil
     }
 
     private var hideAllGeneration: UInt64 = 0
@@ -375,6 +384,93 @@ public final class ItemDetailViewModel {
         }
         self.cipher = updated
         return updated
+    }
+
+    // MARK: - Breach Check, Passkey Deletion & Clone
+
+    /// Checks whether the currently loaded login cipher's password appears in Have I Been Pwned.
+    @discardableResult
+    public func checkPasswordBreach(
+        repromptPassword: String? = nil
+    ) async throws -> PasswordBreachCheckResult {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        let currentHideGen = hideAllGeneration
+        isCheckingBreach = true
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID {
+                isCheckingBreach = false
+            }
+        }
+
+        let result = try await core.checkCipherPasswordBreach(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID, currentHideGen == hideAllGeneration else {
+            throw VaultCoreError.locked
+        }
+        self.breachCheckResult = result
+        return result
+    }
+
+    /// Removes a single passkey (`credentialID`) from the currently loaded login cipher.
+    @discardableResult
+    public func deletePasskey(
+        credentialID: String,
+        repromptPassword: String? = nil
+    ) async throws -> CipherDetailView {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        isDeletingPasskey = true
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID {
+                isDeletingPasskey = false
+            }
+        }
+
+        let updated = try await core.deletePasskey(
+            accountID: accountID,
+            cipherID: cipherID,
+            credentialID: credentialID,
+            repromptPassword: repromptPassword
+        )
+        guard currentRequestID == loadRequestID else {
+            throw VaultCoreError.locked
+        }
+        self.cipher = updated
+        return updated
+    }
+
+    /// Creates a personal duplicate of the currently loaded cipher.
+    @discardableResult
+    public func cloneCurrentCipher(
+        repromptPassword: String? = nil
+    ) async throws -> CipherSummary {
+        guard let accountID, let cipherID else {
+            throw VaultCoreError.invalidInput("No cipher is currently loaded.")
+        }
+        let currentRequestID = loadRequestID
+        isCloning = true
+        errorMessage = nil
+        defer {
+            if currentRequestID == loadRequestID {
+                isCloning = false
+            }
+        }
+
+        return try await core.cloneCipher(
+            accountID: accountID,
+            cipherID: cipherID,
+            repromptPassword: repromptPassword
+        )
     }
 
     /// Purges the loaded cipher, TOTP snapshot, and all revealed secrets.

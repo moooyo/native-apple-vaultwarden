@@ -12,9 +12,12 @@ public final class AuditViewModel {
     public private(set) var report: VaultHealthReport?
     public private(set) var auditedAccountID: String?
     public private(set) var lastUpgradeSummary: CipherKeyUpgradeSummary?
+    public private(set) var breachReport: VaultBreachReport?
     public private(set) var isAnalyzing: Bool = false
     public private(set) var isUpgradingKeys: Bool = false
+    public private(set) var isCheckingBreaches: Bool = false
     public var errorMessage: String?
+    public var breachErrorMessage: String?
 
     private let core: any VaultCoreServicing
     private var generation: UInt64 = 0
@@ -85,13 +88,43 @@ public final class AuditViewModel {
         }
     }
 
+    /// Runs an opt-in Have I Been Pwned k-anonymity breach check across active login passwords.
+    @discardableResult
+    public func runBreachCheck(accountID: String) async -> VaultBreachReport? {
+        let opGeneration = generation
+        isCheckingBreaches = true
+        breachErrorMessage = nil
+        defer {
+            if generation == opGeneration {
+                isCheckingBreaches = false
+            }
+        }
+
+        do {
+            let result = try await core.checkVaultBreaches(accountID: accountID)
+            guard generation == opGeneration else {
+                return nil
+            }
+            breachReport = result
+            return result
+        } catch {
+            if generation == opGeneration {
+                breachErrorMessage = error.localizedDescription
+            }
+            return nil
+        }
+    }
+
     public func clear() {
         generation &+= 1
         report = nil
         auditedAccountID = nil
         lastUpgradeSummary = nil
+        breachReport = nil
         isAnalyzing = false
         isUpgradingKeys = false
+        isCheckingBreaches = false
         errorMessage = nil
+        breachErrorMessage = nil
     }
 }

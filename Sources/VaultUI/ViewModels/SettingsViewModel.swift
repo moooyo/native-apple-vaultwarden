@@ -260,6 +260,8 @@ public final class SettingsViewModel {
     public private(set) var activeAuthenticatorSetup: AuthenticatorTwoFactorSetup?
     public private(set) var revealedRecoveryCode: String?
     public var twoFactorErrorMessage: String?
+    public private(set) var isUpdatingAccountCredentials: Bool = false
+    public var credentialChangeErrorMessage: String?
     public var errorMessage: String?
 
     private let core: any VaultCoreServicing
@@ -533,7 +535,79 @@ public final class SettingsViewModel {
         activeAuthenticatorSetup = nil
         revealedRecoveryCode = nil
         twoFactorErrorMessage = nil
+        isUpdatingAccountCredentials = false
+        credentialChangeErrorMessage = nil
         errorMessage = nil
+    }
+
+    // MARK: - Master Password & KDF Management
+
+    /// Changes the account master password on the server and updates local wrapped keys.
+    @discardableResult
+    public func changeMasterPassword(
+        accountID: String,
+        currentPassword: String,
+        newPassword: String,
+        hint: String?
+    ) async throws -> AccountCredentialChangeResult {
+        let capturedSession = twoFactorSessionGeneration
+        isUpdatingAccountCredentials = true
+        credentialChangeErrorMessage = nil
+        defer {
+            if twoFactorSessionGeneration == capturedSession {
+                isUpdatingAccountCredentials = false
+            }
+        }
+        do {
+            let result = try await core.changeMasterPassword(
+                accountID: accountID,
+                currentPassword: currentPassword,
+                newPassword: newPassword,
+                hint: hint
+            )
+            guard twoFactorSessionGeneration == capturedSession else {
+                throw VaultCoreError.locked
+            }
+            return result
+        } catch {
+            if twoFactorSessionGeneration == capturedSession {
+                credentialChangeErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    /// Updates the account KDF algorithm/parameters (e.g. upgrading PBKDF2 to Argon2id).
+    @discardableResult
+    public func changeKDF(
+        accountID: String,
+        masterPassword: String,
+        newParameters: KdfParameters
+    ) async throws -> AccountCredentialChangeResult {
+        let capturedSession = twoFactorSessionGeneration
+        isUpdatingAccountCredentials = true
+        credentialChangeErrorMessage = nil
+        defer {
+            if twoFactorSessionGeneration == capturedSession {
+                isUpdatingAccountCredentials = false
+            }
+        }
+        do {
+            let result = try await core.changeKDF(
+                accountID: accountID,
+                masterPassword: masterPassword,
+                newParameters: newParameters
+            )
+            guard twoFactorSessionGeneration == capturedSession else {
+                throw VaultCoreError.locked
+            }
+            return result
+        } catch {
+            if twoFactorSessionGeneration == capturedSession {
+                credentialChangeErrorMessage = error.localizedDescription
+            }
+            throw error
+        }
     }
 
     // MARK: - In-App Two-Factor Management

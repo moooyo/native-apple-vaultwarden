@@ -955,6 +955,108 @@ struct LiveVaultwardenIntegrationTests {
         #expect(afterDisable.first(where: { $0.provider == .authenticator })?.enabled == false)
     }
 
+    @Test("Master password change & PBKDF2-to-Argon2id KDF upgrade against live Vaultwarden")
+    func liveMasterPasswordAndKDFUpgradeFlow() async throws {
+        let baseURL = try #require(LiveIntegrationEnv.serverURL)
+
+        let email = "ov-kdf-pwd-\(UUID().uuidString.prefix(8).lowercased())@example.test"
+        let initialPassword = "InitialLivePassword!2026"
+        let updatedPassword = "RotatedLivePassword#2027"
+        let initialKdf = KdfParameters.pbkdf2(iterations: 600_000)
+
+        try await registerDisposableAccount(
+            baseURL: baseURL,
+            email: email,
+            password: initialPassword,
+            kdf: initialKdf
+        )
+
+        let harness = try makeLiveContainer(baseURL: baseURL, enableRealtimePush: false)
+        defer { harness.cleanup() }
+
+        guard case .authenticated(let account) = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: initialPassword
+        )) else {
+            Issue.record("Initial sign-in failed")
+            return
+        }
+        #expect(account.kdfType == KdfType.pbkdf2)
+
+        // Create a cipher before KDF/password rotation to verify UserKey preservation.
+        let saved = try await harness.container.createCipher(
+            accountID: account.id,
+            draft: CipherCreateInput(
+                type: .login,
+                name: "Pre-Rotation Secret",
+                login: PlaintextLogin(username: "rotate-user", password: "PreserveMe!99")
+            )
+        )
+
+        // 1. Upgrade KDF from PBKDF2-SHA256 to Argon2id on live Vaultwarden.
+        let targetArgon2 = KdfParameters.argon2id(iterations: 3, memoryMiB: 64, parallelism: 4)
+        let kdfResult = try await harness.container.changeKDF(
+            accountID: account.id,
+            masterPassword: initialPassword,
+            newParameters: targetArgon2
+        )
+        #expect(kdfResult.account.kdfType == KdfType.argon2id)
+        #expect(kdfResult.account.kdfIterations == 3)
+        #expect(kdfResult.account.kdfMemory == 64)
+        #expect(kdfResult.account.kdfParallelism == 4)
+        #expect(!kdfResult.sessionRequiresReauth)
+
+        // Verify local lock + unlock works with the new Argon2id KDF, and server sync still succeeds.
+        _ = await harness.container.lock(accountID: account.id)
+        _ = try await harness.container.unlockWithMasterPassword(
+            accountID: account.id,
+            password: initialPassword
+        )
+        _ = try await harness.container.sync(accountID: account.id, forceFullSync: true)
+
+        // 2. Change master password on live Vaultwarden.
+        let pwdResult = try await harness.container.changeMasterPassword(
+            accountID: account.id,
+            currentPassword: initialPassword,
+            newPassword: updatedPassword,
+            hint: "rotated-hint"
+        )
+        #expect(!pwdResult.sessionRequiresReauth)
+
+        // Old password must fail local unlock; new password must unlock and decrypt the original cipher.
+        _ = await harness.container.lock(accountID: account.id)
+        await #expect(throws: VaultCoreError.invalidCredentials) {
+            _ = try await harness.container.unlockWithMasterPassword(
+                accountID: account.id,
+                password: initialPassword
+            )
+        }
+        _ = try await harness.container.unlockWithMasterPassword(
+            accountID: account.id,
+            password: updatedPassword
+        )
+
+        // Fresh sign-out + sign-in with the new password and Argon2id KDF must succeed and decrypt the cipher.
+        try await harness.container.signOut(accountID: account.id)
+        guard case .authenticated(let reauthed) = try await harness.container.signIn(LoginRequest(
+            serverURL: baseURL.absoluteString,
+            email: email,
+            password: updatedPassword
+        )) else {
+            Issue.record("Sign-in with rotated master password failed")
+            return
+        }
+        #expect(reauthed.kdfType == KdfType.argon2id)
+        _ = try await harness.container.sync(accountID: reauthed.id, forceFullSync: true)
+        let revealed = try await harness.container.revealSecret(
+            accountID: reauthed.id,
+            cipherID: saved.id,
+            field: .password
+        )
+        #expect(revealed == "PreserveMe!99")
+    }
+
     // MARK: - Helpers
 
     private struct LiveHarness {

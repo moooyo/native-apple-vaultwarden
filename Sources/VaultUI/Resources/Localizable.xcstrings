@@ -67,6 +67,23 @@
         }
       }
     },
+    "%lld Exposed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld Exposed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 项已泄露"
+          }
+        }
+      }
+    },
     "%lld bits": {
       "localizations": {
         "en": {
@@ -389,6 +406,23 @@
         }
       }
     },
+    "6-digit verification code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "6-digit verification code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "6 位验证码"
+          }
+        }
+      }
+    },
     "API URL": {
       "localizations": {
         "en": {
@@ -564,6 +598,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "账号列表"
+          }
+        }
+      }
+    },
+    "Active Configuration": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Configuration"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前配置"
           }
         }
       }
@@ -856,6 +907,40 @@
         }
       }
     },
+    "Argon2id (64 MiB, 3 iterations, 4 threads) provides stronger resistance against GPU cracking while remaining fast on Apple Silicon and iPhone AutoFill extensions.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Argon2id (64 MiB, 3 iterations, 4 threads) provides stronger resistance against GPU cracking while remaining fast on Apple Silicon and iPhone AutoFill extensions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Argon2id（64 MiB、3 次迭代、4 线程）能更有效地抵御 GPU 暴力破解，同时在 Apple 芯片与 iPhone 自动填充扩展中依然保持流畅。"
+          }
+        }
+      }
+    },
+    "Argon2id (Recommended)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Argon2id (Recommended)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Argon2id（推荐）"
+          }
+        }
+      }
+    },
     "Attached File": {
       "localizations": {
         "en": {
@@ -948,6 +1033,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "身份验证器密钥 (TOTP)"
+          }
+        }
+      }
+    },
+    "Authenticator key scanned": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authenticator key scanned"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已识别身份验证器密钥"
+          }
+        }
+      }
+    },
+    "Authenticator setup QR code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authenticator setup QR code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "身份验证器配置二维码"
           }
         }
       }
@@ -1435,6 +1554,108 @@
         }
       }
     },
+    "Change Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "修改主密码"
+          }
+        }
+      }
+    },
+    "Check Password Breach": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Password Breach"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测密码是否泄露"
+          }
+        }
+      }
+    },
+    "Check Password Breach (HIBP)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Password Breach (HIBP)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测密码泄露 (HIBP)"
+          }
+        }
+      }
+    },
+    "Check for Exposed Passwords": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check for Exposed Passwords"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测泄露密码"
+          }
+        }
+      }
+    },
+    "Checked %lld unique passwords across %lld logins. None appeared in known data breaches.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked %lld unique passwords across %lld logins. None appeared in known data breaches."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已检测 %2$lld 条登录项中的 %1$lld 个不重复密码，均未出现在已知数据泄露中。"
+          }
+        }
+      }
+    },
+    "Checks your login passwords against Have I Been Pwned using k-anonymity. Only the first 5 characters of each SHA-1 hash are sent — your passwords never leave this device.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks your login passwords against Have I Been Pwned using k-anonymity. Only the first 5 characters of each SHA-1 hash are sent — your passwords never leave this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 k-匿名技术将登录密码与 Have I Been Pwned 数据库比对。仅发送每个 SHA-1 哈希的前 5 位字符，你的密码绝不会离开本设备。"
+          }
+        }
+      }
+    },
     "Choose File & Import": {
       "localizations": {
         "en": {
@@ -1595,6 +1816,23 @@
         }
       }
     },
+    "Clone Item": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clone Item"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "克隆条目"
+          }
+        }
+      }
+    },
     "Codes": {
       "localizations": {
         "en": {
@@ -1675,6 +1913,23 @@
         }
       }
     },
+    "Confirm New Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm New Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认新主密码"
+          }
+        }
+      }
+    },
     "Confirm master password": {
       "localizations": {
         "en": {
@@ -1687,6 +1942,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "确认主密码"
+          }
+        }
+      }
+    },
+    "Confirm with Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm with Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用主密码确认"
           }
         }
       }
@@ -1884,6 +2156,40 @@
         }
       }
     },
+    "Copy recovery code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy recovery code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝恢复代码"
+          }
+        }
+      }
+    },
+    "Copy setup key": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy setup key"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拷贝配置密钥"
+          }
+        }
+      }
+    },
     "Copy share link": {
       "localizations": {
         "en": {
@@ -2060,6 +2366,40 @@
         }
       }
     },
+    "Current Algorithm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current Algorithm"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前算法"
+          }
+        }
+      }
+    },
+    "Current Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前主密码"
+          }
+        }
+      }
+    },
     "Custom Fields": {
       "localizations": {
         "en": {
@@ -2104,6 +2444,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "深色"
+          }
+        }
+      }
+    },
+    "Data Breach Check (HIBP)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data Breach Check (HIBP)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数据泄露检测 (HIBP)"
           }
         }
       }
@@ -2162,6 +2519,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除文件夹"
+          }
+        }
+      }
+    },
+    "Delete Passkey?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Passkey?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除通行密钥？"
           }
         }
       }
@@ -2310,6 +2684,16 @@
         }
       }
     },
+    "Digits": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "数字位数"
+          }
+        }
+      }
+    },
     "Digits: %lld": {
       "localizations": {
         "en": {
@@ -2322,6 +2706,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "数字位数：%lld"
+          }
+        }
+      }
+    },
+    "Disable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
           }
         }
       }
@@ -2354,6 +2755,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "已禁用"
+          }
+        }
+      }
+    },
+    "Discard Changes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Changes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放弃更改"
+          }
+        }
+      }
+    },
+    "Discard Unsaved Changes?": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discard Unsaved Changes?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "放弃未保存的更改？"
           }
         }
       }
@@ -2566,6 +3001,23 @@
         }
       }
     },
+    "Enable Authenticator": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Authenticator"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用身份验证器"
+          }
+        }
+      }
+    },
     "Enable SSH Agent": {
       "localizations": {
         "en": {
@@ -2646,6 +3098,57 @@
         }
       }
     },
+    "Encryption KDF": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encryption KDF"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 KDF 算法"
+          }
+        }
+      }
+    },
+    "Encryption KDF updated successfully.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encryption KDF updated successfully."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 KDF 已更新。"
+          }
+        }
+      }
+    },
+    "Encryption KDF updated. Sign in again on your next sync to refresh two-factor session tokens.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encryption KDF updated. Sign in again on your next sync to refresh two-factor session tokens."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加密 KDF 已更新。下次同步时请重新登录以刷新两步验证会话令牌。"
+          }
+        }
+      }
+    },
     "English": {
       "localizations": {
         "en": {
@@ -2658,6 +3161,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "English"
+          }
+        }
+      }
+    },
+    "Enter a valid http:// or https:// URL (or leave blank to derive endpoints from the server URL).": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入有效的 http:// 或 https:// 地址（留空则自动从服务器地址推导）。"
+          }
+        }
+      }
+    },
+    "Enter a valid https:// URL (or leave blank to derive endpoints from the server URL).": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请输入有效的 https:// 地址（留空则自动从服务器地址推导）。"
           }
         }
       }
@@ -3274,6 +3797,23 @@
         }
       }
     },
+    "Found in %@ known data breaches. Consider updating this password.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Found in %@ known data breaches. Consider updating this password."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 %@ 次已知数据泄露中发现此密码，建议尽快修改。"
+          }
+        }
+      }
+    },
     "Full Name": {
       "localizations": {
         "en": {
@@ -3302,6 +3842,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "全量同步"
+          }
+        }
+      }
+    },
+    "General": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "General"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通用"
           }
         }
       }
@@ -3516,6 +4073,7 @@
       }
     },
     "Hidden": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3529,8 +4087,7 @@
             "value": "已隐藏"
           }
         }
-      },
-      "extractionState": "manual"
+      }
     },
     "Hidden Field": {
       "localizations": {
@@ -3564,6 +4121,23 @@
         }
       }
     },
+    "Hidden by organization policy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden by organization policy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由组织策略隐藏"
+          }
+        }
+      }
+    },
     "Hidden note — tap the eye icon to reveal.": {
       "localizations": {
         "en": {
@@ -3592,6 +4166,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "隐藏值"
+          }
+        }
+      }
+    },
+    "Hide Recovery Code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Recovery Code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏恢复代码"
           }
         }
       }
@@ -4257,6 +4848,23 @@
         }
       }
     },
+    "Item cloned": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Item cloned"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已克隆条目"
+          }
+        }
+      }
+    },
     "Item name": {
       "localizations": {
         "en": {
@@ -4305,6 +4913,23 @@
         }
       }
     },
+    "Iterations": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Iterations"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迭代次数"
+          }
+        }
+      }
+    },
     "KDF Below Recommendation": {
       "localizations": {
         "en": {
@@ -4317,6 +4942,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "密钥派生参数低于建议值"
+          }
+        }
+      }
+    },
+    "Keep Editing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep Editing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续编辑"
           }
         }
       }
@@ -4641,6 +5283,23 @@
         }
       }
     },
+    "Loading two-step verification methods…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading two-step verification methods…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载两步验证方式…"
+          }
+        }
+      }
+    },
     "Local": {
       "localizations": {
         "en": {
@@ -4685,6 +5344,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "立即锁定保险库"
+          }
+        }
+      }
+    },
+    "Locked": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locked"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已锁定"
           }
         }
       }
@@ -4785,6 +5461,40 @@
         }
       }
     },
+    "Manage Authenticator App (TOTP) setup directly here, or disable any active two-step method.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manage Authenticator App (TOTP) setup directly here, or disable any active two-step method."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可在此直接配置身份验证器应用（TOTP），或关闭已启用的两步验证方式。"
+          }
+        }
+      }
+    },
+    "Manual Setup Key": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual Setup Key"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动配置密钥"
+          }
+        }
+      }
+    },
     "Master Password": {
       "localizations": {
         "en": {
@@ -4829,6 +5539,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "查看时重新验证主密码"
+          }
+        }
+      }
+    },
+    "Master password updated successfully.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Master password updated successfully."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主密码已更新。"
+          }
+        }
+      }
+    },
+    "Master password updated. Sign in again on your next sync to refresh two-factor session tokens.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Master password updated. Sign in again on your next sync to refresh two-factor session tokens."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主密码已更新。下次同步时请重新登录以刷新两步验证会话令牌。"
           }
         }
       }
@@ -4881,6 +5625,23 @@
         }
       }
     },
+    "Memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内存"
+          }
+        }
+      }
+    },
     "Method": {
       "localizations": {
         "en": {
@@ -4929,6 +5690,23 @@
         }
       }
     },
+    "Minimum Numbers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minimum Numbers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最少数字个数"
+          }
+        }
+      }
+    },
     "Minimum Numbers: %lld": {
       "localizations": {
         "en": {
@@ -4941,6 +5719,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "最少数字个数：%lld"
+          }
+        }
+      }
+    },
+    "Minimum Symbols": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Minimum Symbols"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最少符号个数"
           }
         }
       }
@@ -5148,6 +5943,23 @@
         }
       }
     },
+    "New KDF Parameters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New KDF Parameters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新 KDF 参数"
+          }
+        }
+      }
+    },
     "New Login": {
       "localizations": {
         "en": {
@@ -5176,6 +5988,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "新建带验证码的登录项"
+          }
+        }
+      }
+    },
+    "New Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新主密码"
+          }
+        }
+      }
+    },
+    "New Master Password (8+ characters)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Master Password (8+ characters)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新主密码（至少 8 位）"
           }
         }
       }
@@ -5420,6 +6266,23 @@
         }
       }
     },
+    "No image found in the clipboard.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No image found in the clipboard."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "剪贴板中没有图片。"
+          }
+        }
+      }
+    },
     "No local changes waiting to upload.": {
       "localizations": {
         "en": {
@@ -5436,6 +6299,23 @@
         }
       }
     },
+    "No writable collections available in this organization.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No writable collections available in this organization."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该组织下没有可写入的集合。"
+          }
+        }
+      }
+    },
     "None": {
       "localizations": {
         "en": {
@@ -5448,6 +6328,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "无"
+          }
+        }
+      }
+    },
+    "Not Configured": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not Configured"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未配置"
+          }
+        }
+      }
+    },
+    "Not found in known data breaches (Have I Been Pwned).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not found in known data breaches (Have I Been Pwned)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未在已知数据泄露中发现此密码 (Have I Been Pwned)。"
           }
         }
       }
@@ -5496,6 +6410,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "数字 (0-9)"
+          }
+        }
+      }
+    },
+    "Off": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未开启"
           }
         }
       }
@@ -5629,6 +6560,23 @@
         }
       }
     },
+    "Organization": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Organization"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组织"
+          }
+        }
+      }
+    },
     "Organization Duo": {
       "localizations": {
         "en": {
@@ -5693,6 +6641,74 @@
         }
       }
     },
+    "Owner": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Owner"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归属"
+          }
+        }
+      }
+    },
+    "Ownership & Collections": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ownership & Collections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "归属与集合"
+          }
+        }
+      }
+    },
+    "PBKDF2-SHA256": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PBKDF2-SHA256"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PBKDF2-SHA256"
+          }
+        }
+      }
+    },
+    "Parallelism": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parallelism"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "并行度"
+          }
+        }
+      }
+    },
     "Passkey": {
       "localizations": {
         "en": {
@@ -5721,6 +6737,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "通行密钥交接"
+          }
+        }
+      }
+    },
+    "Passkey removed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passkey removed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已移除通行密钥"
           }
         }
       }
@@ -5837,6 +6870,23 @@
         }
       }
     },
+    "Password Hint (Optional)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password Hint (Optional)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码提示（可选）"
+          }
+        }
+      }
+    },
     "Password History (%lld)": {
       "localizations": {
         "en": {
@@ -5949,6 +6999,23 @@
         }
       }
     },
+    "Passwords do not match.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passwords do not match."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两次输入的密码不一致。"
+          }
+        }
+      }
+    },
     "Pending Changes (%lld)": {
       "localizations": {
         "en": {
@@ -6041,6 +7108,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "个人信息"
+          }
+        }
+      }
+    },
+    "Personal Vault": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Vault"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人保险库"
           }
         }
       }
@@ -6270,6 +7354,23 @@
         }
       }
     },
+    "Re-check Exposed Passwords": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-check Exposed Passwords"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新检测泄露密码"
+          }
+        }
+      }
+    },
     "Re-enter file password": {
       "localizations": {
         "en": {
@@ -6302,6 +7403,23 @@
         }
       }
     },
+    "Re-wraps your vault key under the new master password without re-encrypting individual items. Other signed-in devices may be asked to sign in again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Re-wraps your vault key under the new master password without re-encrypting individual items. Other signed-in devices may be asked to sign in again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用新主密码重新包封密码库密钥，无需重新加密各条记录。其他已登录设备可能会要求重新登录。"
+          }
+        }
+      }
+    },
     "Recent Servers": {
       "localizations": {
         "en": {
@@ -6314,6 +7432,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近服务器"
+          }
+        }
+      }
+    },
+    "Recovery Code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recovery Code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复代码"
           }
         }
       }
@@ -6430,6 +7565,23 @@
         }
       }
     },
+    "Remove Passkey": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Passkey"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除通行密钥"
+          }
+        }
+      }
+    },
     "Remove Password": {
       "localizations": {
         "en": {
@@ -6458,6 +7610,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "移除自定义字段"
+          }
+        }
+      }
+    },
+    "Remove the passkey for %@ from this item? You will no longer be able to sign in with it unless you register a new passkey.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove the passkey for %@ from this item? You will no longer be able to sign in with it unless you register a new passkey."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确定从此条目移除 %@ 的通行密钥？移除后将无法再使用它登录，除非重新注册新的通行密钥。"
           }
         }
       }
@@ -6712,6 +7881,23 @@
         }
       }
     },
+    "Safe": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Safe"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全"
+          }
+        }
+      }
+    },
     "Save": {
       "localizations": {
         "en": {
@@ -6728,6 +7914,23 @@
         }
       }
     },
+    "Save (complete SSH key fields first)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save (complete SSH key fields first)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存（请先补全 SSH 密钥字段）"
+          }
+        }
+      }
+    },
     "Save (enter a name first)": {
       "localizations": {
         "en": {
@@ -6740,6 +7943,125 @@
           "stringUnit": {
             "state": "translated",
             "value": "存储（请先填写名称）"
+          }
+        }
+      }
+    },
+    "Save (fix invalid authenticator key first)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save (fix invalid authenticator key first)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存（请先修正无效的验证器密钥）"
+          }
+        }
+      }
+    },
+    "Save (select a collection first)": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save (select a collection first)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存（请先选择集合）"
+          }
+        }
+      }
+    },
+    "Scan Authenticator QR Code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan Authenticator QR Code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描身份验证器二维码"
+          }
+        }
+      }
+    },
+    "Scan QR Code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan QR Code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扫描二维码"
+          }
+        }
+      }
+    },
+    "Scan from Clipboard": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan from Clipboard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从剪贴板识别"
+          }
+        }
+      }
+    },
+    "Scan from Image…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan from Image…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从图片识别…"
+          }
+        }
+      }
+    },
+    "Scan this QR code with your authenticator app, then enter the 6-digit code below to activate.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan this QR code with your authenticator app, then enter the 6-digit code below to activate."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用身份验证器应用扫描此二维码，然后在下方输入 6 位验证码以启用。"
           }
         }
       }
@@ -6896,6 +8218,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择一个项目以查看详情。"
+          }
+        }
+      }
+    },
+    "Select at least one collection for an organization item.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select at least one collection for an organization item."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请至少为组织条目选择一个集合。"
           }
         }
       }
@@ -7088,6 +8427,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "设置过期时间"
+          }
+        }
+      }
+    },
+    "Set Up": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set Up"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置"
+          }
+        }
+      }
+    },
+    "Set Up Authenticator App": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set Up Authenticator App"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置身份验证器应用"
           }
         }
       }
@@ -7521,6 +8894,23 @@
         }
       }
     },
+    "Store your recovery code offline in a safe place in case you lose access to your two-step verification device.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Store your recovery code offline in a safe place in case you lose access to your two-step verification device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请将恢复代码离线妥善保存，以防丢失两步验证设备时无法登录。"
+          }
+        }
+      }
+    },
     "Strong": {
       "localizations": {
         "en": {
@@ -7570,6 +8960,23 @@
         }
       }
     },
+    "Sync": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步"
+          }
+        }
+      }
+    },
     "Sync Now": {
       "localizations": {
         "en": {
@@ -7614,6 +9021,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "同步冲突"
+          }
+        }
+      }
+    },
+    "Sync failed": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同步失败"
           }
         }
       }
@@ -7779,6 +9196,16 @@
         }
       }
     },
+    "Tag Length": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签长度"
+          }
+        }
+      }
+    },
     "Tag Length: %lld": {
       "localizations": {
         "en": {
@@ -7807,6 +9234,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "点击拷贝"
+          }
+        }
+      }
+    },
+    "Target Algorithm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Target Algorithm"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标算法"
           }
         }
       }
@@ -8043,6 +9487,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "长度过短"
+          }
+        }
+      }
+    },
+    "Touch ID Not Recognized": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能识别触控 ID"
           }
         }
       }
@@ -8352,6 +9806,40 @@
         }
       }
     },
+    "Update Encryption KDF": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Encryption KDF"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新加密 KDF"
+          }
+        }
+      }
+    },
+    "Update Master Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Master Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新主密码"
+          }
+        }
+      }
+    },
     "Updated": {
       "localizations": {
         "en": {
@@ -8396,6 +9884,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "升级旧版项目密钥"
+          }
+        }
+      }
+    },
+    "Upgrade to Argon2id": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Upgrade to Argon2id"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "升级至 Argon2id"
           }
         }
       }
@@ -8508,6 +10013,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "采用服务器版本"
+          }
+        }
+      }
+    },
+    "Use at least 8 characters (12+ recommended).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use at least 8 characters (12+ recommended)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请至少输入 8 位字符（建议 12 位以上）。"
           }
         }
       }
@@ -8753,6 +10275,23 @@
         }
       }
     },
+    "Verification Methods": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification Methods"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证方式"
+          }
+        }
+      }
+    },
     "Verification code": {
       "localizations": {
         "en": {
@@ -8833,6 +10372,23 @@
         }
       }
     },
+    "Verify Current Password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Current Password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证当前主密码"
+          }
+        }
+      }
+    },
     "Version": {
       "localizations": {
         "en": {
@@ -8861,6 +10417,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "版本 %1$@ (%2$@)"
+          }
+        }
+      }
+    },
+    "View Recovery Code": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Recovery Code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看恢复代码"
           }
         }
       }
@@ -9073,6 +10646,16 @@
         }
       }
     },
+    "Words": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "单词数"
+          }
+        }
+      }
+    },
     "Words: %lld": {
       "localizations": {
         "en": {
@@ -9277,807 +10860,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "简体中文"
-          }
-        }
-      }
-    },
-    "Locked": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Locked"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已锁定"
-          }
-        }
-      }
-    },
-    "Minimum Numbers": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Minimum Numbers"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最少数字个数"
-          }
-        }
-      }
-    },
-    "Minimum Symbols": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Minimum Symbols"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最少符号个数"
-          }
-        }
-      }
-    },
-    "General": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "General"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通用"
-          }
-        }
-      }
-    },
-    "Sync": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sync"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "同步"
-          }
-        }
-      }
-    },
-    "Discard Changes": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discard Changes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "放弃更改"
-          }
-        }
-      }
-    },
-    "Keep Editing": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Keep Editing"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "继续编辑"
-          }
-        }
-      }
-    },
-    "Hidden by organization policy": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hidden by organization policy"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "由组织策略隐藏"
-          }
-        }
-      }
-    },
-    "Save (fix invalid authenticator key first)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Save (fix invalid authenticator key first)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保存（请先修正无效的验证器密钥）"
-          }
-        }
-      }
-    },
-    "Save (complete SSH key fields first)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Save (complete SSH key fields first)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保存（请先补全 SSH 密钥字段）"
-          }
-        }
-      }
-    },
-    "Discard Unsaved Changes?": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discard Unsaved Changes?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "放弃未保存的更改？"
-          }
-        }
-      }
-    },
-    "Touch ID Not Recognized": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未能识别触控 ID"
-          }
-        }
-      }
-    },
-    "Sync failed": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "同步失败"
-          }
-        }
-      }
-    },
-    "Words": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "单词数"
-          }
-        }
-      }
-    },
-    "Tag Length": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "标签长度"
-          }
-        }
-      }
-    },
-    "Digits": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "数字位数"
-          }
-        }
-      }
-    },
-    "Enter a valid http:// or https:// URL (or leave blank to derive endpoints from the server URL).": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请输入有效的 http:// 或 https:// 地址（留空则自动从服务器地址推导）。"
-          }
-        }
-      }
-    },
-    "Enter a valid https:// URL (or leave blank to derive endpoints from the server URL).": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请输入有效的 https:// 地址（留空则自动从服务器地址推导）。"
-          }
-        }
-      }
-    },
-    "Scan QR Code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scan QR Code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "扫描二维码"
-          }
-        }
-      }
-    },
-    "Scan from Image…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scan from Image…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "从图片识别…"
-          }
-        }
-      }
-    },
-    "Scan from Clipboard": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scan from Clipboard"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "从剪贴板识别"
-          }
-        }
-      }
-    },
-    "Scan Authenticator QR Code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scan Authenticator QR Code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "扫描身份验证器二维码"
-          }
-        }
-      }
-    },
-    "Authenticator key scanned": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Authenticator key scanned"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已识别身份验证器密钥"
-          }
-        }
-      }
-    },
-    "No image found in the clipboard.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No image found in the clipboard."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "剪贴板中没有图片。"
-          }
-        }
-      }
-    },
-    "Off": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未开启"
-          }
-        }
-      }
-    },
-    "Not Configured": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not Configured"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未配置"
-          }
-        }
-      }
-    },
-    "Set Up": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Set Up"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "设置"
-          }
-        }
-      }
-    },
-    "Disable": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Disable"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关闭"
-          }
-        }
-      }
-    },
-    "Verification Methods": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verification Methods"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "验证方式"
-          }
-        }
-      }
-    },
-    "Loading two-step verification methods…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loading two-step verification methods…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在加载两步验证方式…"
-          }
-        }
-      }
-    },
-    "Manage Authenticator App (TOTP) setup directly here, or disable any active two-step method.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Manage Authenticator App (TOTP) setup directly here, or disable any active two-step method."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "可在此直接配置身份验证器应用（TOTP），或关闭已启用的两步验证方式。"
-          }
-        }
-      }
-    },
-    "Set Up Authenticator App": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Set Up Authenticator App"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "配置身份验证器应用"
-          }
-        }
-      }
-    },
-    "Scan this QR code with your authenticator app, then enter the 6-digit code below to activate.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Scan this QR code with your authenticator app, then enter the 6-digit code below to activate."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用身份验证器应用扫描此二维码，然后在下方输入 6 位验证码以启用。"
-          }
-        }
-      }
-    },
-    "Authenticator setup QR code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Authenticator setup QR code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "身份验证器配置二维码"
-          }
-        }
-      }
-    },
-    "Manual Setup Key": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Manual Setup Key"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "手动配置密钥"
-          }
-        }
-      }
-    },
-    "Copy setup key": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy setup key"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拷贝配置密钥"
-          }
-        }
-      }
-    },
-    "6-digit verification code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "6-digit verification code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "6 位验证码"
-          }
-        }
-      }
-    },
-    "Enable Authenticator": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Enable Authenticator"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "启用身份验证器"
-          }
-        }
-      }
-    },
-    "Recovery Code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Recovery Code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "恢复代码"
-          }
-        }
-      }
-    },
-    "View Recovery Code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "View Recovery Code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查看恢复代码"
-          }
-        }
-      }
-    },
-    "Hide Recovery Code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hide Recovery Code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隐藏恢复代码"
-          }
-        }
-      }
-    },
-    "Copy recovery code": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy recovery code"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拷贝恢复代码"
-          }
-        }
-      }
-    },
-    "Store your recovery code offline in a safe place in case you lose access to your two-step verification device.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Store your recovery code offline in a safe place in case you lose access to your two-step verification device."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请将恢复代码离线妥善保存，以防丢失两步验证设备时无法登录。"
-          }
-        }
-      }
-    },
-    "Personal Vault": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Personal Vault"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "个人保险库"
-          }
-        }
-      }
-    },
-    "Owner": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Owner"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "归属"
-          }
-        }
-      }
-    },
-    "Organization": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Organization"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "组织"
-          }
-        }
-      }
-    },
-    "Ownership & Collections": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ownership & Collections"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "归属与集合"
-          }
-        }
-      }
-    },
-    "No writable collections available in this organization.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No writable collections available in this organization."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "该组织下没有可写入的集合。"
-          }
-        }
-      }
-    },
-    "Select at least one collection for an organization item.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Select at least one collection for an organization item."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请至少为组织条目选择一个集合。"
-          }
-        }
-      }
-    },
-    "Save (select a collection first)": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Save (select a collection first)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "保存（请先选择集合）"
           }
         }
       }

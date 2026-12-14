@@ -34,6 +34,8 @@ public struct SettingsScreen: View {
     @State var showSignOutConfirmation = false
     @State var showDeviceApprovalsSheet = false
     @State var showTwoFactorSheet = false
+    @State var showChangeMasterPasswordSheet = false
+    @State var showKDFSettingsSheet = false
     @State var isSwitchingAccount = false
     @State var copiedSocketPath = false
     @State var copiedSocketTrigger = 0
@@ -136,11 +138,15 @@ public struct SettingsScreen: View {
                 settingsModel.clearTransientSessionState()
                 showDeviceApprovalsSheet = false
                 showTwoFactorSheet = false
+                showChangeMasterPasswordSheet = false
+                showKDFSettingsSheet = false
             }
         }
         .onChange(of: sessionModel.contentGeneration) { _, _ in
             showDeviceApprovalsSheet = false
             showTwoFactorSheet = false
+            showChangeMasterPasswordSheet = false
+            showKDFSettingsSheet = false
         }
         .onChange(of: sessionModel.deviceApprovalRevision) { _, _ in
             guard case .unlocked(let unlockedAccount) = sessionModel.phase,
@@ -159,6 +165,22 @@ public struct SettingsScreen: View {
                 settingsModel: settingsModel,
                 account: account,
                 onDismiss: { showTwoFactorSheet = false }
+            )
+        }
+        .sheet(isPresented: $showChangeMasterPasswordSheet) {
+            ChangeMasterPasswordSheet(
+                settingsModel: settingsModel,
+                sessionModel: sessionModel,
+                account: account,
+                onDismiss: { showChangeMasterPasswordSheet = false }
+            )
+        }
+        .sheet(isPresented: $showKDFSettingsSheet) {
+            KDFSettingsSheet(
+                settingsModel: settingsModel,
+                sessionModel: sessionModel,
+                account: account,
+                onDismiss: { showKDFSettingsSheet = false }
             )
         }
         .alert(

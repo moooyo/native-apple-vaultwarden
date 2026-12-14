@@ -1606,6 +1606,34 @@ public actor VaultKeyring {
         }
     }
 
+    /// Re-encrypts the unlocked account's 64-byte `UserKey` under `stretchedMasterKey`
+    /// using canonical Bitwarden Type-2 AES-256-CBC + HMAC-SHA256 (`EncString`) for
+    /// master password changes and KDF upgrades (`POST /api/accounts/password`, `POST /api/accounts/kdf`).
+    public func wrapUserKey(
+        accountID: String,
+        using stretchedMasterKey: SymmetricCryptoKey
+    ) throws -> EncString {
+        let context = try requireContext(for: accountID)
+        guard !context.isLegacyUserKey else {
+            throw VaultKeyringError.unsupportedEncryptionType(EncryptionType.aesCbc256_B64.rawValue)
+        }
+        var rawUserKey: Data
+        do {
+            rawUserKey = try context.userKey.withLiveCombinedBytes { Data($0) }
+        } catch CryptoError.keyErased {
+            throw VaultKeyringError.locked
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
+        defer { rawUserKey.withUnsafeMutableBytes(SecureBytes.erase) }
+
+        do {
+            return try SymmetricCrypto.encrypt(rawUserKey, using: stretchedMasterKey)
+        } catch {
+            throw VaultKeyringError.encryptionFailed
+        }
+    }
+
     // MARK: - Login with Device Approval
 
     /// Wraps the unlocked account's 64-byte user key with an approving request's ephemeral

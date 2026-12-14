@@ -272,7 +272,7 @@ extension VaultContainer {
     /// Locally verifies `masterPassword` against the stored `protectedUserKey` (preventing
     /// unnecessary failed server calls on typos) and derives the Bitwarden server authorization
     /// `masterPasswordHash` off the cooperative executor.
-    private func deriveVerifiedServerMasterPasswordHash(
+    func deriveVerifiedServerMasterPasswordHash(
         accountRow: AccountRow,
         masterPassword: String
     ) async throws -> String {

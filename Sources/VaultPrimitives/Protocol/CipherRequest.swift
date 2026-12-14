@@ -497,3 +497,81 @@ public struct TwoFactorEmailUpdateRequest: Codable, Sendable, Equatable {
         self.otp = otp
     }
 }
+
+/// Request body for changing the account master password (`POST /api/accounts/password`).
+public struct ChangeMasterPasswordRequest: Codable, Sendable, Equatable {
+    public var masterPasswordHash: String
+    public var newMasterPasswordHash: String
+    public var masterPasswordHint: String?
+    public var key: String
+
+    public init(
+        masterPasswordHash: String,
+        newMasterPasswordHash: String,
+        masterPasswordHint: String?,
+        key: String
+    ) {
+        self.masterPasswordHash = masterPasswordHash
+        self.newMasterPasswordHash = newMasterPasswordHash
+        self.masterPasswordHint = masterPasswordHint
+        self.key = key
+    }
+}
+
+/// Nested KDF specification used by Bitwarden/Vaultwarden 2025+ `POST /api/accounts/kdf`.
+public struct KDFSpecPayload: Codable, Sendable, Equatable {
+    public var kdfType: Int
+    public var iterations: Int
+    public var memory: Int?
+    public var parallelism: Int?
+
+    public init(kdfType: Int, iterations: Int, memory: Int?, parallelism: Int?) {
+        self.kdfType = kdfType
+        self.iterations = iterations
+        self.memory = memory
+        self.parallelism = parallelism
+    }
+}
+
+/// Authentication portion of `POST /api/accounts/kdf` (`ChangeKdfData.authenticationData`).
+public struct KDFAuthenticationDataPayload: Codable, Sendable, Equatable {
+    public var kdf: KDFSpecPayload
+    public var masterPasswordAuthenticationHash: String
+    public var salt: String
+
+    public init(kdf: KDFSpecPayload, masterPasswordAuthenticationHash: String, salt: String) {
+        self.kdf = kdf
+        self.masterPasswordAuthenticationHash = masterPasswordAuthenticationHash
+        self.salt = salt
+    }
+}
+
+/// Vault unlock portion of `POST /api/accounts/kdf` (`ChangeKdfData.unlockData`).
+public struct KDFUnlockDataPayload: Codable, Sendable, Equatable {
+    public var kdf: KDFSpecPayload
+    public var masterKeyWrappedUserKey: String
+    public var salt: String
+
+    public init(kdf: KDFSpecPayload, masterKeyWrappedUserKey: String, salt: String) {
+        self.kdf = kdf
+        self.masterKeyWrappedUserKey = masterKeyWrappedUserKey
+        self.salt = salt
+    }
+}
+
+/// Request body for changing the account KDF algorithm/parameters (`POST /api/accounts/kdf`).
+public struct ChangeKDFRequest: Codable, Sendable, Equatable {
+    public var masterPasswordHash: String
+    public var authenticationData: KDFAuthenticationDataPayload
+    public var unlockData: KDFUnlockDataPayload
+
+    public init(
+        masterPasswordHash: String,
+        authenticationData: KDFAuthenticationDataPayload,
+        unlockData: KDFUnlockDataPayload
+    ) {
+        self.masterPasswordHash = masterPasswordHash
+        self.authenticationData = authenticationData
+        self.unlockData = unlockData
+    }
+}
