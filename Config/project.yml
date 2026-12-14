@@ -22,7 +22,6 @@ settings:
     CODE_SIGN_STYLE: Automatic
     OPENVAULT_MACOS_APP_PROFILE: ""
     OPENVAULT_MACOS_AUTOFILL_PROFILE: ""
-    OPENVAULT_MACOS_CORE_PROFILE: ""
     OPENVAULT_IOS_APP_PROFILE: ""
     OPENVAULT_IOS_AUTOFILL_PROFILE: ""
     SWIFT_VERSION: "6.2"
@@ -44,34 +43,6 @@ targetTemplates:
       - {package: OpenVault, product: VaultPrimitives}
 
 targets:
-  OpenVaultCore:
-    type: application
-    platform: macOS
-    deploymentTarget: "26.0"
-    sources:
-      - path: ../App/macOS/CoreService
-        excludes: [Info-CoreService.plist, dev.moooyo.openvault.core.plist.in]
-      - path: ../App/Resources/PrivacyInfo.xcprivacy
-      - path: ../App/Resources/Assets.xcassets
-      - path: ../App/Resources/OpenVault.icon
-    dependencies:
-      - {package: OpenVault, product: VaultCore}
-      - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultAutoFillEngine}
-      - {package: OpenVault, product: VaultPrimitives}
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).core
-        PRODUCT_NAME: OpenVaultCore
-        ASSETCATALOG_COMPILER_APPICON_NAME: OpenVault
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: App/macOS/CoreService/Info-CoreService.plist
-        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultCore-xpc.entitlements
-        PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_CORE_PROFILE)
-        ENABLE_HARDENED_RUNTIME: YES
-        ENABLE_DEBUG_DYLIB: NO
-        SKIP_INSTALL: YES
-
   OpenVaultAutoFill-macOS:
     templates: [AutoFillExtensionBase]
     platform: macOS
@@ -86,28 +57,6 @@ targets:
         PROVISIONING_PROFILE_SPECIFIER: $(OPENVAULT_MACOS_AUTOFILL_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
 
-  OpenVaultSSHBridge:
-    type: tool
-    platform: macOS
-    deploymentTarget: "26.0"
-    sources:
-      - path: ../App/macOS/SSHBridge
-        excludes: [Info-SSHBridge.plist, dev.moooyo.openvault.ssh-bridge.plist.in]
-    dependencies:
-      - {package: OpenVault, product: VaultCoreAPI}
-      - {package: OpenVault, product: VaultPrimitives}
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID).ssh-bridge
-        PRODUCT_NAME: OpenVaultSSHBridge
-        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: App/macOS/SSHBridge/Info-SSHBridge.plist
-        CODE_SIGN_ENTITLEMENTS: Config/Entitlements/OpenVaultSSHBridge.entitlements
-        ENABLE_HARDENED_RUNTIME: YES
-        ENABLE_DEBUG_DYLIB: NO
-        SKIP_INSTALL: YES
-
   OpenVault:
     type: application
     platform: macOS
@@ -118,34 +67,14 @@ targets:
       - path: ../App/Resources
     dependencies:
       - {package: OpenVault, product: VaultUI}
+      - {package: OpenVault, product: VaultCore}
       - {package: OpenVault, product: VaultCoreAPI}
+      - {package: OpenVault, product: VaultAutoFillEngine}
       - {package: OpenVault, product: VaultPrimitives}
-      - target: OpenVaultCore
-        embed: true
-        codeSign: true
-        removeHeaders: false
-        copy:
-          destination: wrapper
-          subpath: Contents/Helpers
       - target: OpenVaultAutoFill-macOS
         embed: true
         codeSign: true
         removeHeaders: false
-      - target: OpenVaultSSHBridge
-        embed: true
-        codeSign: true
-        copy:
-          destination: executables
-    postCompileScripts:
-      - name: Render LaunchAgent Plists
-        script: '"${SRCROOT}/Scripts/render-launchagents.sh"'
-        inputFiles:
-          - $(SRCROOT)/Scripts/render-launchagents.sh
-          - $(SRCROOT)/App/macOS/CoreService/dev.moooyo.openvault.core.plist.in
-          - $(SRCROOT)/App/macOS/SSHBridge/dev.moooyo.openvault.ssh-bridge.plist.in
-        outputFiles:
-          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(OPENVAULT_BUNDLE_ID).core.plist
-          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(OPENVAULT_BUNDLE_ID).ssh-bridge.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(OPENVAULT_BUNDLE_ID)

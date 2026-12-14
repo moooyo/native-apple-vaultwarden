@@ -11,23 +11,55 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
     weak var clipboard: MacClipboard?
     weak var timeoutMonitor: MacSessionTimeoutMonitor?
     weak var globalHotKeyManager: MacGlobalHotKeyManager?
-    weak var sessionModel: AppSessionViewModel?
-    weak var core: XPCVaultCoreClient?
+    var compositionRoot: MacCompositionRoot?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        _ = sender
+        // Stay resident in the menu bar so the in-process SSH agent and quick menu bar
+        // access continue operating after the main window is closed.
+        return false
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboard?.clearIfOwned()
         timeoutMonitor?.stop()
         globalHotKeyManager?.unregister()
 
-        // Best-effort lock and XPC teardown before exit (only when unlocked so we never
-        // respawn an already-stopped OpenVaultCore.xpc during app termination).
-        guard let core, sessionModel?.phase.isUnlocked == true else { return }
+        guard let compositionRoot else { return }
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
-            _ = await core.lockAll()
+            await compositionRoot.shutdownForTermination()
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + .milliseconds(500))
+        _ = semaphore.wait(timeout: .now() + .milliseconds(800))
+    }
+}
+
+// MARK: - In-Process Bootstrap Coordinator
+
+@MainActor
+@Observable
+final class MacBootstrapController {
+    var appState: MacAppState?
+    var bootstrapError: String?
+    private var isBootstrapping: Bool = false
+
+    func bootstrapIfNeeded(appDelegate: OpenVaultAppDelegate) async {
+        guard appState == nil, !isBootstrapping else { return }
+        isBootstrapping = true
+        defer { isBootstrapping = false }
+
+        do {
+            let sshPresenter = MacSSHApprovalPresenter.shared
+            let sshPrompter = MacInProcessSSHPrompter(presenter: sshPresenter)
+            let root = try await MacCompositionRoot.bootstrap(sshPrompter: sshPrompter)
+            let state = MacAppState(compositionRoot: root, sshPresenter: sshPresenter)
+            self.appState = state
+            self.bootstrapError = nil
+            await state.startIfNeeded(appDelegate: appDelegate)
+        } catch {
+            self.bootstrapError = error.localizedDescription
+        }
     }
 }
 
@@ -36,45 +68,77 @@ final class OpenVaultAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct OpenVaultMacApp: App {
     @NSApplicationDelegateAdaptor(OpenVaultAppDelegate.self) private var appDelegate
-    @State private var appState = MacAppState()
+    @State private var bootstrap = MacBootstrapController()
+
+    private var menuBarBinding: Binding<Bool> {
+        Binding(
+            get: { bootstrap.appState?.settingsModel.showInMenuBar ?? true },
+            set: { bootstrap.appState?.settingsModel.showInMenuBar = $0 }
+        )
+    }
 
     var body: some Scene {
         Window("OpenVault", id: "main") {
-            MacRootSceneView(appState: appState)
-                .environment(\.platformBridge, appState.platformBridge)
-                .environment(\.websiteIconCache, appState.websiteIconCache)
-                .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
-                .task {
-                    await appState.startIfNeeded(appDelegate: appDelegate)
+            Group {
+                if let appState = bootstrap.appState {
+                    MacRootSceneView(appState: appState)
+                        .environment(\.platformBridge, appState.platformBridge)
+                        .environment(\.websiteIconCache, appState.websiteIconCache)
+                        .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+                } else if let error = bootstrap.bootstrapError {
+                    MacBootstrapErrorView(message: error) {
+                        Task {
+                            await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
+                        }
+                    }
+                    .frame(minWidth: 560, minHeight: 420)
+                } else {
+                    VStack(spacing: VaultTokens.Spacing.md) {
+                        OpenVaultAppIconTile(size: 64)
+                        ProgressView("Loading OpenVault…")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .onOpenURL { url in
-                    appState.handleIncomingURL(url)
-                }
+            }
+            .task {
+                await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
+            }
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
-            OpenVaultCommands(appState: appState)
+            if let appState = bootstrap.appState {
+                OpenVaultCommands(appState: appState)
+            }
         }
 
         Settings {
-            MacSettingsHostView(appState: appState)
-                .environment(\.platformBridge, appState.platformBridge)
-                .environment(\.websiteIconCache, appState.websiteIconCache)
-                .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+            if let appState = bootstrap.appState {
+                MacSettingsHostView(appState: appState)
+                    .environment(\.platformBridge, appState.platformBridge)
+                    .environment(\.websiteIconCache, appState.websiteIconCache)
+                    .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+            }
         }
 
         MenuBarExtra(
             "OpenVault",
             image: "OpenVaultMenuBar",
-            isInserted: Binding(
-                get: { appState.settingsModel.showInMenuBar },
-                set: { appState.settingsModel.showInMenuBar = $0 }
-            )
+            isInserted: menuBarBinding
         ) {
-            MacMenuBarPopoverView(appState: appState)
-                .environment(\.platformBridge, appState.platformBridge)
-                .environment(\.websiteIconCache, appState.websiteIconCache)
-                .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+            if let appState = bootstrap.appState {
+                MacMenuBarPopoverView(appState: appState)
+                    .environment(\.platformBridge, appState.platformBridge)
+                    .environment(\.websiteIconCache, appState.websiteIconCache)
+                    .modifier(OptionalLocaleModifier(locale: appState.localeOverride))
+            } else {
+                VStack(spacing: VaultTokens.Spacing.sm) {
+                    ProgressView("Starting OpenVault…")
+                }
+                .padding(VaultTokens.Spacing.lg)
+                .task {
+                    await bootstrap.bootstrapIfNeeded(appDelegate: appDelegate)
+                }
+            }
         }
         .menuBarExtraStyle(.window)
     }
@@ -277,21 +341,6 @@ private struct MacRootSceneView: View {
 
     var body: some View {
         ZStack {
-            if let preflightIssue = appState.preflightIssue {
-                MacCoreAgentPreflightView(
-                    issue: preflightIssue,
-                    onOpenLoginItems: {
-                        MacCoreAgentPreflight.openLoginItemsSettings()
-                    },
-                    onRetry: {
-                        Task {
-                            await appState.retryPreflightAndStart()
-                        }
-                    }
-                )
-                .frame(minWidth: 560, minHeight: 420)
-                .transition(.opacity)
-            } else {
             switch activePhase {
             case .loading:
                 VStack(spacing: VaultTokens.Spacing.md) {
@@ -387,7 +436,6 @@ private struct MacRootSceneView: View {
                 .zIndex(1)
                 .transition(.opacity)
             }
-            }
         }
         .background(
             MacRootWindowChromeController(mode: windowChromeMode)
@@ -469,11 +517,10 @@ private struct MacRootSceneView: View {
     }
 }
 
-// MARK: - Core Agent Preflight Recovery View
+// MARK: - In-Process Bootstrap Error View
 
-private struct MacCoreAgentPreflightView: View {
-    let issue: CoreAgentPreflightIssue
-    let onOpenLoginItems: () -> Void
+private struct MacBootstrapErrorView: View {
+    let message: String
     let onRetry: () -> Void
 
     var body: some View {
@@ -481,32 +528,22 @@ private struct MacCoreAgentPreflightView: View {
             OpenVaultAppIconTile(size: 64)
 
             VStack(spacing: VaultTokens.Spacing.sm) {
-                Text(LocalizedStringKey(issue.title))
+                Text("Unable to Open Vault Storage")
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(.primary)
 
-                Text(LocalizedStringKey(issue.message))
+                Text(message)
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
             }
 
-            HStack(spacing: VaultTokens.Spacing.md) {
-                if issue.canOpenLoginItemsSettings {
-                    Button("Open Login Items Settings") {
-                        onOpenLoginItems()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                }
-
-                Button("Retry") {
-                    onRetry()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+            Button("Retry") {
+                onRetry()
             }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
         .padding(VaultTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

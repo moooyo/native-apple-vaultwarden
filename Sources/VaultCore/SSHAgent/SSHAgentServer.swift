@@ -64,6 +64,7 @@ public actor SSHAgentServer {
     private let prompter: any SSHApprovalPrompter
     private let accountIDProvider: @Sendable () async -> String?
     private let peerResolver: @Sendable (Int32) throws -> SSHPeerIdentity
+    private let ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)?
     private let ioQueue = DispatchQueue(
         label: "dev.moooyo.openvault.ssh-agent.io",
         qos: .userInitiated
@@ -89,7 +90,8 @@ public actor SSHAgentServer {
         keyring: VaultKeyring,
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
-        accountIDProvider: (@Sendable () async -> String?)? = nil
+        accountIDProvider: (@Sendable () async -> String?)? = nil,
+        ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)? = nil
     ) {
         self.init(
             configuration: configuration,
@@ -98,7 +100,8 @@ public actor SSHAgentServer {
             prompter: prompter,
             approvalCache: approvalCache,
             accountIDProvider: accountIDProvider,
-            peerResolver: SSHPeerIdentity.resolve(socketFD:)
+            peerResolver: SSHPeerIdentity.resolve(socketFD:),
+            ephemeralRelockHandler: ephemeralRelockHandler
         )
     }
 
@@ -109,7 +112,8 @@ public actor SSHAgentServer {
         prompter: any SSHApprovalPrompter,
         approvalCache: SSHApprovalCache = SSHApprovalCache(),
         accountIDProvider: (@Sendable () async -> String?)? = nil,
-        peerResolver: @escaping @Sendable (Int32) throws -> SSHPeerIdentity
+        peerResolver: @escaping @Sendable (Int32) throws -> SSHPeerIdentity,
+        ephemeralRelockHandler: (@Sendable (_ accountID: String) async -> Void)? = nil
     ) {
         self.configuration = configuration
         self.database = database
@@ -117,6 +121,7 @@ public actor SSHAgentServer {
         self.prompter = prompter
         self.approvalCache = approvalCache
         self.peerResolver = peerResolver
+        self.ephemeralRelockHandler = ephemeralRelockHandler
         if let accountIDProvider {
             self.accountIDProvider = accountIDProvider
         } else {
@@ -481,24 +486,30 @@ public actor SSHAgentServer {
         }
 
         // 5. Slow path: FIFO-serialized interactive approval prompt.
+        var approvedDuration: SSHApprovalDuration?
         if !hasCachedApproval {
-            let approved = await requestSerializedApproval(
+            approvedDuration = await requestSerializedApproval(
                 accountID: accountID,
                 matched: matched,
                 publicKeyFingerprint: fingerprint,
                 peer: peer,
                 sessionBinding: sessionBinding
             )
-            guard approved else {
+            guard approvedDuration != nil else {
                 return .failure
             }
         }
+
+        // When the vault was locked before this request and approved strictly `.once`
+        // (e.g. headless Touch ID while locked), immediately re-lock after signing.
+        let shouldRelockEphemerally = !unlockedBeforePrompt && approvedDuration == .once
 
         // 6. Verify vault is unlocked and perform single-item JIT decrypt + sign + wipe.
         guard await keyring.isUnlocked(accountID: accountID) else {
             return .failure
         }
 
+        let response: SSHAgentResponse
         do {
             let signatureBlob = try await signWithJITDecrypt(
                 accountID: accountID,
@@ -507,10 +518,15 @@ public actor SSHAgentServer {
                 data: request.data,
                 flags: request.flags
             )
-            return .signResponse(signatureBlob)
+            response = .signResponse(signatureBlob)
         } catch {
-            return .failure
+            response = .failure
         }
+
+        if shouldRelockEphemerally, let ephemeralRelockHandler {
+            await ephemeralRelockHandler(accountID)
+        }
+        return response
     }
 
     private func requestSerializedApproval(
@@ -519,7 +535,7 @@ public actor SSHAgentServer {
         publicKeyFingerprint: String,
         peer: SSHPeerIdentity,
         sessionBinding: SSHSessionBinding?
-    ) async -> Bool {
+    ) async -> SSHApprovalDuration? {
         await withSerializedPrompt {
             let hostKeyFP = sessionBinding?.hostKeyFingerprint
             let unlockedNow = await keyring.isUnlocked(accountID: accountID)
@@ -533,7 +549,7 @@ public actor SSHAgentServer {
                    verifiedHostKeyFingerprint: hostKeyFP,
                    peer: peer
                ) {
-                return true
+                return .untilLock
             }
 
             let verifiedHostName: String? = sessionBinding.flatMap { binding in
@@ -559,11 +575,11 @@ public actor SSHAgentServer {
 
             switch decision {
             case .denied:
-                return false
+                return nil
             case .approved(let duration):
                 // The prompter may have unlocked the vault during approval; confirm unlocked now.
                 guard await keyring.isUnlocked(accountID: accountID) else {
-                    return false
+                    return nil
                 }
                 // M-9: Never cache approvals for unsigned or ad-hoc peers; clamp to `.once` so
                 // replacing an executable at a user-writable path can never inherit approval.
@@ -575,7 +591,7 @@ public actor SSHAgentServer {
                     peer: peer,
                     duration: effectiveDuration
                 )
-                return true
+                return effectiveDuration
             }
         }
     }

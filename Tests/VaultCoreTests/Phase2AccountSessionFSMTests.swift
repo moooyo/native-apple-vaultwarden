@@ -126,13 +126,11 @@ private struct Phase2MultiAccountHarness {
     let sessionTokenStore: any SessionTokenStoring
     let autoFillLease: LockFreeAutoFillLease
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
-    let sshStore: SSHPublicIdentitySnapshotStore
     let server: MockBitwardenServer
     let container: VaultContainer
 
     init(
-        sessionTokenStore: (any SessionTokenStoring)? = nil,
-        useExternalSSHBridge: Bool = true
+        sessionTokenStore: (any SessionTokenStoring)? = nil
     ) throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("openvault-phase2-fsm-\(UUID().uuidString.lowercased())", isDirectory: true)
@@ -167,9 +165,6 @@ private struct Phase2MultiAccountHarness {
             monotonicUptime: { 1_000.0 },
             bootSessionID: { "phase2-boot-session-1" }
         )
-        let sshStore = SSHPublicIdentitySnapshotStore(
-            directoryURL: tempDir.appendingPathComponent("ssh", isDirectory: true)
-        )
         let keyring = VaultKeyring()
         let server = MockBitwardenServer()
 
@@ -186,8 +181,10 @@ private struct Phase2MultiAccountHarness {
             )
         }
 
+        let sshSocketDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ov-p2-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let config = VaultContainerConfiguration(
-            useExternalSSHBridge: useExternalSSHBridge,
+            sshAgentSocketPath: sshSocketDir.appendingPathComponent("a.sock").path,
             enableRealtimePush: false
         )
 
@@ -197,7 +194,6 @@ private struct Phase2MultiAccountHarness {
             keychain: keychain,
             sessionTokenStore: tokenStore,
             autoFillLease: lease,
-            sshIdentitySnapshotStore: sshStore,
             conditionalTicketStore: ticketStore,
             configuration: config,
             apiClientFactory: apiFactory
@@ -210,7 +206,6 @@ private struct Phase2MultiAccountHarness {
         self.sessionTokenStore = tokenStore
         self.autoFillLease = lease
         self.conditionalTicketStore = ticketStore
-        self.sshStore = sshStore
         self.server = server
         self.container = container
     }
@@ -583,9 +578,9 @@ struct Phase2AccountSessionFSMTests {
         #expect(afterLockAll == .rejected)
     }
 
-    @Test("switchActiveAccount to a locked account refreshes SSHPublicIdentitySnapshot so Account A's keys are not leaked")
+    @Test("switchActiveAccount to a locked account stops advertising Account A's SSH keys and revokes AutoFill lease")
     func switchActiveAccountToLockedAccountRefreshesSSHSnapshot() async throws {
-        let harness = try Phase2MultiAccountHarness(useExternalSSHBridge: true)
+        let harness = try Phase2MultiAccountHarness()
         defer { harness.cleanup() }
 
         let fixtureA = try harness.server.addAccount(
@@ -609,7 +604,7 @@ struct Phase2AccountSessionFSMTests {
             return
         }
 
-        // Switch to Account A, add an SSH key, and enable SSH agent.
+        // Switch to Account A, add an SSH key, and enable in-process SSH agent.
         _ = try await harness.container.switchActiveAccount(accountID: accountA.id)
         let keyA = try Phase2TestEd25519Key.generate(comment: "alice-prod")
         _ = try await harness.container.createCipher(
@@ -624,27 +619,23 @@ struct Phase2AccountSessionFSMTests {
                 )
             )
         )
-        _ = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
-
-        let snapA = try #require(await harness.sshStore.read())
-        #expect(snapA.activeAccountID == accountA.id)
-        #expect(snapA.isVaultUnlocked == true)
-        #expect(snapA.identities.map(\.fingerprint) == [keyA.fingerprint])
+        let statusA = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
+        #expect(statusA.isRunning == true)
+        #expect(statusA.indexedKeyCount == 1)
 
         // Lock Account B (which has zero SSH keys), then switch active account to locked Account B.
         await harness.container.lock(accountID: accountB.id)
         _ = try await harness.container.switchActiveAccount(accountID: accountB.id)
 
-        let snapB = try #require(await harness.sshStore.read())
-        #expect(snapB.activeAccountID == accountB.id)
-        #expect(snapB.isVaultUnlocked == false)
-        #expect(snapB.identities.isEmpty, "Switching to locked Account B must NOT keep advertising Account A's SSH keys")
+        let statusB = await harness.container.sshAgentStatus()
+        #expect(statusB.indexedKeyCount == 0, "Switching to locked Account B must NOT keep advertising Account A's SSH keys")
         #expect(try await harness.autoFillLease.activeLease() == nil)
+        await harness.container.stopSSHAgentForTeardown()
     }
 
-    @Test("signOut of active Account A refreshes SSHPublicIdentitySnapshot and AutoFill lease for remaining Account B")
+    @Test("signOut of active Account A refreshes SSH identities and AutoFill lease for remaining Account B")
     func signOutActiveAccountRefreshesSSHAndLeaseForNextAccount() async throws {
-        let harness = try Phase2MultiAccountHarness(useExternalSSHBridge: true)
+        let harness = try Phase2MultiAccountHarness()
         defer { harness.cleanup() }
 
         let fixtureA = try harness.server.addAccount(
@@ -697,13 +688,12 @@ struct Phase2AccountSessionFSMTests {
         )
         _ = try await harness.container.setSSHAgentEnabled(true, useBitwardenCompatPath: false)
 
-        // Make Account A active so snapshot advertises Account A's key.
+        // Make Account A active so indexed public identities reflect Account A.
         _ = try await harness.container.switchActiveAccount(accountID: accountA.id)
-        let snapBefore = try #require(await harness.sshStore.read())
-        #expect(snapBefore.activeAccountID == accountA.id)
-        #expect(snapBefore.identities.map(\.fingerprint) == [keyA.fingerprint])
+        let rowsA = try await harness.database.sshPublicIdentities(accountID: accountA.id)
+        #expect(rowsA.map(\.publicKey) == [keyA.authorizedPublicKey])
 
-        // Sign out active Account A -> Account B becomes active with refreshed SSH snapshot & AutoFill lease.
+        // Sign out active Account A -> Account B becomes active with refreshed SSH index & AutoFill lease.
         try await harness.container.signOut(accountID: accountA.id)
 
         let activeAfter = try #require(try await harness.container.activeAccount())
@@ -712,10 +702,9 @@ struct Phase2AccountSessionFSMTests {
         let leaseB = try #require(try await harness.autoFillLease.activeLease(expectedAccountID: accountB.id))
         #expect(leaseB.accountID == accountB.id)
 
-        let snapAfter = try #require(await harness.sshStore.read())
-        #expect(snapAfter.activeAccountID == accountB.id)
-        #expect(snapAfter.isVaultUnlocked == true)
-        #expect(snapAfter.identities.map(\.fingerprint) == [keyB.fingerprint])
+        let rowsB = try await harness.database.sshPublicIdentities(accountID: accountB.id)
+        #expect(rowsB.map(\.publicKey) == [keyB.authorizedPublicKey])
+        await harness.container.stopSSHAgentForTeardown()
     }
 
     // MARK: - 4. NonCooperativeWorkerPool Bounded Concurrency & Error Propagation

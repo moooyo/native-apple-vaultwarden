@@ -188,7 +188,7 @@ struct VaultCoreTests {
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: "cipher-github")
         #expect(detail.login?.hasPassword == true)
         #expect(detail.hasNotes == true)
-        let encodedDetailBytes = try XPCWireCodec.encode(detail)
+        let encodedDetailBytes = try JSONEncoder().encode(detail)
         let encodedDetailString = String(decoding: encodedDetailBytes, as: UTF8.self)
         #expect(!encodedDetailString.contains("gh-secret-password-99"))
         #expect(!encodedDetailString.contains("Private recovery notes"))
@@ -329,8 +329,7 @@ struct VaultCoreTests {
 
         let bioUnlocked = try await harness.container.unlockWithBiometrics(
             accountID: info.id,
-            reason: "Unlock OpenVault",
-            externalizedContext: nil
+            reason: "Unlock OpenVault"
         )
         #expect(bioUnlocked.isUnlocked == true)
 
@@ -880,278 +879,22 @@ struct VaultCoreTests {
         #expect(await harness.container.hasActivePushTask(accountID: info.id) == false)
     }
 
-    // MARK: - 7. OVRP Binary Plist Codec & @CoreRPC Round-Trip
+    // MARK: - 7. Core Policy Persistence (`app_preference`)
 
-    @Test("CoreRPCWireCodec round-trip, compactness, and hostile input bounds")
-    func coreRPCWireCodecRoundTripCompactnessAndBounds() async throws {
-        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000.5)
-        let sampleUUID = UUID()
-        let sampleURL = try #require(URL(string: "https://vault.example.com/identity/connect/token?scope=api"))
-
-        // 1. Complex nested struct with primitives, edge integers, Data, Date, UUID, URL, optionals, Int/String dictionaries, and Unicode.
-        struct CodecProbe: Codable, Equatable {
-            struct Inner: Codable, Equatable {
-                let flagTrue: Bool
-                let flagFalse: Bool
-                let floatVal: Float
-                let doubleVal: Double
-                let optionalPresent: String?
-                let optionalNil: String?
-            }
-            let minInt64: Int64
-            let maxInt64: Int64
-            let negOne: Int
-            let zero: Int
-            let maxUInt64: UInt64
-            let rawBytes: Data
-            let emptyBytes: Data
-            let timestamp: Date
-            let identifier: UUID
-            let endpoint: URL
-            let unicodeText: String
-            let emptyArray: [String]
-            let stringMap: [String: String]
-            let intMap: [Int: String]
-            let inner: Inner
-        }
-
-        let probe = CodecProbe(
-            minInt64: Int64.min,
-            maxInt64: Int64.max,
-            negOne: -1,
-            zero: 0,
-            maxUInt64: UInt64.max,
-            rawBytes: Data((0..<256).map { UInt8($0) }),
-            emptyBytes: Data(),
-            timestamp: fixedDate,
-            identifier: sampleUUID,
-            endpoint: sampleURL,
-            unicodeText: "OpenVault 密码库 🔐 e\u{0301} \u{0000} end",
-            emptyArray: [],
-            stringMap: ["zebra": "1", "alpha": "2", "middle": "3"],
-            intMap: [-10: "neg", 0: "zero", 42: "answer"],
-            inner: CodecProbe.Inner(
-                flagTrue: true,
-                flagFalse: false,
-                floatVal: -123.25,
-                doubleVal: 987654321.125,
-                optionalPresent: "present",
-                optionalNil: nil
-            )
-        )
-
-        let encodedProbe = try CoreRPCWireCodec.encodePayload(probe)
-        #expect(String(decoding: encodedProbe.prefix(6), as: UTF8.self) == "bplist")
-        let decodedProbe = try CoreRPCWireCodec.decodePayload(CodecProbe.self, from: encodedProbe)
-        #expect(decodedProbe == probe)
-
-        // 2. Round-trip every VaultCoreError case losslessly inside OVRP error response frames.
-        let allErrors: [VaultCoreError] = [
-            .locked,
-            .notAuthenticated,
-            .accountNotFound,
-            .invalidCredentials,
-            .twoFactorRequired,
-            .network(statusCode: 429, message: "Too Many Requests"),
-            .network(statusCode: nil, message: "DNS resolution failed"),
-            .offline,
-            .conflict("Revision mismatch"),
-            .keyChanged,
-            .biometricUnavailable,
-            .biometricCanceled,
-            .biometricFallbackToPassword,
-            .biometricFailed,
-            .storage("Disk full"),
-            .crypto("Invalid MAC"),
-            .transfer("Malformed CSV"),
-            .invalidInput("Missing field"),
-            .sshAgentError("Peer denied"),
-        ]
-        for coreError in allErrors {
-            let errorFrame = CoreRPCWireCodec.encodeErrorResponseFrame(
-                .coreError(coreError),
-                opcode: 1,
-                schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
-                schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
-            )
-            #expect(Array(errorFrame.prefix(4)) == CoreRPCWireCodec.magic)
-            let decoded = try CoreRPCWireCodec.decodeResponseFrame(
-                CoreUIServiceResponse.self,
-                from: errorFrame
-            )
-            if case .failure(let wireError) = decoded {
-                #expect(wireError == .coreError(coreError))
-            } else {
-                Issue.record("Expected failure wire error for \(coreError)")
-            }
-        }
-
-        // 3. Round-trip core domain models & verify binary compactness against JSON.
-        let loginReq = LoginRequest(
-            serverURL: "https://vault.example.com",
-            identityURL: "https://id.example.com",
-            apiURL: nil,
-            email: "user@example.com",
-            password: "pw",
-            twoFactorProvider: .authenticator,
-            twoFactorToken: "654321",
-            rememberTwoFactor: true
-        )
-        #expect(try XPCWireCodec.decode(LoginRequest.self, from: try XPCWireCodec.encode(loginReq)) == loginReq)
-
-        let sampleSummaries: [CipherSummary] = (0..<25).map { idx in
-            CipherSummary(
-                id: "cipher-\(idx)",
-                accountID: "acct-1",
-                type: .login,
-                name: "Service Entry \(idx)",
-                subtitle: "user\(idx)@example.com",
-                folderID: idx % 2 == 0 ? "fld-1" : nil,
-                organizationID: nil,
-                favorite: idx % 3 == 0,
-                reprompt: 0,
-                hasTOTP: idx % 2 == 0,
-                hasPasskey: false,
-                hasAttachments: false,
-                domains: ["service\(idx).example.com", "auth.service\(idx).example.com"],
-                iconDomain: "service\(idx).example.com",
-                revisionDate: fixedDate,
-                deletedDate: nil,
-                archivedDate: nil
-            )
-        }
-        let sampleSnapshot = VaultSnapshot(
-            accountID: "acct-1",
-            summaries: sampleSummaries,
-            folders: [FolderSummary(id: "fld-1", accountID: "acct-1", name: "Work", itemCount: 13, revisionDate: fixedDate)],
-            organizations: [],
-            collections: [],
-            pendingOutboxCount: 1,
-            outboxIssuesCount: 0,
-            archivedCount: 2,
-            trashedCount: 3
-        )
-        let binarySnapshot = try XPCWireCodec.encode(sampleSnapshot)
-        let jsonEncoder = JSONEncoder()
-        jsonEncoder.dateEncodingStrategy = .millisecondsSince1970
-        let jsonSnapshot = try jsonEncoder.encode(sampleSnapshot)
-        #expect(binarySnapshot.count < jsonSnapshot.count)
-        #expect(try XPCWireCodec.decode(VaultSnapshot.self, from: binarySnapshot) == sampleSnapshot)
-
-        let sampleDetail = CipherDetailView(
-            id: "cipher-1",
-            type: .login,
-            name: "Detailed Login",
-            folderID: "fld-1",
-            organizationID: nil,
-            collectionIDs: [],
-            favorite: true,
-            reprompt: 1,
-            edit: true,
-            viewPassword: true,
-            usesPerItemKey: true,
-            hasNotes: true,
-            login: LoginDetailView(
-                username: "alice@example.com",
-                hasPassword: true,
-                passwordLength: 24,
-                hasTOTP: true,
-                uris: [PlaintextUri(uri: "https://example.com", match: .domain)],
-                passkeys: [],
-                passwordRevisionDate: fixedDate
-            ),
-            fields: [
-                FieldDetailView(index: 0, type: .hidden, name: "API Key", plainValue: nil, hasHiddenValue: true),
-                FieldDetailView(index: 1, type: .text, name: "Env", plainValue: "prod", hasHiddenValue: false),
-            ],
-            attachments: [],
-            passwordHistoryDates: [fixedDate],
-            revisionDate: fixedDate,
-            creationDate: fixedDate,
-            deletedDate: nil,
-            archivedDate: nil
-        )
-        let binaryDetail = try XPCWireCodec.encode(sampleDetail)
-        #expect(try XPCWireCodec.decode(CipherDetailView.self, from: binaryDetail) == sampleDetail)
-
-        // Data-heavy payload avoids JSON Base64 +33% expansion.
-        let binaryExport = TransferExportPayload(
-            data: Data(repeating: 0xAB, count: 4096),
-            suggestedFileExtension: "json",
-            isEncrypted: true,
-            excludedAttachmentsCount: 0,
-            excludedTrashCount: 1
-        )
-        let binaryExportBytes = try XPCWireCodec.encode(binaryExport)
-        let jsonExportBytes = try jsonEncoder.encode(binaryExport)
-        #expect(binaryExportBytes.count < jsonExportBytes.count)
-        #expect(try XPCWireCodec.decode(TransferExportPayload.self, from: binaryExportBytes) == binaryExport)
-
-        // 4. Hostile / malformed OVRP headers and non-binary plist payloads throw cleanly before decoding.
-        #expect(throws: CoreRPCWireError.self) {
-            _ = try CoreRPCWireCodec.inspectRawHeader(Data([0x00, 0x01, 0x02]))
-        }
-        #expect(throws: CoreRPCWireError.self) {
-            _ = try CoreRPCWireCodec.inspectRawHeader(Data(repeating: 0x4A, count: CoreRPCWireCodec.baseHeaderSize))
-        }
-        // Truncated biometric UUID (flag bit 0 set but only 17 bytes present).
-        var truncatedBio = Data(CoreRPCWireCodec.magic)
-        truncatedBio.append(contentsOf: [0x01, 0x00, 0x01, 0x00])
-        truncatedBio.append(contentsOf: Array(repeating: 0x00, count: 8))
-        truncatedBio.append(CoreRPCWireCodec.FrameFlags.hasBiometricRequestID.rawValue)
-        #expect(throws: CoreRPCWireError.self) {
-            _ = try CoreRPCWireCodec.inspectRawHeader(truncatedBio)
-        }
-        // XML plist rejected in favor of strictly binary bplist00 payloads.
-        let xmlPlist = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>".utf8)
-        #expect(throws: CoreRPCWireError.self) {
-            _ = try CoreRPCWireCodec.decodePayload([String: String].self, from: xmlPlist)
-        }
-    }
-
-    @Test("CoreUIServiceRPCClient and CoreUIServiceRPCDispatcher preserve structured errors, rate limits, and core policy persistence")
-    func coreRPCDispatchRateLimitAndPolicyPersistence() async throws {
-        final class LoopbackTransport: CoreRPCClientTransport, @unchecked Sendable {
-            let dispatcher: CoreUIServiceRPCDispatcher<VaultCoreUIServiceAdapter>
-
-            init(service: any VaultCoreServicing, rateLimiter: (any CoreRPCRateLimiting)? = nil) {
-                self.dispatcher = CoreUIServiceRPCDispatcher(
-                    service: VaultCoreUIServiceAdapter(service: service),
-                    rateLimiter: rateLimiter
-                )
-            }
-
-            func send(
-                requestData: Data,
-                metadata: CoreRPCMethodMetadata,
-                schemaVersion: UInt16,
-                schemaDigest: UInt64,
-                biometricRequestID: UUID?
-            ) async throws -> Data {
-                _ = metadata
-                _ = schemaVersion
-                _ = schemaDigest
-                _ = biometricRequestID
-                return await dispatcher.dispatch(requestData)
-            }
-        }
-
+    @Test("Core policy preferences persist in SQLCipher app_preference including autoLockPolicyJSON")
+    func corePolicyPersistence() async throws {
         let harness = try VaultCoreTestHarness()
         defer { harness.cleanup() }
 
-        let limiter = CoreRPCSlidingWindowRateLimiter(maxRequests: 2, window: .seconds(60))
-        let transport = LoopbackTransport(service: harness.container, rateLimiter: limiter)
-        let remoteCore = CoreUIServiceRPCClient(transport: transport)
-
         await #expect(throws: VaultCoreError.locked) {
-            _ = try await remoteCore.vaultOverview(accountID: "missing-account")
+            _ = try await harness.container.vaultOverview(accountID: "missing-account")
         }
 
-        #expect(try await remoteCore.accounts() == [])
+        #expect(try await harness.container.accounts() == [])
 
         // Core policy preference mutations require at least one unlocked account.
         await #expect(throws: VaultCoreError.locked) {
-            _ = try await remoteCore.updateCorePolicyPreferences(
+            _ = try await harness.container.updateCorePolicyPreferences(
                 CorePolicyPatch(
                     conditionalPasskeyUpgradeEnabled: false,
                     copyCodeAfterFill: false,
@@ -1165,7 +908,7 @@ struct VaultCoreTests {
             password: "CorrectHorseBatteryStaple!2026",
             kdfParameters: .pbkdf2(iterations: 5_000)
         )
-        guard case .authenticated(let signedInAccount) = try await remoteCore.signIn(
+        guard case .authenticated = try await harness.container.signIn(
             LoginRequest(
                 serverURL: harness.server.baseURLString,
                 email: policyFixture.email,
@@ -1178,7 +921,7 @@ struct VaultCoreTests {
 
         // Direct autoFillIndependentBiometric mutation through updateCorePolicyPreferences is rejected.
         do {
-            _ = try await remoteCore.updateCorePolicyPreferences(
+            _ = try await harness.container.updateCorePolicyPreferences(
                 CorePolicyPatch(autoFillIndependentBiometric: true)
             )
             Issue.record("Expected VaultCoreError.invalidInput for direct autoFillIndependentBiometric patch")
@@ -1186,67 +929,22 @@ struct VaultCoreTests {
             // Expected rejection.
         }
 
-        // Core policy preferences persist in SQLCipher V2 `app_preference` and roundtrip via @CoreRPC.
-        let updatedPolicy = try await remoteCore.updateCorePolicyPreferences(
+        let encodedPolicy = try String(data: JSONEncoder().encode(AutoLockPolicy.minutes(5)), encoding: .utf8)
+        let updatedPolicy = try await harness.container.updateCorePolicyPreferences(
             CorePolicyPatch(
                 conditionalPasskeyUpgradeEnabled: false,
                 copyCodeAfterFill: false,
-                sshApprovalPolicy: .cache15Minutes
+                sshApprovalPolicy: .cache15Minutes,
+                autoLockPolicyJSON: encodedPolicy
             )
         )
         #expect(updatedPolicy.conditionalPasskeyUpgradeEnabled == false)
         #expect(updatedPolicy.copyCodeAfterFill == false)
         #expect(updatedPolicy.sshApprovalPolicy == .cache15Minutes)
+        #expect(updatedPolicy.autoLockPolicyJSON == encodedPolicy)
 
-        let reloadedPolicy = try await remoteCore.corePolicyPreferences()
+        let reloadedPolicy = try await harness.container.corePolicyPreferences()
         #expect(reloadedPolicy == updatedPolicy)
-
-        // Rate-limited `.secretReveal` allows first 2 calls and rejects the 3rd.
-        let cipher = try await remoteCore.createCipher(
-            accountID: signedInAccount.id,
-            draft: CipherCreateInput(
-                type: .login,
-                name: "RateLimit Login",
-                login: PlaintextLogin(username: "u", password: "SecretPassword!1")
-            )
-        )
-        #expect(try await remoteCore.revealSecret(accountID: signedInAccount.id, cipherID: cipher.id, field: .password, repromptPassword: nil) == "SecretPassword!1")
-        #expect(try await remoteCore.revealSecret(accountID: signedInAccount.id, cipherID: cipher.id, field: .password, repromptPassword: nil) == "SecretPassword!1")
-        do {
-            _ = try await remoteCore.revealSecret(
-                accountID: signedInAccount.id,
-                cipherID: cipher.id,
-                field: .password,
-                repromptPassword: nil
-            )
-            Issue.record("Expected rate-limit rejection on 3rd revealSecret call")
-        } catch VaultCoreError.invalidInput(let msg) {
-            #expect(msg.contains("Rate limit"))
-        }
-
-        // Opcode smuggling defense-in-depth: header claims `accounts` opcode while body is `revealSecret`.
-        let accountsMeta = try #require(CoreUIServiceMethodDescriptor.all.first(where: { $0.name == "accounts" }))
-        let smuggledFrame = try CoreRPCWireCodec.encodeRequestFrame(
-            CoreUIServiceRequest.revealSecret(
-                accountID: signedInAccount.id,
-                cipherID: cipher.id,
-                field: .password,
-                repromptPassword: nil
-            ),
-            opcode: accountsMeta.opcode,
-            schemaVersion: CoreUIServiceMethodDescriptor.schemaVersion,
-            schemaDigest: CoreUIServiceMethodDescriptor.schemaDigest
-        )
-        let smuggledReply = await transport.dispatcher.dispatch(smuggledFrame)
-        let decodedSmuggled = try CoreRPCWireCodec.decodeResponseFrame(
-            CoreUIServiceResponse.self,
-            from: smuggledReply
-        )
-        if case .failure(.invalidFrame(let message)) = decodedSmuggled {
-            #expect(message.contains("Opcode mismatch"))
-        } else {
-            Issue.record("Expected .invalidFrame on opcode smuggling, got \(decodedSmuggled)")
-        }
     }
 
     @Test("resolveOutboxIssue rejects keepLocalCopy for .accountKeyChanged entries")
@@ -1553,7 +1251,7 @@ struct VaultCoreTests {
 
         // Redacted cipherDetail & cipherEditDraft wire payloads must contain zero restricted secrets.
         let detail = try await harness.container.cipherDetail(accountID: info.id, cipherID: created.id)
-        let detailWire = String(decoding: try XPCWireCodec.encode(detail), as: UTF8.self)
+        let detailWire = String(decoding: try JSONEncoder().encode(detail), as: UTF8.self)
         #expect(!detailWire.contains("OrgPassword123!"))
         #expect(!detailWire.contains("JBSWY3DPEHPK3PXP"))
         #expect(!detailWire.contains("top-secret"))
@@ -1562,7 +1260,7 @@ struct VaultCoreTests {
         #expect(editDraft.login?.password == .redacted)
         #expect(editDraft.login?.totp == .redacted)
         #expect(editDraft.fields[0].value == .redacted)
-        let draftWire = String(decoding: try XPCWireCodec.encode(editDraft), as: UTF8.self)
+        let draftWire = String(decoding: try JSONEncoder().encode(editDraft), as: UTF8.self)
         #expect(!draftWire.contains("OrgPassword123!"))
         #expect(!draftWire.contains("JBSWY3DPEHPK3PXP"))
         #expect(!draftWire.contains("top-secret"))
@@ -1852,7 +1550,7 @@ struct VaultCoreTests {
         // cipherEditDraft must redact sshKey.privateKey and never carry private key plaintext on the wire.
         let editDraft = try await harness.container.cipherEditDraft(accountID: info.id, cipherID: created.id)
         #expect(editDraft.sshKey?.privateKey == .redacted)
-        let draftWire = String(decoding: try XPCWireCodec.encode(editDraft), as: UTF8.self)
+        let draftWire = String(decoding: try JSONEncoder().encode(editDraft), as: UTF8.self)
         #expect(!draftWire.contains("TOPSECRETKEYDATA"))
 
         // patchCipher must reject replacing or clearing sshKey.privateKey when viewPassword == false.

@@ -61,19 +61,17 @@ extension VaultContainer {
         }
 
         // Clear any cached SSH approvals for the previously active account before switching.
-        await sshBridgeApprovalCache.clearAll()
+        if let server = sshAgentServer {
+            await server.approvalCache.clearAll()
+        }
 
-        // Update AutoFill lease and SSH public identity snapshot to reflect the newly active account.
-        // Always refresh the SSH snapshot even when the newly active account is locked so the
-        // previous active account's SSH keys are never left advertised.
+        // Update AutoFill lease and SSH public identity index to reflect the newly active account.
         let isUnlocked = await keyring.isUnlocked(accountID: accountID)
         let accountMode = await autoFillAccessMode(for: accountID)
         if isUnlocked {
             try? await publishAutoFillLeaseIfAvailable(accountID: accountID, sessionID: session.sessionID)
             if sshAgentEnabled {
                 await refreshSSHPublicIdentitiesBestEffort(accountID: accountID)
-            } else {
-                await publishSSHIdentitySnapshotBestEffort(accountID: accountID)
             }
         } else {
             if accountMode == .independentBiometric,
@@ -82,7 +80,6 @@ extension VaultContainer {
             } else {
                 try? await autoFillLease.revoke()
             }
-            await publishSSHIdentitySnapshotBestEffort(accountID: accountID)
         }
 
         emit(.activeAccountChanged(accountID: accountID))
@@ -673,15 +670,13 @@ extension VaultContainer {
 
     public func unlockWithBiometrics(
         accountID: String,
-        reason: String,
-        externalizedContext: Data?
+        reason: String
     ) async throws -> AccountInfo {
         let actor = sessionActor(for: accountID)
         return try await actor.runSerializedTransition { [self] _ in
             try await self.performUnlockWithBiometrics(
                 accountID: accountID,
                 reason: reason,
-                externalizedContext: externalizedContext,
                 sessionActor: actor
             )
         }
@@ -690,7 +685,6 @@ extension VaultContainer {
     private func performUnlockWithBiometrics(
         accountID: String,
         reason: String,
-        externalizedContext: Data?,
         sessionActor: AccountSessionActor
     ) async throws -> AccountInfo {
         let epoch = await sessionActor.setState(.unlocking)
@@ -703,8 +697,7 @@ extension VaultContainer {
             let userKey = try await unwrapBiometricUserKey(
                 accountID: accountID,
                 sessionID: session.sessionID,
-                reason: reason,
-                externalizedContext: externalizedContext
+                reason: reason
             )
             defer { userKey.erase() }
 
@@ -889,8 +882,6 @@ extension VaultContainer {
         await keyring.lock(accountID: accountID)
         await authMiddleware.revoke(accountID: accountID)
         await conditionalTicketStore.clear(accountID: accountID)
-        await sshBridgeApprovalCache.clear(accountID: accountID)
-        _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
         let keepIndependentLease: Bool
         if await autoFillAccessMode(for: accountID) == .independentBiometric {
             keepIndependentLease = await hasSharedKeychainBiometricUnlock(accountID: accountID)
@@ -945,8 +936,6 @@ extension VaultContainer {
         await keyring.lockAll()
         await authMiddleware.revokeAll()
         await conditionalTicketStore.clear()
-        await sshBridgeApprovalCache.clearAll()
-        _ = try? await sshIdentitySnapshotStore?.bumpLockEpoch()
 
         var keepIndependentLease = false
         if let current = try? await autoFillLease.currentRecord(),
@@ -976,7 +965,7 @@ extension VaultContainer {
             accounts: currentAccounts,
             activeAccountID: activeID,
             anyAccountRemainsUnlocked: anyUnlocked,
-            sshAgentShouldStayListening: configuration.useExternalSSHBridge ? false : persistedSSH
+            sshAgentShouldStayListening: persistedSSH
         )
     }
 
@@ -1008,8 +997,9 @@ extension VaultContainer {
         await conditionalTicketStore.clear(accountID: accountID)
         await writeOnlyBox.deleteKeyPair(accountID: accountID)
         await snapshotStore?.deleteSnapshot(accountID: accountID)
-        await sshBridgeApprovalCache.clear(accountID: accountID)
-        try? await sshIdentitySnapshotStore?.clearAccount(accountID: accountID)
+        if let server = sshAgentServer {
+            await server.approvalCache.clear(accountID: accountID)
+        }
         await eventInbox?.clearAccount(accountID: accountID)
         await sessionTokenStore.clearAccount(accountID: accountID)
         try? await autoFillLease.revokeIfMatching(accountID: accountID)
@@ -1040,8 +1030,6 @@ extension VaultContainer {
                     )
                     if sshAgentEnabled {
                         await refreshSSHPublicIdentitiesBestEffort(accountID: next.accountID)
-                    } else {
-                        await publishSSHIdentitySnapshotBestEffort(accountID: next.accountID)
                     }
                 } else {
                     if nextMode == .independentBiometric,
@@ -1051,11 +1039,9 @@ extension VaultContainer {
                             sessionID: next.sessionID
                         )
                     }
-                    await publishSSHIdentitySnapshotBestEffort(accountID: next.accountID)
                 }
                 emit(.activeAccountChanged(accountID: next.accountID))
             } else {
-                await publishSSHIdentitySnapshotBestEffort(accountID: nil)
                 emit(.activeAccountChanged(accountID: nil))
             }
         }
@@ -1355,15 +1341,13 @@ extension VaultContainer {
     private func unwrapBiometricUserKey(
         accountID: String,
         sessionID: UUID,
-        reason: String,
-        externalizedContext: Data?
+        reason: String
     ) async throws -> SymmetricCryptoKey {
         _ = sessionID
         do {
             return try await keychain.unlockWithBiometrics(
                 reason: reason,
-                accountID: accountID,
-                externalizedContext: externalizedContext
+                accountID: accountID
             )
         } catch {
             throw VaultCoreError.map(error)
@@ -1376,12 +1360,19 @@ extension VaultContainer {
         await keychain.isBiometricUnlockEnabled(accountID: accountID)
     }
 
-    private func resolvedActiveAppSessionLeaseLifetime() -> TimeInterval? {
+    private func resolvedActiveAppSessionLeaseLifetime() async -> TimeInterval? {
         let configuredMax = configuration.autoFillLeaseLifetime
-        guard let data = OpenVaultConstants.Preference.defaults.data(
-            forKey: OpenVaultConstants.Preference.autoLockPolicy
-        ),
-        let policy = try? JSONDecoder().decode(AutoLockPolicy.self, from: data) else {
+        let policyData: Data?
+        if let json = (try? await corePolicyPreferences().autoLockPolicyJSON),
+           let data = json.data(using: .utf8) {
+            policyData = data
+        } else {
+            policyData = OpenVaultConstants.Preference.defaults.data(
+                forKey: OpenVaultConstants.Preference.autoLockPolicy
+            )
+        }
+        guard let policyData,
+              let policy = try? JSONDecoder().decode(AutoLockPolicy.self, from: policyData) else {
             return configuredMax
         }
         switch policy {
@@ -1408,7 +1399,7 @@ extension VaultContainer {
             effectiveLifetime = nil
         } else {
             effectiveMode = .activeAppSession
-            effectiveLifetime = resolvedActiveAppSessionLeaseLifetime()
+            effectiveLifetime = await resolvedActiveAppSessionLeaseLifetime()
         }
 
         _ = try await autoFillLease.publish(

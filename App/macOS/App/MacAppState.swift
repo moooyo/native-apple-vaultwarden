@@ -155,7 +155,8 @@ enum MacPendingRepromptAction: Identifiable {
 @MainActor
 @Observable
 final class MacAppState {
-    let core: XPCVaultCoreClient
+    let compositionRoot: MacCompositionRoot
+    let core: any VaultCoreServicing
     let clipboard: MacClipboard
     let platformBridge: MacPlatformBridge
     let sshApprovalPresenter: MacSSHApprovalPresenter
@@ -179,7 +180,6 @@ final class MacAppState {
 
     private var cachedUnlockModel: UnlockViewModel?
     private var hasStarted: Bool = false
-    private var hasStartedSession: Bool = false
     private var autoSyncTask: Task<Void, Never>?
     private var lastAutoSyncedGeneration: UUID?
     private var lastActiveAccountID: String?
@@ -187,7 +187,6 @@ final class MacAppState {
     private var vaultChangeTask: Task<Void, Never>?
 
     // Shared UI command & sheet state driven from menu bar shortcuts and main workspace.
-    var preflightIssue: CoreAgentPreflightIssue?
     var sidebarSelection: MacSidebarDestination? = .allItems
     var isSearchPresented: Bool = false
     var activeEditModel: ItemEditViewModel?
@@ -209,27 +208,24 @@ final class MacAppState {
     private var resultToastTask: Task<Void, Never>?
     private var activeObserver: (any NSObjectProtocol)?
 
-    init() {
+    init(
+        compositionRoot: MacCompositionRoot,
+        sshPresenter: MacSSHApprovalPresenter
+    ) {
         let clipboard = MacClipboard()
-        let sshPresenter = MacSSHApprovalPresenter()
-        let core = XPCVaultCoreClient { request in
-            await sshPresenter.present(request)
-        }
+        let core: any VaultCoreServicing = compositionRoot.container
         sshPresenter.onUnlockWithMasterPassword = { accountID, password in
             _ = try await core.unlockWithMasterPassword(accountID: accountID, password: password)
         }
-        sshPresenter.onUnlockWithBiometrics = { accountID, reason, externalizedContext in
-            _ = try await core.unlockWithBiometrics(
-                accountID: accountID,
-                reason: reason,
-                externalizedContext: externalizedContext
-            )
+        sshPresenter.onUnlockWithBiometrics = { accountID, reason in
+            _ = try await core.unlockWithBiometrics(accountID: accountID, reason: reason)
         }
         let bridge = MacPlatformBridge(clipboard: clipboard)
 
         let sessionModel = AppSessionViewModel(core: core)
         let settingsModel = SettingsViewModel(core: core)
 
+        self.compositionRoot = compositionRoot
         self.core = core
         self.clipboard = clipboard
         self.platformBridge = bridge
@@ -263,9 +259,6 @@ final class MacAppState {
         bridge.localeProvider = { [weak self] in self?.localeOverride }
         bridge.contentGenerationProvider = { [weak self] in
             self?.sessionModel.contentGeneration ?? UUID()
-        }
-        core.setPreflightIssueHandler { [weak self] issue in
-            self?.preflightIssue = issue
         }
         sessionModel.onContentGenerationRotated = { [weak self] in
             self?.handleContentGenerationChanged()
@@ -310,12 +303,7 @@ final class MacAppState {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.preflightIssue != nil {
-                    await self.retryPreflightAndStart()
-                } else {
-                    await self.drainAutoFillHandoffsOnForeground()
-                }
+                await self?.drainAutoFillHandoffsOnForeground()
             }
         }
     }
@@ -389,48 +377,14 @@ final class MacAppState {
         appDelegate.clipboard = clipboard
         appDelegate.timeoutMonitor = timeoutMonitor
         appDelegate.globalHotKeyManager = globalHotKeyManager
-        appDelegate.sessionModel = sessionModel
-        appDelegate.core = core
+        appDelegate.compositionRoot = compositionRoot
 
         guard !hasStarted else { return }
         hasStarted = true
 
         timeoutMonitor.start()
-        await retryPreflightAndStart()
-    }
-
-    func retryPreflightAndStart() async {
-        switch MacCoreAgentPreflight.ensureRegistered() {
-        case .issue(let issue):
-            preflightIssue = issue
-            return
-        case .ready:
-            preflightIssue = nil
-        }
-
-        if !hasStartedSession {
-            hasStartedSession = true
-            await sessionModel.start()
-            await settingsModel.loadStatus(for: sessionModel.activeAccount)
-        } else if case .loading = sessionModel.phase {
-            await sessionModel.refreshAccounts()
-            await settingsModel.loadStatus(for: sessionModel.activeAccount)
-        }
-    }
-
-    /// Handles custom `openvault://` deep links, including `openvault://ssh-approval/<requestID>`
-    /// opened by `OpenVaultCore.app` when master-password fallback is needed for an SSH sign request.
-    func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "openvault" else { return }
-        let host = url.host?.lowercased() ?? ""
-        guard host == "ssh-approval" else { return }
-
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.retryPreflightAndStart()
-            guard self.preflightIssue == nil else { return }
-            await self.core.connectForSSHApprovalWake()
-        }
+        await sessionModel.start()
+        await settingsModel.loadStatus(for: sessionModel.activeAccount)
     }
 
     func unlockViewModel(for account: AccountInfo) -> UnlockViewModel {
@@ -527,8 +481,7 @@ final class MacAppState {
             autoSyncTask = nil
             lastAutoSyncedGeneration = nil
             _ = unlockViewModel(for: account)
-            // Preserve cached settings/status on lock without issuing `sshAgentStatus()` or
-            // `corePolicyPreferences()` RPCs, which would immediately respawn `OpenVaultCore.xpc`.
+            await settingsModel.loadStatus(for: account)
 
         case .signedOut, .loading:
             websiteIconCache.configure(accountID: nil, enabled: settingsModel.showWebsiteIcons)

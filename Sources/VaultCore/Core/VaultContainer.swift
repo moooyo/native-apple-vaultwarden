@@ -20,10 +20,6 @@ public struct VaultContainerConfiguration: Sendable {
     public let allowLoopbackHTTPPort: Int?
     public let sshAgentSocketPath: String
     public let sshAgentCompatSocketPath: String?
-    /// When `true` (macOS signed production), `OpenVaultSSHBridge` LaunchAgent owns the Unix
-    /// domain socket and reads `<AppGroup>/ssh/identities.bin`, so `OpenVaultCore.xpc` never
-    /// binds a socket or cold-respawns after lock.
-    public let useExternalSSHBridge: Bool
     public let autoFillAccessMode: AutoFillAccessMode
     public let autoFillLeaseLifetime: TimeInterval?
     public let maximumSendFileBytes: Int
@@ -36,7 +32,6 @@ public struct VaultContainerConfiguration: Sendable {
         allowLoopbackHTTPPort: Int? = nil,
         sshAgentSocketPath: String = VaultContainerConfiguration.defaultSSHAgentSocketPath(),
         sshAgentCompatSocketPath: String? = nil,
-        useExternalSSHBridge: Bool = false,
         autoFillAccessMode: AutoFillAccessMode = .activeAppSession,
         autoFillLeaseLifetime: TimeInterval? = 3600,
         maximumSendFileBytes: Int = 100 * 1_024 * 1_024,
@@ -48,7 +43,6 @@ public struct VaultContainerConfiguration: Sendable {
         self.allowLoopbackHTTPPort = allowLoopbackHTTPPort
         self.sshAgentSocketPath = sshAgentSocketPath
         self.sshAgentCompatSocketPath = sshAgentCompatSocketPath
-        self.useExternalSSHBridge = useExternalSSHBridge
         self.autoFillAccessMode = autoFillAccessMode
         self.autoFillLeaseLifetime = autoFillLeaseLifetime
         self.maximumSendFileBytes = maximumSendFileBytes
@@ -93,8 +87,8 @@ public typealias WebsiteIconFetcherFactory = @Sendable (
 /// Core domain actor composing cryptographic keyring, SQLCipher storage, security bridge,
 /// Bitwarden/Vaultwarden REST networking, synchronization, transfer, audit, and SSH agent services.
 ///
-/// Conforms to `VaultCoreServicing` for both direct in-process consumption (iOS, unit tests)
-/// and XPC RPC dispatch (`OpenVaultCore.xpc` on macOS).
+/// Conforms to `VaultCoreServicing` for unified in-process consumption across macOS, iOS, iPadOS,
+/// and automated test suites.
 public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     // MARK: - Injected Dependencies
 
@@ -104,7 +98,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     let sessionTokenStore: any SessionTokenStoring
     let autoFillLease: LockFreeAutoFillLease
     let snapshotStore: AutoFillSnapshotStore?
-    let sshIdentitySnapshotStore: SSHPublicIdentitySnapshotStore?
     let eventInbox: AutoFillEventInbox?
     let writeOnlyBox: AutoFillWriteOnlyBox
     let conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore
@@ -158,10 +151,8 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
     var pendingDeviceLogins: [String: EphemeralDeviceLoginSession] = [:]
     var inFlightDeviceLoginPolls: Set<String> = []
 
-    /// Embedded SSH agent server state (and approval cache for external SSH bridge signing).
+    /// Embedded in-process SSH agent server state.
     var sshAgentServer: SSHAgentServer?
-    let sshBridgeApprovalCache = SSHApprovalCache()
-    var sshBridgeApprovalCacheSubscribed: Bool = false
     var sshAgentEnabled: Bool = false
     var sshAgentUseBitwardenCompatPath: Bool = false
 
@@ -191,7 +182,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         sessionTokenStore: (any SessionTokenStoring)? = nil,
         autoFillLease: LockFreeAutoFillLease? = nil,
         snapshotStore: AutoFillSnapshotStore? = nil,
-        sshIdentitySnapshotStore: SSHPublicIdentitySnapshotStore? = nil,
         eventInbox: AutoFillEventInbox? = nil,
         writeOnlyBox: AutoFillWriteOnlyBox? = nil,
         conditionalTicketStore: ConditionalPasskeyUpgradeTicketStore? = nil,
@@ -211,7 +201,6 @@ public actor VaultContainer: VaultCoreServicing, VaultBackgroundLifecycle {
         self.sessionTokenStore = sessionTokenStore ?? KeychainSessionTokenStore(keychain: keychain)
         self.autoFillLease = autoFillLease ?? LockFreeAutoFillLease(keychain: keychain)
         self.snapshotStore = snapshotStore
-        self.sshIdentitySnapshotStore = sshIdentitySnapshotStore
         self.eventInbox = eventInbox
         self.writeOnlyBox = writeOnlyBox ?? AutoFillWriteOnlyBox(keychain: keychain)
         self.conditionalTicketStore = conditionalTicketStore

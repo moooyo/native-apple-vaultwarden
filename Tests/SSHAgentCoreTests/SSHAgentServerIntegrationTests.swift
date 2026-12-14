@@ -711,4 +711,90 @@ struct SSHAgentServerIntegrationTests {
         await server.stop()
         await ctx.cleanup()
     }
+
+    @Test("Locked-vault .once approval signs and immediately re-locks via ephemeralRelockHandler")
+    func lockedVaultOnceApprovalRelocksEphemerally() async throws {
+        let ctx = try await TestVaultContext.make()
+        let edFixture = try SSHTestKeyFixtures.generateEd25519(comment: "ephemeral-relock-test")
+        try await ctx.insertSSHKeyCipher(id: "cipher-ephemeral", name: "Ephemeral Test Key", fixture: edFixture)
+        try await ctx.database.replaceSSHPublicIdentities(
+            [
+                SSHPublicIdentityRow(
+                    accountID: ctx.accountID,
+                    cipherID: "cipher-ephemeral",
+                    name: "Ephemeral Test Key",
+                    publicKey: edFixture.authorizedPublicKeyLine
+                ),
+            ],
+            accountID: ctx.accountID
+        )
+
+        // Start with the vault locked.
+        await ctx.keyring.lock(accountID: ctx.accountID)
+        #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+
+        actor EphemeralUnlockPrompter: SSHApprovalPrompter {
+            let keyring: VaultKeyring
+            let accountID: String
+            let userKey: SymmetricCryptoKey
+            private(set) var promptCount = 0
+
+            init(keyring: VaultKeyring, accountID: String, userKey: SymmetricCryptoKey) {
+                self.keyring = keyring
+                self.accountID = accountID
+                self.userKey = userKey
+            }
+
+            func requestApproval(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
+                promptCount += 1
+                #expect(request.isVaultLocked == true)
+                _ = try? await keyring.unlock(accountID: accountID, userKey: userKey)
+                return .approved(duration: .once)
+            }
+        }
+
+        let prompter = EphemeralUnlockPrompter(
+            keyring: ctx.keyring,
+            accountID: ctx.accountID,
+            userKey: ctx.userKey
+        )
+        let server = SSHAgentServer(
+            configuration: SSHAgentConfiguration(socketPath: ctx.socketPath),
+            database: ctx.database,
+            keyring: ctx.keyring,
+            prompter: prompter,
+            ephemeralRelockHandler: { accountID in
+                await ctx.keyring.lock(accountID: accountID)
+            }
+        )
+
+        try await server.start()
+        do {
+            let client = try POSIXAgentClient(socketPath: ctx.socketPath)
+            defer { client.close() }
+
+            let payload = Data("ephemeral-sign-payload".utf8)
+            let resp = try client.send(.signRequest(SSHSignRequest(
+                keyBlob: edFixture.publicKeyBlob,
+                data: payload,
+                flags: 0
+            )))
+            guard case .signResponse(let sigBlob) = resp else {
+                Issue.record("Expected signResponse, got \(resp)")
+                await server.stop()
+                await ctx.cleanup()
+                return
+            }
+            #expect(try SSHSigningKey.verifySignature(sigBlob, for: payload, publicKeyBlob: edFixture.publicKeyBlob))
+            #expect(await prompter.promptCount == 1)
+            #expect(await ctx.keyring.isUnlocked(accountID: ctx.accountID) == false)
+        } catch {
+            await server.stop()
+            await ctx.cleanup()
+            throw error
+        }
+
+        await server.stop()
+        await ctx.cleanup()
+    }
 }

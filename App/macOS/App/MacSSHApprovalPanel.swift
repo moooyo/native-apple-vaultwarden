@@ -1,6 +1,7 @@
 import AppKit
 import Observation
 import SwiftUI
+import VaultCore
 import VaultCoreAPI
 import VaultUI
 import VaultPrimitives
@@ -40,14 +41,14 @@ private final class SSHApprovalNSPanel: NSPanel {
 
 // MARK: - Presenter
 
-/// Presents a non-activating Liquid Glass approval panel whenever `OpenVaultCore.xpc`
-/// receives an SSH signing request, displaying full peer executable path and code-signing
-/// status, enforcing a 450 ms anti-clickjacking cooldown, supporting master-password fallback
-/// without shifting layout, and enforcing an uncancelled idle deadline (§7.14).
+/// Presents a non-activating Liquid Glass approval panel whenever the in-process
+/// `SSHAgentServer` receives an SSH signing request, displaying full peer executable path
+/// and code-signing status, enforcing a 450 ms anti-clickjacking cooldown, supporting
+/// master-password fallback without shifting layout, and enforcing an uncancelled idle deadline (§7.14).
 @MainActor
 final class MacSSHApprovalPresenter {
-    /// Shared presenter instance. All live instances also register weakly so out-of-band
-    /// XPC cancellation callbacks always dismiss the active or queued panel.
+    /// Shared presenter instance. All live instances also register weakly so cancellation
+    /// hooks always dismiss the active or queued panel.
     static let shared = MacSSHApprovalPresenter()
 
     private struct WeakPresenterBox {
@@ -68,7 +69,7 @@ final class MacSSHApprovalPresenter {
     private var dwellingFallbackTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var activeTimeoutTask: Task<Void, Never>?
     private var activeRequestID: UUID?
-    private var activeResolution: ((XPCSSHApprovalDecisionDTO) -> Void)?
+    private var activeResolution: ((SSHApprovalDecision) -> Void)?
     private var activeTimeoutTrigger: (() -> Void)?
     private var pendingWaiters: [PendingWaiter] = []
     private var cancelledRequestIDs: Set<UUID> = []
@@ -76,7 +77,7 @@ final class MacSSHApprovalPresenter {
 
     /// Unlock hooks wired by `MacAppState` so locked-vault SSH approvals unlock the vault before signing (§7.14).
     var onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
-    var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
+    var onUnlockWithBiometrics: ((_ accountID: String, _ reason: String) async throws -> Void)?
     var localeProvider: (() -> Locale?)?
 
     init() {
@@ -131,7 +132,7 @@ final class MacSSHApprovalPresenter {
         tearDownDwellingPanels()
     }
 
-    func present(_ request: XPCSSHApprovalRequestDTO) async -> XPCSSHApprovalDecisionDTO {
+    func present(_ request: SSHApprovalRequest) async -> SSHApprovalDecision {
         let requestID = request.requestID
 
         if cancelledRequestIDs.remove(requestID) != nil {
@@ -152,18 +153,21 @@ final class MacSSHApprovalPresenter {
             return .denied
         }
 
-        guard request.remainingTimeoutSeconds > 0 else {
+        let remainingDuration = ContinuousClock.now.duration(to: request.deadline)
+        let remainingSeconds = Double(remainingDuration.components.seconds)
+            + Double(remainingDuration.components.attoseconds) / 1e18
+        guard remainingSeconds > 0 else {
             return .denied
         }
 
-        let effectiveTimeout = min(request.remainingTimeoutSeconds, Self.defaultTimeoutSeconds)
+        let effectiveTimeout = min(remainingSeconds, Self.defaultTimeoutSeconds)
 
         let deadline = Date().addingTimeInterval(effectiveTimeout)
 
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<XPCSSHApprovalDecisionDTO, Never>) in
+            await withCheckedContinuation { (continuation: CheckedContinuation<SSHApprovalDecision, Never>) in
                 var hasResumed = false
-                let resolve: @MainActor (XPCSSHApprovalDecisionDTO) -> Void = { [weak self] decision in
+                let resolve: @MainActor (SSHApprovalDecision) -> Void = { [weak self] decision in
                     guard !hasResumed else { return }
                     hasResumed = true
                     if case .approved = decision, request.isVaultLocked {
@@ -172,7 +176,7 @@ final class MacSSHApprovalPresenter {
                         self?.detachActivePanelForDwell()
                     } else {
                         // For denied/canceled decisions and unlocked-vault Touch ID handoffs
-                        // (where Core still evaluates hardware Touch ID), tear down immediately.
+                        // (where `MacInProcessSSHPrompter` evaluates fresh Touch ID), tear down immediately.
                         self?.tearDownActivePanel()
                     }
                     continuation.resume(returning: decision)
@@ -408,7 +412,7 @@ private enum SSHDurationChoice: Int, CaseIterable, Identifiable {
         }
     }
 
-    var dto: XPCSSHApprovalDurationDTO {
+    var approvalDuration: SSHApprovalDuration {
         switch self {
         case .once:
             return .once
@@ -438,13 +442,13 @@ private struct SSHApprovalPanelView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.locale) private var locale
 
-    let request: XPCSSHApprovalRequestDTO
+    let request: SSHApprovalRequest
     let deadline: Date
     let timeoutSignal: SSHApprovalTimeoutSignal
     let onUnlockWithMasterPassword: ((_ accountID: String, _ password: String) async throws -> Void)?
-    let onUnlockWithBiometrics: ((_ accountID: String, _ reason: String, _ externalizedContext: Data?) async throws -> Void)?
+    let onUnlockWithBiometrics: ((_ accountID: String, _ reason: String) async throws -> Void)?
     let onApprovalCommitted: () -> Void
-    let onApprove: (XPCSSHApprovalDurationDTO) -> Void
+    let onApprove: (SSHApprovalDuration) -> Void
     let onDismissCompleted: () -> Void
     let onDeny: () -> Void
 
@@ -1013,13 +1017,12 @@ private struct SSHApprovalPanelView: View {
             return
         }
 
-        // For unlocked vaults, OpenVaultCore.app (never UI) evaluates hardware Touch ID
+        // For unlocked vaults, `MacInProcessSSHPrompter` evaluates fresh hardware Touch ID
         // immediately after this panel returns the user's chosen approval duration.
-        // Do not flash a premature "Approved" checkmark before Core finishes Touch ID.
         if !request.isVaultLocked {
             onApprovalCommitted()
             passwordDraft = ""
-            let chosen = request.peer.isCodeSigned ? selectedDuration.dto : .once
+            let chosen = request.peer.isCodeSigned ? selectedDuration.approvalDuration : .once
             phase = .verifying
             onApprove(chosen)
             return
@@ -1039,8 +1042,7 @@ private struct SSHApprovalPanelView: View {
                     revealPasswordInput(initialCharacter: nil)
                     return
                 }
-                // Core evaluates Touch ID and unwraps UserKey via Secure Enclave inside OpenVaultCore.app.
-                try await onUnlockWithBiometrics(request.accountID, reason, nil)
+                try await onUnlockWithBiometrics(request.accountID, reason)
                 guard !Task.isCancelled, !isClosing, !timeoutSignal.didTimeOut else { return }
                 guard Date() < deadline else {
                     dismissWithAnimation { onDeny() }
@@ -1137,7 +1139,7 @@ private struct SSHApprovalPanelView: View {
     private func completeApproval() {
         onApprovalCommitted()
         passwordDraft = ""
-        let chosen = request.peer.isCodeSigned ? selectedDuration.dto : .once
+        let chosen = request.peer.isCodeSigned ? selectedDuration.approvalDuration : .once
         phase = .approved
         // Deliver approval immediately so SSH handshake doesn't stall behind the dwell & dismissal animation.
         onApprove(chosen)

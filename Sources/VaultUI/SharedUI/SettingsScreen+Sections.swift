@@ -721,23 +721,6 @@ extension SettingsScreen {
             .disabled(!(status?.isEnabled ?? false) || settingsModel.isUpdatingSSHAgent)
 
             if let status {
-                Toggle(
-                    isOn: Binding(
-                        get: { status.useBitwardenCompatPath },
-                        set: { compat in
-                            Task {
-                                _ = try? await settingsModel.setSSHAgentEnabled(
-                                    status.isEnabled,
-                                    useBitwardenCompatPath: compat
-                                )
-                            }
-                        }
-                    )
-                ) {
-                    Text("Use Bitwarden Compatible Socket Path", bundle: .module)
-                }
-                .disabled(settingsModel.isUpdatingSSHAgent)
-
                 LabeledContent {
                     StatusPillBadge(
                         text: status.isRunning
@@ -790,6 +773,10 @@ extension SettingsScreen {
             }
         } header: {
             Text("SSH Agent", bundle: .module)
+        } footer: {
+            if let socketPath = status?.socketPath, !socketPath.isEmpty {
+                Text("Add `IdentityAgent \"\(socketPath)\"` to `~/.ssh/config` to connect OpenSSH to OpenVault.")
+            }
         }
     }
 

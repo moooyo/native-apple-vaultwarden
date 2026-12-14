@@ -259,7 +259,6 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case signedIn(AccountInfo)
     case unlocked(accountID: String)
     case locked(accountID: String)
-    case coreConnectionInterrupted
     case signedOut(accountID: String)
     case activeAccountChanged(accountID: String?)
     case syncCompleted(accountID: String, outcome: SyncOutcome)
@@ -267,9 +266,7 @@ public enum VaultSessionEvent: Codable, Sendable, Equatable {
     case deviceApprovalRequested(accountID: String, requestID: String)
 }
 
-/// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`
-/// so UI coordinators never need to issue follow-up `accounts()` RPCs that would immediately
-/// respawn a newly terminated macOS `OpenVaultCore.xpc` process.
+/// Post-lock account snapshot returned atomically by `lock(accountID:)` and `lockAll()`.
 public struct LockResult: Codable, Sendable, Equatable {
     public let accounts: [AccountInfo]
     public let activeAccountID: String?
@@ -636,8 +633,7 @@ public enum SSHApprovalPolicyPreference: String, Codable, Sendable, Equatable, H
 }
 
 /// Core-owned policy preferences stored in SQLCipher `app_preference` and mirrored to the
-/// shared App Group `UserDefaults` for `OpenVaultAutoFill.appex` without granting `OpenVault.app`
-/// direct App Group entitlements.
+/// shared App Group `UserDefaults` for `OpenVaultAutoFill.appex`.
 public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var autoFillIndependentBiometric: Bool
     public var conditionalPasskeyUpgradeEnabled: Bool
@@ -645,6 +641,8 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
     public var sshAgentEnabled: Bool
     public var sshAgentUseCompatPath: Bool
     public var sshApprovalPolicy: SSHApprovalPolicyPreference
+    /// JSON-encoded `AutoLockPolicy` payload persisted as the single source of truth across platforms.
+    public var autoLockPolicyJSON: String?
 
     public init(
         autoFillIndependentBiometric: Bool = false,
@@ -652,7 +650,8 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         copyCodeAfterFill: Bool = true,
         sshAgentEnabled: Bool = false,
         sshAgentUseCompatPath: Bool = false,
-        sshApprovalPolicy: SSHApprovalPolicyPreference = .askEveryTime
+        sshApprovalPolicy: SSHApprovalPolicyPreference = .askEveryTime,
+        autoLockPolicyJSON: String? = nil
     ) {
         self.autoFillIndependentBiometric = autoFillIndependentBiometric
         self.conditionalPasskeyUpgradeEnabled = conditionalPasskeyUpgradeEnabled
@@ -660,6 +659,7 @@ public struct CorePolicySnapshot: Codable, Sendable, Equatable {
         self.sshAgentEnabled = sshAgentEnabled
         self.sshAgentUseCompatPath = sshAgentUseCompatPath
         self.sshApprovalPolicy = sshApprovalPolicy
+        self.autoLockPolicyJSON = autoLockPolicyJSON
     }
 }
 
@@ -671,6 +671,7 @@ public struct CorePolicyPatch: Codable, Sendable, Equatable {
     public var sshAgentEnabled: Bool?
     public var sshAgentUseCompatPath: Bool?
     public var sshApprovalPolicy: SSHApprovalPolicyPreference?
+    public var autoLockPolicyJSON: String?
 
     public init(
         autoFillIndependentBiometric: Bool? = nil,
@@ -678,7 +679,8 @@ public struct CorePolicyPatch: Codable, Sendable, Equatable {
         copyCodeAfterFill: Bool? = nil,
         sshAgentEnabled: Bool? = nil,
         sshAgentUseCompatPath: Bool? = nil,
-        sshApprovalPolicy: SSHApprovalPolicyPreference? = nil
+        sshApprovalPolicy: SSHApprovalPolicyPreference? = nil,
+        autoLockPolicyJSON: String? = nil
     ) {
         self.autoFillIndependentBiometric = autoFillIndependentBiometric
         self.conditionalPasskeyUpgradeEnabled = conditionalPasskeyUpgradeEnabled
@@ -686,5 +688,6 @@ public struct CorePolicyPatch: Codable, Sendable, Equatable {
         self.sshAgentEnabled = sshAgentEnabled
         self.sshAgentUseCompatPath = sshAgentUseCompatPath
         self.sshApprovalPolicy = sshApprovalPolicy
+        self.autoLockPolicyJSON = autoLockPolicyJSON
     }
 }

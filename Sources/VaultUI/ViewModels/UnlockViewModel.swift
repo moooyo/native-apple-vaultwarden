@@ -112,10 +112,7 @@ public final class UnlockViewModel {
     /// Attempts biometric unlock, enforcing `maxBiometricRetries` before switching
     /// to master password input.
     @discardableResult
-    public func unlockWithBiometrics(
-        reason: String,
-        externalizedContext: Data? = nil
-    ) async -> AccountInfo? {
+    public func unlockWithBiometrics(reason: String) async -> AccountInfo? {
         guard account.biometricEnabled else {
             showPasswordInput = true
             return nil
@@ -135,8 +132,7 @@ public final class UnlockViewModel {
         do {
             let unlocked = try await core.unlockWithBiometrics(
                 accountID: account.id,
-                reason: reason,
-                externalizedContext: externalizedContext
+                reason: reason
             )
             if attemptID == activeAttemptID {
                 isVerifying = false
