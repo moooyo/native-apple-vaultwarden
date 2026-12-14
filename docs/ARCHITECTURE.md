@@ -8,6 +8,8 @@ This is an implementation overview, not a release certificate. See the [v4 desig
 
 **Open findings.** The [review of `0fe8668`](V5_EVIDENCE.md#business-semantics-review--2026-12-15) found exceptions in composed edits, Send application, conflict actions, request ordering, retry pacing and import costs. In particular, an offline Send edit can lose the intended protection setting. The [second review](V5_EVIDENCE.md#second-edition-review--2026-12-15) also distinguishes account revision checks from scope freshness and incremental events from full pulls. The [second-edition R–Y plan](V5_BUSINESS_SEMANTICS.md) specifies R16–R24 and I11–I15; these are not yet verified fixes.
 
+**Database versions.** The running host still uses schema 11 and search uses 5. The [storage decision](V5_STORAGE_DECISION.md) reserves host 12 for four durable facts required by the second edition. Only isolated test databases exercise the candidate. There is no installed-store conversion or new reader in this change.
+
 ## Ownership and recovery
 
 **Accounts.** The host allocates a local account for a profile and server subject. Profiles are currently matched on normalized base, identity and API URLs. Changing that tuple selects a different profile; there is no implicit move of pending work. The host stages private network settings in the inactive Keychain slot, reads them back, then switches a versioned SQLCipher preference. Missing or mismatched required secrets stop configuration loading. Signing out revokes access but retains encrypted data. Removing a settled account rechecks its session, revision, inbox, unfinished imports and uploads, then records cleanup work before deleting the binding.
